@@ -593,6 +593,10 @@ Krineon includes focused support for these targets and techniques:
 - Fresh-agent runtime replay with a separate observer process
 - Authenticated, loopback-only, read-only operator workbench
 - Real-Chromium session discovery with browser-generated request context
+- Value-free response-to-request traffic learning with draft-only four-action
+  workflow and forbidden-terminal composition triage
+- Exact JSON, target, framing, multipart, and archive parser-differential pairs
+  with local-lab enforcement metadata and no automatic vulnerability verdict
 - Broker-contained external Chromium journeys with declarative approved actions
 - Offline identity, resource, lifecycle, and trust-representation mapping
 - Business-rule coverage by actor, resource, action, and state

@@ -1698,31 +1698,120 @@ def search(
     }
 
 
+def search_learned_draft(raw: dict[str, Any]) -> dict[str, Any]:
+    """Rank learner output without weakening strict executable search gates.
+
+    Learned traffic establishes observed ordering and value reuse, but not
+    ownership or authorization.  This function is intentionally a triage
+    view: every returned history remains non-executable until it is converted
+    to the reviewed contracts accepted by :func:`search`.
+    """
+
+    if raw.get("kind") != "krineon-learned-web-workflow-draft":
+        raise WebContractError("learned draft has the wrong kind")
+    if raw.get("draftOnly") is not True or raw.get("executable") is not False:
+        raise WebContractError("learned input must be explicitly draft-only and non-executable")
+    operations = {
+        str(item.get("id") or ""): item
+        for item in raw.get("operations", [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    sequences: list[dict[str, Any]] = []
+    for candidate in raw.get("candidateSequences", []):
+        if not isinstance(candidate, dict):
+            continue
+        operation_ids = [str(item) for item in candidate.get("operationIds", [])]
+        if len(operation_ids) < 4 or any(item not in operations for item in operation_ids):
+            continue
+        mutation_count = sum(
+            operations[item].get("effectClass") == "candidate-state-mutation"
+            for item in operation_ids
+        )
+        unresolved = sum(
+            len(operations[item].get("reviewRequired", [])) for item in operation_ids
+        )
+        sequences.append(
+            {
+                "id": str(candidate.get("id") or stable_id("WSEQ-DRAFT", operation_ids)),
+                "operationIds": operation_ids,
+                "actionCount": len(operation_ids),
+                "mutationCount": mutation_count,
+                "reviewItemCount": unresolved,
+                "priorityScore": len(operation_ids) * 10 + mutation_count * 20,
+                "executable": False,
+                "blockedReason": "learned evidence lacks reviewed authority, ownership, and state-oracle contracts",
+            }
+        )
+    sequences.sort(key=lambda item: (-int(item["priorityScore"]), item["id"]))
+    goals = [
+        item
+        for item in raw.get("candidateForbiddenTerminals", [])
+        if isinstance(item, dict) and item.get("reviewRequired") is True
+    ]
+    return {
+        "schemaVersion": 1,
+        "kind": "krineon-learned-web-composition-triage",
+        "sourceDraftSha256": digest(raw),
+        "draftOnly": True,
+        "executable": False,
+        "fourPlusActionCandidates": sequences[:1000],
+        "candidateForbiddenTerminals": goals[:1000],
+        "promotion": {
+            "status": "blocked-pending-review",
+            "required": [
+                "bind every actor to a verified account and authority version",
+                "bind resources to owned disposable fixtures",
+                "replay the legitimate workflow",
+                "define an independent authoritative state oracle and controls",
+                "sign exact executable operation contracts",
+            ],
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("graph", type=Path)
-    parser.add_argument("goal", type=Path)
+    parser.add_argument("graph", nargs="?", type=Path)
+    parser.add_argument("goal", nargs="?", type=Path)
+    parser.add_argument(
+        "--learned-draft",
+        type=Path,
+        help="rank a non-executable web_traffic_learner graph for human review",
+    )
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        result = search(
-            load_object(args.graph),
-            load_object(args.goal),
-            resume=load_object(args.resume) if args.resume else None,
-            resume_path=args.resume,
-        )
-        atomic_json(args.output.expanduser().resolve(), result, mode=0o600)
-        print(
-            json.dumps(
-                {
-                    "goalId": result["goalId"],
-                    "candidateHistories": result["search"]["candidateHistories"],
-                    "truncated": result["search"]["truncated"],
-                },
-                indent=2,
+        if args.learned_draft:
+            if args.graph is not None or args.goal is not None or args.resume is not None:
+                raise WebContractError(
+                    "--learned-draft cannot be combined with graph, goal, or --resume"
+                )
+            result = search_learned_draft(load_object(args.learned_draft))
+        else:
+            if args.graph is None or args.goal is None:
+                raise WebContractError("graph and goal are required for executable search")
+            result = search(
+                load_object(args.graph),
+                load_object(args.goal),
+                resume=load_object(args.resume) if args.resume else None,
+                resume_path=args.resume,
             )
+        atomic_json(args.output.expanduser().resolve(), result, mode=0o600)
+        summary = (
+            {
+                "draftOnly": True,
+                "fourPlusActionCandidates": len(result["fourPlusActionCandidates"]),
+                "candidateForbiddenTerminals": len(result["candidateForbiddenTerminals"]),
+            }
+            if args.learned_draft
+            else {
+                "goalId": result["goalId"],
+                "candidateHistories": result["search"]["candidateHistories"],
+                "truncated": result["search"]["truncated"],
+            }
         )
+        print(json.dumps(summary, indent=2))
         return 0
     except (OSError, ValueError, KeyError, json.JSONDecodeError, WebContractError) as error:
         print(f"error: {error}", file=sys.stderr)

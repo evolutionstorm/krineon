@@ -57,7 +57,7 @@ try:
     from .web_budget import SharedWebBudget
     from .web_policy import WebPolicyEngine, classify_access_response
     from .web_artifact_graph import build as build_client_artifact_graph
-    from .web_protocol_model import build as build_protocol_model
+    from .web_protocol_model import bounded_shape, build as build_protocol_model
     from .websocket_experiment_frontier import build as build_websocket_frontier
     from .web_rea_bootstrap import run_when_available as run_web_rea
     from .web_research_governance import binding_from
@@ -90,7 +90,7 @@ except ImportError:
     from web_budget import SharedWebBudget
     from web_policy import WebPolicyEngine, classify_access_response
     from web_artifact_graph import build as build_client_artifact_graph
-    from web_protocol_model import build as build_protocol_model
+    from web_protocol_model import bounded_shape, build as build_protocol_model
     from websocket_experiment_frontier import build as build_websocket_frontier
     from web_rea_bootstrap import run_when_available as run_web_rea
     from web_research_governance import binding_from
@@ -465,6 +465,139 @@ def embedded_source_map(value: str, maximum_bytes: int) -> bytes | None:
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error):
         return None
     return payload if isinstance(document, dict) and document.get("version") == 3 else None
+
+
+def _traffic_scalar_hash(value: Any) -> str:
+    """Hash a scalar in the same value-only domain used by the traffic learner."""
+
+    if isinstance(value, bool) or value is None or not isinstance(value, (str, int, float)):
+        raise ValueError("traffic correlation values must be scalar")
+    return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _json_scalar_occurrences(value: Any, path: str = "$") -> list[dict[str, Any]]:
+    """Return value-free JSON scalar evidence with bounded paths and hashes."""
+
+    result: list[dict[str, Any]] = []
+    if isinstance(value, dict):
+        for key, item in list(value.items())[:1000]:
+            escaped = str(key).replace("~", "~0").replace("/", "~1")[:240]
+            result.extend(_json_scalar_occurrences(item, f"{path}/{escaped}"))
+    elif isinstance(value, list):
+        for index, item in enumerate(value[:1000]):
+            result.extend(_json_scalar_occurrences(item, f"{path}/{index}"))
+    elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        text = str(value)
+        if text and len(text.encode("utf-8", "surrogatepass")) <= 16 * 1024:
+            result.append(
+                {
+                    "path": path,
+                    "valueSha256": _traffic_scalar_hash(value),
+                    "valueType": type(value).__name__,
+                    "valueLength": len(text),
+                }
+            )
+    return result[:10000]
+
+
+def collect_json_scalar_evidence(
+    *,
+    client: CDPClient,
+    approved_loaded_origins: set[str],
+    deadline: float,
+    maximum_bytes: int,
+) -> dict[str, Any]:
+    """Collect hashes and paths for same-origin JSON response scalars.
+
+    Response bodies are parsed transiently and are never retained.  This is
+    sufficient to correlate an observed response value with later URL,
+    header, or body use without placing bearer tokens or application data in
+    the research bundle.
+    """
+
+    responses: list[tuple[int, dict[str, Any], str | None]] = []
+    for event_index, event in enumerate(list(client.events)):
+        if event.get("method") != "Network.responseReceived":
+            continue
+        params = event.get("params") if isinstance(event.get("params"), dict) else {}
+        response = params.get("response") if isinstance(params.get("response"), dict) else {}
+        mime = str(response.get("mimeType") or "").lower()
+        headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
+        content_type = " ".join(
+            str(item) for key, item in headers.items() if str(key).lower() == "content-type"
+        ).lower()
+        if "json" not in mime and "json" not in content_type:
+            continue
+        url = str(response.get("url") or "")
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            continue
+        try:
+            origin = canonical_origin(f"{parsed.scheme}://{parsed.netloc}")
+        except WebContractError:
+            continue
+        if origin in approved_loaded_origins:
+            responses.append((event_index, params, event.get("sessionId")))
+
+    retained: list[dict[str, Any]] = []
+    unavailable: list[dict[str, Any]] = []
+    parsed_bytes = 0
+    for event_index, params, session_id in responses[:1000]:
+        response = params.get("response") if isinstance(params.get("response"), dict) else {}
+        request_id = str(params.get("requestId") or "")
+        url = str(response.get("url") or "")
+        try:
+            body_result = client.command(
+                "Network.getResponseBody",
+                {"requestId": request_id},
+                session_id=str(session_id) if session_id else None,
+                deadline=deadline,
+            )
+            body_text = str(body_result.get("body") or "")
+            payload = (
+                base64.b64decode(body_text, validate=True)
+                if body_result.get("base64Encoded") is True
+                else body_text.encode("utf-8")
+            )
+            if len(payload) > maximum_bytes or parsed_bytes + len(payload) > maximum_bytes:
+                unavailable.append(
+                    {"requestId": request_id, "url": evidence_url(url), "reason": "JSON parse byte cap"}
+                )
+                continue
+            document = json.loads(payload.decode("utf-8"))
+        except (ChromiumReplayError, ValueError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error) as exc:
+            unavailable.append(
+                {"requestId": request_id, "url": evidence_url(url), "reason": f"JSON body unavailable: {exc}"}
+            )
+            continue
+        parsed_bytes += len(payload)
+        retained.append(
+            {
+                "requestId": request_id,
+                "eventIndex": event_index,
+                "url": evidence_url(url),
+                "status": int(response.get("status") or 0),
+                "bodySha256": sha256_bytes(payload),
+                "bodySize": len(payload),
+                "shape": bounded_shape(document),
+                "scalars": _json_scalar_occurrences(document),
+            }
+        )
+    return {
+        "schemaVersion": 1,
+        "kind": "krineon-json-response-scalar-evidence",
+        "responses": retained,
+        "unavailable": unavailable,
+        "parsedResponseBytes": parsed_bytes,
+        "rawResponseBodiesRetained": False,
+        "scalarValuesRetained": False,
+        "correlationMaterial": "sha256-of-scalar-text",
+        "limitations": [
+            "Hashes establish equality within retained evidence, not authorization semantics.",
+            "Short or guessable scalar hashes are evidence locators and are not confidentiality controls.",
+            "Only JSON responses observed from approved loaded origins are represented.",
+        ],
+    }
 
 
 def bounded_tree_size(root: Path, maximum: int) -> int:
@@ -1510,6 +1643,17 @@ def discover(
                     64 * 1024 * 1024,
                 ),
             )
+            json_scalar_evidence = collect_json_scalar_evidence(
+                client=client,
+                approved_loaded_origins=approved_loaded_origins,
+                deadline=deadline,
+                maximum_bytes=min(
+                    int(contract.raw["budget"]["totalStorageBytes"]),
+                    64 * 1024 * 1024,
+                ),
+            )
+            json_scalar_path = output / "json-response-scalar-evidence.json"
+            atomic_json(json_scalar_path, json_scalar_evidence, mode=0o600)
             client_artifacts["runtimeObservations"] = [
                 {
                     "browserObservationPath": "browser-observation.json",
@@ -1698,6 +1842,7 @@ def discover(
                 + artifact_graph_path.stat().st_size
                 + protocol_model_path.stat().st_size
                 + websocket_frontier_path.stat().st_size
+                + json_scalar_path.stat().st_size
                 + int(client_artifacts["totalBytes"])
                 + screenshot_size
             )
@@ -1766,6 +1911,14 @@ def discover(
                 "cdpEventCount": len(client.events),
                 "cdpEventsDropped": client.events_dropped,
                 "cdpEventsSha256": sha256_bytes(event_path.read_bytes()),
+                "jsonResponseScalarEvidence": json_scalar_path.name,
+                "jsonResponseScalarEvidenceSha256": sha256_bytes(
+                    json_scalar_path.read_bytes()
+                ),
+                "jsonResponseScalarCount": sum(
+                    len(item["scalars"])
+                    for item in json_scalar_evidence["responses"]
+                ),
                 "artifactsSha256": sha256_bytes(artifact_path.read_bytes()),
                 "clientArtifactManifest": client_manifest_path.name,
                 "clientArtifactManifestSha256": sha256_bytes(

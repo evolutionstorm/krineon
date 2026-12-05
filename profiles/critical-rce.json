@@ -109,12 +109,13 @@
       "wave": 1,
       "id": "parser-representation-invariants",
       "title": "Parser, serializer, and representation invariant auditor",
-      "objective": "Compare producers and consumers inside the pinned tree for lengths, encodings, duplicate fields, normalization, object shape, signedness, framing, methods, paths, and type domains. For Next, React, and Node targets, first run scripts/framework_analysis_pipeline.py against the production build to turn route manifests, middleware ordering, directives, module identities, caches, runtime branches, and source-to-bundle mappings into concrete runtime hypotheses. Use scripts/structured_input_generator.py to create semantic-grouped JSON, URL, header, multipart, RSC, Server Action, and manifest representations, then run them through persistent workers with scripts/js_coverage_harness.py. Use source-mapped V8/Istanbul coverage and measured holes to redirect generation across server, edge, and client bundles. Seek disagreements that can manufacture executable objects, references, modules, callbacks, native structures, or attacker-directed memory effects. Never treat an analysis hypothesis as a vulnerability verdict.",
+      "objective": "Compare producers and consumers inside the pinned tree for lengths, encodings, duplicate fields, normalization, object shape, signedness, framing, methods, paths, and type domains. For Next, React, and Node targets, first run scripts/framework_analysis_pipeline.py against the production build to turn route manifests, middleware ordering, directives, module identities, caches, runtime branches, and source-to-bundle mappings into concrete runtime hypotheses. Use scripts/structured_input_generator.py both for semantic-equivalent JSON, URL, header, multipart, RSC, Server Action, and manifest representations and for exact candidate-only semantic differential pairs covering duplicate JSON keys, Unicode/control characters, numeric domains, prototype shapes, URL/query normalization, local-lab HTTP framing, multipart metadata/nesting, and archive-name canonicalization. Run inputs through persistent workers with scripts/js_coverage_harness.py. Use source-mapped V8/Istanbul coverage and measured holes to redirect generation across server, edge, and client bundles. Seek disagreements that can manufacture executable objects, references, modules, callbacks, native structures, or attacker-directed memory effects. A parser difference is a lead, never a vulnerability verdict.",
       "deliverables": [
         "producer-consumer invariant table",
         "source-verified and runtime-confirmed boundary inputs",
         "minimal differential harnesses",
         "semantic-group manifests and source-mapped JavaScript coverage deltas",
+        "exact baseline/variant parser-differential pairs with consumer hypotheses",
         "representation-to-execution composition candidates"
       ],
       "priority": 105,

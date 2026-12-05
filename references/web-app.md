@@ -566,6 +566,16 @@ scripts/web_js_api_extract.py \
 
 scripts/web_endpoint_catalog.py CAMPAIGN/web/api-extraction.json \
   --output CAMPAIGN/web/endpoint-catalog.json
+
+scripts/web_traffic_learner.py \
+  CAMPAIGN/evidence/web/USER_A CAMPAIGN/evidence/web/USER_B \
+  --public-key CAMPAIGN/PATH_FROM_campaign.json \
+  --max-depth 8 \
+  --output CAMPAIGN/web/learned-workflow-draft.json
+
+scripts/web_composition_search.py \
+  --learned-draft CAMPAIGN/web/learned-workflow-draft.json \
+  --output CAMPAIGN/web/learned-composition-triage.json
 ```
 
 The extractor never evaluates bundle code. It combines literal hints, a
@@ -584,6 +594,20 @@ and deployment epoch distinct. It records role differences, unavailable
 chunks, unresolved expressions, blocked effects, coverage gaps, and the next
 approved journey. A candidate remains non-dispatchable until its effect and
 scope have been reviewed.
+
+The CDP runner transiently parses same-origin JSON response bodies and retains
+only bounded shapes, scalar paths, and scalar hashes. Raw response bodies and
+scalar values are not copied into traffic-learning evidence. The traffic
+learner correlates those hashes with later URL, non-sensitive header, JSON
+body, and form positions across legitimate signed journeys. It emits observed
+produced values, prerequisites, resource candidates, state-transition hints,
+cross-account or revoked-session terminal questions, and bounded chains of up
+to eight actions. These are cold-start drafts, not executable contracts:
+resource ownership remains false, authority is review-required, and strict
+composition search remains blocked until the normal workflow, exact owned
+fixtures, action contracts, controls, and independent state oracle are signed.
+`--learned-draft` ranks four-or-more-action candidates without bypassing that
+promotion boundary.
 
 ## Application behavior inventory
 
@@ -614,6 +638,28 @@ claims. No active GraphQL introspection, URL brute force, or directory
 enumeration is required.
 
 ## Cache and deserialization research
+
+Generate ordinary semantic-equivalent representations with the existing
+`json`, `url`, `headers`, `multipart`, `rsc`, `server-action`, and `manifest`
+kinds. For producer-consumer parser hypotheses, use the explicitly
+non-equivalent differential kinds:
+
+```bash
+scripts/structured_input_generator.py SPEC.json CORPUS --count 32 --seed 1
+```
+
+`json-differential`, `http-target-differential`,
+`http-framing-differential`, `multipart-differential`, and
+`archive-differential` produce exact baseline/variant pairs with a named
+consumer hypothesis. They cover duplicate keys, Unicode surrogates and control
+bytes, IEEE-754 boundaries, exponent notation, prototype-shaped objects,
+matrix and encoded paths, query-array collisions, chunk boundaries,
+conflicting filename parameters, nested multipart boundaries, header folding,
+and archive-name canonicalization. HTTP framing and archive extraction cases
+are marked local-lab-only. Their manifests deliberately set
+`allSemanticRoundTripsVerified` to false and `candidateOnly` to true: a parser
+difference is a lead until an enforcing control and a security invariant prove
+impact.
 
 Cache research begins with a measured cache layer and one disputed key
 dimension. Validate a reviewed experiment, execute its workflow references only

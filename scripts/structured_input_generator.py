@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-"""Generate semantic-equivalent framework inputs across concrete representations."""
+"""Generate semantic-equivalent inputs or candidate-only parser differential pairs."""
 
 from __future__ import annotations
 
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import random
 import sys
 import urllib.parse
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
 
 KINDS = ("json", "url", "headers", "multipart", "rsc", "server-action", "manifest")
+DIFFERENTIAL_KINDS = (
+    "json-differential",
+    "http-target-differential",
+    "http-framing-differential",
+    "multipart-differential",
+    "archive-differential",
+)
 
 
 def canonical(value: Any) -> bytes:
@@ -376,6 +385,266 @@ def generate(kind: str, model: Any, index: int, rng: random.Random) -> tuple[byt
     raise RuntimeError(f"unsupported kind: {kind}")
 
 
+def _json_text(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def json_differential(index: int) -> tuple[bytes, bytes, dict[str, Any]]:
+    case = index % 7
+    marker = index // 7
+    if case == 0:
+        baseline = f'{{"marker":{marker},"role":"user"}}'.encode()
+        variant = f'{{"marker":{marker},"role":"user","role":"admin"}}'.encode()
+        label = "duplicate-key-first-vs-last"
+        hypothesis = "producer and consumer select different occurrences of a duplicate key"
+    elif case == 1:
+        baseline = f'{{"marker":{marker},"value":"\\ud83d\\ude00"}}'.encode()
+        variant = f'{{"marker":{marker},"value":"\\ud83dX"}}'.encode()
+        label = "paired-vs-unpaired-surrogate"
+        hypothesis = "Unicode validation or replacement differs across parser boundaries"
+    elif case == 2:
+        baseline = f'{{"marker":{marker},"value":"a\\u0000b"}}'.encode()
+        variant = f'{{"marker":{marker},"value":"a\x00b"}}'.encode()
+        label = "escaped-vs-raw-control"
+        hypothesis = "a lenient ingress accepts a control byte rejected or truncated downstream"
+    elif case == 3:
+        left = 9007199254740992 + marker * 2
+        baseline = f'{{"id":{left}}}'.encode()
+        variant = f'{{"id":{left + 1}}}'.encode()
+        label = "ieee754-adjacent-large-integers"
+        hypothesis = "integer-preserving and IEEE-754 consumers disagree on resource identity"
+    elif case == 4:
+        amount = 100000 + marker
+        baseline = f'{{"amount":{amount}}}'.encode()
+        variant = f'{{"amount":{amount / 100000:g}e5}}'.encode()
+        label = "integer-vs-scientific-notation"
+        hypothesis = "schema, signature, and numeric consumers normalize exponent notation differently"
+    elif case == 5:
+        baseline = _json_text({"marker": marker, "profile": {"role": "user"}})
+        variant = _json_text({"marker": marker, "__proto__": {"role": "admin"}})
+        label = "proto-property-shape"
+        hypothesis = "object materialization treats a data property as a prototype mutation"
+    else:
+        baseline = _json_text({"marker": marker, "constructor": {"name": "record"}})
+        variant = _json_text(
+            {"marker": marker, "constructor": {"prototype": {"isAdmin": True}}}
+        )
+        label = "constructor-prototype-shape"
+        hypothesis = "merge or assignment consumers traverse constructor.prototype"
+    return baseline, variant, {
+        "case": label,
+        "contentType": "application/json",
+        "consumerHypothesis": hypothesis,
+        "expectedParserDisagreement": True,
+        "localLabOnly": False,
+    }
+
+
+def http_target_differential(index: int) -> tuple[bytes, bytes, dict[str, Any]]:
+    case = index % 6
+    marker = index // 6
+    if case == 0:
+        pair = (f"/api/admin?m={marker}", f"/api;v=1/admin?m={marker}")
+        label = "matrix-parameter-path-segmentation"
+    elif case == 1:
+        pair = (f"/public/admin?m={marker}", f"/public\\admin?m={marker}")
+        label = "forward-vs-backslash-normalization"
+    elif case == 2:
+        pair = (f"/files/%2e%2e/admin?m={marker}", f"/files/%252e%252e/admin?m={marker}")
+        label = "single-vs-double-percent-decoding"
+    elif case == 3:
+        pair = (f"/files/%2e%2e/admin?m={marker}", f"/files/%c0%ae%c0%ae/admin?m={marker}")
+        label = "canonical-vs-overlong-percent-encoding"
+    elif case == 4:
+        pair = (f"/item?id={marker}&id={marker + 1}", f"/item?id[]={marker}&id[]={marker + 1}")
+        label = "repeated-vs-array-query"
+    else:
+        pair = (f"/item?id={marker}&id={marker + 1}", f"/item?id={marker}%26id%3D{marker + 1}")
+        label = "query-tokenization-boundary"
+    return pair[0].encode("ascii"), pair[1].encode("ascii"), {
+        "case": label,
+        "contentType": "text/uri-list",
+        "consumerHypothesis": "front proxy, router, framework, and application canonicalize the target differently",
+        "expectedParserDisagreement": True,
+        "localLabOnly": False,
+    }
+
+
+def http_framing_differential(index: int) -> tuple[bytes, bytes, dict[str, Any]]:
+    marker = str(index).encode()
+    body = b"x=" + marker
+    baseline = (
+        b"POST /owned-fixture HTTP/1.1\r\nHost: fixture.invalid\r\n"
+        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        + body
+    )
+    split = max(1, len(body) // 2)
+    variant = (
+        b"POST /owned-fixture HTTP/1.1\r\nHost: fixture.invalid\r\n"
+        b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        + f"{split:x}\r\n".encode()
+        + body[:split]
+        + b"\r\n"
+        + f"{len(body) - split:x}\r\n".encode()
+        + body[split:]
+        + b"\r\n0\r\n\r\n"
+    )
+    return baseline, variant, {
+        "case": "content-length-vs-chunk-boundaries",
+        "contentType": "application/vnd.krineon.raw-http-request",
+        "consumerHypothesis": "two HTTP parsers disagree on message framing or boundary completion",
+        "expectedParserDisagreement": True,
+        "localLabOnly": True,
+        "executionPolicy": "owned-offline-fixture-only",
+    }
+
+
+def _multipart_message(boundary: str, disposition: bytes, body: bytes, extra: bytes = b"") -> bytes:
+    return (
+        b"--" + boundary.encode() + b"\r\nContent-Disposition: " + disposition + b"\r\n"
+        + extra + b"\r\n" + body + b"\r\n--" + boundary.encode() + b"--\r\n"
+    )
+
+
+def multipart_differential(index: int) -> tuple[bytes, bytes, dict[str, Any]]:
+    case = index % 4
+    boundary = f"krineon-diff-{index:08x}"
+    content = f"owned-{index}".encode()
+    if case == 0:
+        baseline = _multipart_message(boundary, b'form-data; name="file"; filename="safe.txt"', content)
+        variant = _multipart_message(
+            boundary,
+            b"form-data; name=\"file\"; filename=\"safe.txt\"; filename*=UTF-8''..%2Fadmin.txt",
+            content,
+        )
+        label = "filename-vs-filename-star"
+    elif case == 1:
+        nested = f"inner-{index:08x}"
+        baseline = _multipart_message(boundary, b'form-data; name="value"', content)
+        inner = _multipart_message(nested, b'form-data; name="value"', content)
+        variant = _multipart_message(
+            boundary,
+            b'form-data; name="nested"',
+            inner,
+            f"Content-Type: multipart/mixed; boundary={nested}\r\n".encode(),
+        )
+        label = "flat-vs-nested-boundary"
+    elif case == 2:
+        baseline = _multipart_message(boundary, b'form-data; name="file"; filename="safe.txt"', content)
+        variant = _multipart_message(
+            boundary,
+            b'form-data; name="file";\r\n\tfilename="folded.txt"',
+            content,
+        )
+        label = "content-disposition-header-folding"
+    else:
+        baseline = _multipart_message(boundary, b'form-data; name="value"', content)
+        variant = baseline.replace(
+            b"\r\n--" + boundary.encode() + b"--",
+            b"\r\n--" + boundary.encode() + b" \r\n--" + boundary.encode() + b"--",
+        )
+        label = "boundary-trailing-whitespace"
+    return baseline, variant, {
+        "case": label,
+        "contentType": f"multipart/form-data; boundary={boundary}",
+        "consumerHypothesis": "upload gateway and application multipart parser choose different part metadata or nesting",
+        "expectedParserDisagreement": True,
+        "localLabOnly": False,
+    }
+
+
+def _zip(entries: list[tuple[str, bytes]]) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return output.getvalue()
+
+
+def archive_differential(index: int) -> tuple[bytes, bytes, dict[str, Any]]:
+    marker = f"owned-{index}".encode()
+    case = index % 3
+    if case == 0:
+        baseline = _zip([("safe/item.txt", marker)])
+        variant = _zip([("safe/item.txt", marker), ("safe/../item.txt", b"alternate-" + marker)])
+        label = "dot-segment-canonical-name-collision"
+    elif case == 1:
+        baseline = _zip([("safe/item.txt", marker)])
+        variant = _zip([("safe/item.txt", marker), ("safe\\item.txt", b"alternate-" + marker)])
+        label = "slash-vs-backslash-name-collision"
+    else:
+        baseline = _zip([("caf\u00e9.txt", marker)])
+        variant = _zip([("caf\u00e9.txt", marker), ("cafe\u0301.txt", b"alternate-" + marker)])
+        label = "unicode-normalization-name-collision"
+    return baseline, variant, {
+        "case": label,
+        "contentType": "application/zip",
+        "consumerHypothesis": "archive validator and extractor canonicalize entry names differently",
+        "expectedParserDisagreement": True,
+        "localLabOnly": True,
+        "executionPolicy": "owned-temporary-extraction-root-only",
+    }
+
+
+def generate_differential(kind: str, index: int) -> tuple[bytes, bytes, dict[str, Any]]:
+    if kind == "json-differential":
+        return json_differential(index)
+    if kind == "http-target-differential":
+        return http_target_differential(index)
+    if kind == "http-framing-differential":
+        return http_framing_differential(index)
+    if kind == "multipart-differential":
+        return multipart_differential(index)
+    if kind == "archive-differential":
+        return archive_differential(index)
+    raise RuntimeError(f"unsupported differential kind: {kind}")
+
+
+def generate_differential_corpus(
+    *, kind: str, spec_path: Path, output: Path, count: int, seed: int
+) -> dict[str, Any]:
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    index = 0
+    while len(records) < count and index < count * 20:
+        baseline, variant, metadata = generate_differential(kind, index + seed * 1000)
+        index += 1
+        pair_hash = sha256(canonical([sha256(baseline), sha256(variant), metadata]))
+        if pair_hash in seen:
+            continue
+        seen.add(pair_hash)
+        suffix = ".zip" if kind == "archive-differential" else ".bin"
+        baseline_path = output / f"{len(records):08d}-{pair_hash[:12]}-baseline{suffix}"
+        variant_path = output / f"{len(records):08d}-{pair_hash[:12]}-variant{suffix}"
+        baseline_path.write_bytes(baseline)
+        variant_path.write_bytes(variant)
+        records.append(
+            {
+                "pairId": f"DIFF-{pair_hash[:20]}",
+                "baseline": {"path": baseline_path.name, "sha256": sha256(baseline), "size": len(baseline)},
+                "variant": {"path": variant_path.name, "sha256": sha256(variant), "size": len(variant)},
+                "semanticRoundTripVerified": False,
+                "candidateOnly": True,
+                **metadata,
+            }
+        )
+    if len(records) < count:
+        raise RuntimeError(f"generator produced only {len(records)} unique differential pairs")
+    return {
+        "schemaVersion": 1,
+        "producer": "krineon-structured-input-generator",
+        "kind": kind,
+        "mode": "semantic-parser-differential",
+        "seed": seed,
+        "requested": count,
+        "allSemanticRoundTripsVerified": False,
+        "candidateOnly": True,
+        "verdictPolicy": "a parser difference is a lead, not a vulnerability verdict",
+        "spec": {"path": str(spec_path), "sha256": sha256(spec_path.read_bytes())},
+        "pairs": records,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path)
@@ -389,14 +658,27 @@ def main() -> int:
         if not isinstance(spec, dict) or spec.get("schemaVersion") != 1:
             raise RuntimeError("generator spec must be a schemaVersion 1 object")
         kind = str(spec.get("kind") or "")
-        if kind not in KINDS:
-            raise RuntimeError(f"kind must be one of: {', '.join(KINDS)}")
+        if kind not in (*KINDS, *DIFFERENTIAL_KINDS):
+            raise RuntimeError(
+                f"kind must be one of: {', '.join((*KINDS, *DIFFERENTIAL_KINDS))}"
+            )
         if args.count < 1 or args.count > 100000:
             raise RuntimeError("--count must be between 1 and 100000")
         output = args.output.expanduser().resolve()
         if output.exists() and any(output.iterdir()):
             raise RuntimeError("output directory must be empty")
         output.mkdir(parents=True, exist_ok=True)
+        if kind in DIFFERENTIAL_KINDS:
+            manifest = generate_differential_corpus(
+                kind=kind,
+                spec_path=spec_path,
+                output=output,
+                count=args.count,
+                seed=args.seed,
+            )
+            atomic_json(output / "generation.json", manifest)
+            print(output / "generation.json")
+            return 0
         model = spec.get("model")
         semantic = semantic_model(kind, model)
         semantic_hash = sha256(canonical(semantic))

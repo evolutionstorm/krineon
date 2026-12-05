@@ -26,6 +26,14 @@ MODELS = {
     "server-action": {"fields": [["$ACTION_ID_test", ""], ["argument", "alpha"]]},
 }
 
+DIFFERENTIAL_KINDS = (
+    "json-differential",
+    "http-target-differential",
+    "http-framing-differential",
+    "multipart-differential",
+    "archive-differential",
+)
+
 
 class StructuredGeneratorTests(unittest.TestCase):
     def test_all_framework_generators_emit_distinct_semantic_equivalent_variants(self) -> None:
@@ -52,6 +60,64 @@ class StructuredGeneratorTests(unittest.TestCase):
                     self.assertTrue(row["semanticRoundTripVerified"])
                     body = (output / row["path"]).read_bytes()
                     self.assertEqual(hashlib.sha256(body).hexdigest(), row["sha256"])
+
+    def test_semantic_differentials_are_exact_pairs_and_never_claim_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for kind in DIFFERENTIAL_KINDS:
+                spec = root / f"{kind}.json"
+                spec.write_text(
+                    json.dumps({"schemaVersion": 1, "kind": kind, "model": {}}) + "\n"
+                )
+                output = root / f"out-{kind}"
+                run = subprocess.run(
+                    [
+                        sys.executable,
+                        str(GENERATOR),
+                        str(spec),
+                        str(output),
+                        "--count",
+                        "8",
+                        "--seed",
+                        "3",
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(run.returncode, 0, f"{kind}: {run.stderr}")
+                manifest = json.loads((output / "generation.json").read_text())
+                self.assertEqual(manifest["mode"], "semantic-parser-differential")
+                self.assertTrue(manifest["candidateOnly"])
+                self.assertFalse(manifest["allSemanticRoundTripsVerified"])
+                self.assertEqual(len(manifest["pairs"]), 8)
+                for pair in manifest["pairs"]:
+                    self.assertFalse(pair["semanticRoundTripVerified"])
+                    baseline = (output / pair["baseline"]["path"]).read_bytes()
+                    variant = (output / pair["variant"]["path"]).read_bytes()
+                    self.assertNotEqual(baseline, variant)
+                    self.assertEqual(hashlib.sha256(baseline).hexdigest(), pair["baseline"]["sha256"])
+                    self.assertEqual(hashlib.sha256(variant).hexdigest(), pair["variant"]["sha256"])
+
+    def test_http_framing_pairs_are_marked_local_lab_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            spec = root / "framing.json"
+            spec.write_text(
+                json.dumps({"schemaVersion": 1, "kind": "http-framing-differential", "model": {}})
+                + "\n"
+            )
+            output = root / "out"
+            run = subprocess.run(
+                [sys.executable, str(GENERATOR), str(spec), str(output), "--count", "1"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            pair = json.loads((output / "generation.json").read_text())["pairs"][0]
+            self.assertTrue(pair["localLabOnly"])
+            self.assertEqual(pair["executionPolicy"], "owned-offline-fixture-only")
 
 
 @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
