@@ -83,20 +83,30 @@ Promote a chain only when evidence establishes all of these:
    ships or invokes through the demonstrated path, not an application-authored
    unsafe callback or unrelated vulnerable downstream system. Root-cause and
    bounty-scope ownership remain explicit.
-3. Every identifier, address, timing fact, build value, and carrier is publicly
+3. After ordinary supported setup, untrusted input can establish the hazardous
+   state required by the primitive. Application code does not have to detach,
+   free, invalidate, corrupt, or misuse an object first, and the operator does
+   not have to disable a safety boundary. Control of bytes written after an
+   application-created lifetime violation is not trigger sufficiency.
+4. The proof's application behavior complies with the combined current API
+   contract, including reuse, ownership, lifetime, and sequencing rules, and a
+   named target-owned security promise is violated.
+5. Every identifier, address, timing fact, build value, and carrier is publicly
    obtainable, deterministic, or measured with a bounded acquisition method.
-4. The primary result works in an unmodified stock or supported build without
+6. The primary result works in an unmodified stock or supported build without
    debugger mutation, forced sleeps, direct heap edits, hidden harness state,
    or a test-only hook.
-5. The terminal is reproduced through a supported production-equivalent or
+7. The terminal is reproduced through a supported production-equivalent or
    release entrypoint. A development server, development build, hot-reload
    path, test server, fixture server, preview-only runtime, or debug-only path
    cannot support a finding.
-6. The terminal is bounded real execution such as `id`, `whoami`, `uname`, or a
+8. The terminal is bounded real execution such as `id`, `whoami`, `uname`, or a
    timestamp, or another concrete impact the program explicitly rates Critical.
-7. Baseline, enforcing negative, and positive cases isolate the root cause.
-8. Race, allocator, ASLR, or retry dependence has an `N/M` fresh-process rate.
-9. A different worker reproduces the chain from clean source and public inputs.
+9. Baseline, enforcing negative, and positive cases isolate the root cause.
+10. Race, allocator, ASLR, or retry dependence has an `N/M` fresh-process rate.
+11. A different worker reproduces the chain from clean source and public inputs
+    and resolves the strongest same-process self-harm, intended-behavior, or
+    application-created-boundary interpretation.
 
 If any link is missing, record the exact blocker and schedule focused
 experiments. If evidence disproves a link, preserve that result and explore a

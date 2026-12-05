@@ -226,7 +226,10 @@ class CampaignIntelligenceTest(unittest.TestCase):
             for name in (
                 "supportedRelease", "shippedArtifact", "externalIngress",
                 "productionEntrypoint", "optimizedBuild", "noDevOnlyDependency",
-                "noArtificialSink", "remoteAcquisition", "simultaneousPreconditions",
+                "noArtificialSink", "untrustedTriggerSufficient",
+                "noApplicationCreatedHazard", "documentedSecurityBoundary",
+                "strongestInformativeCloseResolved", "remoteAcquisition",
+                "simultaneousPreconditions",
             )
         }
         review = self.store.production_review(

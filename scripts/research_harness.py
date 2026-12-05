@@ -158,6 +158,10 @@ CANDIDATE_GATES = (
     "exact_version_pinned",
     "root_cause_identified",
     "attacker_control_proven",
+    "untrusted_trigger_sufficient",
+    "application_created_hazard_excluded",
+    "documented_security_boundary_proven",
+    "informative_close_argument_resolved",
     "critical_chain_complete",
     "stock_or_supported_reachability",
     "rce_or_critical_impact",
@@ -5806,10 +5810,16 @@ Route ID: `{route_id}`
 Review task: `{development_id}`
 
 Attack the route's assumptions, attacker control, reachability, invariants,
-evidence, and terminal. Reproduce the decisive observation where safe. Do not
-help the developer repair the route until the strongest counterargument and
-unresolved gaps are recorded. Submit `adversarialReview`; the scheduler rejects
-the same runtime-agent identity that developed the route.
+evidence, and terminal. Separate attacker control of bytes from attacker
+control of the hazardous state: identify who performs every detach, free,
+invalidation, lifetime violation, or safety-boundary removal, and whether
+untrusted input alone is sufficient after ordinary documented setup. State the
+strongest same-process self-harm, application-created boundary, intended-use,
+or application-misuse close argument in the reviewer's voice. Reproduce the
+decisive observation where safe. Do not help the developer repair the route
+until the strongest counterargument and unresolved gaps are recorded. Submit
+`adversarialReview`; the scheduler rejects the same runtime-agent identity that
+developed the route.
 """,
                     encoding="utf-8",
                 )
@@ -8811,6 +8821,59 @@ def web_gate_result(
     }
 
 
+def trigger_analysis_errors(finding: dict[str, Any]) -> list[str]:
+    """Reject chains whose dangerous state is created by the application.
+
+    Attacker-controlled bytes reaching a real memory defect are not enough for
+    a security promotion when otherwise-correct application code must first
+    violate a documented reuse, ownership, or lifetime contract.  This audit
+    keeps that question separate from source reachability and exploitability.
+    """
+
+    raw = finding.get("triggerAnalysis")
+    if not isinstance(raw, dict):
+        return ["triggerAnalysis"]
+    errors: list[str] = []
+    for field in (
+        "untrustedElement",
+        "untrustedAction",
+        "ordinarySupportedSetup",
+        "requiredHazardousState",
+        "documentedContract",
+        "targetOwnedSecurityPromise",
+        "strongestInformativeArgument",
+        "rebuttal",
+        "reviewedBy",
+    ):
+        if not str(raw.get(field) or "").strip():
+            errors.append(f"triggerAnalysis.{field}")
+    creator = str(raw.get("hazardousStateCreatedBy") or "")
+    if creator not in {"untrusted-input", "target-internal"}:
+        errors.append(
+            "triggerAnalysis.hazardousStateCreatedBy:untrusted-input-or-target-internal"
+        )
+    required_true = (
+        "attackerCanEstablishHazardousState",
+        "untrustedInputSufficientAfterOrdinarySetup",
+        "applicationBehaviorWithinDocumentedContract",
+    )
+    for field in required_true:
+        if raw.get(field) is not True:
+            errors.append(f"triggerAnalysis.{field}:true")
+    if raw.get("applicationMustCreateHazardousState") is not False:
+        errors.append("triggerAnalysis.applicationMustCreateHazardousState:false")
+    if raw.get("operatorMustDisableSafetyBoundary") is not False:
+        errors.append("triggerAnalysis.operatorMustDisableSafetyBoundary:false")
+    if raw.get("resolution") != "security-boundary-proven":
+        errors.append("triggerAnalysis.resolution:security-boundary-proven")
+    evidence = raw.get("evidence")
+    if not isinstance(evidence, list) or not any(
+        str(item).strip() for item in evidence
+    ):
+        errors.append("triggerAnalysis.evidence")
+    return errors
+
+
 def gate_result(
     finding: dict[str, Any],
     level: str,
@@ -8839,6 +8902,7 @@ def gate_result(
     ):
         missing_gates.append("controlled_experiment_verified")
     missing_fields: list[str] = []
+    missing_fields.extend(trigger_analysis_errors(finding))
     for field in ("rootCause", "impact"):
         if not str(finding.get(field, "")).strip():
             missing_fields.append(field)

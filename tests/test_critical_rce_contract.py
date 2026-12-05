@@ -28,6 +28,10 @@ CRITICAL_CHAIN_GATES = {
     "stock_or_supported_reachability",
     "rce_or_critical_impact",
     "no_app_authored_sink",
+    "untrusted_trigger_sufficient",
+    "application_created_hazard_excluded",
+    "documented_security_boundary_proven",
+    "informative_close_argument_resolved",
     "harmless_real_terminal",
     "deployment_feasible",
     "production_equivalent_environment",
@@ -255,6 +259,25 @@ class CriticalRceContractTests(unittest.TestCase):
                     "deployment": "unmodified supported production build",
                     "applicationAuthoredSink": False,
                 },
+                "triggerAnalysis": {
+                    "untrustedElement": "unauthenticated remote request",
+                    "untrustedAction": "send one protocol message",
+                    "ordinarySupportedSetup": "start the supported production server",
+                    "requiredHazardousState": "target creates an inconsistent decoded object",
+                    "hazardousStateCreatedBy": "untrusted-input",
+                    "attackerCanEstablishHazardousState": True,
+                    "untrustedInputSufficientAfterOrdinarySetup": True,
+                    "applicationMustCreateHazardousState": False,
+                    "operatorMustDisableSafetyBoundary": False,
+                    "applicationBehaviorWithinDocumentedContract": True,
+                    "documentedContract": "current protocol documentation",
+                    "targetOwnedSecurityPromise": "invalid input cannot select executable authority",
+                    "strongestInformativeArgument": "the application supplied the callback",
+                    "rebuttal": "the stock entrypoint creates it before parsing attacker bytes",
+                    "resolution": "security-boundary-proven",
+                    "reviewedBy": "independent-reviewer",
+                    "evidence": ["evidence/trigger-sufficiency.json"],
+                },
                 "terminalEvidence": {
                     "type": "bounded-command-execution",
                     "commandOrEffect": "id output from the target process",
@@ -446,6 +469,63 @@ class CriticalRceContractTests(unittest.TestCase):
             self.complete_chain(finding)
             finding_path.write_text(json.dumps(finding, indent=2) + "\n")
             self.run_cli("gate", str(campaign), "F002", "--level", "candidate")
+
+    def test_application_created_hazard_cannot_be_promoted_by_setting_booleans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            campaign = self.create_campaign(Path(tmp))
+            self.run_cli(
+                "register",
+                str(campaign),
+                "FSELF",
+                "--title",
+                "Remote bytes after application-created stale pointer",
+                "--lane",
+                "chain-composition",
+                "--originator",
+                "origin-worker",
+            )
+            self.install_valid_path_proof(campaign, "FSELF")
+            finding_path = campaign / "findings" / "FSELF.json"
+            finding = json.loads(finding_path.read_text())
+            self.complete_chain(finding)
+            finding["triggerAnalysis"].update(
+                {
+                    "requiredHazardousState": "application detaches documented reusable scratch storage",
+                    "hazardousStateCreatedBy": "application",
+                    "attackerCanEstablishHazardousState": False,
+                    "untrustedInputSufficientAfterOrdinarySetup": False,
+                    "applicationMustCreateHazardousState": True,
+                    "applicationBehaviorWithinDocumentedContract": False,
+                    "strongestInformativeArgument": "the peer only supplies bytes after application code invalidates reusable storage",
+                    "rebuttal": "the report has no evidence that the peer can create the detached state",
+                    "resolution": "correctness-defect-only",
+                }
+            )
+            finding_path.write_text(json.dumps(finding, indent=2) + "\n")
+            result = json.loads(
+                self.run_cli(
+                    "gate",
+                    str(campaign),
+                    "FSELF",
+                    "--level",
+                    "candidate",
+                    "--json",
+                    expected=1,
+                ).stdout
+            )
+            self.assertFalse(result["passed"])
+            self.assertIn(
+                "triggerAnalysis.hazardousStateCreatedBy:untrusted-input-or-target-internal",
+                result["missingFields"],
+            )
+            self.assertIn(
+                "triggerAnalysis.applicationMustCreateHazardousState:false",
+                result["missingFields"],
+            )
+            self.assertIn(
+                "triggerAnalysis.resolution:security-boundary-proven",
+                result["missingFields"],
+            )
 
     def test_low_impact_finding_is_rejected_even_if_booleans_are_set(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

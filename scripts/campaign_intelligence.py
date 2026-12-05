@@ -109,6 +109,10 @@ CRITIC_FACTS = (
     "optimizedBuild",
     "noDevOnlyDependency",
     "noArtificialSink",
+    "untrustedTriggerSufficient",
+    "noApplicationCreatedHazard",
+    "documentedSecurityBoundary",
+    "strongestInformativeCloseResolved",
     "remoteAcquisition",
     "simultaneousPreconditions",
 )

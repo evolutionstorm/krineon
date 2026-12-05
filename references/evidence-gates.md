@@ -13,6 +13,14 @@ A candidate must have:
 - exact tested version pinned;
 - framework- or library-owned root cause identified;
 - attacker control established for the relevant value;
+- untrusted input is sufficient to establish the hazardous state after ordinary
+  supported setup; application code does not have to detach, free, corrupt, or
+  invalidate a documented reusable object first;
+- the application behavior used by the proof remains within the documented
+  contract and violates a named target-owned security promise;
+- an independent reviewer has stated and resolved the strongest informative,
+  intended-behavior, same-process self-harm, or application-created-boundary
+  close argument;
 - a complete ingress, transformation, invariant, primitive, acquisition, sink,
   deployment, and terminal chain;
 - stock/default or documented supported reachability;

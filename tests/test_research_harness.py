@@ -1440,6 +1440,25 @@ class HarnessTests(unittest.TestCase):
                 "deployment": "unmodified supported build",
                 "applicationAuthoredSink": False,
             }
+            finding["triggerAnalysis"] = {
+                "untrustedElement": "unauthenticated remote request",
+                "untrustedAction": "send one protocol message",
+                "ordinarySupportedSetup": "start the supported production server",
+                "requiredHazardousState": "target creates an inconsistent decoded object",
+                "hazardousStateCreatedBy": "untrusted-input",
+                "attackerCanEstablishHazardousState": True,
+                "untrustedInputSufficientAfterOrdinarySetup": True,
+                "applicationMustCreateHazardousState": False,
+                "operatorMustDisableSafetyBoundary": False,
+                "applicationBehaviorWithinDocumentedContract": True,
+                "documentedContract": "current protocol documentation",
+                "targetOwnedSecurityPromise": "invalid input cannot select executable authority",
+                "strongestInformativeArgument": "the application supplied the callback",
+                "rebuttal": "the stock entrypoint creates it before parsing attacker bytes",
+                "resolution": "security-boundary-proven",
+                "reviewedBy": "worker-review",
+                "evidence": ["evidence/trigger-sufficiency.json"],
+            }
             finding["terminalEvidence"] = {
                 "type": "bounded-command-execution",
                 "commandOrEffect": "id output from the owned target process",

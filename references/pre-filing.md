@@ -39,6 +39,13 @@ Read primary documentation and tests for the pinned/current tested revision:
 If behavior is documented, identify the separate violated promise. If no such
 promise exists, avoid presenting working-as-documented behavior as a bypass.
 
+For ownership and lifetime findings, enumerate who creates the hazardous state.
+It is not enough that a remote peer controls bytes later written through a
+stale pointer. Determine whether the peer can cause detachment, release,
+invalidation, or corruption through ordinary input, or whether application code
+must create that state first. Check the combined API contract, not merely that
+each API call is documented in isolation.
+
 ## 4. Post-validation duplicate risk
 
 Only after the chain is complete, check titles and public descriptions for a
@@ -73,6 +80,9 @@ Answer in one paragraph:
 - What access do they begin with?
 - What public input do they control?
 - What normal application action creates the carrier?
+- Who creates the hazardous state required by the primitive?
+- Can untrusted input establish that state after ordinary supported setup,
+  without application cooperation or an operator-disabled safety boundary?
 - Which framework-owned boundary is crossed?
 - What exact unauthorized result occurs?
 - Which deployment conditions are required?
@@ -83,6 +93,12 @@ If the story needs “the application deliberately exposes a dangerous function�
 or “the operator disables two safety limits,” expect the reviewer to treat it
 as application or operator responsibility unless official product behavior
 clearly contradicts that interpretation.
+
+Write the strongest informative close in the reviewer’s voice. For example:
+“the application invalidates documented reusable scratch storage, while the
+peer only supplies later bytes.” A report is not ready until an independent
+reviewer resolves that argument with the tested documentation, source, and a
+matched control—or marks the security classification blocked.
 
 ## 7. Severity
 

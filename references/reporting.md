@@ -16,9 +16,13 @@ The first paragraphs should answer:
 1. What invariant is violated?
 2. Why is this framework- or library-owned rather than unsafe application code?
 3. What attacker-controlled input reaches it through a supported path?
-4. What concrete impact was executed?
-5. What exact conditions limit the result?
-6. Which current versions were tested?
+4. Can that untrusted input establish the hazardous state, or must application
+   code first detach, free, invalidate, corrupt, or misuse a documented object?
+5. What target-owned documented promise is violated by compliant application
+   behavior?
+6. What concrete impact was executed?
+7. What exact conditions limit the result?
+8. Which current versions were tested?
 
 Put the strongest independently verified fact early, such as a clean remote
 replay, an unassisted success rate, or a stock-runtime command result.
@@ -123,6 +127,12 @@ Pre-answer only the objections that materially affect validity:
 - Is the input supported and remotely obtainable?
 - Is this intended behavior or documented trust?
 - Is the sink application-authored?
+- Does the attacker establish the failure condition, or merely supply bytes
+  after the application creates it?
+- Does the proof comply with the combined documented contract, including
+  ownership, reuse, lifetime, and sequencing requirements?
+- What is the strongest same-process self-harm or application-created-boundary
+  close argument, and what evidence resolves it?
 - Does the current release reproduce?
 - Did a post-validation duplicate check identify the same public root cause?
 - Are platform or hosting constraints explicit?

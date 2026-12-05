@@ -79,7 +79,17 @@ The reviewer must independently re-derive the claim in this order:
    changes, privilege changes, and error handling between steps.
 5. Replay the negative controls and look for any observation that contradicts
    attacker control, reachability, deployment feasibility, or impact.
-6. Resolve every contradiction with retained evidence. If resolution requires
+6. Separate control of the final bytes from control of the failure condition.
+   Identify who creates every detached, freed, invalidated, stale, corrupted,
+   or policy-sensitive state. If application or operator code must create that
+   state before ordinary attacker input has an effect, treat the result as a
+   correctness lead until a target-owned security promise proves otherwise.
+7. Read the current API contract and its examples from the tested revision.
+   State the strongest case that the application violated a documented reuse,
+   ownership, lifetime, or sequencing rule. Do not treat two individually
+   documented API calls as a safe composition without checking their combined
+   contract.
+8. Resolve every contradiction with retained evidence. If resolution requires
    “likely,” “normally,” “should,” an undocumented configuration, or an
    unobserved state, record a blocker and fail the audit.
 

@@ -36,6 +36,26 @@
       "reason": "exclude an application-authored unsafe callback standing in for impact",
       "evidence": []
     },
+    "untrustedTriggerSufficient": {
+      "value": null,
+      "reason": "prove untrusted input establishes the failure condition after ordinary supported setup",
+      "evidence": []
+    },
+    "noApplicationCreatedHazard": {
+      "value": null,
+      "reason": "exclude application code that detaches, frees, corrupts, or invalidates a documented reusable object before the attacker acts",
+      "evidence": []
+    },
+    "documentedSecurityBoundary": {
+      "value": null,
+      "reason": "identify the target-owned documented promise violated by otherwise-compliant application behavior",
+      "evidence": []
+    },
+    "strongestInformativeCloseResolved": {
+      "value": null,
+      "reason": "state and resolve the strongest same-process self-harm, intended-behavior, or application-created-boundary argument",
+      "evidence": []
+    },
     "remoteAcquisition": {
       "value": null,
       "reason": "prove acquisition of identifiers, addresses, capabilities, or module coordinates",

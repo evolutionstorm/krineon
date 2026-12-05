@@ -107,6 +107,11 @@ The critic uses a different identity from the originator and evaluates:
 - optimized build;
 - absence of development-only dependencies;
 - absence of an artificial sink;
+- sufficiency of the untrusted trigger after ordinary supported setup;
+- absence of an application-created hazardous state;
+- a target-owned documented security boundary; and
+- resolution of the strongest same-process self-harm, intended-behavior, or
+  application-created-boundary close argument;
 - remote acquisition; and
 - simultaneous preconditions.
 
