@@ -250,10 +250,21 @@ codex
 Start the campaign with this prompt:
 
 ```text
-$krineon Read PROGRAM_RULES.md and audit this pinned checkout for a complete
-Critical, RCE, sandbox-escape, or zero-day chain. Use source review and bounded
-tests in an owned local environment. Do not test live systems. Coordinate
-independent agents and require machine-backed evidence before promotion.
+$krineon Read PROGRAM_RULES.md (if present) and run the full Krineon zero-day
+research methodology on this pinned checkout to find a complete Critical, RCE,
+sandbox-escape, or zero-day chain. Stay strictly first-principles (no git
+history, blame, or patch diffs) and test only in an owned local environment
+(never live systems). Follow references/codex.md and AGENTS.md: run
+`scripts/krineon --compact client-info`, initialize the fast local lab with
+`quickstart` and `build --extract-bitcode`, map architecture/trust boundaries
+and state machines, run all available static/CPG analyzers and `query-code`
+slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3 SMT barrier
+solving + `audit-binary`, and coordinate parallel isolated workers via
+`worker-packet --client codex` and `spawn_agent(fork_turns="none")` binding
+`codex:<id>` with `register-self`. Never promote static leads or single
+crashes: require `freeze`, `hypothesize` (baseline/negative/positive),
+`run-experiment`, independent fresh-identity `replay`, `hunt-variants`, and
+`verify-patch` before reporting.
 ```
 
 The root Codex agent coordinates workers through the durable Krineon queue. For
@@ -304,11 +315,21 @@ opencode
 Start the campaign with this prompt:
 
 ```text
-@krineon Read PROGRAM_RULES.md and audit this pinned checkout
-for a complete Critical, RCE, sandbox-escape, or zero-day chain. Use source
-review and bounded tests in an owned local environment. Do not test live
-systems. Coordinate independent OpenCode tasks and require machine-backed
-evidence before promotion.
+@krineon Read PROGRAM_RULES.md (if present) and run the full Krineon zero-day
+research methodology on this pinned checkout to find a complete Critical, RCE,
+sandbox-escape, or zero-day chain. Stay strictly first-principles (no git
+history, blame, or patch diffs) and test only in an owned local environment
+(never live systems). Follow references/opencode.md and AGENTS.md: run
+`scripts/krineon --compact client-info`, initialize the fast local lab with
+`quickstart` and `build --extract-bitcode`, map architecture/trust boundaries
+and state machines, run all available static/CPG analyzers and `query-code`
+slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3 SMT barrier
+solving + `audit-binary`, and coordinate parallel OpenCode `task` workers via
+`worker-packet --client opencode` (`krineon-researcher` / `explore`, fresh
+`krineon-verifier` for replay) binding `opencode:<session-id>` with
+`register-self`. Never promote static leads or single crashes: require `freeze`,
+`hypothesize` (baseline/negative/positive), `run-experiment`, independent
+fresh-identity `replay`, `hunt-variants`, and `verify-patch` before reporting.
 ```
 
 The primary OpenCode agent remains the coordinator. It uses `task` workers and
@@ -344,9 +365,21 @@ omp
 Start the campaign with this prompt:
 
 ```text
-/skill:krineon Read PROGRAM_RULES.md and audit this pinned checkout for a
-complete Critical, RCE, sandbox-escape, or zero-day chain. Use source review
-and bounded tests in an owned local environment. Do not test live systems.
+/skill:krineon Read PROGRAM_RULES.md (if present) and run the full Krineon
+zero-day research methodology on this pinned checkout to find a complete
+Critical, RCE, sandbox-escape, or zero-day chain. Stay strictly first-principles
+(no git history, blame, or patch diffs) and test only in an owned local
+environment (never live systems). Read skill://krineon/references/omp.md and
+AGENTS.md: run `scripts/krineon --compact client-info`, initialize the fast
+local lab with `quickstart` and `build --extract-bitcode`, map architecture,
+trust boundaries, and state machines, run all available static/CPG analyzers and
+`query-code` slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3
+SMT barrier solving + `audit-binary`, and dispatch parallel `task` batches with
+shared `context` via `worker-packet --client omp` where each child binds
+`omp:$PI_SESSION_ID` with `register-self`. Never promote static leads or single
+crashes: require `freeze`, `hypothesize` (baseline/negative/positive),
+`run-experiment`, independent fresh-session `replay`, `hunt-variants`, and
+`verify-patch` before reporting.
 ```
 
 For a headless OMP campaign, configure `--wait-async` and an appropriate
@@ -383,11 +416,25 @@ agy
 Start the campaign with this prompt:
 
 ```text
-Use the krineon skill. Read PROGRAM_RULES.md and audit this pinned checkout for
-a complete Critical, RCE, sandbox-escape, or zero-day chain. Use source review
-and bounded tests inside Standard Sandbox Mode in an owned local environment.
-Do not test live systems. Coordinate isolated subagents and require
-machine-backed evidence before promotion.
+Use the krineon skill. Read PROGRAM_RULES.md (if present) and run the full
+Krineon zero-day research methodology on this pinned checkout to find a complete
+Critical, RCE, sandbox-escape, or zero-day chain. Stay strictly first-principles
+(no git history, blame, or patch diffs) and keep all local-lab builds, probes,
+and fuzzing inside Standard Sandbox Mode (BypassSandbox: false) — never test
+live systems. Follow references/antigravity.md and AGENTS.md: run
+`scripts/krineon --compact client-info`, initialize the fast local lab with
+`quickstart` and `build --extract-bitcode`, map architecture/trust boundaries
+and state machines, run all available static/CPG analyzers and `query-code`
+slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3 SMT barrier
+solving + `audit-binary`, and coordinate isolated parallel workers via
+`worker-packet --client antigravity` using `invoke_subagent` (`TypeName="self"`,
+`Workspace="share"`, or `TypeName="research"` for read-only analysis) and
+`run_workflow` for multi-module fan-outs, with each subagent binding
+`antigravity:$ANTIGRAVITY_CONVERSATION_ID` via `register-self`. Never promote
+static leads or single crashes: require `freeze`, `hypothesize`
+(baseline/negative/positive), `run-experiment`, independent fresh-conversation
+`replay` via a brand-new `invoke_subagent`, `hunt-variants`, and `verify-patch`
+before reporting.
 ```
 
 The root Antigravity conversation remains coordinator, keeping local-lab builds
@@ -397,6 +444,167 @@ and binding immutable `antigravity:$ANTIGRAVITY_CONVERSATION_ID` identities via
 `scripts/krineon register-self`. For web campaigns, the root conversation
 retains credentials, browser state, MCP dispatch, budgets, and cleanup. See the
 [Antigravity runtime adapter](references/antigravity.md).
+
+## Copy-paste full zero-day research prompts
+
+Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
+**OpenCode**, or **OMP** to exercise the entire Krineon suite—Step 0 tool check,
+fast `quickstart` + LLVM bitcode build, architecture/state-machine mapping,
+CPG/static slicing, autonomous `hunt` fuzzing + harness repair + Z3 SMT solving,
+binary hardening audit, client-native multi-agent parallelism, strict
+baseline/negative/positive promotion gate, independent fresh-identity replay,
+sibling variant hunting, and patch-as-proof verification—in one authorized
+campaign.
+
+### Antigravity (`agy` CLI / Antigravity 2.0 / IDE)
+
+```text
+Use the krineon skill and follow references/antigravity.md + AGENTS.md to run a
+full-methodology zero-day security research campaign on this pinned checkout
+(read PROGRAM_RULES.md if present). Stay strictly first-principles (no git
+history, blame, advisories, or patch-diff mining) and never touch live systems.
+
+Execute the complete Krineon lifecycle:
+1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools` (ask before installing anything).
+2. Fast local lab (<60s): run `scripts/krineon --compact --campaign "$CAMPAIGN"
+   quickstart --checkout . --confirm-local-lab` and `build --source .
+   --extract-bitcode` inside Standard Sandbox Mode (BypassSandbox: false).
+3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
+   attack surfaces, and explicit/implicit state machines; run available static
+   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
+   and guard checks, and `audit-binary` on built artifacts.
+4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
+   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
+   SMT barrier solving, and fast `probe`/`observe` boundary tests.
+5. Multi-agent orchestration: stay root coordinator; emit narrow packets with
+   `worker-packet --client antigravity` and dispatch isolated `invoke_subagent`
+   workers (`TypeName="self"`, `Workspace="share"` for native/source lanes;
+   `TypeName="research"` for read-only work) or `run_workflow` for multi-module
+   fan-outs. Every subagent must bind `antigravity:$ANTIGRAVITY_CONVERSATION_ID`
+   via `register-self --claim-task next` and record results with `submit-task`.
+6. Strict promotion gate & completeness: never promote static leads, SMT models,
+   or single crashes. For any promising Critical/RCE/sandbox-escape candidate,
+   run `freeze`, `hypothesize` (baseline + enforcing negative + positive),
+   `run-experiment`, independent `replay` in a brand-new `invoke_subagent`
+   conversation (never `send_message` to the originator), `hunt-variants` for
+   sibling bugs, and `verify-patch` to prove root cause.
+```
+
+### Codex (`$krineon`)
+
+```text
+$krineon Follow references/codex.md and AGENTS.md to run a full-methodology
+zero-day security research campaign on this pinned checkout (read
+PROGRAM_RULES.md if present). Stay strictly first-principles (no git history,
+blame, advisories, or patch-diff mining) and test only in an owned local
+environment (never live systems).
+
+Execute the complete Krineon lifecycle:
+1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools` (ask before installing anything).
+2. Fast local lab: run `scripts/krineon --compact --campaign "$CAMPAIGN"
+   quickstart --checkout . --confirm-local-lab` and `build --source .
+   --extract-bitcode`.
+3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
+   attack surfaces, and explicit/implicit state machines; run available static
+   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
+   and guard checks, and `audit-binary`.
+4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
+   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
+   SMT barrier solving, and fast `probe`/`observe` checks.
+5. Multi-agent orchestration: remain root coordinator, inspect capacity with
+   `list_agents`, emit narrow packets with `worker-packet --client codex`, and
+   spawn isolated children via `spawn_agent(fork_turns="none")` (steer with
+   `send_message`; interrupt unsafe/superseded work with `interrupt_agent`).
+   Every child must bind `codex:<id>` via `register-self --claim-task next` and
+   submit durably via `submit-task`.
+6. Strict promotion gate & completeness: never promote static leads, SMT models,
+   or single crashes. For any Critical/RCE/sandbox-escape candidate, run
+   `freeze`, `hypothesize` (baseline + enforcing negative + positive),
+   `run-experiment`, independent `replay` in a fresh `spawn_agent(fork_turns="none")`
+   identity (never `followup_task`), `hunt-variants` for sibling bugs, and
+   `verify-patch` to prove root cause.
+```
+
+### OpenCode (`@krineon`)
+
+```text
+@krineon Follow references/opencode.md and AGENTS.md to run a full-methodology
+zero-day security research campaign on this pinned checkout (read
+PROGRAM_RULES.md if present). Stay strictly first-principles (no git history,
+blame, advisories, or patch-diff mining) and test only in an owned local
+environment (never live systems).
+
+Execute the complete Krineon lifecycle:
+1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools` (ask before installing anything).
+2. Fast local lab: run `scripts/krineon --compact --campaign "$CAMPAIGN"
+   quickstart --checkout . --confirm-local-lab` and `build --source .
+   --extract-bitcode`.
+3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
+   attack surfaces, and explicit/implicit state machines; run available static
+   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
+   and guard checks, and `audit-binary`.
+4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
+   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
+   SMT barrier solving, and fast `probe`/`observe` checks.
+5. Multi-agent orchestration: remain primary coordinator; emit compact packets
+   with `worker-packet --client opencode` and dispatch bounded parallel `task`
+   workers (`krineon-researcher` for local-lab work, `explore` for read-only
+   analysis). Every child must bind its immutable `opencode:<session-id>` via
+   `register-self --claim-task next` and submit durably via `submit-task`.
+6. Strict promotion gate & completeness: never promote static leads, SMT models,
+   or single crashes. For any Critical/RCE/sandbox-escape candidate, run
+   `freeze`, `hypothesize` (baseline + enforcing negative + positive),
+   `run-experiment`, independent `replay` in a fresh `krineon-verifier` child
+   session, `hunt-variants` for sibling bugs, and `verify-patch` to prove root
+   cause.
+```
+
+### OMP (`/skill:krineon`)
+
+```text
+/skill:krineon Read skill://krineon/references/omp.md and AGENTS.md to run a
+full-methodology zero-day security research campaign on this pinned checkout
+(read PROGRAM_RULES.md if present). Stay strictly first-principles (no git
+history, blame, advisories, or patch-diff mining) and test only in an owned
+local environment (never live systems).
+
+Execute the complete Krineon lifecycle:
+1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools` (ask before installing anything).
+2. Fast local lab: run `scripts/krineon --compact --campaign "$CAMPAIGN"
+   quickstart --checkout . --confirm-local-lab` and `build --source .
+   --extract-bitcode`.
+3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
+   attack surfaces, and explicit/implicit state machines; run available static
+   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
+   and guard checks, and `audit-binary`.
+4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
+   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
+   SMT barrier solving, and fast `probe`/`observe` checks.
+5. Multi-agent orchestration: remain top-level coordinator; emit deduplicated
+   batches with `worker-packet --client omp` and dispatch parallel `task`
+   batches with shared `context`. Every child must bind `omp:$PI_SESSION_ID` via
+   `register-self --claim-task next` and submit durably via `submit-task`.
+6. Strict promotion gate & completeness: never promote static leads, SMT models,
+   or single crashes. For any Critical/RCE/sandbox-escape candidate, run
+   `freeze`, `hypothesize` (baseline + enforcing negative + positive),
+   `run-experiment`, independent `replay` in a brand-new OMP child session,
+   `hunt-variants` for sibling bugs, and `verify-patch` to prove root cause.
+```
+
+> **Tip (authorized web-app campaigns):** For an authorized web application
+> target instead of a local source/native checkout, replace the prompt above
+> with the client's prefix (`Use the krineon skill` / `$krineon` / `@krineon` /
+> `/skill:krineon`) plus: *"Read references/web-app.md and the active runtime
+> adapter, attach the supplied PROGRAM_RULES.md and owned-account manifest,
+> build an offline signed contract first, keep credentials/browser/Burp MCP/
+> cleanup strictly in the root coordinator, map APIs/WebSockets/state-machines
+> and non-auth boundaries, and require baseline + enforcing negative control +
+> authoritative readback + verified cleanup + fresh-identity replay before
+> reporting."*
 
 ## Test a web application
 
