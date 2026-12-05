@@ -68,3 +68,33 @@ durable task, revoke dispatch authority, verify cleanup, and then backfill the
 slot. In headless mode, keep asynchronous workers alive only for the reviewed
 campaign duration and stop them when the shared budget or authorization
 expires.
+
+## Fast OMP inner loop and `task.batch` dispatch
+
+`scripts/krineon` automatically activates `.venv` and prepends
+`~/.local/share/krineon/tools/bin` to `PATH` inside every fresh OMP child
+`bash` call, and `--compact` emits single-line JSON to preserve context budget.
+
+```bash
+# Link Krineon into ~/.omp/agent/skills/krineon once
+scripts/krineon setup-clients --client omp --apply
+
+# Detect active OMP PI_SESSION_ID and skill://krineon paths
+scripts/krineon --compact client-info
+
+# Generate a ready-to-dispatch OMP task batch with deduplicated shared `context`
+scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet \
+  --client omp --task-id "$TASK_ID" --role originator
+
+# Inside each OMP child: automatically binds omp:$PI_SESSION_ID and claims work
+scripts/krineon --compact --campaign "$CAMPAIGN" register-self --claim-task "$TASK_ID"
+
+# Fast autonomous loop and concise durable submission
+scripts/krineon --compact --campaign "$CAMPAIGN" hunt --source "$TARGET"
+scripts/krineon --compact --campaign "$CAMPAIGN" submit-task --task-id "$TASK_ID" \
+  --worker-id "$WORKER_ID" --lease-token "$LEASE" --summary "..." --conclusion "..."
+```
+
+Put shared non-secret campaign metadata in the batch's `context` (or a read-only
+`local://` file) once rather than repeating it in every task prompt. For
+independent replay, spawn a fresh child session with `worker-packet --client omp --role reviewer --finding-id "$FINDING"`.

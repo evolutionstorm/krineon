@@ -758,6 +758,83 @@ def install_tools_cmd(args: argparse.Namespace) -> int:
     return installer_main(forwarded)
 
 
+def _dump_json(data: Any, *, compact: bool = False) -> str:
+    if compact:
+        return json.dumps(data, separators=(",", ":"))
+    return json.dumps(data, indent=2)
+
+
+def client_info_cmd(args: argparse.Namespace) -> int:
+    """Detect the active Codex/OpenCode/OMP runtime, skill root, and immutable session identity."""
+    try:
+        from client_runtime import detect_client_runtime, inspect_or_setup_clients
+    except ModuleNotFoundError:
+        from scripts.client_runtime import detect_client_runtime, inspect_or_setup_clients
+    info = {
+        "runtime": detect_client_runtime(),
+        "clients": inspect_or_setup_clients(apply=False)["clients"],
+    }
+    print(_dump_json(info, compact=bool(getattr(args, "compact", False))))
+    return 0
+
+
+def setup_clients_cmd(args: argparse.Namespace) -> int:
+    """Inspect or symlink Krineon into Codex, OpenCode, and OMP global skill directories."""
+    try:
+        from client_runtime import inspect_or_setup_clients
+    except ModuleNotFoundError:
+        from scripts.client_runtime import inspect_or_setup_clients
+    result = inspect_or_setup_clients(
+        clients=args.client,
+        apply=bool(args.apply),
+        force=bool(args.force),
+        home=args.home,
+        codex_home=args.codex_home,
+    )
+    print(_dump_json(result, compact=bool(getattr(args, "compact", False))))
+    return 0 if all(item.get("action") != "failed" for item in result["clients"]) else 1
+
+
+def worker_packet_cmd(args: argparse.Namespace) -> int:
+    """Generate a compact, client-native worker dispatch packet for Codex, OpenCode, or OMP."""
+    try:
+        from client_runtime import build_worker_packet, detect_client_runtime
+    except ModuleNotFoundError:
+        from scripts.client_runtime import build_worker_packet, detect_client_runtime
+    client = args.client
+    if client == "auto":
+        detected = detect_client_runtime()["client"]
+        client = detected if detected in {"codex", "opencode", "omp"} else "codex"
+    packet = build_worker_packet(
+        campaign_root(args.campaign),
+        client=client,
+        task_id=args.task_id,
+        role=args.role,
+        worker_id=args.worker_id,
+        workspace=args.workspace,
+        finding_id=args.finding_id,
+    )
+    print(_dump_json(packet, compact=bool(getattr(args, "compact", False))))
+    return 0
+
+
+def register_self_cmd(args: argparse.Namespace) -> int:
+    """Auto-bind the active Codex/OpenCode/OMP session identity to Krineon's durable worker table."""
+    try:
+        from client_runtime import register_self_worker
+    except ModuleNotFoundError:
+        from scripts.client_runtime import register_self_worker
+    result = register_self_worker(
+        campaign_root(args.campaign),
+        worker_id=args.worker_id,
+        agent_identity=args.agent_identity,
+        role=args.role,
+        claim_task=args.claim_task,
+    )
+    print(_dump_json(result, compact=bool(getattr(args, "compact", False))))
+    return 0
+
+
 def freeze(args: argparse.Namespace) -> int:
     """Freeze campaign-relative target binaries in 1 command before promotion."""
     root = campaign_root(args.campaign)
@@ -1195,6 +1272,7 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--campaign", type=Path, default=Path.cwd())
+    root.add_argument("--compact", action="store_true", help="emit token-efficient single-line JSON output")
     sub = root.add_subparsers(dest="command", required=True)
 
     item = sub.add_parser("quickstart")
@@ -1301,6 +1379,42 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--inventory-out", type=Path)
     item.add_argument("--json", action="store_true")
     item.set_defaults(func=install_tools_cmd)
+
+    item = sub.add_parser("client-info", help="detect active Codex/OpenCode/OMP runtime and skill links")
+    item.set_defaults(func=client_info_cmd)
+
+    item = sub.add_parser(
+        "setup-clients",
+        help="preview or link Krineon into Codex, OpenCode, and OMP skill directories",
+    )
+    item.add_argument("--client", action="append", choices=("codex", "opencode", "omp", "all"))
+    item.add_argument("--apply", action="store_true")
+    item.add_argument("--force", action="store_true")
+    item.add_argument("--home", type=Path)
+    item.add_argument("--codex-home", type=Path)
+    item.set_defaults(func=setup_clients_cmd)
+
+    item = sub.add_parser(
+        "worker-packet",
+        help="emit a compact native spawn/task dispatch packet for Codex, OpenCode, or OMP",
+    )
+    item.add_argument("--client", default="auto", choices=("auto", "codex", "opencode", "omp"))
+    item.add_argument("--task-id")
+    item.add_argument("--role", default="originator", choices=("originator", "reviewer"))
+    item.add_argument("--worker-id")
+    item.add_argument("--workspace", type=Path)
+    item.add_argument("--finding-id")
+    item.set_defaults(func=worker_packet_cmd)
+
+    item = sub.add_parser(
+        "register-self",
+        help="auto-register this Codex/OpenCode/OMP worker session and optionally claim a task",
+    )
+    item.add_argument("--worker-id")
+    item.add_argument("--agent-identity")
+    item.add_argument("--role", default="originator", choices=("originator", "reviewer"))
+    item.add_argument("--claim-task")
+    item.set_defaults(func=register_self_cmd)
 
     item = sub.add_parser("freeze")
     item.add_argument("artifacts", nargs="+")

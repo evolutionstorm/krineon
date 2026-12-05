@@ -14,6 +14,13 @@ Read and follow the canonical skill, then read
 `../../../references/opencode.md`. For a `web-app` campaign, also read
 `../../../references/web-app.md` before creating tasks or target traffic.
 
+## Fast OpenCode Workflow
+
+- Use `scripts/krineon --compact` (it auto-activates `.venv` and `~/.local/share/krineon/tools/bin` inside every fresh OpenCode `bash` subshell).
+- Run `scripts/krineon setup-clients --client opencode --apply` and `scripts/krineon install-tools` for one-step host setup.
+- Generate compact child prompts with `scripts/krineon --compact --campaign "$C" worker-packet --client opencode --task-id "$T"`.
+- Dispatch native subagents: `krineon-researcher` (local-lab/source), `explore` (read-only web/source), and a fresh `krineon-verifier` (independent replay).
+
 The canonical skill contains the OpenCode `task`-tool orchestration rules and
 the durable worker protocol. The primary agent owns web authorization, secrets,
 browser state, MCP dispatch, shared budgets, cleanup, and coordinator replay.

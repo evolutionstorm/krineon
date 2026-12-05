@@ -99,3 +99,33 @@ When user input arrives during a campaign, the root coordinator decides whether
 it replaces or extends the active objective, updates durable tasks accordingly,
 and steers or cancels affected workers. Children do not independently broaden
 scope.
+
+## Fast Codex inner loop and compact dispatch
+
+`scripts/krineon` automatically activates Krineon's local `.venv` and prepends
+`~/.local/share/krineon/tools/bin` to `PATH` inside every fresh Codex shell
+command—so children spawned with `fork_turns="none"` never lose installed
+analyzers or Python modules. Pass `--compact` to reduce JSON token overhead.
+
+```bash
+# Link Krineon into $CODEX_HOME/skills/krineon once
+scripts/krineon setup-clients --client codex --apply
+
+# Detect active Codex session identity and verify links
+scripts/krineon --compact client-info
+
+# Generate a narrow spawn_agent(fork_turns="none") task packet (~70% smaller prompts)
+scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet \
+  --client codex --task-id "$TASK_ID" --role originator
+
+# Inside each spawned child: bind immutable codex:<id> and claim work
+scripts/krineon --compact --campaign "$CAMPAIGN" register-self --claim-task "$TASK_ID"
+
+# Fast single-command exploration and closed-loop discovery
+scripts/krineon --compact --campaign "$CAMPAIGN" quickstart --checkout "$TARGET" --confirm-local-lab
+scripts/krineon --compact --campaign "$CAMPAIGN" hunt --source "$TARGET"
+scripts/krineon --compact --campaign "$CAMPAIGN" submit-task --task-id "$TASK_ID" \
+  --worker-id "$WORKER_ID" --lease-token "$LEASE" --summary "..." --conclusion "..."
+```
+
+For independent review, generate a reviewer packet (`worker-packet --client codex --role reviewer --finding-id "$FINDING"`) and dispatch a fresh `spawn_agent(fork_turns="none")` rather than `followup_task`.

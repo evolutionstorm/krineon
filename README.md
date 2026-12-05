@@ -212,6 +212,18 @@ targets. Krineon records Mach-O architecture evidence and validates Chromium's
 Darwin Seatbelt sandbox without relying on Linux `/proc`. See
 [macOS arm64 campaigns](references/macos-arm64.md).
 
+## One-command setup for Codex, OpenCode, and OMP
+
+Link Krineon into all three client skill directories at once (dry-run by default; pass `--apply` to create symlinks), verify active runtime detection, and generate compact client-native worker packets:
+
+```bash
+scripts/krineon setup-clients --client all --apply
+scripts/krineon --compact client-info
+scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet --client auto --task-id "$TASK_ID"
+```
+
+`scripts/krineon` automatically activates `.venv` and prepends `~/.local/share/krineon/tools/bin` to `PATH` inside every fresh Codex, OpenCode, or OMP subshell. Native OpenCode subagents (`.opencode/agents/`) and slash commands (`.opencode/commands/`), plus a shared root `AGENTS.md`, are included out of the box.
+
 ## Start with Codex
 
 ### Load the skill in Codex

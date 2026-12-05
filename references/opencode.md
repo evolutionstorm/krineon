@@ -75,3 +75,29 @@ If an OpenCode child stops, reconcile the durable lease before reassigning the
 task. Revoke any in-flight dispatch capability, inspect cleanup state, and
 recover only from retained campaign evidence. Conversation or task history is
 not the source of truth.
+
+## Fast OpenCode inner loop, native agents, and slash commands
+
+`scripts/krineon` automatically activates `.venv` and prepends
+`~/.local/share/krineon/tools/bin` to `PATH` on every OpenCode `bash` call, and
+`--compact` emits token-efficient single-line JSON.
+
+This repository also ships native OpenCode definitions:
+
+- **Subagents (`.opencode/agents/`):**
+  - `krineon-researcher`: isolated local-lab/source worker (forbidden from authenticated web dispatch or reading coordinator secrets).
+  - `krineon-verifier`: fresh-session independent replay and patch-verification reviewer.
+  - `explore`: read-only source and retained-artifact reconnaissance.
+- **Slash commands (`.opencode/commands/`):** `/krineon-install-tools`, `/krineon-quickstart`, `/krineon-hunt`, and `/krineon-benchmark`.
+
+```bash
+# Link Krineon into ~/.config/opencode/skills/krineon once
+scripts/krineon setup-clients --client opencode --apply
+
+# Generate a narrow OpenCode task dispatch packet for krineon-researcher or krineon-verifier
+scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet \
+  --client opencode --task-id "$TASK_ID" --role originator
+
+# Inside each OpenCode child: bind opencode:<session-id> and claim task
+scripts/krineon --compact --campaign "$CAMPAIGN" register-self --claim-task "$TASK_ID"
+```
