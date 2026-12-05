@@ -191,33 +191,11 @@ def execute_step(
         raw.sendall(connection.data_to_send())
         stream_id = connection.get_next_available_stream_id()
         connection.send_headers(stream_id, headers, end_stream=not body)
-        if body:
-            offset = 0
-            while offset < len(body):
-                window = connection.local_flow_control_window(stream_id)
-                chunk_size = min(
-                    len(body) - offset,
-                    connection.max_outbound_frame_size,
-                    window,
-                )
-                if chunk_size <= 0:
-                    raise WebContractError(
-                        "HTTP/2 request exceeded the current flow-control window"
-                    )
-                final = offset + chunk_size == len(body)
-                connection.send_data(
-                    stream_id,
-                    body[offset : offset + chunk_size],
-                    end_stream=final,
-                )
-                offset += chunk_size
-        raw.sendall(connection.data_to_send())
         ended = False
         deadline = time.monotonic() + int(limits["timeoutSeconds"])
-        while not ended and time.monotonic() < deadline:
-            data = raw.recv(65536)
-            if not data:
-                break
+
+        def receive_events(data: bytes) -> None:
+            nonlocal status, ended
             for event in connection.receive_data(data):
                 if isinstance(event, h2.events.ResponseReceived):
                     response_headers.extend((str(name), str(value)) for name, value in event.headers)
@@ -232,6 +210,40 @@ def execute_step(
                     trailers.extend((str(name), str(value)) for name, value in event.headers)
                 elif isinstance(event, h2.events.StreamEnded):
                     ended = True
+
+        if body:
+            offset = 0
+            while offset < len(body):
+                window = connection.local_flow_control_window(stream_id)
+                chunk_size = min(
+                    len(body) - offset,
+                    connection.max_outbound_frame_size,
+                    window,
+                )
+                if chunk_size <= 0:
+                    pending = connection.data_to_send()
+                    if pending:
+                        raw.sendall(pending)
+                    if time.monotonic() >= deadline:
+                        raise WebContractError("HTTP/2 request flow-control window timed out")
+                    inbound = raw.recv(65536)
+                    if not inbound:
+                        raise WebContractError("HTTP/2 peer closed while waiting for flow control")
+                    receive_events(inbound)
+                    continue
+                final = offset + chunk_size == len(body)
+                connection.send_data(
+                    stream_id,
+                    body[offset : offset + chunk_size],
+                    end_stream=final,
+                )
+                offset += chunk_size
+        raw.sendall(connection.data_to_send())
+        while not ended and time.monotonic() < deadline:
+            data = raw.recv(65536)
+            if not data:
+                break
+            receive_events(data)
             outbound = connection.data_to_send()
             if outbound:
                 raw.sendall(outbound)

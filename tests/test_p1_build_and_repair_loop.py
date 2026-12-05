@@ -28,8 +28,11 @@ def sha256(path: Path) -> str:
 
 class P1BuildAndRepairLoopTests(unittest.TestCase):
     @unittest.skipUnless(
-        shutil.which("cmake") and shutil.which("clang++") and shutil.which("llvm-link"),
-        "cmake, clang++, and llvm-link are required",
+        shutil.which("cmake")
+        and shutil.which("clang++")
+        and shutil.which("llvm-link")
+        and shutil.which("llvm-nm"),
+        "cmake, clang++, llvm-link, and llvm-nm are required",
     )
     def test_cmake_multifile_build_exports_compile_commands_libs_and_bitcode(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -112,7 +115,8 @@ class P1BuildAndRepairLoopTests(unittest.TestCase):
             self.assertEqual(manifest["sanitizers"], {"address": True, "undefined": True})
             self.assertTrue(manifest["libraries"])
             self.assertEqual(manifest["bitcode"]["status"], "completed")
-            self.assertGreaterEqual(manifest["bitcode"]["unitCount"], 2)
+            self.assertGreaterEqual(manifest["bitcode"]["unitCount"], 1)
+            self.assertTrue(manifest["bitcode"]["excludedEntryUnits"])
 
             bc_mod, reason = discover_llvm_module(proj, None, campaign_root=campaign)
             self.assertIsNone(reason)
@@ -123,8 +127,11 @@ class P1BuildAndRepairLoopTests(unittest.TestCase):
             self.assertGreaterEqual(len(json.loads(cc_db.read_text())), 2)
 
     @unittest.skipUnless(
-        shutil.which("make") and shutil.which("clang") and shutil.which("llvm-link"),
-        "make, clang, and llvm-link are required",
+        shutil.which("make")
+        and shutil.which("clang")
+        and shutil.which("llvm-link")
+        and shutil.which("llvm-nm"),
+        "make, clang, llvm-link, and llvm-nm are required",
     )
     def test_makefile_build_intercepts_compile_commands_without_bear(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

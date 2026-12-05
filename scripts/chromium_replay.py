@@ -309,6 +309,8 @@ class CDPClient:
     events_dropped: int = 0
     request_admission: Callable[[str, str], bool] | None = None
     request_admission_detail: Callable[[dict[str, Any]], bool] | None = None
+    request_body_loader: Callable[[str, str | None], str] | None = None
+    runtime_audit_script: str | None = None
     request_header_injector: (
         Callable[[str, str, dict[str, str]], dict[str, str]] | None
     ) = None
@@ -368,6 +370,14 @@ class CDPClient:
             url = str(request.get("url") or "")
             request_method = str(request.get("method") or "GET").upper()
             network_id = str(params.get("networkId") or "")
+            if (
+                request.get("postData") is None
+                and request.get("hasPostData") is True
+                and network_id
+                and self.request_body_loader is not None
+            ):
+                request = dict(request)
+                request["postData"] = self.request_body_loader(network_id, session_id)
             admission_key = (network_id, request_method, url) if network_id else None
             parsed = urlparse(url)
             if admission_key is not None and admission_key in self.request_admission_decisions:
@@ -429,6 +439,23 @@ class CDPClient:
         elif method == "Target.attachedToTarget" and self.auto_attach_policy:
             attached_session = str(params.get("sessionId") or "")
             if attached_session:
+                target_info = params.get("targetInfo")
+                target_type = (
+                    str(target_info.get("type") or "")
+                    if isinstance(target_info, dict)
+                    else ""
+                )
+                for enable_method in ("Runtime.enable", "Network.enable"):
+                    self._send(enable_method, None, attached_session)
+                if target_type in {"page", "iframe", "webview"}:
+                    self._send("Page.enable", None, attached_session)
+                    self._send("Log.enable", None, attached_session)
+                    if self.runtime_audit_script:
+                        self._send(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            {"source": self.runtime_audit_script},
+                            attached_session,
+                        )
                 self._send(
                     "Fetch.enable",
                     {"patterns": [{"urlPattern": "*"}]},

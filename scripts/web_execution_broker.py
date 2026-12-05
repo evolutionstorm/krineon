@@ -202,6 +202,8 @@ EXTRACTION_KINDS = {
     "generic",
 }
 
+STEP_VALUE = re.compile(r"\{\{steps\.([A-Za-z0-9_.-]+)\.extract\.([A-Za-z0-9_.-]+)\}\}")
+
 
 def extract_values(
     step: dict[str, Any],
@@ -323,6 +325,8 @@ class WebExecutionBroker:
         self.policy = WebPolicyEngine(contract)
         self.private_steps: list[dict[str, Any]] = []
         self.public_steps: list[dict[str, Any]] = []
+        self.extracted_values: dict[tuple[str, str], dict[str, Any]] = {}
+        self.variable_uses: list[dict[str, Any]] = []
         self.run_id = "run-" + secrets.token_hex(12)
         self.identities = IdentityBroker(
             contract,
@@ -348,6 +352,58 @@ class WebExecutionBroker:
     def budget_operation_id(self, step_id: str, *, cleanup: bool) -> str:
         material = f"{self.run_id}\0{step_id}\0{int(cleanup)}".encode("utf-8")
         return "op-" + hashlib.sha256(material).hexdigest()[:40]
+
+    def resolve_step_values(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Resolve prior-step values while preserving their identity/tenant binding."""
+        consumer_id = str(step.get("identityId") or "anonymous")
+        consumer_origin = str(step.get("originId") or "")
+        allow_cross_identity = step.get("allowCrossIdentityVariables") is True
+
+        def resolve(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: resolve(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [resolve(item) for item in value]
+            if not isinstance(value, str):
+                return value
+            matches = list(STEP_VALUE.finditer(value))
+            if not matches:
+                return value
+            if len(matches) == 1 and matches[0].span() == (0, len(value)):
+                producer, variable = matches[0].groups()
+                retained = self.extracted_values.get((producer, variable))
+                if retained is None:
+                    raise WebContractError(f"unavailable workflow value: steps.{producer}.extract.{variable}")
+                binding = retained["binding"]
+                if binding["originId"] != consumer_origin:
+                    raise WebContractError("workflow values cannot cross origins")
+                if binding["identityId"] != consumer_id and not allow_cross_identity:
+                    raise WebContractError(
+                        "cross-identity workflow value use requires allowCrossIdentityVariables=true"
+                    )
+                self.variable_uses.append(
+                    {
+                        "producerStep": producer,
+                        "variable": variable,
+                        "consumerStep": str(step.get("id") or ""),
+                        "crossIdentity": binding["identityId"] != consumer_id,
+                        "valueSha256": retained["sha256"],
+                    }
+                )
+                return retained["value"]
+
+            def replace(match: re.Match[str]) -> str:
+                resolved = resolve(match.group(0))
+                if isinstance(resolved, (dict, list)):
+                    raise WebContractError("structured workflow values require an exact placeholder")
+                return str(resolved)
+
+            return STEP_VALUE.sub(replace, value)
+
+        rendered = resolve(step)
+        if not isinstance(rendered, dict):
+            raise WebContractError("resolved workflow step is not an object")
+        return rendered
 
     def rate_limit(self, origin_id: str) -> None:
         origin = self.contract.origins[origin_id]
@@ -474,7 +530,6 @@ class WebExecutionBroker:
             )
         self.ledger.reserve(**reserve_kwargs)
         self.rate_limit(origin_id)
-        self.wait_pair_barrier(self.dispatch_barrier, "dispatch")
         timeout = min(float(limits["timeoutSeconds"]), float(self.contract.raw["budget"]["maxWallSeconds"]))
         tls_context = ssl.create_default_context() if decision.sni else None
         connection = PolicyHTTPConnection(
@@ -492,6 +547,10 @@ class WebExecutionBroker:
             if hasattr(self.ledger, "is_cancelled") and self.ledger.is_cancelled(operation_id):
                 raise WebContractError("dispatch capability was cancelled before connection")
             connection.connect()
+            # Synchronize only after DNS, TCP and TLS are complete.  The paired
+            # broker can now release final request bytes together instead of
+            # measuring connection-establishment jitter.
+            self.wait_pair_barrier(self.dispatch_barrier, "preconnected-dispatch")
             if hasattr(self.ledger, "is_cancelled"):
                 def cancel_transport() -> None:
                     while not cancellation_stop.wait(0.05):
@@ -608,6 +667,8 @@ class WebExecutionBroker:
                 public_extractions, private_extractions = {}, {}
         else:
             public_extractions, private_extractions = {}, {}
+        for variable, retained in private_extractions.items():
+            self.extracted_values[(step_id, variable)] = retained
         retained_headers = [[name, "<redacted>" if name.lower() in {"authorization", "cookie", "proxy-authorization", "x-api-key", "api-key", *credential_header_names} else value] for name, value in headers]
         retained_response_headers = [
             [
@@ -694,6 +755,7 @@ class WebExecutionBroker:
         run_state = "completed"
         try:
             for step in self.workflow["steps"]:
+                step = self.resolve_step_values(step)
                 if str(step.get("type") or "http") != "http":
                     raise WebContractError(
                         "HTTP broker accepts only HTTP steps; use the admitted browser or Nuclei adapter"
@@ -732,6 +794,7 @@ class WebExecutionBroker:
         cleanup_errors: list[str] = []
         for step in self.workflow.get("cleanupSteps", []):
             try:
+                step = self.resolve_step_values(step)
                 operation_class = str(
                     step.get("operationClass") or "ordinary-http"
                 )
@@ -769,6 +832,7 @@ class WebExecutionBroker:
             "failure": failure,
             "runState": run_state,
             "cleanupErrors": cleanup_errors,
+            "variableUses": self.variable_uses,
             "prerequisiteVersion": self.workflow.get("prerequisiteVersion"),
         }
         public_record = {
@@ -781,6 +845,7 @@ class WebExecutionBroker:
             "failure": failure,
             "runState": run_state,
             "cleanupErrors": cleanup_errors,
+            "variableUses": self.variable_uses,
             "prerequisiteVersion": self.workflow.get("prerequisiteVersion"),
             "limitations": [],
         }

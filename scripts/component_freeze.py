@@ -17,6 +17,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -300,6 +301,24 @@ def extract_llvm_bitcode(
             errors.append(f"{src_path.name}: {res.stderr.strip()[:240]}")
     if not bc_files:
         return {"status": "failed", "reason": "; ".join(errors[:5]) or "no bitcode units compiled"}
+    llvm_nm = shutil.which("llvm-nm")
+    excluded_entry_units: list[str] = []
+    if llvm_nm and len(bc_files) > 1:
+        filtered_bc: list[Path] = []
+        for unit in bc_files:
+            symbols = subprocess.run(
+                [llvm_nm, "--defined-only", str(unit)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=min(timeout, 30),
+            )
+            if re.search(r"\b(?:main|LLVMFuzzerTestOneInput)$", symbols.stdout, re.M):
+                excluded_entry_units.append(unit.name)
+            else:
+                filtered_bc.append(unit)
+        if filtered_bc:
+            bc_files = filtered_bc
     linked = subprocess.run(
         [llvm_link, *[str(p) for p in bc_files], "-o", str(output_bc)],
         check=False,
@@ -313,6 +332,7 @@ def extract_llvm_bitcode(
         "status": "completed",
         "module": artifact(output_bc),
         "unitCount": len(bc_files),
+        "excludedEntryUnits": excluded_entry_units,
         "warnings": errors[:5],
     }
 
@@ -513,6 +533,8 @@ def build_and_freeze(
             f"-DCMAKE_C_FLAGS={flag_str}",
             f"-DCMAKE_CXX_FLAGS={flag_str}",
             f"-DCMAKE_EXE_LINKER_FLAGS={flag_str}",
+            f"-DCMAKE_SHARED_LINKER_FLAGS={flag_str}",
+            f"-DCMAKE_MODULE_LINKER_FLAGS={flag_str}",
             *[str(a) for a in spec.get("cmakeArgs", [])],
         ]
         run_step(cfg_cmd, source_root, base_env)
@@ -548,7 +570,11 @@ def build_and_freeze(
         if not meson_bin:
             raise RuntimeError("meson is unavailable")
         meson_dir = work_build / "meson-out"
-        run_step([meson_bin, "setup", "--reconfigure", str(meson_dir), str(source_root)], source_root, shim_env)
+        setup_cmd = [meson_bin, "setup"]
+        if (meson_dir / "meson-private" / "coredata.dat").is_file():
+            setup_cmd.append("--reconfigure")
+        setup_cmd.extend((str(meson_dir), str(source_root)))
+        run_step(setup_cmd, source_root, shim_env)
         run_step([meson_bin, "compile", "-C", str(meson_dir)], source_root, shim_env)
         search_root = meson_dir
     elif system == "make":

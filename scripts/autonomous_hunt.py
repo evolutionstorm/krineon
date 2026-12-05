@@ -29,6 +29,8 @@ if str(PROJECT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT / "scripts"))
 
 from build_repair_loop import run_harness_repair_loop
+from compile_context import find_frozen_manifest
+from directed_fuzzing import write_plan as write_directed_plan
 from crash_triage import triage_one
 from fuzzer_orchestrator import (
     add_to_corpus,
@@ -75,6 +77,7 @@ def _rank_candidate_entrypoints(
     explicit_file: str | None = None,
     explicit_function: str | None = None,
     max_targets: int = 2,
+    frozen_manifest: Path | None = None,
 ) -> list[dict[str, Any]]:
     lead_files: dict[str, int] = {}
     for lead in static_leads:
@@ -105,6 +108,8 @@ def _rank_candidate_entrypoints(
         if not src_path.is_file():
             continue
         abi_spec: dict[str, Any] = {"kind": "libfuzzer-fdp"}
+        if frozen_manifest is not None:
+            abi_spec["frozenManifest"] = str(frozen_manifest)
         if explicit_function:
             abi_spec["function"] = explicit_function
         try:
@@ -131,6 +136,35 @@ def _rank_candidate_entrypoints(
 
     ranked.sort(key=lambda item: (-int(item["score"]), item["sourceFile"], item["function"]))
     return ranked[:max_targets]
+
+
+def _repository_seed_files(source_root: Path, *, maximum: int = 32) -> list[Path]:
+    """Harvest bounded shipped parser fixtures without treating source as corpus."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for directory_name in ("corpus", "seeds", "testdata", "fixtures"):
+        for directory in sorted(source_root.rglob(directory_name))[:32]:
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            for path in sorted(directory.rglob("*")):
+                if len(candidates) >= maximum:
+                    return candidates
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if path.suffix.lower() in {
+                    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+                    ".py", ".go", ".rs", ".java", ".class", ".o", ".a", ".so",
+                }:
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                resolved = path.resolve()
+                if 0 < size <= 1024 * 1024 and resolved not in seen:
+                    seen.add(resolved)
+                    candidates.append(path)
+    return candidates
 
 
 def _build_primitive_recipe_draft(
@@ -253,7 +287,12 @@ def _run_libfuzzer_burst(
         f"-artifact_prefix={crashes_dir}/",
         f"-max_total_time={max(1, duration_seconds)}",
         "-print_final_stats=1",
+        "-use_value_profile=1",
+        "-entropic=1",
     ]
+    workers = min(4, max(2, (os.cpu_count() or 2) // 2))
+    if sys.platform.startswith("linux") and workers > 1:
+        cmd.extend((f"-fork={workers}", "-ignore_crashes=1"))
     if max_runs and max_runs > 0:
         cmd.append(f"-runs={max_runs}")
     if dict_path and dict_path.is_file() and dict_path.stat().st_size > 0:
@@ -355,14 +394,35 @@ def run_autonomous_hunt(
             static_leads = list(run_data.get("leads", []))
 
     # Stage 2: Rank Candidate Entrypoints
+    frozen_manifest = find_frozen_manifest(root, src)
     targets = _rank_candidate_entrypoints(
         src,
         static_leads,
         explicit_file=source_file,
         explicit_function=function,
         max_targets=max_targets,
+        frozen_manifest=frozen_manifest,
     )
     target_reports: list[dict[str, Any]] = []
+    frozen_value = (
+        json.loads(frozen_manifest.read_text(encoding="utf-8"))
+        if frozen_manifest is not None
+        else {}
+    )
+    bitcode_record = frozen_value.get("bitcode") if isinstance(frozen_value, dict) else None
+    module_record = bitcode_record.get("module") if isinstance(bitcode_record, dict) else None
+    bitcode_path = Path(str(module_record.get("path"))) if isinstance(module_record, dict) and module_record.get("path") else None
+    directed_targets = [str(target["function"]) for target in targets]
+    for lead in static_leads:
+        for field in ("function", "symbol", "sinkFunction", "callee"):
+            value = str(lead.get(field) or "").strip()
+            if value and value not in directed_targets:
+                directed_targets.append(value)
+    directed_plan = write_directed_plan(
+        hunt_dir / "directed-backends.json",
+        bitcode_path,
+        directed_targets,
+    )
 
     for idx, target in enumerate(targets):
         t_file = target["sourceFile"]
@@ -388,6 +448,8 @@ def run_autonomous_hunt(
             "autoDiscoverAbi": True,
             "function": t_fn,
         }
+        if frozen_manifest is not None:
+            spec["frozenManifest"] = str(frozen_manifest)
         h_out_dir = t_dir / "harness"
         h_out_dir.mkdir(parents=True, exist_ok=True)
         rendered, manifest = synthesize(candidate, spec, src)
@@ -409,6 +471,7 @@ def run_autonomous_hunt(
         t_report: dict[str, Any] = {
             "target": target,
             "profileName": safe_prof,
+            "frozenManifest": str(frozen_manifest) if frozen_manifest else None,
             "harnessRepair": {
                 "compiled": repaired.get("compileVerified"),
                 "iterations": repaired.get("iterationsUsed"),
@@ -468,6 +531,17 @@ def run_autonomous_hunt(
             sp = init_seeds_dir / f"seed-{s_idx:02d}.bin"
             sp.write_bytes(payload)
             add_to_corpus(root, safe_prof, sp, max_input_bytes=16 * 1024 * 1024, provenance={"kind": "hunt-bootstrap"})
+        harvested_seeds: list[str] = []
+        for seed_path in _repository_seed_files(src):
+            add_to_corpus(
+                root,
+                safe_prof,
+                seed_path,
+                max_input_bytes=16 * 1024 * 1024,
+                provenance={"kind": "repository-fixture", "source": str(seed_path)},
+            )
+            harvested_seeds.append(seed_path.relative_to(src).as_posix())
+        t_report["repositorySeeds"] = harvested_seeds
 
         # Stage 4a: Fuzz Burst 1
         burst1 = _run_libfuzzer_burst(
@@ -573,6 +647,7 @@ def run_autonomous_hunt(
         "targetsAnalyzed": len(target_reports),
         "confirmedUniqueCrashes": sum(len(r["crashes"]) for r in target_reports),
         "siblingVariantsFound": sum(len(r["variants"]) for r in target_reports),
+        "directedBackends": directed_plan,
         "targets": target_reports,
     }
     report_path = hunt_dir / "hunt-report.json"

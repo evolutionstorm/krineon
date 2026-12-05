@@ -23,6 +23,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from compile_context import discover_abi as discover_clang_abi
+except ModuleNotFoundError:
+    from scripts.compile_context import discover_abi as discover_clang_abi
+
 
 class HarnessSynthesisError(RuntimeError):
     pass
@@ -156,12 +161,16 @@ def string_list(value: Any, field: str, *, maximum: int = 64) -> list[str]:
     return value
 
 
-def include_lines(headers: list[str], *, c_only: bool = False) -> str:
-    rendered = (
-        ["#include <stddef.h>", "#include <stdint.h>", "#include <stdlib.h>"]
-        if c_only
-        else ["#include <cstddef>", "#include <cstdint>", "#include <cstdlib>"]
-    )
+def include_lines(
+    headers: list[str], *, c_only: bool = False, include_defaults: bool = True
+) -> str:
+    rendered = []
+    if include_defaults:
+        rendered = (
+            ["#include <stddef.h>", "#include <stdint.h>", "#include <stdlib.h>"]
+            if c_only
+            else ["#include <cstddef>", "#include <cstdint>", "#include <cstdlib>"]
+        )
     for header in headers:
         if header.startswith("<") and header.endswith(">"):
             inner = header[1:-1]
@@ -332,6 +341,19 @@ def discover_target_abi(
             "constructors": constructors[:8],
             "operations": methods or ["triggerBoundary"],
         }
+
+    compile_commands = Path(str(spec["compileCommands"])) if spec.get("compileCommands") else None
+    frozen_manifest = Path(str(spec["frozenManifest"])) if spec.get("frozenManifest") else None
+    clang_value = discover_clang_abi(
+        source_root,
+        source_path,
+        function=target_fn,
+        target_class=target_class,
+        compile_commands=compile_commands,
+        frozen_manifest=frozen_manifest,
+    )
+    if clang_value is not None:
+        return clang_value
 
     # C / C++ header + function / class discovery
     search_files: list[Path] = []
@@ -545,8 +567,17 @@ def libfuzzer_fdp_source(adapter: dict[str, Any]) -> str:
         body.append(f"  (void){fn}({', '.join(cargs)});")
 
     body.extend(f"  {line}" for line in teardown)
+    c_linkage = set(string_list(adapter.get("cLinkageHeaders", []), "adapter.cLinkageHeaders"))
+    normal_headers = [header for header in all_headers if header not in c_linkage]
+    rendered_headers = include_lines(normal_headers)
+    if c_linkage:
+        rendered_headers += (
+            "\nextern \"C\" {\n"
+            + include_lines(sorted(c_linkage), include_defaults=False)
+            + "\n}"
+        )
     return (
-        include_lines(all_headers)
+        rendered_headers
         + "\n"
         + FALLBACK_FDP_SHIM
         + "\nextern \"C\" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {\n"

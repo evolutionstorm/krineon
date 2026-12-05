@@ -32,9 +32,11 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from compile_context import compile_database_path, compile_entry, semantic_flags
     from harness_synthesizer import _split_c_params, libfuzzer_fdp_source
     from runtime_feedback import enrich_coverage_with_barriers
 except ModuleNotFoundError:
+    from scripts.compile_context import compile_database_path, compile_entry, semantic_flags
     from scripts.harness_synthesizer import _split_c_params, libfuzzer_fdp_source
     from scripts.runtime_feedback import enrich_coverage_with_barriers
 
@@ -373,6 +375,7 @@ def run_harness_repair_loop(
 
     include_dirs: list[str] = []
     link_inputs: list[str] = []
+    compile_flags: list[str] = []
     frozen_manifest = spec.get("frozenManifest")
     if frozen_manifest and Path(str(frozen_manifest)).is_file():
         fm = json.loads(Path(str(frozen_manifest)).read_text(encoding="utf-8"))
@@ -382,6 +385,21 @@ def run_harness_repair_loop(
         for lib in fm.get("libraries", []):
             if isinstance(lib, dict) and lib.get("path"):
                 link_inputs.append(str(lib["path"]))
+        source_value = ((candidate.get("source") or {}).get("path"))
+        if source_value:
+            source_file = (source_root / str(source_value)).resolve()
+            compile_db = compile_database_path(
+                source_root, frozen_manifest=Path(str(frozen_manifest))
+            )
+            if compile_db is not None:
+                entry = compile_entry(compile_db, source_file)
+                if entry is not None:
+                    compile_flags = [
+                        flag
+                        for flag in semantic_flags(entry, source_file)
+                        if flag not in {"-x", "c", "c-header"}
+                        and not flag.startswith("-std=")
+                    ]
     for inc in spec.get("includeDirs", []):
         p = (source_root / str(inc)).resolve() if not Path(str(inc)).is_absolute() else Path(str(inc))
         if p.is_dir() and str(p) not in include_dirs:
@@ -402,6 +420,7 @@ def run_harness_repair_loop(
             "-fcoverage-mapping",
             "-fno-omit-frame-pointer",
             "-g",
+            *compile_flags,
             *inc_flags,
             str(harness_path),
             *link_inputs,
@@ -589,6 +608,7 @@ def run_harness_repair_loop(
             else None
         ),
         "includeDirs": include_dirs,
+        "compileFlags": compile_flags,
         "linkInputs": link_inputs,
         "coverageBefore": coverage_before,
         "coverageAfter": coverage_after,

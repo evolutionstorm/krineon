@@ -154,6 +154,34 @@ DISCOVERY_EXPRESSION = r"""
 })()
 """
 
+RUNTIME_AUDIT_HOOK = r"""
+(() => {
+  if (globalThis.__krineonRuntimeAuditInstalled) return;
+  Object.defineProperty(globalThis, '__krineonRuntimeAuditInstalled', {value: true});
+  const emit = value => { try { console.debug('KRINEON_RUNTIME_AUDIT ' + JSON.stringify(value)); } catch (_) {} };
+  addEventListener('message', event => emit({kind:'message', origin:event.origin, dataType:typeof event.data}), true);
+  addEventListener('securitypolicyviolation', event => emit({kind:'csp', directive:event.violatedDirective}), true);
+  const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+  if (descriptor && descriptor.set && descriptor.get) {
+    Object.defineProperty(Element.prototype, 'innerHTML', {
+      configurable: descriptor.configurable,
+      enumerable: descriptor.enumerable,
+      get: descriptor.get,
+      set(value) { emit({kind:'dom-sink', sink:'innerHTML', valueType:typeof value}); return descriptor.set.call(this, value); }
+    });
+  }
+  const originalFetch = globalThis.fetch;
+  if (typeof originalFetch === 'function') {
+    globalThis.fetch = function(input, init) {
+      let sameOrigin = false;
+      try { sameOrigin = new URL(typeof input === 'string' ? input : input.url, location.href).origin === location.origin; } catch (_) {}
+      emit({kind:'fetch', method:String((init && init.method) || 'GET').toUpperCase(), sameOrigin});
+      return originalFetch.apply(this, arguments);
+    };
+  }
+})();
+"""
+
 
 def is_loopback(host: str | None) -> bool:
     if host is None:
@@ -1150,7 +1178,17 @@ def discover(
                 int(contract.raw["budget"].get("maxBrowserEvents", 10000)),
             )
             client.auto_attach_policy = True
+            client.runtime_audit_script = RUNTIME_AUDIT_HOOK
             client.request_admission_detail = admit_subrequest
+            client.request_body_loader = lambda request_id, request_session: str(
+                client.command(
+                    "Network.getRequestPostData",
+                    {"requestId": request_id},
+                    session_id=request_session,
+                    deadline=deadline,
+                ).get("postData")
+                or ""
+            )
             client.allow_redirects = bool(
                 contract.raw["authorization"].get("allowRedirects")
             )
@@ -1183,6 +1221,12 @@ def discover(
             session_id = attached["sessionId"]
             for method in ("Page.enable", "Runtime.enable", "Network.enable", "Log.enable"):
                 client.command(method, session_id=session_id, deadline=deadline)
+            client.command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": RUNTIME_AUDIT_HOOK},
+                session_id=session_id,
+                deadline=deadline,
+            )
             if identity is not None and identity.credential_type != "form-login":
                 injected_headers = identities.injection_headers(identity, credential)
                 cookie_values = [
