@@ -141,6 +141,19 @@ class SemanticIRTests(unittest.TestCase):
         self.assertEqual(ir["languageAnalysisEvidence"][0]["provider"], "svf")
         self.assertFalse(ir["contract"]["languageAnalysisEvidenceCreatesVerdicts"])
 
+    def test_language_alias_and_boundary_flow_facts_are_queryable_not_verdicts(self) -> None:
+        ir = build_semantic_ir({
+            "framework": "native", "facts": [], "relations": [],
+            "languageSemanticArtifacts": [{
+                "provider": "svf", "evidence": ["svf-semantic.json"],
+                "aliasFacts": [{"pointerA": "%guest", "pointerB": "%host", "allocationSite": "alloc:7", "mayAlias": True, "crossBoundary": True}],
+                "flowFacts": [{"source": "guest:1", "sink": "host:9", "confidence": "tool-reported", "crossBoundary": True}],
+            }],
+        })
+        self.assertTrue(ir["pointerAliasFacts"][0]["mayAlias"])
+        self.assertTrue(ir["crossBoundaryValueFlows"][0]["crossBoundary"])
+        self.assertFalse(ir["contract"]["pointerAliasFactsCreateVerdicts"])
+
 
 if __name__ == "__main__":
     unittest.main()

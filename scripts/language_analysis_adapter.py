@@ -110,7 +110,7 @@ def command_for_tool(
             "sha256": sha256_file(module),
         }
         return (
-            [str(executable), f"-{args.svf_analysis}", "-stat=false", str(module)],
+            [str(executable), f"-{args.svf_analysis}", "-stat=false", "-dump-pag", "-dump-vfg", str(module)],
             output_dir,
             details,
         )
@@ -230,6 +230,153 @@ def artifact_inventory(output_dir: Path, excluded: set[Path]) -> list[dict[str, 
     return artifacts
 
 
+def _alias_fact(value: dict[str, Any]) -> dict[str, Any] | None:
+    pointer_a = value.get("pointer_a", value.get("pointerA", value.get("left")))
+    pointer_b = value.get("pointer_b", value.get("pointerB", value.get("right")))
+    if pointer_a is None or pointer_b is None:
+        return None
+    may_alias = value.get("may_alias", value.get("mayAlias", True))
+    return {
+        "pointerA": str(pointer_a),
+        "pointerB": str(pointer_b),
+        "allocationSite": str(value.get("allocation_site", value.get("allocationSite", "unknown"))),
+        "mayAlias": bool(may_alias),
+        "confidence": str(value.get("confidence") or "tool-reported"),
+        "crossBoundary": bool(value.get("cross_boundary", value.get("crossBoundary", False))),
+    }
+
+
+def parse_svf_facts(combined: str, output_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize SVF JSON plus common points-to/PAG/VFG dump forms."""
+    aliases: list[dict[str, Any]] = []
+    flows: list[dict[str, Any]] = []
+    dump_text = combined
+    for path in sorted(output_dir.rglob("*")):
+        if path.is_file() and path.suffix.lower() in {".dot", ".pag", ".vfg", ".txt"}:
+            dump_text += "\n" + path.read_text(encoding="utf-8", errors="replace")
+        if not path.is_file() or path.suffix.lower() not in {".json", ".jsonl", ".sarif"}:
+            continue
+        for record in load_json_records(path):
+            fact = _alias_fact(record)
+            if fact:
+                fact["evidenceArtifact"] = path.relative_to(output_dir).as_posix()
+                aliases.append(fact)
+            if all(key in record for key in ("source", "sink")):
+                flows.append({
+                    "source": str(record["source"]), "sink": str(record["sink"]),
+                    "allocationSite": str(record.get("allocationSite") or "unknown"),
+                    "confidence": str(record.get("confidence") or "tool-reported"),
+                    "crossBoundary": bool(record.get("crossBoundary", False)),
+                    "evidenceArtifact": path.relative_to(output_dir).as_posix(),
+                })
+    points_to: dict[str, set[str]] = {}
+    for line in dump_text.splitlines():
+        direct = re.search(
+            r"(?:Alias|alias)\s*[\[(]\s*([^,\])]+)\s*,\s*([^\])]+)[\])]"
+            r".*?(NoAlias|MayAlias|MustAlias)?(?:.*?(?:alloc(?:ation)?(?:Site)?)[=: ]+([^\s,]+))?",
+            line,
+        )
+        if direct:
+            aliases.append({
+                "pointerA": direct.group(1).strip(), "pointerB": direct.group(2).strip(),
+                "allocationSite": direct.group(4) or "unknown",
+                "mayAlias": direct.group(3) != "NoAlias", "confidence": "svf-text",
+                "crossBoundary": "cross-boundary" in line.lower(),
+            })
+        pts = re.search(r"(?:Ptr|pointer)?\s*([^:=\s]+).*?(?:Points?-?To|pts)\s*[:=]\s*\{([^}]*)\}", line, re.I)
+        if pts:
+            points_to.setdefault(pts.group(1), set()).update(
+                value.strip() for value in pts.group(2).split(",") if value.strip()
+            )
+        edge = re.search(r'"?([^"\s]+)"?\s*->\s*"?([^"\s;\[]+)', line)
+        if edge:
+            lowered = line.lower()
+            flows.append({
+                "source": edge.group(1), "sink": edge.group(2),
+                "allocationSite": "unknown", "confidence": "svf-pag-vfg-edge",
+                "crossBoundary": "cross-boundary" in lowered or (
+                    any(word in edge.group(1).lower() for word in ("guest", "user", "sandbox"))
+                    and any(word in edge.group(2).lower() for word in ("host", "kernel"))
+                ),
+            })
+    pointers = sorted(points_to)
+    for index, pointer_a in enumerate(pointers):
+        for pointer_b in pointers[index + 1:]:
+            shared = sorted(points_to[pointer_a].intersection(points_to[pointer_b]))
+            if shared:
+                aliases.append({
+                    "pointerA": pointer_a, "pointerB": pointer_b,
+                    "allocationSite": ",".join(shared), "mayAlias": True,
+                    "confidence": "svf-points-to-intersection", "crossBoundary": False,
+                })
+    unique = {(fact["pointerA"], fact["pointerB"], fact["allocationSite"]): fact for fact in aliases}
+    return list(unique.values()), flows
+
+
+def parse_phasar_facts(output_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    aliases: list[dict[str, Any]] = []
+    flows: list[dict[str, Any]] = []
+    for path in sorted(output_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in {".json", ".jsonl", ".sarif"}:
+            continue
+        for record in load_json_records(path):
+            fact = _alias_fact(record)
+            if fact:
+                fact["evidenceArtifact"] = path.relative_to(output_dir).as_posix()
+                aliases.append(fact)
+            locations: list[str] = []
+            for code_flow in record.get("codeFlows", []) if isinstance(record.get("codeFlows"), list) else []:
+                for thread_flow in code_flow.get("threadFlows", []):
+                    for location in thread_flow.get("locations", []):
+                        physical = location.get("location", {}).get("physicalLocation", {})
+                        artifact = physical.get("artifactLocation", {}).get("uri")
+                        line = physical.get("region", {}).get("startLine")
+                        if artifact:
+                            locations.append(f"{artifact}:{line or '?'}")
+            if len(locations) >= 2:
+                text = json.dumps(record, sort_keys=True).lower()
+                cross_boundary = any(word in text for word in ("host", "kernel", "guest", "sandbox", "network"))
+                flows.append({
+                    "source": locations[0], "sink": locations[-1], "path": locations,
+                    "allocationSite": str(record.get("allocationSite") or "unknown"),
+                    "confidence": "phasar-sarif-codeflow",
+                    "crossBoundary": cross_boundary,
+                    "evidenceArtifact": path.relative_to(output_dir).as_posix(),
+                })
+    return aliases, flows
+
+
+def static_lead_candidates(tool: str, aliases: list[dict[str, Any]], flows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for flow in flows:
+        if flow.get("crossBoundary") is not True or flow.get("confidence") in {None, "low"}:
+            continue
+        candidates.append({
+            "tool": tool,
+            "kind": "cross-boundary-value-flow",
+            "title": f"{tool.upper()} reports a cross-boundary value flow",
+            "location": str(flow.get("sink") or "unknown"),
+            "approachFamily": "sandbox-capability",
+            "priorityScore": 90,
+            "runtimeValidated": False,
+            "flow": flow,
+        })
+    for fact in aliases:
+        if fact.get("crossBoundary") is not True or fact.get("mayAlias") is not True:
+            continue
+        candidates.append({
+            "tool": tool,
+            "kind": "cross-boundary-alias",
+            "title": f"{tool.upper()} reports a cross-boundary alias pair",
+            "location": str(fact.get("allocationSite") or "unknown"),
+            "approachFamily": "memory-lifetime",
+            "priorityScore": 88,
+            "runtimeValidated": False,
+            "aliasFact": fact,
+        })
+    return candidates
+
+
 def normalize_output(
     *,
     tool: str,
@@ -307,23 +454,32 @@ def normalize_output(
         )
         if details.get("modelVerificationDisabled"):
             coverage_gaps.append("Pysa model verification was explicitly disabled")
-    elif tool == "svf":
+    alias_facts: list[dict[str, Any]] = []
+    flow_facts: list[dict[str, Any]] = []
+    if tool == "svf":
+        alias_facts, flow_facts = parse_svf_facts(combined, output_dir)
         summary.update(
             {
                 "pointsToMentions": len(re.findall(r"points?-to|pts", combined, re.I)),
                 "callGraphMentions": len(re.findall(r"call\s*graph|callgraph", combined, re.I)),
+                "aliasFactCount": len(alias_facts),
+                "flowFactCount": len(flow_facts),
             }
         )
         coverage_gaps.append("SVF results overapproximate or underapproximate according to the selected analysis")
     elif tool == "phasar":
+        alias_facts, flow_facts = parse_phasar_facts(output_dir)
         summary.update(
             {
                 "taintMentions": len(re.findall(r"taint|leak|sink", combined, re.I)),
                 "uninitializedMentions": len(re.findall(r"uninitial", combined, re.I)),
+                "aliasFactCount": len(alias_facts),
+                "flowFactCount": len(flow_facts),
             }
         )
         if not details.get("analysisConfig"):
             coverage_gaps.append("no target-specific source/sink analysis configuration was supplied")
+    candidates = static_lead_candidates(tool, alias_facts, flow_facts)
     return {
         "schemaVersion": 1,
         "producer": "krineon-language-analysis-adapter",
@@ -331,11 +487,14 @@ def normalize_output(
         "tool": tool,
         "details": details,
         "summary": summary,
+        "aliasFacts": alias_facts,
+        "flowFacts": flow_facts,
+        "staticLeadCandidates": candidates,
         "coverageGaps": coverage_gaps,
         "claimBoundary": "static-source-support-runtime-confirmation-required",
         "promotion": {
             "createsFinding": False,
-            "createsQueueLead": False,
+            "createsQueueLead": bool(candidates),
             "requiredNextEvidence": [
                 "exact source path with every conditional resolved",
                 "a target-specific executable security oracle",

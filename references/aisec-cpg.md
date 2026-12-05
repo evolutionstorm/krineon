@@ -6,12 +6,15 @@ for the target. Krineon does not download or build it.
 
 When `cpg-neo4j` is on `PATH`, `static_analysis_pipeline.py` automatically:
 
-1. Selects a compatible frontend from the pinned source tree.
+1. Selects every compatible frontend family from the pinned source tree.
 2. Executes the exporter without a Neo4j service.
 3. Retains the raw JSON graph, stdout, stderr, executable hash, source-manifest
    hash, command, and frontend maturity.
-4. Normalizes graph counts and DFG, EOG, CFG, CDG, AST, and call-edge families.
-5. Keeps the result outside the findings and validation queues until a bounded
+4. Rejects `UnknownLanguage`, zero-node, and zero-AST/DFG exports.
+5. Normalizes graph counts and DFG, EOG, CFG, CDG, AST, and call-edge families.
+6. Builds a persistent SQLite query index for slices, callers, callees, aliases,
+   guards, paired consumers, and integer-narrowing candidates.
+7. Keeps the result outside the findings and validation queues until a bounded
    runtime experiment confirms a security-relevant disagreement.
 
 Use `--aisec-cpg-language` only for a mixed-language tree where automatic

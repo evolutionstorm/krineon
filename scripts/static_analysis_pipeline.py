@@ -224,6 +224,35 @@ def source_language_inventory(source: Path) -> dict[str, Any]:
     aisec_language, aisec_maturity = (
         AISEC_CPG_LANGUAGES[aisec_suffix] if aisec_suffix else (None, None)
     )
+    grouped: dict[tuple[str, str | None], dict[str, Any]] = {}
+    for suffix, count in ranked:
+        trailmark_name, joern_name = SOURCE_SUFFIXES[suffix]
+        if suffix == ".h" and any(counts.get(value, 0) for value in (".cc", ".cpp", ".cxx", ".hpp", ".hh")):
+            trailmark_name = "cpp"
+        key = (trailmark_name, joern_name)
+        entry = grouped.setdefault(
+            key,
+            {
+                "family": trailmark_name,
+                "trailmarkLanguage": trailmark_name,
+                "joernLanguage": joern_name,
+                "suffixes": [],
+                "fileCount": 0,
+            },
+        )
+        entry["suffixes"].append(suffix)
+        entry["fileCount"] += count
+    aisec_grouped: dict[str, dict[str, Any]] = {}
+    for suffix, count in ranked:
+        if suffix not in AISEC_CPG_LANGUAGES:
+            continue
+        language, maturity = AISEC_CPG_LANGUAGES[suffix]
+        entry = aisec_grouped.setdefault(
+            language,
+            {"language": language, "maturity": maturity, "suffixes": [], "fileCount": 0},
+        )
+        entry["suffixes"].append(suffix)
+        entry["fileCount"] += count
     return {
         "filesInspected": inspected,
         "suffixCounts": dict(ranked),
@@ -233,6 +262,8 @@ def source_language_inventory(source: Path) -> dict[str, Any]:
         "aisecCpgLanguage": aisec_language,
         "aisecCpgMaturity": aisec_maturity,
         "aisecCpgSuffix": aisec_suffix,
+        "languageFamilies": sorted(grouped.values(), key=lambda item: (-item["fileCount"], item["family"])),
+        "aisecCpgFamilies": sorted(aisec_grouped.values(), key=lambda item: (-item["fileCount"], item["language"])),
         "cppcheckCompatible": cpp_files > 0,
         "pysaCompatible": python_files > 0,
         "goCallgraphCompatible": go_files > 0,
@@ -300,10 +331,15 @@ def language_adapter_result(
         record = output_dir / f"{tool}-run.json"
         semantic = output_dir / f"{tool}-semantic.json"
         if record.is_file() and semantic.is_file():
+            semantic_record = read_json(semantic)
             result["evidence"] = [
                 relative_evidence(campaign_root, record),
                 relative_evidence(campaign_root, semantic),
             ]
+            result["semanticSummary"] = semantic_record.get("summary", {})
+            result["aliasFacts"] = semantic_record.get("aliasFacts", [])
+            result["flowFacts"] = semantic_record.get("flowFacts", [])
+            result["staticLeadCandidates"] = semantic_record.get("staticLeadCandidates", [])
         else:
             result["status"] = "failed"
             result["reason"] = "adapter completed without its required run and semantic artifacts"
@@ -555,13 +591,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
     raw_leads: list[tuple[dict[str, Any], list[str]]] = []
     language_inventory = source_language_inventory(source)
     explicit_language = str(args.language).strip() if args.language else None
-    trailmark_language = explicit_language or language_inventory["trailmarkLanguage"]
-    joern_language = explicit_language or language_inventory["joernLanguage"]
-    aisec_language = args.aisec_cpg_language or language_inventory["aisecCpgLanguage"]
-    aisec_maturity = (
-        AISEC_CPG_MATURITY.get(args.aisec_cpg_language)
+    trailmark_languages = ([explicit_language] if explicit_language else sorted({
+        item["trailmarkLanguage"] for item in language_inventory["languageFamilies"]
+        if item.get("trailmarkLanguage")
+    }))
+    joern_languages = ([explicit_language] if explicit_language else sorted({
+        item["joernLanguage"] for item in language_inventory["languageFamilies"]
+        if item.get("joernLanguage")
+    }))
+    aisec_families = (
+        [{"language": args.aisec_cpg_language, "maturity": AISEC_CPG_MATURITY.get(args.aisec_cpg_language)}]
         if args.aisec_cpg_language
-        else language_inventory["aisecCpgMaturity"]
+        else language_inventory["aisecCpgFamilies"]
     )
     llvm_module, llvm_module_reason = discover_llvm_module(source, args.llvm_module)
 
@@ -569,7 +610,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         executable = shutil.which("trailmark")
         if not executable:
             tools.append({"name": "trailmark", "status": "unavailable"})
-        elif not trailmark_language:
+        elif not trailmark_languages:
             capability = command_record(
                 "trailmark-capability", [executable, "--version"], run_dir, args.timeout
             )
@@ -579,43 +620,45 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            summary = command_record(
-                "trailmark-analyze",
-                [
-                    executable,
-                    "analyze",
-                    str(source),
-                    "--language",
-                    str(trailmark_language),
-                    "--summary",
-                ],
-                run_dir,
-                args.timeout,
-            )
-            entries_file = run_dir / "trailmark-entrypoints.json"
-            entries = command_record(
-                "trailmark-entrypoints",
-                [
-                    executable,
-                    "entrypoints",
-                    str(source),
-                    "--language",
-                    str(trailmark_language),
-                    "--json",
-                ],
-                run_dir,
-                args.timeout,
-            )
-            if entries["status"] == "completed":
-                (run_dir / entries["stdout"]).replace(entries_file)
-                entries["stdout"] = entries_file.name
-            tools.extend((summary, entries))
+            for trailmark_language in trailmark_languages:
+                suffix = str(trailmark_language).replace("/", "-")
+                summary = command_record(
+                    f"trailmark-{suffix}-analyze",
+                    [
+                        executable,
+                        "analyze",
+                        str(source),
+                        "--language",
+                        str(trailmark_language),
+                        "--summary",
+                    ],
+                    run_dir,
+                    args.timeout,
+                )
+                entries_file = run_dir / f"trailmark-{suffix}-entrypoints.json"
+                entries = command_record(
+                    f"trailmark-{suffix}-entrypoints",
+                    [
+                        executable,
+                        "entrypoints",
+                        str(source),
+                        "--language",
+                        str(trailmark_language),
+                        "--json",
+                    ],
+                    run_dir,
+                    args.timeout,
+                )
+                if entries["status"] == "completed":
+                    (run_dir / entries["stdout"]).replace(entries_file)
+                    entries["stdout"] = entries_file.name
+                tools.extend((summary, entries))
 
     if "joern" in selected:
         executable = shutil.which("joern-parse")
         if not executable:
             tools.append({"name": "joern", "status": "unavailable"})
-        elif not joern_language:
+        elif not joern_languages:
             capability = command_record(
                 "joern-capability", [executable, "--list-languages"], run_dir, args.timeout
             )
@@ -625,28 +668,30 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            cpg_path = run_dir / "joern-cpg.bin"
-            tools.append(
-                command_record(
-                    "joern-parse",
-                    [
-                        executable,
-                        str(source),
-                        "--output",
-                        str(cpg_path),
-                        "--language",
-                        str(joern_language),
-                    ],
-                    run_dir,
-                    max(args.timeout, 300),
+            for joern_language in joern_languages:
+                suffix = str(joern_language).replace("/", "-")
+                cpg_path = run_dir / f"joern-{suffix}-cpg.bin"
+                tools.append(
+                    command_record(
+                        f"joern-{suffix}-parse",
+                        [
+                            executable,
+                            str(source),
+                            "--output",
+                            str(cpg_path),
+                            "--language",
+                            str(joern_language),
+                        ],
+                        run_dir,
+                        max(args.timeout, 300),
+                    )
                 )
-            )
 
     if "aisec-cpg" in selected:
         executable = shutil.which("cpg-neo4j")
         if not executable:
             tools.append({"name": "aisec-cpg", "status": "unavailable"})
-        elif not aisec_language or not aisec_maturity:
+        elif not aisec_families:
             capability = command_record(
                 "aisec-cpg-capability", [executable, "--help"], run_dir, args.timeout
             )
@@ -658,55 +703,64 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            cpg_dir = run_dir / "aisec-cpg"
-            cpg_timeout = max(args.timeout, 900)
-            result = command_record(
-                "aisec-cpg",
-                [
-                    sys.executable,
-                    str(AISEC_CPG_ADAPTER),
-                    "run",
-                    "--source",
-                    str(source),
-                    "--executable",
-                    str(executable),
-                    "--output-dir",
-                    str(cpg_dir),
-                    "--language",
-                    str(aisec_language),
-                    "--maturity",
-                    str(aisec_maturity),
-                    "--timeout",
-                    str(cpg_timeout),
-                ],
-                run_dir,
-                cpg_timeout + 60,
-            )
-            result["frontend"] = {
-                "language": aisec_language,
-                "maturity": aisec_maturity,
-                "eligibleAsSourceSupport": aisec_maturity == "maintained",
-                "authoritativeForPromotion": False,
-            }
-            result["claimBoundary"] = (
-                "source-supported-hypothesis-runtime-confirmation-required"
-                if aisec_maturity == "maintained"
-                else "experimental-or-incubating-hypothesis-only"
-            )
-            if result["status"] == "completed":
-                record_path = cpg_dir / "aisec-cpg-run.json"
-                semantic_path = cpg_dir / "aisec-cpg-semantic.json"
-                raw_path = cpg_dir / "aisec-cpg-raw.json"
-                if record_path.is_file() and semantic_path.is_file() and raw_path.is_file():
-                    result["evidence"] = [
-                        relative_evidence(campaign_root, record_path),
-                        relative_evidence(campaign_root, semantic_path),
-                        relative_evidence(campaign_root, raw_path),
-                    ]
-                else:
-                    result["status"] = "failed"
-                    result["reason"] = "adapter completed without its required evidence set"
-            tools.append(result)
+            for aisec_family in aisec_families:
+                aisec_language = aisec_family.get("language")
+                aisec_maturity = aisec_family.get("maturity")
+                if not aisec_language or not aisec_maturity:
+                    continue
+                cpg_dir = run_dir / f"aisec-cpg-{aisec_language}"
+                cpg_timeout = max(args.timeout, 900)
+                result = command_record(
+                    f"aisec-cpg-{aisec_language}",
+                    [
+                        sys.executable,
+                        str(AISEC_CPG_ADAPTER),
+                        "run",
+                        "--source",
+                        str(source),
+                        "--executable",
+                        str(executable),
+                        "--output-dir",
+                        str(cpg_dir),
+                        "--language",
+                        str(aisec_language),
+                        "--maturity",
+                        str(aisec_maturity),
+                        "--timeout",
+                        str(cpg_timeout),
+                    ],
+                    run_dir,
+                    cpg_timeout + 60,
+                )
+                result["name"] = "aisec-cpg"
+                result["languageFamily"] = aisec_language
+                result["frontend"] = {
+                    "language": aisec_language,
+                    "maturity": aisec_maturity,
+                    "eligibleAsSourceSupport": aisec_maturity == "maintained",
+                    "authoritativeForPromotion": False,
+                }
+                result["claimBoundary"] = (
+                    "source-supported-hypothesis-runtime-confirmation-required"
+                    if aisec_maturity == "maintained"
+                    else "experimental-or-incubating-hypothesis-only"
+                )
+                if result["status"] == "completed":
+                    record_path = cpg_dir / "aisec-cpg-run.json"
+                    semantic_path = cpg_dir / "aisec-cpg-semantic.json"
+                    raw_path = cpg_dir / "aisec-cpg-raw.json"
+                    index_path = cpg_dir / "aisec-cpg-index.sqlite"
+                    if all(path.is_file() for path in (record_path, semantic_path, raw_path, index_path)):
+                        result["evidence"] = [
+                            relative_evidence(campaign_root, record_path),
+                            relative_evidence(campaign_root, semantic_path),
+                            relative_evidence(campaign_root, raw_path),
+                            relative_evidence(campaign_root, index_path),
+                        ]
+                    else:
+                        result["status"] = "failed"
+                        result["reason"] = "adapter completed without its required evidence set"
+                tools.append(result)
 
     if "cppcheck" in selected:
         executable = shutil.which("cppcheck")
@@ -1060,6 +1114,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     if isinstance(lead, dict):
                         raw_leads.append((lead, rea_evidence))
 
+    for item in tools:
+        candidates = item.get("staticLeadCandidates")
+        if not isinstance(candidates, list):
+            continue
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                raw_leads.append((candidate, list(item.get("evidence") or [])))
+
     normalized, untruncated_lead_count = select_normalized_leads(
         raw_leads,
         run_id=run_id,
@@ -1085,6 +1147,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "claimBoundary": item.get("claimBoundary"),
             "authoritativeForPromotion": False,
             "evidence": item.get("evidence", []),
+            "aliasFacts": item.get("aliasFacts", []),
+            "flowFacts": item.get("flowFacts", []),
         }
         for item in tools
         if item.get("name") in {"svf", "phasar", "pysa", "infer", "go-callgraph"}

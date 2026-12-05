@@ -85,6 +85,45 @@ hypothesis until a controlled runtime experiment validates it. See
 [language-specific analysis](references/language-analysis.md), and
 [helper-tool installation](references/install-tools.md).
 
+### Coordinator SDK and queryable static evidence
+
+Use `scripts/krineon` from a campaign directory (or pass `--campaign`) instead
+of assembling evidence JSON, hashes, signatures, and database rows manually:
+
+```bash
+scripts/krineon observe --kind guard --source src/parser.cc:40-58 \
+  --claim 'length is narrowed before allocation'
+scripts/krineon query-code --kind slice --target copy_from_user --depth 6
+scripts/krineon query-code --kind guards --target decode_frame
+scripts/krineon index-code --input retained-joern-or-aisec-export.json
+# Or query a warm `joern --server` instance directly:
+scripts/krineon query-code --joern-endpoint http://127.0.0.1:8080 \
+  --kind callers --target decode_frame
+scripts/krineon hypothesize --mechanism detached-buffer-reuse \
+  --baseline baseline.json --negative negative.json --positive positive.json \
+  --target-artifact evidence/targets/probe \
+  --subject-artifact evidence/targets/probe --subject-argv-index 0
+scripts/krineon run-experiment HYP-...
+scripts/krineon replay FINDING-ID
+scripts/krineon status
+```
+
+`observe` content-addresses the source and binds the exact line snippet to the
+file hash and Git ancestry. `hypothesize` accepts three case JSON objects with
+`command` and `assertions` arrays and refuses artifacts that are not already
+coordinator-frozen. Runs and replays still pass through the signed reality
+runner and are recorded transactionally in `tools/coordinator.db`.
+
+AISEC exports are indexed as `aisec-cpg-index.sqlite`. The standalone
+`scripts/cpg_query_service.py` supports backward slices, callers, callees,
+aliases, dominating guards, paired consumers, and integer-narrowing queries;
+its `serve` mode accepts JSON-lines requests without rebuilding the index.
+Polyglot repositories are analyzed once per detected language family rather
+than being collapsed to their most common suffix. SVF PAG/VFG and PhASAR
+JSON/SARIF facts are normalized into explicit pointer-pair and cross-boundary
+flow records. Only high-confidence, explicitly cross-boundary facts seed
+validation tasks; they never create findings directly.
+
 ### Build, runtime, and fuzzing helpers
 
 | Tool | What it adds | Use it for |

@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.language_analysis_adapter import parse_phasar_facts, parse_svf_facts, static_lead_candidates
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 ADAPTER = PROJECT / "scripts" / "language_analysis_adapter.py"
@@ -40,6 +42,29 @@ else:
 
 
 class LanguageAnalysisAdapterTests(unittest.TestCase):
+    def test_svf_and_phasar_outputs_become_concrete_alias_and_flow_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            aliases, _ = parse_svf_facts(
+                "Ptr guest PointsTo: {alloc7}\nPtr host PointsTo: {alloc7}\n", root
+            )
+            self.assertEqual(aliases[0]["allocationSite"], "alloc7")
+            sarif = root / "flow.sarif"
+            locations = [
+                {"location": {"physicalLocation": {"artifactLocation": {"uri": "guest.c"}, "region": {"startLine": 3}}}},
+                {"location": {"physicalLocation": {"artifactLocation": {"uri": "host.c"}, "region": {"startLine": 9}}}},
+            ]
+            sarif_record = {
+                "runs": [{"results": [{
+                    "message": {"text": "guest to host sandbox flow"},
+                    "codeFlows": [{"threadFlows": [{"locations": locations}]}],
+                }]}],
+            }
+            sarif.write_text(json.dumps(sarif_record) + "\n")
+            _, flows = parse_phasar_facts(root)
+            self.assertTrue(flows[0]["crossBoundary"])
+            self.assertEqual(len(static_lead_candidates("phasar", [], flows)), 1)
+
     def fixture(self, root: Path) -> tuple[Path, Path, Path]:
         source = root / "source"
         source.mkdir()

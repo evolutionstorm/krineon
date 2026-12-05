@@ -47,7 +47,46 @@ class StaticAnalysisPipelineTests(unittest.TestCase):
             self.assertEqual(inventory["trailmarkLanguage"], "cpp")
             self.assertEqual(inventory["joernLanguage"], "c")
             self.assertTrue(inventory["cppcheckCompatible"])
+            self.assertEqual(
+                {item["family"] for item in inventory["languageFamilies"]},
+                {"cpp", "javascript"},
+            )
+            self.assertEqual(
+                {item["language"] for item in inventory["aisecCpgFamilies"]},
+                {"cxx", "typescript"},
+            )
             self.assertNotIn("ignored.ts", json.dumps(inventory))
+
+    def test_polyglot_pipeline_dispatches_joern_per_language_family(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            campaign = root / "campaign"
+            source = campaign / "source"
+            source.mkdir(parents=True)
+            (source / "native.c").write_text("int main(void) { return 0; }\n")
+            (source / "service.py").write_text("def run(): return 1\n")
+            (campaign / "campaign.json").write_text(json.dumps({"schemaVersion": 1, "commit": "a" * 40}) + "\n")
+            tools = root / "bin"
+            tools.mkdir()
+            joern = tools / "joern-parse"
+            joern.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "if '--list-languages' in sys.argv or '--help' in sys.argv:\n"
+                " print('c python'); raise SystemExit(0)\n"
+                "pathlib.Path(sys.argv[sys.argv.index('--output') + 1]).write_bytes(b'cpg')\n"
+            )
+            joern.chmod(0o700)
+            environment = dict(os.environ)
+            environment["PATH"] = str(tools) + os.pathsep + "/usr/bin:/bin"
+            completed = subprocess.run(
+                [sys.executable, str(PIPELINE), "run", str(campaign), "--source", str(source), "--timeout", "10"],
+                check=False, capture_output=True, text=True, env=environment, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            run = json.loads(Path(completed.stdout.strip().splitlines()[-1]).read_text())
+            commands = [item["command"] for item in run["tools"] if item["name"].startswith("joern-") and item["status"] == "completed"]
+            self.assertEqual({command[command.index("--language") + 1] for command in commands}, {"c", "python"})
 
     @unittest.skipUnless(shutil.which("z3"), "Z3 binary is unavailable")
     def test_z3_solver_emits_concrete_wrap_payloads(self) -> None:

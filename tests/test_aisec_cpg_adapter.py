@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.aisec_cpg_adapter import normalize_graph, source_manifest
+from scripts.aisec_cpg_adapter import normalize_graph, source_manifest, validate_nonempty_graph
 from scripts.static_analysis_pipeline import source_language_inventory
 
 
@@ -44,6 +44,12 @@ def fixture_graph() -> dict[str, object]:
 
 
 class AisecCpgAdapterTests(unittest.TestCase):
+    def test_empty_and_unknown_language_graphs_fail_closed(self) -> None:
+        for raw in ({"nodes": [], "edges": []}, {"nodes": [{"id": "1", "language": "UnknownLanguage"}], "edges": [{"source": "1", "target": "1", "label": "DFG"}]}):
+            normalized = normalize_graph(raw, language="cxx", maturity="maintained")
+            with self.assertRaises(RuntimeError):
+                validate_nonempty_graph(raw, normalized)
+
     def test_normalizer_labels_inference_and_experimental_frontend(self) -> None:
         result = normalize_graph(
             fixture_graph(), language="typescript", maturity="experimental"
@@ -149,7 +155,8 @@ class AisecCpgAdapterTests(unittest.TestCase):
             self.assertEqual(record["status"], "completed")
             self.assertEqual(record["frontend"]["maturity"], "experimental")
             self.assertFalse(record["frontend"]["authoritativeForPromotion"])
-            self.assertEqual(len(record["evidence"]), 3)
+            self.assertEqual(len(record["evidence"]), 4)
+            self.assertTrue(any(value.endswith("aisec-cpg-index.sqlite") for value in record["evidence"]))
             for relative in record["evidence"]:
                 self.assertTrue((campaign / relative).is_file())
             self.assertEqual(len(run["semanticGraphArtifacts"]), 1)

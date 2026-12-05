@@ -288,6 +288,37 @@ def normalize_graph(raw: Any, *, language: str, maturity: str) -> dict[str, Any]
     }
 
 
+def validate_nonempty_graph(raw: Any, normalized: dict[str, Any]) -> None:
+    """Reject successful tool exits that produced no usable semantic graph."""
+    graph = normalized["graph"]
+    serialized = json.dumps(raw, sort_keys=True)
+    if "UnknownLanguage" in serialized:
+        raise RuntimeError("AISEC CPG selected UnknownLanguage; no source frontend ran")
+    if int(graph.get("nodeCount") or 0) == 0:
+        raise RuntimeError("AISEC CPG export contains zero nodes")
+    families = graph.get("semanticEdgeFamilies") or {}
+    if int(families.get("ast") or 0) + int(families.get("dfg") or 0) == 0:
+        raise RuntimeError("AISEC CPG export contains zero AST/DFG relationships")
+
+
+def capability_probe(executable: Path, timeout: int) -> tuple[list[str], subprocess.CompletedProcess[str]]:
+    """Use supported picocli/schema probes and tolerate tools that return 1/2 for help."""
+    last: subprocess.CompletedProcess[str] | None = None
+    for flag in ("--schema-json", "--help"):
+        command = [str(executable), flag]
+        completed = subprocess.run(command, check=False, capture_output=True, text=True,
+                                   timeout=max(30, min(timeout, 60)))
+        last = completed
+        output = completed.stdout + completed.stderr
+        if completed.returncode == 0 or (
+            completed.returncode in {1, 2}
+            and any(marker in output for marker in ("Usage:", "cpg-neo4j", "schema"))
+        ):
+            return command, completed
+    assert last is not None
+    return [str(executable), "--help"], last
+
+
 def executable_identity(executable: Path) -> dict[str, Any]:
     identity = {"path": str(executable.resolve())}
     if executable.is_file():
@@ -310,17 +341,11 @@ def run_export(args: argparse.Namespace) -> int:
     capability_stdout_path = output_dir / "aisec-cpg-capability.stdout"
     capability_stderr_path = output_dir / "aisec-cpg-capability.stderr"
     try:
-        capability = subprocess.run(
-            [str(executable), "--help"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=min(args.timeout, 30),
-        )
+        capability_command, capability = capability_probe(executable, args.timeout)
         capability_stdout_path.write_text(capability.stdout, encoding="utf-8")
         capability_stderr_path.write_text(capability.stderr, encoding="utf-8")
         capability_record: dict[str, Any] = {
-            "command": [str(executable), "--help"],
+            "command": capability_command,
             "exitCode": capability.returncode,
             "stdout": capability_stdout_path.name,
             "stderr": capability_stderr_path.name,
@@ -369,8 +394,15 @@ def run_export(args: argparse.Namespace) -> int:
         raise RuntimeError("AISEC CPG completed without creating the requested JSON export")
     raw = load_export(raw_path)
     normalized = normalize_graph(raw, language=args.language, maturity=args.maturity)
+    validate_nonempty_graph(raw, normalized)
     normalized_path = output_dir / "aisec-cpg-semantic.json"
     normalized_path.write_text(json.dumps(normalized, indent=2) + "\n", encoding="utf-8")
+    try:
+        from cpg_query_service import build_index
+    except ModuleNotFoundError:
+        from scripts.cpg_query_service import build_index
+    index_path = output_dir / "aisec-cpg-index.sqlite"
+    index_record = build_index(raw_path, index_path, provider="fraunhofer-aisec-cpg")
     record = {
         "schemaVersion": 1,
         "producer": "krineon-aisec-cpg-adapter",
@@ -393,6 +425,12 @@ def run_export(args: argparse.Namespace) -> int:
             "path": normalized_path.name,
             "sha256": sha256_file(normalized_path),
         },
+        "queryIndex": {
+            "path": index_path.name,
+            "sha256": sha256_file(index_path),
+            "nodeCount": index_record["nodeCount"],
+            "edgeCount": index_record["edgeCount"],
+        },
         "frontend": normalized["frontend"],
         "promotion": normalized["promotion"],
     }
@@ -408,6 +446,7 @@ def normalize_command(args: argparse.Namespace) -> int:
     normalized = normalize_graph(
         load_export(raw_path), language=args.language, maturity=args.maturity
     )
+    validate_nonempty_graph(load_export(raw_path), normalized)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(normalized, indent=2) + "\n", encoding="utf-8")
     print(output)

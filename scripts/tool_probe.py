@@ -13,7 +13,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from platform_support import host_platform
+try:
+    from platform_support import host_platform
+except ModuleNotFoundError:
+    from scripts.platform_support import host_platform
 
 
 COMMANDS: dict[str, list[list[str]]] = {
@@ -23,7 +26,7 @@ COMMANDS: dict[str, list[list[str]]] = {
     "joern": [["joern", "--version"]],
     "joern-parse": [["joern-parse", "--help"]],
     "joern-scan": [["joern-scan", "--help"]],
-    "cpg-neo4j": [["cpg-neo4j", "--help"]],
+    "cpg-neo4j": [["cpg-neo4j", "--schema-json"], ["cpg-neo4j", "--help"]],
     "wpa": [["wpa", "--help"]],
     "phasar-cli": [["phasar-cli", "--help"]],
     "pyre": [["pyre", "--version"]],
@@ -55,7 +58,7 @@ COMMANDS: dict[str, list[list[str]]] = {
         ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--version"],
         ["/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "--version"],
     ],
-    "afl-fuzz": [["afl-fuzz", "-V"]],
+    "afl-fuzz": [["afl-fuzz", "-h"]],
     "afl-showmap": [["afl-showmap", "-h"]],
     "llvm-profdata": [["llvm-profdata", "--version"]],
     "llvm-cov": [["llvm-cov", "--version"]],
@@ -112,16 +115,27 @@ def command_probe(name: str, variants: list[list[str]]) -> dict[str, Any]:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=8,
+                timeout=30 if name.startswith("joern") or name == "cpg-neo4j" else 8,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             last_error = str(exc)
             continue
-        output = compact(completed.stdout or completed.stderr)
-        if completed.returncode == 0:
+        output = compact("\n".join((completed.stdout, completed.stderr)))
+        banner_success = (
+            name == "afl-fuzz"
+            and completed.returncode in {0, 1}
+            and bool(re.search(r"\b(?:afl-fuzz|AFL\+\+)\b", output, re.I))
+        )
+        picocli_success = (
+            name == "cpg-neo4j"
+            and completed.returncode in {0, 1, 2}
+            and bool(re.search(r"(?:cpg-neo4j|Usage:|schema)", output, re.I))
+        )
+        if completed.returncode == 0 or banner_success or picocli_success:
             result["available"] = True
             result["version"] = version_label(name, output, executable)
             result["probeExitCode"] = completed.returncode
+            result["probeCommand"] = resolved_command
             return result
         last_error = f"exit {completed.returncode}: {output or 'without output'}"
     if not result["installed"]:

@@ -577,6 +577,46 @@ def build_experiment_candidates(paths: list[dict[str, Any]]) -> list[dict[str, A
     return candidates
 
 
+def language_pointer_facts(artifacts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Lift normalized analyzer facts into the IR without creating verdicts."""
+    aliases: list[dict[str, Any]] = []
+    flows: list[dict[str, Any]] = []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        provider = str(artifact.get("provider") or "unknown")
+        for raw in artifact.get("aliasFacts", []):
+            if not isinstance(raw, dict) or not raw.get("pointerA") or not raw.get("pointerB"):
+                continue
+            aliases.append({
+                "id": stable_id("IR-ALIAS", provider, raw),
+                "provider": provider,
+                "pointerA": str(raw["pointerA"]),
+                "pointerB": str(raw["pointerB"]),
+                "allocationSite": str(raw.get("allocationSite") or "unknown"),
+                "mayAlias": raw.get("mayAlias") is True,
+                "confidence": str(raw.get("confidence") or "tool-reported"),
+                "crossBoundary": raw.get("crossBoundary") is True,
+                "evidence": artifact.get("evidence", []),
+                "runtimeConfirmationRequired": True,
+            })
+        for raw in artifact.get("flowFacts", []):
+            if not isinstance(raw, dict) or not raw.get("source") or not raw.get("sink"):
+                continue
+            flows.append({
+                "id": stable_id("IR-FLOW", provider, raw),
+                "provider": provider,
+                "source": str(raw["source"]),
+                "sink": str(raw["sink"]),
+                "allocationSite": str(raw.get("allocationSite") or "unknown"),
+                "confidence": str(raw.get("confidence") or "tool-reported"),
+                "crossBoundary": raw.get("crossBoundary") is True,
+                "evidence": artifact.get("evidence", []),
+                "runtimeConfirmationRequired": True,
+            })
+    return aliases, flows
+
+
 def build_semantic_ir(
     analysis: dict[str, Any],
     runtime_observations: list[dict[str, Any]] | None = None,
@@ -586,6 +626,10 @@ def build_semantic_ir(
     observations = runtime_index(runtime_observations or [])
     operations = operation_nodes(facts)
     paths = build_security_paths(facts, relations, observations)
+    language_artifacts = [
+        row for row in analysis.get("languageSemanticArtifacts", []) if isinstance(row, dict)
+    ]
+    pointer_aliases, language_flows = language_pointer_facts(language_artifacts)
     result = {
         "schemaVersion": 1,
         "producer": "krineon-semantic-ir",
@@ -606,17 +650,16 @@ def build_semantic_ir(
             for row in analysis.get("semanticGraphArtifacts", [])
             if isinstance(row, dict)
         ],
-        "languageAnalysisEvidence": [
-            row
-            for row in analysis.get("languageSemanticArtifacts", [])
-            if isinstance(row, dict)
-        ],
+        "languageAnalysisEvidence": language_artifacts,
+        "pointerAliasFacts": pointer_aliases,
+        "crossBoundaryValueFlows": language_flows,
         "contract": {
             "vulnerabilityVerdictsProduced": False,
             "unknownTransformationsBecomeExperiments": True,
             "runtimeIdentityRequiredForContinuity": True,
             "propertyGraphEvidenceCreatesVerdicts": False,
             "languageAnalysisEvidenceCreatesVerdicts": False,
+            "pointerAliasFactsCreateVerdicts": False,
         },
     }
     web = web_semantic_facts(facts, relations)

@@ -2,7 +2,8 @@
 
 Krineon runs installed language analyzers only when the pinned target contains
 compatible source or an exact analysis artifact. Their output supports a
-hypothesis. It does not create a finding or validation task.
+hypothesis. It never creates a finding. A tool-reported, high-confidence flow
+that explicitly crosses a trust boundary may create only a validation task.
 
 The static pipeline currently integrates:
 
@@ -22,6 +23,13 @@ scripts/static_analysis_pipeline.py run CAMPAIGN --source PINNED_CHECKOUT
 Every adapter retains the executable hash, exact command, working directory,
 source manifest, raw stdout and stderr, generated artifacts, a normalized
 semantic summary, and explicit coverage gaps.
+
+SVF runs with PAG and VFG dumps enabled. Krineon parses structured exports and
+the retained dumps into `(pointerA, pointerB, allocationSite, mayAlias)` facts.
+PhASAR JSON and SARIF code flows become source/sink path facts. These records
+are included in `languageSemanticArtifacts` and the semantic IR. A fact must
+explicitly identify a cross-boundary path before it can seed `static-leads.json`
+through the normal `--ingest` validation gate.
 
 ## Analyze LLVM modules
 
