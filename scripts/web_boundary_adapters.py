@@ -32,6 +32,7 @@ FAMILIES = {
     "websocket-authorization",
     "browser-persistence-isolation",
     "http-desynchronization",
+    "orm-query-filter-exposure",
 }
 EFFECTS = {"read-only", "owned-canary", "owned-reversible-write"}
 
@@ -175,6 +176,26 @@ def validate_adapter(raw: Any) -> dict[str, Any]:
         maximum = options.get("maxBytes")
         if isinstance(maximum, bool) or not isinstance(maximum, int) or not 1 <= maximum <= 65536:
             raise WebContractError("HTTP desynchronization byte cap exceeds 65536")
+    elif family == "orm-query-filter-exposure":
+        surface = str(options.get("surfaceKind") or "")
+        if surface not in {"list", "search", "sort", "filter", "lookup"}:
+            raise WebContractError("ORM query-filter adapter requires surfaceKind in list/search/sort/filter/lookup")
+        mechanisms = set(nonempty_list(options.get("testMechanisms"), "options.testMechanisms"))
+        allowed_mechanisms = {
+            "unallowlisted-column-filter",
+            "relation-delimiter-shadowing",
+            "comparison-operator-oracle",
+            "object-operator-coercion",
+        }
+        if not mechanisms.issubset(allowed_mechanisms):
+            raise WebContractError("ORM query-filter adapter lists an unsupported testMechanism")
+        require_true(options, "ownedCanaryColumnOnly", "ORM query-filter checks must target only an owned synthetic canary field")
+        require_true(options, "enforcingControlIncluded", "ORM query-filter checks require a matching vs non-matching enforcing negative control")
+        require_false(options, "characterByCharacterExtraction", "iterative character-by-character extraction is disabled; use a single bounded differential proof")
+        require_false(options, "realUserSecretAccess", "ORM query-filter checks cannot query non-owned user credentials or secrets")
+        probes = options.get("maxProbes")
+        if isinstance(probes, bool) or not isinstance(probes, int) or not 1 <= probes <= 8:
+            raise WebContractError("ORM query-filter adapter permits between 1 and 8 bounded probes")
 
     return {
         **raw,

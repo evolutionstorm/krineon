@@ -395,7 +395,7 @@
       "wave": 2,
       "id": "web-bounded-boundary-adapters",
       "title": "Bounded target-specific web boundary adapters",
-      "objective": "Use scripts/web_boundary_adapters.py only after measuring a legitimate baseline. Admit one target-specific parser, injection, CSRF, CORS, upload, owned-receiver SSRF, session, GraphQL, WebSocket, persistence, or explicitly authorized isolated transport experiment. Require an invariant, competing explanations, restricted effects, disposable fixtures, an independent oracle, and cleanup. Do not treat the family list as a generic exploit mode.",
+      "objective": "Use scripts/web_boundary_adapters.py only after measuring a legitimate baseline. Admit one target-specific parser, injection, CSRF, CORS, upload, owned-receiver SSRF, session, GraphQL, WebSocket, persistence, ORM query-filter exposure (unallowlisted columns, __ relation-delimiter shadowing, comparison-operator oracles, scalar-to-operator object coercion), or explicitly authorized isolated transport experiment. Require an invariant, competing explanations, restricted effects, disposable fixtures, an independent oracle, and cleanup. Do not treat the family list as a generic exploit mode.",
       "deliverables": [
         "admitted family-specific experiment contract",
         "baseline and negative-control evidence",

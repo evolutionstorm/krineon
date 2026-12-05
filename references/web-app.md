@@ -739,10 +739,52 @@ at least two competing explanations, restricted effects, disposable fixtures,
 an independent oracle, and cleanup. The adapters enforce browser proof for
 CSRF and CORS, inert bounded files for upload, an approved owned receiver for
 SSRF, identity-separated sessions for authorization, bounded GraphQL and
-WebSocket operations, and scoped persistence checks. HTTP desynchronization is
+WebSocket operations, scoped persistence checks, and owned-canary ORM
+query-filter differential checks. HTTP desynchronization is
 off by default and requires explicit authorization for an isolated topology,
 at most two connections, and a fixed byte bound. Raw HTTP support alone is not
 permission to test shared transport framing.
+
+### ORM query-filter exposure, relation shadowing, and object-operator coercion
+
+Many frameworks expose list, search, sort, or filter endpoints (`q=`, `filter=`,
+`sort=`, JSON filter bodies, or parsed cookies) backed directly by an ORM
+(Django, Beego, GORM, SQLAlchemy, Prisma, Sequelize, Mongoose). Allow-lists
+often diverge from what the underlying ORM query builder actually evaluates.
+Audit four distinct representation and consumer-disagreement mechanisms on
+every observed filter or lookup surface:
+
+1. **Unallowlisted column filtering:** when a query parameter controls a field
+   name (`q=field=val` or `q=field=~val`), verify whether the ORM rejects
+   non-public model attributes (for example credential hashes, salts, API keys,
+   or reset/verification tokens) or silently filters on any existing column.
+2. **Relation-delimiter shadowing (`__` / nested lookup segments):** ORMs such
+   as Django and Beego parse multi-segment lookup expressions separated by `__`.
+   Check whether the allow-list inspects only the leading segment
+   (`split("__")[0]`) while the ORM resolves a later or terminal segment
+   (e.g., `allowed_field__restricted_field__startswith`), bypassing the
+   first-segment check.
+3. **Comparison and ordering operator oracles:** even when string-matching
+   operators (`contains`, `startswith`, fuzzy `~` / `=~`) are restricted,
+   check whether ordering or logical operators (`gt`, `lt`, `gte`, `lte`, `>`,
+   `<`, `not`, `in`) remain permitted on restricted fields and produce a
+   true/false differential response.
+4. **Scalar-to-operator object coercion:** in JavaScript/TypeScript ORMs
+   (Prisma, Sequelize, Mongoose), passing an unvalidated request value directly
+   into `where: { field: req.body.field }` (or from query params or JSON-parsed
+   cookies such as `field[not]=...` or `j:{"not":"..."}`) lets a caller supply
+   a structured operator object where a scalar string was expected.
+
+**Falsification and safety boundary:** admit dynamic checks with
+`scripts/web_boundary_adapters.py` (`family: "orm-query-filter-exposure"`,
+template `assets/web-orm-query-filter-adapter.template.json`). Test strictly
+against a **researcher-owned disposable fixture's synthetic canary column**
+using a single bounded matching-versus-non-matching differential control (at
+most 8 probes; never run character-by-character extraction loops or query
+non-owned user records). For source-backed campaigns, also run
+`scripts/krineon hunt-variants --source "$TARGET" --pattern orm-query-filter`
+and `queries/joern/orm_filter_exposure.sc` to locate sibling ORM filter sinks
+across the codebase.
 
 ## Business logic and authorization sequences
 

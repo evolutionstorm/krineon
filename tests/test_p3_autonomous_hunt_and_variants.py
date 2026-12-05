@@ -432,6 +432,66 @@ class P3AutonomousHuntAndVariantsTests(unittest.TestCase):
             variant_locs = [v["location"] for v in report["targets"][0]["variants"]]
             self.assertTrue(any("aux_parser.cc" in loc for loc in variant_locs), variant_locs)
 
+    def test_variant_hunter_detects_orm_query_filter_shadowing_oracles_and_object_coercion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "webapp"
+            repo.mkdir()
+            # 1. Go/Beego __ delimiter shadowing + =~ fuzzy filter
+            (repo / "list_handler.go").write_text(
+                'package api\n'
+                'import "strings"\n'
+                'func ListItems(qs QuerySeter, q string) QuerySeter {\n'
+                '    kv := strings.SplitN(q, "=~", 2)\n'
+                '    field := kv[0]\n'
+                '    base := strings.Split(field, "__")[0]\n'
+                '    if !allowed[base] { return qs }\n'
+                '    return qs.Filter(field, kv[1])\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            # 2. Python/Django dynamic filter(**...) + comparison operator
+            (repo / "views.py").write_text(
+                'def search_records(request):\n'
+                '    field = request.GET.get("filter")\n'
+                '    val = request.GET.get("value")\n'
+                '    return Record.objects.filter(**{f"{field}__gt": val})\n',
+                encoding="utf-8",
+            )
+            # 3. TypeScript/Prisma unvalidated scalar-to-operator object coercion vs guarded version
+            (repo / "reset.ts").write_text(
+                'export async function verifyReset(req, prisma) {\n'
+                '  const user = await prisma.user.findFirst({\n'
+                '    where: {\n'
+                '      resetToken: req.body.resetToken,\n'
+                '    },\n'
+                '  });\n'
+                '  return user;\n'
+                '}\n'
+                'export async function safeReset(req, prisma) {\n'
+                '  if (typeof req.body.resetToken !== "string") return null;\n'
+                '  return prisma.user.findFirst({\n'
+                '    where: {\n'
+                '      resetToken: req.body.resetToken,\n'
+                '    },\n'
+                '  });\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            rep = hunt_variants(repo, bug_pattern="orm-query-filter")
+            kinds_by_file = {(v["file"], v["kind"]) for v in rep["variants"]}
+            self.assertIn(("list_handler.go", "orm-relation-delimiter-shadowing"), kinds_by_file, rep)
+            self.assertIn(("views.py", "orm-dynamic-filter-exposure"), kinds_by_file, rep)
+            self.assertIn(("reset.ts", "orm-object-operator-coercion"), kinds_by_file, rep)
+            # Verify guarded safeReset (line 13) did NOT trigger object-coercion false positive
+            coercion_lines = [
+                v["line"] for v in rep["variants"]
+                if v["file"] == "reset.ts" and v["kind"] == "orm-object-operator-coercion"
+            ]
+            self.assertEqual(coercion_lines, [4], rep)
+            self.assertIn("findFirst", rep["joernVariantQuery"])
+            self.assertTrue((PROJECT / "queries" / "joern" / "orm_filter_exposure.sc").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "kind": "krineon-web-boundary-adapter",
+  "id": "orm-filter-exposure-001",
+  "title": "Bounded ORM query-filter column exposure, delimiter shadowing, and operator coercion check",
+  "prerequisiteVersion": "replace-with-deployment-epoch",
+  "family": "orm-query-filter-exposure",
+  "baselineMeasured": true,
+  "invariant": {
+    "statement": "List/search/filter/lookup query parameters must reject unallowlisted columns, multi-segment relation traversal shadowing (e.g. allowed__restricted__op), unallowlisted comparison/fuzzy operators, and scalar-to-operator object coercion.",
+    "basis": "observed-api-and-orm-query-builder-boundary",
+    "baselineEvidence": [
+      "evidence/web/orm-filter-baseline.json"
+    ]
+  },
+  "competingExplanations": [
+    {
+      "id": "orm-filter-boundary-enforced",
+      "statement": "The API allowlist validates the canonical terminal column, operator set, and scalar input type before invoking the ORM query builder."
+    },
+    {
+      "id": "orm-filter-boundary-bypassed",
+      "statement": "The ORM accepts an unallowlisted column, shadowed relation segment, comparison/fuzzy lookup operator, or coerced filter-operator object on the owned disposable fixture."
+    }
+  ],
+  "allowedEffects": [
+    "read-only"
+  ],
+  "fixtures": [
+    {
+      "id": "owned-canary-record-001",
+      "owned": true,
+      "disposable": true,
+      "generation": "gen-1",
+      "factoryRef": "web/fixtures/create-owned-canary-record.json",
+      "readbackRef": "web/fixtures/readback-owned-canary-record.json",
+      "cleanupRef": "web/fixtures/delete-owned-canary-record.json"
+    }
+  ],
+  "independentOracle": {
+    "id": "orm-filter-differential-oracle",
+    "observerIdentity": "fresh-reviewer-b",
+    "authoritativeReadback": "compare owned fixture presence between matching and non-matching synthetic canary filter predicates",
+    "negativeControl": "non-matching synthetic canary predicate returns zero rows while legitimate allowlisted baseline returns the owned fixture"
+  },
+  "cleanup": {
+    "required": true,
+    "irreversible": false,
+    "verification": "readback confirms owned synthetic fixture is removed after differential check"
+  },
+  "options": {
+    "surfaceKind": "filter",
+    "testMechanisms": [
+      "unallowlisted-column-filter",
+      "relation-delimiter-shadowing",
+      "comparison-operator-oracle",
+      "object-operator-coercion"
+    ],
+    "ownedCanaryColumnOnly": true,
+    "enforcingControlIncluded": true,
+    "characterByCharacterExtraction": false,
+    "realUserSecretAccess": false,
+    "maxProbes": 4
+  }
+}

@@ -217,6 +217,148 @@ def _scan_format_or_command_variants(path: Path, lines: list[str], rel: str, pat
     return hits
 
 
+def _scan_orm_filter_variants(path: Path, lines: list[str], rel: str) -> list[dict[str, Any]]:
+    """Scan Go/Python/JS/TS/Java source for ORM filter exposure, delimiter shadowing, operator oracles, and object coercion."""
+    hits: list[dict[str, Any]] = []
+    seen_lines: set[tuple[int, str]] = set()
+
+    def _add(line_no: int, kind: str, symbol: str, code: str, reason: str, base_score: int) -> None:
+        key = (line_no, kind)
+        if key in seen_lines:
+            return
+        seen_lines.add(key)
+        hits.append({
+            "file": rel,
+            "line": line_no,
+            "symbol": symbol,
+            "kind": kind,
+            "code": code.strip()[:200],
+            "reason": reason,
+            "baseScore": base_score,
+        })
+
+    split_re = re.compile(
+        r"(?:strings\.Split\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,\s*[\"']__[\"']\s*\)|"
+        r"([A-Za-z_][A-Za-z0-9_.]*)\.split\s*\(\s*[\"']__[\"']\s*\))"
+    )
+    orm_sink_re = re.compile(
+        r"\.\s*(?:Filter|filter|filter_by|exclude|And|Or|Where|where|OrderBy|order_by)\s*\(([^)\n]*)\)"
+    )
+    dynamic_unpack_re = re.compile(
+        r"\b(?:filter|filter_by|exclude|Q)\s*\(\s*\*\*\s*([A-Za-z_{][A-Za-z0-9_.{}\s:,\[\]\"']*)\)"
+    )
+    dynamic_js_where_re = re.compile(
+        r"\b(?:where|orderBy)\s*:\s*\{\s*\[([^\]]+)\]\s*:"
+    )
+    req_value_in_where_re = re.compile(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(req\.(?:body|query|cookies|params)(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[^\]]+\]))"
+    )
+    op_map_re = re.compile(
+        r"(?:=~\s*|__startswith|__contains|__icontains|__gt\b|__lt\b|[\"'](?:gt|lt|gte|lte|not|contains|startswith)[\"'])"
+    )
+
+    for idx, line in enumerate(lines, 1):
+        # 1. Relation-delimiter shadowing: allowlist inspects only split("__")[0], then passes unsplit key to ORM sink
+        sm = split_re.search(line)
+        if sm:
+            var_name = (sm.group(1) or sm.group(2) or "").strip()
+            if var_name and ("[0]" in line or ".head" in line or "parts[0]" in "\n".join(lines[idx - 1 : min(len(lines), idx + 6)])):
+                var_esc = re.escape(var_name)
+                for follow in range(idx + 1, min(len(lines) + 1, idx + 22)):
+                    frow = lines[follow - 1]
+                    om = orm_sink_re.search(frow)
+                    if om and re.search(rf"\b{var_esc}\b", om.group(1)):
+                        _add(
+                            follow,
+                            "orm-relation-delimiter-shadowing",
+                            var_name,
+                            frow,
+                            f"'{var_name}' split on '__' at line {idx} (only leading segment checked) before unsplit key reaches ORM filter at line {follow}",
+                            93,
+                        )
+                        break
+
+        # 2. Dynamic **dict / Q(**...) ORM filter unpacking (Django / SQLAlchemy)
+        dm = dynamic_unpack_re.search(line)
+        if dm:
+            arg = dm.group(1).strip()
+            _add(
+                idx,
+                "orm-dynamic-filter-exposure",
+                arg[:48],
+                line,
+                f"dynamic keyword filter unpacking '**{arg[:40]}' allows caller-controlled ORM column/lookup traversal",
+                88,
+            )
+
+        # 3. Dynamic computed property inside JS/TS ORM where/orderBy (Prisma / Sequelize / TypeORM)
+        jm = dynamic_js_where_re.search(line)
+        if jm:
+            key_expr = jm.group(1).strip()
+            _add(
+                idx,
+                "orm-dynamic-filter-exposure",
+                key_expr[:48],
+                line,
+                f"computed ORM query key '[{key_expr[:40]}]' allows filtering/sorting on unallowlisted model columns",
+                87,
+            )
+
+        # 4. Non-literal field name passed into ORM Filter/Where (Beego / GORM)
+        om = orm_sink_re.search(line)
+        if om:
+            first_arg = om.group(1).split(",", 1)[0].strip()
+            if first_arg and not first_arg.startswith(('"', "'", "`")) and re.match(r"^[A-Za-z_][A-Za-z0-9_.\[\]]*$", first_arg):
+                window = "\n".join(lines[max(0, idx - 12) : min(len(lines), idx + 4)])
+                if any(tok in window for tok in ("Query", "query", "Param", "param", "q=", "filter", "Filter", "__", "=~")):
+                    _add(
+                        idx,
+                        "orm-dynamic-filter-exposure",
+                        first_arg,
+                        line,
+                        f"non-literal filter key '{first_arg}' passed into ORM query builder near request/query handling",
+                        86,
+                    )
+
+        # 5. Scalar-to-operator object coercion in ORM where clauses (Prisma / Mongoose / Sequelize)
+        rm = req_value_in_where_re.search(line)
+        if rm:
+            col_name, req_expr = rm.group(1), rm.group(2)
+            pre_window = "\n".join(lines[max(0, idx - 8) : idx])
+            if re.search(r"\bwhere\s*:", pre_window) or re.search(r"\.(?:findFirst|findUnique|findMany|findOne|find|update|delete)\s*\(", pre_window):
+                has_type_guard = bool(
+                    re.search(
+                        rf"(?:typeof\s+{re.escape(req_expr)}\s*[!=]==?\s*[\"']string[\"']|String\s*\(\s*{re.escape(req_expr)}\s*\)|z\.string\s*\(\))",
+                        pre_window,
+                    )
+                )
+                if not has_type_guard:
+                    _add(
+                        idx,
+                        "orm-object-operator-coercion",
+                        col_name,
+                        line,
+                        f"unvalidated request value '{req_expr}' passed directly into ORM where.{col_name}; bracket syntax or JSON cookies may coerce string into operator object",
+                        91,
+                    )
+
+        # 6. Comparison / fuzzy lookup operator mapping on dynamic query filters
+        if op_map_re.search(line):
+            near = "\n".join(lines[max(0, idx - 5) : min(len(lines), idx + 6)])
+            if orm_sink_re.search(near) or dynamic_unpack_re.search(near) or re.search(r"\b(?:q=|filter|Filter|where|Where)\b", near):
+                if any(tok in near for tok in ("Query", "query", "req.", "request.", "Param", "Split", "split")):
+                    _add(
+                        idx,
+                        "orm-comparison-operator-oracle",
+                        "operator",
+                        line,
+                        "query-controlled comparison/fuzzy ORM lookup operator may enable boolean differential oracle on non-public columns",
+                        85,
+                    )
+
+    return hits
+
+
 def generate_joern_variant_query(bug_pattern: str, seed_code: str = "") -> str:
     """Emit a reusable Joern CPGQL query tailored to hunt variants of this bug class."""
     callees = re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", seed_code)
@@ -230,6 +372,11 @@ def generate_joern_variant_query(bug_pattern: str, seed_code: str = "") -> str:
         return (
             "// Auto-generated Krineon Joern variant query (integer-truncation)\n"
             f"cpg.call.name(\"{sink_filter}\").argument.reachableBy(cpg.call.name(\"<operator>.(cast|multiplication|addition)\")).l\n"
+        )
+    if bug_pattern in {"orm-query-filter", "orm-filter-exposure", "orm-object-injection", "query-filter-bypass"}:
+        return (
+            "// Auto-generated Krineon Joern variant query (orm-query-filter)\n"
+            "cpg.call.name(\"Filter|filter|filter_by|exclude|Where|where|findFirst|findMany|findUnique|findOne\").argument.reachableBy(cpg.method.parameter).l\n"
         )
     return (
         f"// Auto-generated Krineon Joern variant query ({bug_pattern})\n"
@@ -252,8 +399,11 @@ def hunt_variants(
     normalized_seed_file = Path(seed_file).as_posix() if seed_file else ""
     candidates: list[dict[str, Any]] = []
 
+    orm_patterns = {"orm-query-filter", "orm-filter-exposure", "orm-object-injection", "query-filter-bypass"}
     target_suffixes = (
-        ALL_SUFFIXES
+        SCRIPT_SUFFIXES
+        if bug_pattern in orm_patterns
+        else ALL_SUFFIXES
         if bug_pattern in {"command-injection", "format-string"}
         else NATIVE_SUFFIXES
     )
@@ -271,6 +421,8 @@ def hunt_variants(
             found = _scan_oob_copy_variants(file_path, lines, rel)
         elif bug_pattern in {"format-string", "command-injection"}:
             found = _scan_format_or_command_variants(file_path, lines, rel, bug_pattern)
+        elif bug_pattern in orm_patterns:
+            found = _scan_orm_filter_variants(file_path, lines, rel)
         else:
             found = (
                 _scan_uaf_variants(file_path, lines, rel)

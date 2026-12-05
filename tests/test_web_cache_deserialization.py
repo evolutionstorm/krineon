@@ -358,6 +358,46 @@ class CacheAndDeserializationResearchTests(unittest.TestCase):
         with self.assertRaisesRegex(WebContractError, "exact authorization"):
             validate_adapter(adapter)
 
+    def test_orm_query_filter_adapter_enforces_owned_canary_and_bounded_differential_rules(self) -> None:
+        orm_adapter = asset("web-orm-query-filter-adapter.template.json")
+        admitted = validate_adapter(orm_adapter)
+        self.assertTrue(admitted["admitted"])
+        self.assertEqual(admitted["family"], "orm-query-filter-exposure")
+
+        # Reject iterative extraction loops
+        bad_extract = copy.deepcopy(orm_adapter)
+        bad_extract["options"]["characterByCharacterExtraction"] = True
+        with self.assertRaisesRegex(WebContractError, "character-by-character"):
+            validate_adapter(bad_extract)
+
+        # Reject querying non-owned user secrets
+        bad_secret = copy.deepcopy(orm_adapter)
+        bad_secret["options"]["realUserSecretAccess"] = True
+        with self.assertRaisesRegex(WebContractError, "non-owned user credentials"):
+            validate_adapter(bad_secret)
+
+        # Reject missing synthetic canary restriction or missing enforcing control
+        bad_canary = copy.deepcopy(orm_adapter)
+        bad_canary["options"]["ownedCanaryColumnOnly"] = False
+        with self.assertRaisesRegex(WebContractError, "owned synthetic canary"):
+            validate_adapter(bad_canary)
+
+        bad_ctrl = copy.deepcopy(orm_adapter)
+        bad_ctrl["options"]["enforcingControlIncluded"] = False
+        with self.assertRaisesRegex(WebContractError, "enforcing negative control"):
+            validate_adapter(bad_ctrl)
+
+        # Reject unbounded probe counts and unknown mechanisms
+        bad_probes = copy.deepcopy(orm_adapter)
+        bad_probes["options"]["maxProbes"] = 32
+        with self.assertRaisesRegex(WebContractError, "between 1 and 8"):
+            validate_adapter(bad_probes)
+
+        bad_mech = copy.deepcopy(orm_adapter)
+        bad_mech["options"]["testMechanisms"] = ["arbitrary-sql-dump"]
+        with self.assertRaisesRegex(WebContractError, "unsupported testMechanism"):
+            validate_adapter(bad_mech)
+
     def test_web_profile_schedules_semantic_cache_and_deserialization_lanes(self) -> None:
         profile = asset("../profiles/web-app.json")
         lanes = {value["id"]: value for value in profile["lanes"]}

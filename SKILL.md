@@ -494,8 +494,9 @@ owned security effect. Rejected signatures and parser errors are controls, not
 findings. Any execution terminal needs separate exact authorization.
 
 Admit parser, browser, CSRF, CORS, upload, SSRF, session, GraphQL, WebSocket,
-persistence, or transport experiments through
-`scripts/web_boundary_adapters.py`. Every adapter requires a measured baseline,
+persistence, ORM query-filter exposure (unallowlisted columns, `__` delimiter
+shadowing, comparison-operator oracles, and scalar-to-object coercion), or
+transport experiments through `scripts/web_boundary_adapters.py`. Every adapter requires a measured baseline,
 target-specific invariant, competing explanations, disposable fixtures,
 independent oracle, and cleanup. HTTP desynchronization remains disabled unless
 the owner explicitly authorizes an isolated topology with fixed connection and
