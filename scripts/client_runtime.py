@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runtime detection, client skill installation, identity binding, and compact worker packets for Codex, OpenCode, and OMP."""
+"""Runtime detection, client skill installation, identity binding, and compact worker packets for Codex, OpenCode, OMP, and Antigravity."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Any
 
 PROJECT = Path(__file__).resolve().parents[1]
 HARNESS = PROJECT / "scripts" / "research_harness.py"
-CLIENTS = ("codex", "opencode", "omp")
+CLIENTS = ("codex", "opencode", "omp", "antigravity")
 
 
 def utc_now() -> str:
@@ -24,7 +24,7 @@ def utc_now() -> str:
 
 
 def detect_client_runtime(env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Detect whether Krineon is running under Codex, OpenCode, OMP, or a generic shell."""
+    """Detect whether Krineon is running under Codex, OpenCode, OMP, Antigravity, or a generic shell."""
     e = env if env is not None else dict(os.environ)
 
     # 1. OMP (Oh My Pi) — exposes PI_SESSION_ID or OMP_* variables
@@ -62,7 +62,32 @@ def detect_client_runtime(env: dict[str, str] | None = None) -> dict[str, Any]:
             "supportsFreshForklessSpawn": True,
         }
 
-    # 3. Codex — exposes CODEX_THREAD_ID / CODEX_AGENT_ID / CODEX_HOME / CODEX_SANDBOX / CODEX_CI
+    # 3. Antigravity (agy CLI / Antigravity 2.0 / IDE) — exposes ANTIGRAVITY_* / AGY_* variables
+    if (
+        e.get("ANTIGRAVITY_CONVERSATION_ID")
+        or e.get("ANTIGRAVITY_AGENT")
+        or any(k.startswith(("ANTIGRAVITY_", "AGY_")) for k in e)
+    ):
+        raw_id = (
+            e.get("ANTIGRAVITY_CONVERSATION_ID")
+            or e.get("ANTIGRAVITY_TRAJECTORY_ID")
+            or e.get("AGY_CONVERSATION_ID")
+            or ""
+        )
+        return {
+            "client": "antigravity",
+            "detectedBy": "ANTIGRAVITY_CONVERSATION_ID" if e.get("ANTIGRAVITY_CONVERSATION_ID") else "ANTIGRAVITY_*",
+            "sessionId": raw_id or None,
+            "agentIdentity": f"antigravity:{raw_id}" if raw_id else None,
+            "invocation": "krineon",
+            "adapterDoc": str(PROJECT / "references" / "antigravity.md"),
+            "skillRoot": str(PROJECT),
+            "supportsBatchDispatch": True,
+            "supportsFreshForklessSpawn": True,
+            "sandboxDefaultOffline": True,
+        }
+
+    # 4. Codex — exposes CODEX_THREAD_ID / CODEX_AGENT_ID / CODEX_HOME / CODEX_SANDBOX / CODEX_CI
     if any(
         e.get(k)
         for k in ("CODEX_THREAD_ID", "CODEX_AGENT_ID", "CODEX_SANDBOX", "CODEX_CI", "CODEX_MANAGED_BY_NPM")
@@ -103,7 +128,7 @@ def client_skill_targets(
     home: Path | None = None,
     codex_home: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return canonical skill-installation paths and invocation metadata for Codex, OpenCode, and OMP."""
+    """Return canonical skill-installation paths and invocation metadata for Codex, OpenCode, OMP, and Antigravity."""
     h = (home or Path.home()).expanduser().resolve()
     c_home = (
         codex_home
@@ -137,6 +162,15 @@ def client_skill_targets(
             "adapter": "references/omp.md",
             "verifyHint": "Run `omp read skill://krineon` or invoke `/skill:krineon` in OMP.",
         },
+        "antigravity": {
+            "client": "antigravity",
+            "skillsDir": h / ".gemini" / "config" / "skills",
+            "linkPath": h / ".gemini" / "config" / "skills" / "krineon",
+            "targetPath": PROJECT,
+            "invoke": "krineon",
+            "adapter": "references/antigravity.md",
+            "verifyHint": "Start `agy` or Antigravity 2.0/IDE in any workspace; `krineon` is auto-discovered from ~/.gemini/config/skills/krineon.",
+        },
     }
 
 
@@ -148,7 +182,7 @@ def inspect_or_setup_clients(
     home: Path | None = None,
     codex_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Inspect or symlink Krineon into Codex, OpenCode, and OMP global skill directories."""
+    """Inspect or symlink Krineon into Codex, OpenCode, OMP, and Antigravity global skill directories."""
     selected = list(CLIENTS) if (not clients or "all" in clients) else list(dict.fromkeys(clients))
     unknown = [c for c in selected if c not in CLIENTS]
     if unknown:
@@ -251,7 +285,7 @@ def build_worker_packet(
     workspace: Path | None = None,
     finding_id: str | None = None,
 ) -> dict[str, Any]:
-    """Generate a narrow, token-efficient, runtime-native dispatch packet for Codex, OpenCode, or OMP."""
+    """Generate a narrow, token-efficient, runtime-native dispatch packet for Codex, OpenCode, OMP, or Antigravity."""
     if client not in CLIENTS:
         raise RuntimeError(f"client must be one of: {', '.join(CLIENTS)}")
     if role not in {"originator", "reviewer"}:
@@ -330,6 +364,26 @@ def build_worker_packet(
             },
             "identityRule": "Bind one immutable OpenCode child-session identifier (opencode:<session-id>) per worker; never reuse an originator child for independent replay.",
         }
+    elif client == "antigravity":
+        subagent_type = "research" if (is_web and role == "originator") else "self"
+        workspace_mode = "inherit" if subagent_type == "research" else "share"
+        role_label = (
+            "Krineon Independent Verifier"
+            if role == "reviewer"
+            else ("Krineon Web Analyst" if is_web else "Krineon Originator Researcher")
+        )
+        dispatch = {
+            "tool": "invoke_subagent",
+            "arguments": {
+                "TypeName": subagent_type,
+                "Role": role_label,
+                "Workspace": workspace_mode,
+                "Prompt": compact_prompt,
+            },
+            "workflowHint": "For 4+ independent modules or multi-lane fan-outs, use `run_workflow` with `parallel(...)` and isolated agents.",
+            "sandboxRule": "Keep `run_command` in Standard Sandbox Mode (`BypassSandbox: false`) for local-lab builds, probes, and fuzzing.",
+            "identityRule": "Child binds immutable `antigravity:$ANTIGRAVITY_CONVERSATION_ID` via `krineon register-self`. Use `send_message(Recipient=<conversationId>, ...)` to steer; fresh reviewer MUST call `invoke_subagent` for a distinct `conversationId`.",
+        }
     else:  # omp
         dispatch = {
             "tool": "task",
@@ -370,7 +424,7 @@ def register_self_worker(
     role: str = "originator",
     claim_task: str | None = None,
 ) -> dict[str, Any]:
-    """Auto-bind the active Codex/OpenCode/OMP session identity to Krineon's durable worker table."""
+    """Auto-bind the active Codex/OpenCode/OMP/Antigravity session identity to Krineon's durable worker table."""
     root = campaign_root.expanduser().resolve()
     if not (root / "campaign.json").is_file():
         raise RuntimeError(f"not a Krineon campaign: {root}")
@@ -401,20 +455,32 @@ def register_self_worker(
             str(HARNESS),
             "claim",
             str(root),
-            claim_task,
-            "--worker",
             resolved_worker,
+            "--json",
         ]
         c_res = subprocess.run(claim_cmd, capture_output=True, text=True, check=False, timeout=30)
+        parsed: dict[str, Any] = {}
+        try:
+            raw = json.loads(c_res.stdout)
+            if isinstance(raw, dict):
+                parsed = raw
+        except json.JSONDecodeError:
+            parsed = {}
+        task_obj = parsed.get("task") if isinstance(parsed.get("task"), dict) else parsed
+        leased_id = task_obj.get("taskId") or task_obj.get("task_id")
+        lease_token = task_obj.get("leaseToken") or task_obj.get("lease_token")
         claim_info = {
-            "taskId": claim_task,
-            "claimed": c_res.returncode == 0,
-            "stdout": c_res.stdout.strip()[-2000:],
-            "stderr": c_res.stderr.strip()[-2000:],
+            "requestedTaskId": None if claim_task == "next" else claim_task,
+            "taskId": leased_id,
+            "claimed": c_res.returncode == 0 and bool(leased_id),
+            "leaseToken": lease_token,
+            "workspace": task_obj.get("workspace"),
+            "stderr": c_res.stderr.strip()[-1000:],
         }
-        lease_m = re.search(r"(?:lease[_ ]?token|lease)[:= ]\s*([A-Za-z0-9_-]{8,})", c_res.stdout, re.I)
-        if lease_m:
-            claim_info["leaseToken"] = lease_m.group(1)
+        if not lease_token:
+            lease_m = re.search(r"(?:lease[_ ]?token|lease)[:= ]\s*([A-Za-z0-9_-]{8,})", c_res.stdout, re.I)
+            if lease_m:
+                claim_info["leaseToken"] = lease_m.group(1)
 
     return {
         "schemaVersion": 1,

@@ -765,7 +765,7 @@ def _dump_json(data: Any, *, compact: bool = False) -> str:
 
 
 def client_info_cmd(args: argparse.Namespace) -> int:
-    """Detect the active Codex/OpenCode/OMP runtime, skill root, and immutable session identity."""
+    """Detect the active Codex/OpenCode/OMP/Antigravity runtime, skill root, and immutable session identity."""
     try:
         from client_runtime import detect_client_runtime, inspect_or_setup_clients
     except ModuleNotFoundError:
@@ -779,7 +779,7 @@ def client_info_cmd(args: argparse.Namespace) -> int:
 
 
 def setup_clients_cmd(args: argparse.Namespace) -> int:
-    """Inspect or symlink Krineon into Codex, OpenCode, and OMP global skill directories."""
+    """Inspect or symlink Krineon into Codex, OpenCode, OMP, and Antigravity global skill directories."""
     try:
         from client_runtime import inspect_or_setup_clients
     except ModuleNotFoundError:
@@ -796,7 +796,7 @@ def setup_clients_cmd(args: argparse.Namespace) -> int:
 
 
 def worker_packet_cmd(args: argparse.Namespace) -> int:
-    """Generate a compact, client-native worker dispatch packet for Codex, OpenCode, or OMP."""
+    """Generate a compact, client-native worker dispatch packet for Codex, OpenCode, OMP, or Antigravity."""
     try:
         from client_runtime import build_worker_packet, detect_client_runtime
     except ModuleNotFoundError:
@@ -804,7 +804,7 @@ def worker_packet_cmd(args: argparse.Namespace) -> int:
     client = args.client
     if client == "auto":
         detected = detect_client_runtime()["client"]
-        client = detected if detected in {"codex", "opencode", "omp"} else "codex"
+        client = detected if detected in {"codex", "opencode", "omp", "antigravity"} else "codex"
     packet = build_worker_packet(
         campaign_root(args.campaign),
         client=client,
@@ -819,7 +819,7 @@ def worker_packet_cmd(args: argparse.Namespace) -> int:
 
 
 def register_self_cmd(args: argparse.Namespace) -> int:
-    """Auto-bind the active Codex/OpenCode/OMP session identity to Krineon's durable worker table."""
+    """Auto-bind the active Codex/OpenCode/OMP/Antigravity session identity to Krineon's durable worker table."""
     try:
         from client_runtime import register_self_worker
     except ModuleNotFoundError:
@@ -1380,14 +1380,14 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--json", action="store_true")
     item.set_defaults(func=install_tools_cmd)
 
-    item = sub.add_parser("client-info", help="detect active Codex/OpenCode/OMP runtime and skill links")
+    item = sub.add_parser("client-info", help="detect active Codex/OpenCode/OMP/Antigravity runtime and skill links")
     item.set_defaults(func=client_info_cmd)
 
     item = sub.add_parser(
         "setup-clients",
-        help="preview or link Krineon into Codex, OpenCode, and OMP skill directories",
+        help="preview or link Krineon into Codex, OpenCode, OMP, and Antigravity skill directories",
     )
-    item.add_argument("--client", action="append", choices=("codex", "opencode", "omp", "all"))
+    item.add_argument("--client", action="append", choices=("codex", "opencode", "omp", "antigravity", "all"))
     item.add_argument("--apply", action="store_true")
     item.add_argument("--force", action="store_true")
     item.add_argument("--home", type=Path)
@@ -1396,9 +1396,9 @@ def parser() -> argparse.ArgumentParser:
 
     item = sub.add_parser(
         "worker-packet",
-        help="emit a compact native spawn/task dispatch packet for Codex, OpenCode, or OMP",
+        help="emit a compact native spawn/task/subagent dispatch packet for Codex, OpenCode, OMP, or Antigravity",
     )
-    item.add_argument("--client", default="auto", choices=("auto", "codex", "opencode", "omp"))
+    item.add_argument("--client", default="auto", choices=("auto", "codex", "opencode", "omp", "antigravity"))
     item.add_argument("--task-id")
     item.add_argument("--role", default="originator", choices=("originator", "reviewer"))
     item.add_argument("--worker-id")
@@ -1408,7 +1408,7 @@ def parser() -> argparse.ArgumentParser:
 
     item = sub.add_parser(
         "register-self",
-        help="auto-register this Codex/OpenCode/OMP worker session and optionally claim a task",
+        help="auto-register this Codex/OpenCode/OMP/Antigravity worker session and optionally claim a task",
     )
     item.add_argument("--worker-id")
     item.add_argument("--agent-identity")

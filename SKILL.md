@@ -141,6 +141,18 @@ On OMP, invoke `/skill:krineon`, resolve supporting resources through
 the [durable OMP binding](references/orchestration.md#omp-oh-my-pi). Use only
 collaboration tools exposed by the active runtime.
 
+On Antigravity (`agy` CLI, Antigravity 2.0, or Antigravity IDE), load `krineon`
+via `~/.gemini/config/skills/krineon` or `.agents/skills/krineon/SKILL.md`,
+keep the root conversation as coordinator, and read the
+[Antigravity runtime adapter](references/antigravity.md). Keep local-lab builds,
+probes, and fuzzing in Standard Sandbox Mode (`BypassSandbox: false`). Use
+`invoke_subagent` with `TypeName="research"` for read-only/redacted web work
+and `TypeName="self"` with `Workspace="share"` for parallel source/native
+workers, or `run_workflow` for multi-module fan-outs. Each subagent binds its
+immutable `antigravity:$ANTIGRAVITY_CONVERSATION_ID` via
+`scripts/krineon register-self`; independent replay always requires a fresh
+`invoke_subagent` conversation rather than `send_message` to an originator.
+
 ## Intake and authority
 
 Program rules, scope intake, and `AUTHORIZATION.md` are optional for source-only
@@ -286,7 +298,7 @@ browser-equivalent. Raw replays retain only application-relevant fields from
 the same owned session and identify each intentional header change as a
 controlled variable.
 
-When Codex, OpenCode, or OMP already exposes an enabled Burp Suite MCP server,
+When Codex, OpenCode, OMP, or Antigravity already exposes an enabled Burp Suite MCP server,
 read [Burp Suite MCP](references/burp-mcp.md). Discover its advertised tool
 schemas at runtime and register them through the bounded adapter. Do not install,
 enable, configure, or connect to Burp automatically. Use only filtered

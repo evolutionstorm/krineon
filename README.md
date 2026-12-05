@@ -41,7 +41,7 @@ Install these core components:
 - Python 3.10 or later
 - OpenSSL
 - PyYAML for strict `krineon-web` Markdown metadata parsing
-- Codex, OpenCode, or OMP (Oh My Pi)
+- Codex, OpenCode, OMP (Oh My Pi), or Antigravity (`agy` CLI / Antigravity 2.0 / IDE)
 - The target source code or a repository URL
 - A disposable local environment for dynamic testing, when needed
 
@@ -182,7 +182,7 @@ install Xcode command-line tools, LLDB, `atos`, `codesign`, `lipo`, `otool`, and
 | Nuclei | Bounded supporting checks against broker-created, credential-free fixtures | Reviewed templates only |
 | ffuf | Bounded candidate validation derived from observed routes | Approved endpoint discovery only |
 
-Burp Suite MCP must already be enabled in Codex, OpenCode, or OMP. Krineon
+Burp Suite MCP must already be enabled in Codex, OpenCode, OMP, or Antigravity. Krineon
 does not install or configure Burp, bypass bot protection, or grant tools more
 scope than the signed campaign contract.
 
@@ -212,9 +212,9 @@ targets. Krineon records Mach-O architecture evidence and validates Chromium's
 Darwin Seatbelt sandbox without relying on Linux `/proc`. See
 [macOS arm64 campaigns](references/macos-arm64.md).
 
-## One-command setup for Codex, OpenCode, and OMP
+## One-command setup for Codex, OpenCode, OMP, and Antigravity
 
-Link Krineon into all three client skill directories at once (dry-run by default; pass `--apply` to create symlinks), verify active runtime detection, and generate compact client-native worker packets:
+Link Krineon into all four client skill directories at once (dry-run by default; pass `--apply` to create symlinks), verify active runtime detection, and generate compact client-native worker packets:
 
 ```bash
 scripts/krineon setup-clients --client all --apply
@@ -222,7 +222,7 @@ scripts/krineon --compact client-info
 scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet --client auto --task-id "$TASK_ID"
 ```
 
-`scripts/krineon` automatically activates `.venv` and prepends `~/.local/share/krineon/tools/bin` to `PATH` inside every fresh Codex, OpenCode, or OMP subshell. Native OpenCode subagents (`.opencode/agents/`) and slash commands (`.opencode/commands/`), plus a shared root `AGENTS.md`, are included out of the box.
+`scripts/krineon` automatically activates `.venv` and prepends `~/.local/share/krineon/tools/bin` to `PATH` inside every fresh Codex, OpenCode, OMP, or Antigravity subshell. Native OpenCode subagents (`.opencode/agents/`) and slash commands (`.opencode/commands/`), Antigravity workspace skill (`.agents/skills/krineon/SKILL.md`) and opt-in lifecycle hook (`.agents/hooks.json`), plus a shared root `AGENTS.md`, are included out of the box.
 
 ## Start with Codex
 
@@ -357,6 +357,47 @@ state, MCP dispatch, budgets, and cleanup. Task workers receive redacted
 evidence and propose experiments. See the
 [OMP runtime adapter](references/omp.md).
 
+## Start with Antigravity
+
+Install the skill globally so Antigravity (`agy` CLI, Antigravity 2.0, or
+Antigravity IDE) discovers `krineon` in every workspace:
+
+```bash
+git clone https://github.com/evolutionstorm/krineon.git
+cd krineon
+scripts/krineon setup-clients --client antigravity --apply
+```
+
+This symlinks `~/.gemini/config/skills/krineon` to your Krineon checkout. Inside
+the Krineon repo itself, Antigravity also auto-discovers root `AGENTS.md`,
+`.agents/skills/krineon/SKILL.md`, and the opt-in guardrail hook in
+`.agents/hooks.json` (`"enabled": false` by default).
+
+Open the authorized target checkout and start Antigravity:
+
+```bash
+cd /path/to/authorized-target
+agy
+```
+
+Start the campaign with this prompt:
+
+```text
+Use the krineon skill. Read PROGRAM_RULES.md and audit this pinned checkout for
+a complete Critical, RCE, sandbox-escape, or zero-day chain. Use source review
+and bounded tests inside Standard Sandbox Mode in an owned local environment.
+Do not test live systems. Coordinate isolated subagents and require
+machine-backed evidence before promotion.
+```
+
+The root Antigravity conversation remains coordinator, keeping local-lab builds
+and fuzzing in Standard Sandbox Mode (`BypassSandbox: false`), delegating
+parallel slices via `invoke_subagent` (`Workspace="share"`) or `run_workflow`,
+and binding immutable `antigravity:$ANTIGRAVITY_CONVERSATION_ID` identities via
+`scripts/krineon register-self`. For web campaigns, the root conversation
+retains credentials, browser state, MCP dispatch, budgets, and cleanup. See the
+[Antigravity runtime adapter](references/antigravity.md).
+
 ## Test a web application
 
 Use Krineon only on applications and accounts that you own or are explicitly
@@ -373,7 +414,7 @@ Prepare the following information:
 - Disposable test records owned by those accounts.
 - Optional redacted HTTP requests, HAR files, or Burp exports.
 - Optionally, an already-enabled Burp Suite MCP connection exposed by Codex,
-  OpenCode, or OMP. Keep Burp target approval enabled and use a dedicated
+  OpenCode, OMP, or Antigravity. Keep Burp target approval enabled and use a dedicated
   project containing only authorized traffic.
 
 Do not paste passwords, cookies, API keys, or bearer tokens into the prompt.
@@ -431,7 +472,7 @@ connections and sixteen small frames per connection. They are not load tests.
 
 ### Start the campaign
 
-Open the authorized target in Codex, OpenCode, or OMP as described above.
+Open the authorized target in Codex, OpenCode, OMP, or Antigravity as described above.
 Attach the program rules and optional request files, then invoke the client’s
 skill form:
 
@@ -439,6 +480,7 @@ skill form:
 Codex: $krineon Test this authorized web application under the supplied rules.
 OpenCode: @krineon Test this authorized web application under the supplied rules.
 OMP: /skill:krineon Test this authorized web application under the supplied rules.
+Antigravity: Use the krineon skill to test this authorized web application under the supplied rules.
 ```
 
 Krineon creates an offline plan first, then binds the supplied rules and owned
@@ -507,7 +549,7 @@ git -C /path/to/krineon pull --ff-only
 ```
 
 Run the pull only when the status output is empty. If it shows local changes,
-preserve or commit them before updating. The Codex, OpenCode, and OMP symbolic
+preserve or commit them before updating. The Codex, OpenCode, OMP, and Antigravity symbolic
 links use the updated files automatically, so you do not need to reinstall the
 skill. Restart the active client after the update so it reloads the skill.
 
@@ -682,6 +724,8 @@ Prefer disposable local virtual machines or containers for unsafe targets.
 - [OpenCode skill adapter](.opencode/skills/krineon/SKILL.md)
 - [OpenCode runtime adapter](references/opencode.md)
 - [OMP runtime adapter](references/omp.md)
+- [Antigravity skill adapter](.agents/skills/krineon/SKILL.md)
+- [Antigravity runtime adapter](references/antigravity.md)
 - [Research methodology](references/methodology.md)
 - [Install helper tools](references/install-tools.md)
 - [Language-specific static analysis](references/language-analysis.md)
