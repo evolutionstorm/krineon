@@ -22,9 +22,11 @@ from typing import Any, Iterable
 
 try:
     from .runtime_feedback import decide as decide_runtime_feedback
+    from .runtime_feedback import llvm_cov_branch_barriers
     from .runtime_feedback import schedule as schedule_runtime_feedback
 except ImportError:
     from runtime_feedback import decide as decide_runtime_feedback
+    from runtime_feedback import llvm_cov_branch_barriers
     from runtime_feedback import schedule as schedule_runtime_feedback
 
 
@@ -32,18 +34,29 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DYNAMIC_HARNESS = PROJECT_ROOT / "scripts" / "dynamic_harness.py"
 RESEARCH_HARNESS = PROJECT_ROOT / "scripts" / "research_harness.py"
 FRAMEWORK_GENERATOR = PROJECT_ROOT / "scripts" / "structured_input_generator.py"
-ENGINES = ("aflpp", "libfuzzer", "fuzzilli")
+ENGINES = ("aflpp", "libfuzzer", "fuzzilli", "cargo-fuzz", "go-fuzz", "atheris", "jazzer")
 INSTRUMENTATION_KINDS = (
     "afl-clang-fast",
+    "aflpp-qemu",
+    "aflpp-frida",
     "libfuzzer-clang",
     "sanitizer-coverage",
     "fuzzilli-reprl",
+    "cargo-fuzz-libfuzzer",
+    "go-fuzz-native",
+    "atheris-python",
+    "jazzer-jvm",
 )
 ENGINE_INSTRUMENTATION = {
-    "aflpp": {"afl-clang-fast", "sanitizer-coverage"},
+    "aflpp": {"afl-clang-fast", "sanitizer-coverage", "aflpp-qemu", "aflpp-frida"},
     "libfuzzer": {"libfuzzer-clang", "sanitizer-coverage"},
     "fuzzilli": {"fuzzilli-reprl"},
+    "cargo-fuzz": {"cargo-fuzz-libfuzzer", "libfuzzer-clang"},
+    "go-fuzz": {"go-fuzz-native"},
+    "atheris": {"atheris-python"},
+    "jazzer": {"jazzer-jvm"},
 }
+SELF_EXECUTING_ENGINES = {"libfuzzer", "cargo-fuzz"}
 SAFE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 
 
@@ -145,7 +158,7 @@ def require_profile(root: Path, name: str) -> dict[str, Any]:
     profile = read_json(profile_path(root, name))
     for record_name in ("target", "engineBinary"):
         record = profile.get(record_name)
-        if record_name == "engineBinary" and profile.get("engine") == "libfuzzer":
+        if record_name == "engineBinary" and profile.get("engine") in SELF_EXECUTING_ENGINES:
             continue
         if not isinstance(record, dict):
             raise FuzzerError(f"profile has no {record_name} artifact")
@@ -295,8 +308,15 @@ def cmd_register(args: argparse.Namespace) -> int:
         raise FuzzerError(f"fuzzer profile already exists: {args.name}; use --replace")
     target = resolve_file(args.target, label="target", executable=True)
     engine_binary: dict[str, Any] | None = None
-    if args.engine == "libfuzzer":
+    if args.engine in SELF_EXECUTING_ENGINES and not args.engine_binary:
         engine_binary = artifact(target)
+    elif args.engine == "go-fuzz" and not args.engine_binary:
+        go_bin = shutil.which("go")
+        if not go_bin:
+            raise FuzzerError("go executable is required for go-fuzz")
+        engine_binary = artifact(resolve_file(go_bin, label="go binary", executable=True))
+    elif args.engine == "atheris" and not args.engine_binary:
+        engine_binary = artifact(resolve_file(sys.executable, label="python binary", executable=True))
     else:
         if not args.engine_binary:
             raise FuzzerError(f"--engine-binary is required for {args.engine}")
@@ -947,6 +967,7 @@ def command_for_workers(
         sync = run_dir / "afl-sync"
         sync.mkdir(parents=True, exist_ok=True)
         dictionary = profile.get("dictionary")
+        inst_kind = str((profile.get("instrumentation") or {}).get("kind") or "")
         for index in range(workers):
             worker_id = "main" if index == 0 else f"secondary-{index}"
             role = "-M" if index == 0 else "-S"
@@ -961,10 +982,89 @@ def command_for_workers(
                 "-V",
                 str(duration),
             ]
+            if inst_kind == "aflpp-qemu":
+                command.append("-Q")
+            elif inst_kind == "aflpp-frida":
+                command.append("-O")
             if isinstance(dictionary, dict):
                 command.extend(["-x", str(dictionary["path"])])
             command.extend([*engine_args, "--", target, *target_args])
             commands.append((worker_id, command, run_dir / "workers" / worker_id))
+    elif engine == "cargo-fuzz":
+        crashes = run_dir / "cargo-fuzz-crashes"
+        crashes.mkdir(parents=True, exist_ok=True)
+        dictionary = profile.get("dictionary")
+        if Path(engine_binary).name == "cargo":
+            command = [
+                engine_binary,
+                "fuzz",
+                "run",
+                *target_args,
+                str(canonical),
+                "--",
+                f"-artifact_prefix={crashes}/",
+                f"-max_total_time={duration}",
+                f"-workers={workers}",
+                f"-jobs={workers}",
+                "-print_final_stats=1",
+            ]
+        else:
+            command = [
+                target,
+                str(canonical),
+                f"-artifact_prefix={crashes}/",
+                f"-max_total_time={duration}",
+                f"-workers={workers}",
+                f"-jobs={workers}",
+                "-print_final_stats=1",
+            ]
+        if isinstance(dictionary, dict):
+            command.append(f"-dict={dictionary['path']}")
+        command.extend(engine_args)
+        commands.append(("native-workers", command, run_dir / "workers" / "native"))
+    elif engine == "go-fuzz":
+        fuzz_name = target_args[0] if target_args else "Fuzz"
+        command = [
+            engine_binary,
+            "test",
+            f"-fuzz=^{fuzz_name}$",
+            f"-fuzztime={duration}s",
+            f"-parallel={workers}",
+            *engine_args,
+        ]
+        commands.append(("go-fuzz", command, run_dir / "workers" / "go-fuzz"))
+    elif engine == "atheris":
+        crashes = run_dir / "atheris-crashes"
+        crashes.mkdir(parents=True, exist_ok=True)
+        command = [
+            engine_binary,
+            target,
+            str(canonical),
+            f"-artifact_prefix={crashes}/",
+            f"-max_total_time={duration}",
+            "-print_final_stats=1",
+        ]
+        dictionary = profile.get("dictionary")
+        if isinstance(dictionary, dict):
+            command.append(f"-dict={dictionary['path']}")
+        command.extend(engine_args)
+        commands.append(("atheris", command, run_dir / "workers" / "atheris"))
+    elif engine == "jazzer":
+        crashes = run_dir / "jazzer-crashes"
+        crashes.mkdir(parents=True, exist_ok=True)
+        command = [
+            engine_binary,
+            *target_args,
+            str(canonical),
+            f"-artifact_prefix={crashes}/",
+            f"-max_total_time={duration}",
+            "-print_final_stats=1",
+        ]
+        dictionary = profile.get("dictionary")
+        if isinstance(dictionary, dict):
+            command.append(f"-dict={dictionary['path']}")
+        command.extend(engine_args)
+        commands.append(("jazzer", command, run_dir / "workers" / "jazzer"))
     elif engine == "fuzzilli":
         storage = run_dir / "fuzzilli-storage"
         (storage / "corpus").mkdir(parents=True, exist_ok=True)
@@ -995,6 +1095,14 @@ def output_patterns(profile: dict[str, Any]) -> tuple[list[str], list[str]]:
     engine = str(profile["engine"])
     if engine == "libfuzzer":
         return [], ["libfuzzer-crashes/*"]
+    if engine == "cargo-fuzz":
+        return [], ["cargo-fuzz-crashes/*", "artifacts/**/*"]
+    if engine == "atheris":
+        return [], ["atheris-crashes/*"]
+    if engine == "jazzer":
+        return [], ["jazzer-crashes/*"]
+    if engine == "go-fuzz":
+        return ["testdata/fuzz/**/*"], ["testdata/fuzz/**/*"]
     if engine == "aflpp":
         return ["afl-sync/*/queue/*"], ["afl-sync/*/crashes/*", "afl-sync/*/hangs/*"]
     return ["fuzzilli-storage/corpus/**/*"], ["fuzzilli-storage/crashes/**/*"]
@@ -1335,7 +1443,7 @@ def observed_edge_count(
                     isinstance(raw, str) and raw.isdigit()
                 ):
                     values.append(int(raw))
-    if engine == "libfuzzer":
+    if engine in {"libfuzzer", "cargo-fuzz", "atheris", "jazzer"}:
         for _, process in processes:
             text_value = (bytes(process.stdout) + b"\n" + bytes(process.stderr)).decode(
                 "utf-8", "replace"
@@ -1958,6 +2066,382 @@ def cmd_coverage_rebuild(args: argparse.Namespace) -> int:
     return 0
 
 
+def _escape_dict_bytes(raw: bytes) -> str:
+    out: list[str] = []
+    for byte in raw:
+        if 32 <= byte <= 126 and byte not in (34, 92):
+            out.append(chr(byte))
+        else:
+            out.append(f"\\x{byte:02x}")
+    return "".join(out)
+
+
+def extract_dictionary_tokens(
+    *,
+    source_paths: Iterable[Path] = (),
+    binary_path: Path | None = None,
+    max_tokens: int = 256,
+) -> list[bytes]:
+    """Extract protocol tokens, comparison literals, and magic integer constants."""
+    tokens: list[bytes] = []
+    seen: set[bytes] = set()
+
+    def _add(raw: bytes) -> None:
+        if 2 <= len(raw) <= 64 and raw not in seen and len(tokens) < max_tokens:
+            seen.add(raw)
+            tokens.append(raw)
+
+    source_suffixes = {
+        ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".rs", ".go", ".py", ".js", ".ts", ".java",
+    }
+    cmp_str_re = re.compile(
+        r'(?:memcmp|strcmp|strncmp|strcasecmp|strstr|startswith|endswith|==|!=)\s*\([^;\n]{0,80}"([^"\\\r\n]{2,48})"'
+    )
+    quoted_re = re.compile(r'"([A-Za-z0-9_/:.+-]{2,32})"')
+    hex_magic_re = re.compile(r"\b0[xX]([0-9a-fA-F]{4,16})[uUlL]*\b")
+    fourcc_re = re.compile(r"'([A-Za-z0-9_!-]{2,4})'")
+
+    for src in source_paths:
+        files = [src] if src.is_file() else (sorted(src.rglob("*")) if src.is_dir() else [])
+        for file_path in files:
+            if not file_path.is_file() or file_path.suffix.lower() not in source_suffixes:
+                continue
+            if any(part in {".git", "node_modules", "target", "build", "__pycache__"} for part in file_path.parts):
+                continue
+            try:
+                text = file_path.read_text(encoding="utf-8", errors="replace")[:512 * 1024]
+            except OSError:
+                continue
+            for m in cmp_str_re.finditer(text):
+                _add(m.group(1).encode("utf-8"))
+            for m in hex_magic_re.finditer(text):
+                val = int(m.group(1), 16)
+                if val in {0, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF} or (val & (val - 1)) == 0:
+                    continue
+                width = 2 if val <= 0xFFFF else (4 if val <= 0xFFFFFFFF else 8)
+                _add(val.to_bytes(width, "little"))
+                _add(val.to_bytes(width, "big"))
+            for m in fourcc_re.finditer(text):
+                _add(m.group(1).encode("ascii"))
+            for m in quoted_re.finditer(text):
+                lit = m.group(1)
+                if not lit.startswith("/") and not lit.endswith((".c", ".h", ".cc", ".cpp")):
+                    _add(lit.encode("utf-8"))
+
+    if binary_path and binary_path.is_file() and len(tokens) < max_tokens:
+        strings_bin = shutil.which("strings")
+        if strings_bin:
+            completed = subprocess.run(
+                [strings_bin, "-n", "4", str(binary_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            for line in completed.stdout.splitlines():
+                candidate = line.strip()
+                if 4 <= len(candidate) <= 24 and re.fullmatch(r"[A-Za-z0-9_/:.=-]+", candidate):
+                    if any(skip in candidate.lower() for skip in ("asan", "ubsan", "glibc", "llvm", "gcc", "libc", "/usr/", "/lib/")):
+                        continue
+                    _add(candidate.encode("ascii"))
+                    if len(tokens) >= max_tokens:
+                        break
+    return tokens
+
+
+def generate_dictionary_file(
+    root: Path,
+    name: str,
+    *,
+    source_paths: list[Path] | None = None,
+    include_binary: bool = True,
+    max_tokens: int = 256,
+) -> dict[str, Any]:
+    profile = require_profile(root, name)
+    binary = Path(profile["target"]["path"]) if include_binary else None
+    tokens = extract_dictionary_tokens(
+        source_paths=source_paths or [],
+        binary_path=binary,
+        max_tokens=max_tokens,
+    )
+    dict_path = profile_root(root, name) / "auto.dict"
+    lines = [f'tok_{idx}="{_escape_dict_bytes(tok)}"' for idx, tok in enumerate(tokens)]
+    dict_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    dict_art = artifact(dict_path)
+    profile["dictionary"] = dict_art
+    atomic_json(profile_path(root, name), profile)
+    provenance = {
+        "schemaVersion": 1,
+        "producer": "krineon-auto-dictionary",
+        "at": utc_now(),
+        "profile": name,
+        "tokenCount": len(tokens),
+        "dictionary": dict_art,
+        "sources": [str(p) for p in (source_paths or [])],
+    }
+    atomic_json(profile_root(root, name) / "dictionary-provenance.json", provenance)
+    return provenance
+
+
+def cmd_dict_generate(args: argparse.Namespace) -> int:
+    root = campaign_root(args.campaign_dir)
+    sources = [Path(s).expanduser().resolve() for s in (args.source or [])]
+    record = generate_dictionary_file(
+        root,
+        args.name,
+        source_paths=sources,
+        include_binary=not args.no_binary_strings,
+        max_tokens=args.max_tokens,
+    )
+    print(json.dumps(record, indent=2))
+    return 0
+
+
+def minimize_canonical_corpus(
+    root: Path,
+    name: str,
+    *,
+    timeout_seconds: int = 120,
+) -> dict[str, Any]:
+    """Minimize the canonical corpus while preserving edge coverage via -merge=1 or afl-cmin."""
+    profile = require_profile(root, name)
+    canonical = corpus_dir(root, name)
+    before_files = [p for p in sorted(canonical.iterdir()) if p.is_file()]
+    before_count = len(before_files)
+    before_bytes = sum(p.stat().st_size for p in before_files)
+    if before_count <= 1:
+        return {
+            "status": "skipped",
+            "reason": "corpus already minimal",
+            "beforeInputs": before_count,
+            "afterInputs": before_count,
+            "beforeBytes": before_bytes,
+            "afterBytes": before_bytes,
+        }
+    engine = str(profile["engine"])
+    target = str(profile["target"]["path"])
+    min_id = run_id()
+    work_dir = profile_root(root, name) / "minimization" / min_id
+    merged_dir = work_dir / "merged"
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    command: list[str] = []
+    if engine in {"libfuzzer", "cargo-fuzz", "atheris", "jazzer"}:
+        if engine == "atheris":
+            command = [str(profile["engineBinary"]["path"]), target, "-merge=1", str(merged_dir), str(canonical)]
+        elif engine == "jazzer":
+            command = [str(profile["engineBinary"]["path"]), *profile.get("targetArgs", []), "-merge=1", str(merged_dir), str(canonical)]
+        else:
+            command = [target, "-merge=1", str(merged_dir), str(canonical)]
+    elif engine == "aflpp":
+        cmin = shutil.which("afl-cmin")
+        if not cmin:
+            return {"status": "unavailable", "reason": "afl-cmin is not installed", "beforeInputs": before_count, "afterInputs": before_count}
+        command = [cmin, "-i", str(canonical), "-o", str(merged_dir), "--", target, *profile.get("targetArgs", [])]
+    else:
+        return {"status": "unsupported", "reason": f"corpus minimization unsupported for {engine}", "beforeInputs": before_count, "afterInputs": before_count}
+
+    merge_env = os.environ.copy()
+    merge_env.setdefault("LLVM_PROFILE_FILE", str(work_dir / ".merge-%p.profraw"))
+    result = run_bounded_command(
+        command,
+        cwd=Path(profile["cwd"]),
+        env=merge_env,
+        timeout_seconds=timeout_seconds,
+        output_dir=work_dir / "cmd",
+        max_output_bytes=4 * 1024 * 1024,
+    )
+    minimized_files = [p for p in sorted(merged_dir.iterdir()) if p.is_file()]
+    if result["timedOut"] or not minimized_files:
+        return {
+            "status": "failed",
+            "command": command,
+            "result": result,
+            "beforeInputs": before_count,
+            "afterInputs": before_count,
+        }
+    lock_path = profile_root(root, name) / ".corpus.lock"
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        for existing in list(canonical.iterdir()):
+            if existing.is_file():
+                existing.unlink()
+        for keep in minimized_files:
+            digest = sha256_file(keep)
+            shutil.copyfile(keep, canonical / f"{digest}.bin")
+    after_files = [p for p in sorted(canonical.iterdir()) if p.is_file()]
+    record = {
+        "schemaVersion": 1,
+        "producer": "krineon-corpus-minimizer",
+        "minimizationId": min_id,
+        "at": utc_now(),
+        "status": "completed",
+        "engine": engine,
+        "command": command,
+        "beforeInputs": before_count,
+        "afterInputs": len(after_files),
+        "beforeBytes": before_bytes,
+        "afterBytes": sum(p.stat().st_size for p in after_files),
+    }
+    atomic_json(work_dir / "corpus-minimization.json", record)
+    return record
+
+
+def cmd_corpus_minimize(args: argparse.Namespace) -> int:
+    root = campaign_root(args.campaign_dir)
+    record = minimize_canonical_corpus(root, args.name, timeout_seconds=args.timeout_seconds)
+    print(json.dumps(record, indent=2))
+    return 0
+
+
+def synthesize_barrier_seeds(
+    root: Path,
+    name: str,
+    *,
+    coverage_export: Path,
+    source_root: Path,
+    max_barriers: int = 12,
+    timeout_seconds: int = 15,
+) -> dict[str, Any]:
+    """Bridge uncovered llvm-cov branch barriers into Z3/SMT solved seeds injected into corpus/."""
+    profile = require_profile(root, name)
+    export_data = read_json(coverage_export)
+    barriers = llvm_cov_branch_barriers(export_data, source_root.resolve())
+    try:
+        from .cpg_to_smt import build_query, extract_witness_from_c_source, run_z3
+    except ImportError:
+        from cpg_to_smt import build_query, extract_witness_from_c_source, run_z3
+
+    z3_bin = shutil.which("z3")
+    seed_dir = profile_root(root, name) / "smt-seeds" / run_id()
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    generated: list[dict[str, Any]] = []
+    added_count = 0
+
+    for idx, barrier in enumerate(barriers[:max_barriers]):
+        expr = str(barrier.get("expression") or "").strip()
+        if not expr:
+            continue
+        rel_file = str(barrier.get("file") or "")
+        src_path = (source_root.resolve() / rel_file).resolve()
+        fn_name = barrier.get("enclosingFunction")
+        missing_arm = str(barrier.get("missingArm") or "true")
+        target_cond = expr if missing_arm == "true" else f"!({expr})"
+        candidate_payloads: list[bytes] = []
+
+        # 1. Direct string/magic literal extraction from memcmp/strcmp guards
+        for lit in re.findall(r'"([^"\\]{2,32})"', expr):
+            candidate_payloads.append(lit.encode("utf-8"))
+        for hx in re.findall(r"\b0[xX]([0-9a-fA-F]{4,16})[uUlL]*\b", expr):
+            val = int(hx, 16)
+            width = 2 if val <= 0xFFFF else (4 if val <= 0xFFFFFFFF else 8)
+            candidate_payloads.append(val.to_bytes(width, "little"))
+            candidate_payloads.append(val.to_bytes(width, "big"))
+
+        # 2. Full SMT path solve via cpg_to_smt + z3 when Z3 is available
+        solved_model: dict[str, Any] | None = None
+        if z3_bin and src_path.is_file():
+            variables: list[dict[str, Any]] = []
+            if fn_name and src_path.suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}:
+                try:
+                    extracted = extract_witness_from_c_source(src_path, str(fn_name))
+                    variables = list(extracted.get("variables", []))
+                except Exception:
+                    variables = []
+            if not variables:
+                # Infer integer variables from guard identifiers
+                kw_skip = {"true", "false", "NULL", "nullptr", "sizeof", "static_cast", "if", "and", "or", "not"}
+                idents = sorted({tok for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr) if tok not in kw_skip})
+                variables = [{"name": ident, "sort": "(_ BitVec 32)"} for ident in idents[:8]]
+            if variables:
+                try:
+                    smt = build_query(
+                        {
+                            "variables": variables,
+                            "branchConditions": [target_cond],
+                        },
+                        invariant_break=False,
+                    )
+                    res = run_z3(smt, z3_bin, timeout_seconds, [v["name"] for v in variables])
+                    if res.get("verdict") == "sat" and isinstance(res.get("model"), dict):
+                        solved_model = res["model"]
+                        le_buf = bytearray()
+                        be_buf = bytearray()
+                        for v in variables:
+                            vname = v["name"]
+                            mval = solved_model.get(vname)
+                            if isinstance(mval, int):
+                                width = 8 if "64" in str(v.get("sort")) else (2 if "16" in str(v.get("sort")) else (1 if "8" in str(v.get("sort")) else 4))
+                                packed_val = mval & ((1 << (width * 8)) - 1)
+                                le_buf.extend(packed_val.to_bytes(width, "little"))
+                                be_buf.extend(packed_val.to_bytes(width, "big"))
+                        if le_buf:
+                            candidate_payloads.append(bytes(le_buf))
+                        if be_buf and bytes(be_buf) != bytes(le_buf):
+                            candidate_payloads.append(bytes(be_buf))
+                except Exception:
+                    pass
+
+        seed_files: list[str] = []
+        for p_idx, payload in enumerate(candidate_payloads):
+            if not payload or len(payload) > profile["maxInputBytes"]:
+                continue
+            seed_path = seed_dir / f"barrier-{idx:03d}-{p_idx:02d}.bin"
+            seed_path.write_bytes(payload)
+            digest, created = add_to_corpus(
+                root,
+                name,
+                seed_path,
+                max_input_bytes=profile["maxInputBytes"],
+                provenance={
+                    "kind": "smt-barrier-seed",
+                    "barrierFile": rel_file,
+                    "barrierLine": barrier.get("line"),
+                    "expression": expr,
+                    "missingArm": missing_arm,
+                },
+            )
+            added_count += int(created)
+            seed_files.append(digest)
+        generated.append(
+            {
+                "file": rel_file,
+                "line": barrier.get("line"),
+                "expression": expr,
+                "missingArm": missing_arm,
+                "guardProvider": barrier.get("guardProvider"),
+                "solvedModel": solved_model,
+                "seedHashes": seed_files,
+            }
+        )
+
+    summary = {
+        "schemaVersion": 1,
+        "producer": "krineon-smt-barrier-seeds",
+        "at": utc_now(),
+        "profile": name,
+        "barriersAnalyzed": len(barriers[:max_barriers]),
+        "totalBarriers": len(barriers),
+        "newCorpusInputs": added_count,
+        "results": generated,
+    }
+    atomic_json(seed_dir / "smt-seeds.json", summary)
+    return summary
+
+
+def cmd_smt_seeds(args: argparse.Namespace) -> int:
+    root = campaign_root(args.campaign_dir)
+    summary = synthesize_barrier_seeds(
+        root,
+        args.name,
+        coverage_export=Path(args.coverage_export).expanduser().resolve(),
+        source_root=Path(args.source_root).expanduser().resolve(),
+        max_barriers=args.max_barriers,
+        timeout_seconds=args.timeout_seconds,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -2116,6 +2600,29 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("name")
     status.add_argument("--json", action="store_true")
     status.set_defaults(func=cmd_status)
+
+    dict_gen = sub.add_parser("dict-generate", help="extract magic-byte and token dictionary from source/binary")
+    dict_gen.add_argument("campaign_dir")
+    dict_gen.add_argument("name")
+    dict_gen.add_argument("--source", action="append")
+    dict_gen.add_argument("--no-binary-strings", action="store_true")
+    dict_gen.add_argument("--max-tokens", type=int, default=256)
+    dict_gen.set_defaults(func=cmd_dict_generate)
+
+    cmin = sub.add_parser("corpus-minimize", help="minimize canonical corpus via -merge=1 or afl-cmin")
+    cmin.add_argument("campaign_dir")
+    cmin.add_argument("name")
+    cmin.add_argument("--timeout-seconds", type=int, default=120)
+    cmin.set_defaults(func=cmd_corpus_minimize)
+
+    smt_seeds = sub.add_parser("smt-seeds", help="solve uncovered llvm-cov branch barriers with Z3 into corpus seeds")
+    smt_seeds.add_argument("campaign_dir")
+    smt_seeds.add_argument("name")
+    smt_seeds.add_argument("--coverage-export", required=True)
+    smt_seeds.add_argument("--source-root", required=True)
+    smt_seeds.add_argument("--max-barriers", type=int, default=12)
+    smt_seeds.add_argument("--timeout-seconds", type=int, default=15)
+    smt_seeds.set_defaults(func=cmd_smt_seeds)
     return parser
 
 

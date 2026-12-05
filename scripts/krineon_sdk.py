@@ -631,6 +631,63 @@ def synthesize_harness_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def hunt_cmd(args: argparse.Namespace) -> int:
+    """Run the closed-loop autonomous discovery pipeline: static -> harness -> fuzz -> SMT -> RCA -> variants."""
+    try:
+        from autonomous_hunt import run_autonomous_hunt
+    except ModuleNotFoundError:
+        from scripts.autonomous_hunt import run_autonomous_hunt
+    root = campaign_root(args.campaign)
+    report = run_autonomous_hunt(
+        root,
+        source_root=args.source,
+        source_file=args.source_file,
+        function=args.function,
+        max_targets=args.max_targets,
+        fuzz_seconds=args.fuzz_seconds,
+        max_repair_iterations=args.max_repair_iterations,
+        always_smt_refine=args.always_smt_refine,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def hunt_variants_cmd(args: argparse.Namespace) -> int:
+    """Sweep target source tree for sibling vulnerabilities matching a confirmed bug pattern."""
+    try:
+        from variant_hunter import hunt_variants
+    except ModuleNotFoundError:
+        from scripts.variant_hunter import hunt_variants
+    result = hunt_variants(
+        args.source,
+        bug_pattern=args.pattern,
+        seed_file=args.seed_file,
+        seed_line=args.seed_line,
+        seed_code=args.seed_code,
+        max_variants=args.max_variants,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def verify_patch_cmd(args: argparse.Namespace) -> int:
+    """Verify in an isolated copy that a unified diff eliminates a reproducer with zero regressions."""
+    try:
+        from variant_hunter import verify_patch_fix
+    except ModuleNotFoundError:
+        from scripts.variant_hunter import verify_patch_fix
+    result = verify_patch_fix(
+        args.source,
+        patch_file=args.patch,
+        build_command=json.loads(args.build_command_json),
+        repro_command=json.loads(args.repro_command_json),
+        test_command=json.loads(args.test_command_json) if args.test_command_json else None,
+        timeout_seconds=args.timeout,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("verified") else 1
+
+
 def freeze(args: argparse.Namespace) -> int:
     """Freeze campaign-relative target binaries in 1 command before promotion."""
     root = campaign_root(args.campaign)
@@ -1116,6 +1173,34 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--max-iterations", type=int, default=6)
     item.add_argument("--repair-agent-cmd")
     item.set_defaults(func=synthesize_harness_cmd)
+
+    item = sub.add_parser("hunt")
+    item.add_argument("--source", required=True, type=Path)
+    item.add_argument("--source-file")
+    item.add_argument("--function")
+    item.add_argument("--max-targets", type=int, default=2)
+    item.add_argument("--fuzz-seconds", type=int, default=6)
+    item.add_argument("--max-repair-iterations", type=int, default=5)
+    item.add_argument("--always-smt-refine", action="store_true")
+    item.set_defaults(func=hunt_cmd)
+
+    item = sub.add_parser("hunt-variants")
+    item.add_argument("--source", required=True, type=Path)
+    item.add_argument("--pattern", required=True)
+    item.add_argument("--seed-file")
+    item.add_argument("--seed-line", type=int)
+    item.add_argument("--seed-code", default="")
+    item.add_argument("--max-variants", type=int, default=50)
+    item.set_defaults(func=hunt_variants_cmd)
+
+    item = sub.add_parser("verify-patch")
+    item.add_argument("--source", required=True, type=Path)
+    item.add_argument("--patch", required=True, type=Path)
+    item.add_argument("--build-command-json", required=True)
+    item.add_argument("--repro-command-json", required=True)
+    item.add_argument("--test-command-json")
+    item.add_argument("--timeout", type=int, default=120)
+    item.set_defaults(func=verify_patch_cmd)
 
     item = sub.add_parser("freeze")
     item.add_argument("artifacts", nargs="+")

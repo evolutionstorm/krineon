@@ -474,14 +474,31 @@ def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[st
     transcript_path.write_bytes(bytes(transcript))
     text = transcript.decode("utf-8", "replace")
     missing = [needle for needle in normalized["expected"]["serialContains"] if needle not in text]
-    fault_pattern = re.compile(r"(?:BUG: KASAN|Kernel panic|Oops:|UBSAN:)")
+    fault_pattern = re.compile(r"(?:BUG: KASAN|BUG: KMSAN|BUG: KCSAN|Kernel panic|Oops:|UBSAN:)")
     faults = fault_pattern.findall(text)
+    kernel_triage: dict[str, Any] | None = None
+    if faults:
+        try:
+            try:
+                from .crash_triage import extract_root_cause, first_fault, parse_frames
+            except ImportError:
+                from crash_triage import extract_root_cause, first_fault, parse_frames
+            k_fault = first_fault(text, None, None)
+            k_frames = parse_frames(text, symbolize=False)
+            kernel_triage = {
+                "firstFault": k_fault,
+                "rootCause": extract_root_cause(text, k_fault, k_frames),
+                "stackFrames": k_frames[:16],
+            }
+        except Exception:
+            kernel_triage = None
     passed_result = not missing and (not normalized["expected"]["rejectKernelFaults"] or not faults)
     result = {
         "schemaVersion": 1, "producer": "krineon-kernel-sandbox", "recipeId": normalized["recipeId"],
         "baseImageSha256": normalized["baseImageSha256"], "overlayDisposed": True,
         "network": "none", "serialLog": str(transcript_path), "serialSha256": sha256_file(transcript_path),
-        "missingExpected": missing, "kernelFaultMarkers": faults, "syzkallerCrashes": syzkaller_crashes,
+        "missingExpected": missing, "kernelFaultMarkers": faults, "kernelFaultTriage": kernel_triage,
+        "syzkallerCrashes": syzkaller_crashes,
         "passed": passed_result, "promotionAuthorized": False,
     }
     base_hash_after = sha256_file(root / normalized["baseImage"])

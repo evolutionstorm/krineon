@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .source_ast import AstUnavailable, language_for_path, parse_path, walk
+    from .source_ast import AstUnavailable, extract_guard_at_line, language_for_path, parse_path, walk
 except ImportError:
-    from source_ast import AstUnavailable, language_for_path, parse_path, walk
+    from source_ast import AstUnavailable, extract_guard_at_line, language_for_path, parse_path, walk
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -60,31 +60,17 @@ def _safe_coverage_source(root: Path, filename: str) -> Path | None:
     return None
 
 
-def _guard_at_line(path: Path, line: int) -> tuple[str | None, str | None]:
-    """Return the smallest AST guard and its exact source slice at ``line``."""
-    if language_for_path(path) is None:
-        return None, None
-    try:
-        parsed = parse_path(path)
-    except (OSError, AstUnavailable):
-        return None, None
-    matches = []
-    target = max(0, line - 1)
-    for node in walk(parsed.root):
-        if node.type not in GUARD_NODE_TYPES:
-            continue
-        if int(node.start_point[0]) <= target <= int(node.end_point[0]):
-            matches.append(node)
-    if not matches:
-        return None, None
-    guard = min(matches, key=lambda node: int(node.end_byte) - int(node.start_byte))
-    condition = (
-        guard.child_by_field_name("condition")
-        or guard.child_by_field_name("value")
-        or guard.child_by_field_name("predicate")
+def _guard_at_line(path: Path, line: int) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return (expression, source_slice, provider, enclosing_function) at ``line``."""
+    info = extract_guard_at_line(path, line)
+    if not isinstance(info, dict):
+        return None, None, None, None
+    return (
+        info.get("expression"),
+        info.get("sourceSlice"),
+        info.get("provider"),
+        info.get("enclosingFunction"),
     )
-    expression = parsed.text(condition or guard).strip()
-    return expression[:4096], parsed.text(guard)[:8192]
 
 
 def llvm_cov_branch_barriers(export: dict[str, Any], source_root: Path) -> list[dict[str, Any]]:
@@ -126,7 +112,7 @@ def llvm_cov_branch_barriers(export: dict[str, Any], source_root: Path) -> list[
                     if key in seen:
                         continue
                     seen.add(key)
-                    expression, source_slice = _guard_at_line(path, line)
+                    expression, source_slice, provider, enclosing_fn = _guard_at_line(path, line)
                     barriers.append(
                         {
                             "kind": "uncovered-branch-arm",
@@ -135,6 +121,8 @@ def llvm_cov_branch_barriers(export: dict[str, Any], source_root: Path) -> list[
                             "column": column,
                             "expression": expression,
                             "sourceSlice": source_slice,
+                            "guardProvider": provider,
+                            "enclosingFunction": enclosing_fn,
                             "sourceSha256": source_hash,
                             "takenCount": max(true_count, false_count),
                             "missingArm": "true" if true_count == 0 else "false",
@@ -155,7 +143,7 @@ def llvm_cov_branch_barriers(export: dict[str, Any], source_root: Path) -> list[
                         key = (relative, line, column)
                         if key not in seen:
                             seen.add(key)
-                            expression, source_slice = _guard_at_line(path, line)
+                            expression, source_slice, provider, enclosing_fn = _guard_at_line(path, line)
                             barriers.append(
                                 {
                                     "kind": "first-uncovered-region",
@@ -164,6 +152,8 @@ def llvm_cov_branch_barriers(export: dict[str, Any], source_root: Path) -> list[
                                     "column": column,
                                     "expression": expression,
                                     "sourceSlice": source_slice,
+                                    "guardProvider": provider,
+                                    "enclosingFunction": enclosing_fn,
                                     "sourceSha256": source_hash,
                                     "evidence": "llvm-cov-export",
                                 }

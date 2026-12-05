@@ -9,24 +9,50 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
-from reality_evidence import safe_campaign_path, sha256_file, validate_attestation
+try:
+    from .reality_evidence import safe_campaign_path, sha256_file, validate_attestation
+except ImportError:
+    from reality_evidence import safe_campaign_path, sha256_file, validate_attestation
 
 
 STACK_RE = re.compile(
     r"^\s*#(?P<index>\d+)\s+(?:(?P<pc>0x[0-9a-fA-F]+)\s+)?(?:in\s+)?(?P<body>.+?)\s*$"
 )
-ACCESS_RE = re.compile(r"(?im)^\s*(READ|WRITE|EXECUTE) of size (\d+)")
+KERNEL_FRAME_RE = re.compile(
+    r"^\s*(?:\[\s*[\d.]+\]\s*)?(?:<\w+>\s*)?(?:\[\<[0-9a-fA-F]+\>\]\s*)?(?:\?\s+)?(?P<func>[A-Za-z_][A-Za-z0-9_.$]*)\+0x(?P<off>[0-9a-fA-F]+)/0x[0-9a-fA-F]+"
+)
+PYTHON_FRAME_RE = re.compile(
+    r'^\s*File "(?P<file>[^"]+)", line (?P<line>\d+), in (?P<func>\S+)'
+)
+GO_FRAME_RE = re.compile(
+    r"^\s*(?P<file>[^\s:]+\.go):(?P<line>\d+)(?:\s+\+0x[0-9a-fA-F]+)?"
+)
+RUST_PANIC_RE = re.compile(
+    r"thread '[^']+' panicked at (?P<file>[^\s:]+):(?P<line>\d+):(?P<col>\d+)"
+)
+UNSYMBOLIZED_MODULE_RE = re.compile(
+    r"\((?P<module>/[^()+]+)\+0x(?P<offset>[0-9a-fA-F]+)\)"
+)
+ACCESS_RE = re.compile(r"(?im)^\s*(?:\[\s*[\d.]+\]\s*)?(?:BUG:\s*KASAN:\s*[^:\n]+:\s*)?(READ|WRITE|EXECUTE)\s+of\s+size\s+(\d+)")
 ADDRESS_RE = re.compile(r"(?i)(?:on|at|address)\s+(0x[0-9a-f]+)")
-PC_RE = re.compile(r"(?i)\bpc\s+(0x[0-9a-f]+)")
+PC_RE = re.compile(r"(?i)\b(?:pc|RIP:)\s*(?:[0-9a-f]{4}:)?(0x[0-9a-f]+|[0-9a-f]{12,16})")
 
 FAULT_PATTERNS: tuple[tuple[str, str], ...] = (
     ("control-flow-corruption", r"(?i)(wild jump|instruction pointer|program counter|pc points to|control[- ]flow|EXECUTE of size)"),
-    ("double-free", r"(?i)(attempting double-free|double free|double-free)"),
-    ("invalid-free", r"(?i)(attempting free on address|invalid free|bad free|alloc-dealloc-mismatch)"),
+    ("double-free", r"(?i)(attempting double-free|double free|double-free|KASAN: double-free)"),
+    ("invalid-free", r"(?i)(attempting free on address|invalid free|bad free|alloc-dealloc-mismatch|KASAN: invalid-free)"),
+    ("kernel-slab-use-after-free", r"(?i)BUG:\s*KASAN:\s*slab-use-after-free"),
+    ("kernel-use-after-free", r"(?i)BUG:\s*KASAN:\s*[^\n]*use-after-free"),
+    ("kernel-out-of-bounds", r"(?i)BUG:\s*KASAN:\s*(?:slab-|global-|stack-|vmalloc-)?out-of-bounds"),
+    ("kernel-uninitialized-read", r"(?i)BUG:\s*KMSAN:\s*[^\n]*uninit"),
+    ("kernel-data-race", r"(?i)BUG:\s*KCSAN:\s*data-race"),
+    ("kernel-panic-or-oops", r"(?i)(Kernel panic - not syncing|general protection fault|BUG: unable to handle (?:page fault|kernel NULL))"),
     ("heap-use-after-free", r"(?i)heap-use-after-free"),
     ("stack-use-after-return", r"(?i)stack-use-after-return"),
     ("stack-use-after-scope", r"(?i)stack-use-after-scope"),
@@ -35,17 +61,24 @@ FAULT_PATTERNS: tuple[tuple[str, str], ...] = (
     ("stack-buffer-overflow", r"(?i)(dynamic-)?stack-buffer-overflow"),
     ("global-buffer-overflow", r"(?i)global-buffer-overflow"),
     ("container-overflow", r"(?i)container-overflow"),
-    ("out-of-bounds", r"(?i)(out[- ]of[- ]bounds|index .* out of bounds)"),
-    ("data-race", r"(?i)(ThreadSanitizer: data race|WARNING: ThreadSanitizer)"),
+    ("out-of-bounds", r"(?i)(out[- ]of[- ]bounds|index .* out of bounds|index out of range|slice bounds out of range)"),
+    ("data-race", r"(?i)(ThreadSanitizer: data race|WARNING: ThreadSanitizer|WARNING: DATA RACE)"),
     ("uninitialized-read", r"(?i)(use-of-uninitialized-value|MemorySanitizer)"),
-    ("null-dereference", r"(?i)(null pointer|zero page|unknown address 0x0{4,})"),
-    ("undefined-behavior", r"(?i)(runtime error:|signed integer overflow|shift exponent|misaligned address)"),
+    ("null-dereference", r"(?i)(null pointer|zero page|unknown address 0x0{4,}|invalid memory address or nil pointer dereference)"),
+    ("undefined-behavior", r"(?i)(runtime error:|UBSAN:|signed integer overflow|shift exponent|misaligned address)"),
+    ("rust-panic", r"(?i)thread '[^']+' panicked at"),
+    ("go-panic", r"(?i)^panic:\s+"),
+    ("python-exception", r"(?i)Traceback \(most recent call last\):"),
 )
 
 MEMORY_SAFETY_CLASSES = {
     "control-flow-corruption",
     "double-free",
     "invalid-free",
+    "kernel-slab-use-after-free",
+    "kernel-use-after-free",
+    "kernel-out-of-bounds",
+    "kernel-uninitialized-read",
     "heap-use-after-free",
     "stack-use-after-return",
     "stack-use-after-scope",
@@ -92,24 +125,235 @@ def normalize_frame(body: str) -> str:
     return " ".join(value.split())[:1000]
 
 
-def parse_frames(text: str, limit: int = 32) -> list[dict[str, Any]]:
+def symbolize_address(module_path: Path, offset_hex: str) -> dict[str, Any] | None:
+    """Resolve an unsymbolized module+offset frame via llvm-symbolizer or addr2line."""
+    if not module_path.is_file():
+        return None
+    addr = offset_hex if offset_hex.startswith("0x") else f"0x{offset_hex}"
+    symbolizer = shutil.which("llvm-symbolizer")
+    if symbolizer:
+        try:
+            proc = subprocess.run(
+                [symbolizer, "--output-style=JSON", "-e", str(module_path), addr],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                payload = json.loads(proc.stdout.strip().splitlines()[0])
+                symbols = payload.get("Symbol") if isinstance(payload, dict) else None
+                if isinstance(symbols, list) and symbols:
+                    top = symbols[0]
+                    fn = str(top.get("FunctionName") or "").strip()
+                    fname = str(top.get("FileName") or "").strip()
+                    line = int(top.get("Line") or 0)
+                    if fn or (fname and line > 0):
+                        return {
+                            "function": fn or "unknown",
+                            "file": fname or None,
+                            "line": line if line > 0 else None,
+                            "provider": "llvm-symbolizer",
+                        }
+        except (OSError, json.JSONDecodeError, ValueError, subprocess.TimeoutExpired):
+            pass
+    addr2line = shutil.which("addr2line")
+    if addr2line:
+        try:
+            proc = subprocess.run(
+                [addr2line, "-f", "-C", "-e", str(module_path), addr],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if proc.returncode == 0 and len(lines) >= 2 and lines[0] != "??":
+                file_part, _, line_part = lines[1].rpartition(":")
+                line_num = int(line_part.split()[0]) if line_part.split() and line_part.split()[0].isdigit() else None
+                return {
+                    "function": lines[0],
+                    "file": None if file_part in {"", "??"} else file_part,
+                    "line": line_num,
+                    "provider": "addr2line",
+                }
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def parse_frames(text: str, limit: int = 32, *, symbolize: bool = True) -> list[dict[str, Any]]:
     frames: list[dict[str, Any]] = []
     for line in text.splitlines():
         match = STACK_RE.match(line)
-        if not match:
-            continue
-        body = match.group("body")
-        frames.append(
-            {
+        if match:
+            body = match.group("body")
+            entry: dict[str, Any] = {
                 "index": int(match.group("index")),
                 "pc": match.group("pc"),
                 "raw": line.strip()[:2000],
                 "normalized": normalize_frame(body),
             }
-        )
-        if len(frames) >= limit:
-            break
+            loc_match = re.search(r"([^\s():]+\.(?:c|cc|cpp|cxx|h|hpp|rs|go|py|java|js|ts)):(\d+)", body)
+            if loc_match:
+                entry["file"] = loc_match.group(1)
+                entry["line"] = int(loc_match.group(2))
+                prefix = body[: loc_match.start()].strip()
+                fn_clean = prefix.split("(", 1)[0].strip().split()[-1] if prefix else ""
+                if fn_clean and not fn_clean.startswith("("):
+                    entry["function"] = fn_clean
+            elif symbolize:
+                mod = UNSYMBOLIZED_MODULE_RE.search(body)
+                if mod:
+                    resolved = symbolize_address(Path(mod.group("module")), mod.group("offset"))
+                    if resolved:
+                        entry.update({k: v for k, v in resolved.items() if v is not None})
+                        if resolved.get("file") and resolved.get("line"):
+                            entry["normalized"] = normalize_frame(
+                                f"{resolved['function']} {resolved['file']}:{resolved['line']}"
+                            )
+            frames.append(entry)
+            if len(frames) >= limit:
+                break
+            continue
+
+        py_m = PYTHON_FRAME_RE.match(line)
+        if py_m:
+            frames.append(
+                {
+                    "index": len(frames),
+                    "pc": None,
+                    "raw": line.strip()[:2000],
+                    "file": py_m.group("file"),
+                    "line": int(py_m.group("line")),
+                    "function": py_m.group("func"),
+                    "normalized": normalize_frame(f"{py_m.group('func')} {py_m.group('file')}:{py_m.group('line')}"),
+                }
+            )
+            if len(frames) >= limit:
+                break
+            continue
+
+        rust_m = RUST_PANIC_RE.search(line)
+        if rust_m:
+            frames.append(
+                {
+                    "index": len(frames),
+                    "pc": None,
+                    "raw": line.strip()[:2000],
+                    "file": rust_m.group("file"),
+                    "line": int(rust_m.group("line")),
+                    "function": "panic",
+                    "normalized": normalize_frame(f"panic {rust_m.group('file')}:{rust_m.group('line')}"),
+                }
+            )
+            if len(frames) >= limit:
+                break
+            continue
+
+        go_m = GO_FRAME_RE.match(line)
+        if go_m:
+            frames.append(
+                {
+                    "index": len(frames),
+                    "pc": None,
+                    "raw": line.strip()[:2000],
+                    "file": go_m.group("file"),
+                    "line": int(go_m.group("line")),
+                    "normalized": normalize_frame(f"{go_m.group('file')}:{go_m.group('line')}"),
+                }
+            )
+            if len(frames) >= limit:
+                break
+            continue
+
+        kern_m = KERNEL_FRAME_RE.match(line)
+        if kern_m and ("Call Trace:" in text or "KASAN:" in text or "KMSAN:" in text or "KCSAN:" in text or "Oops:" in text):
+            fn = kern_m.group("func")
+            frames.append(
+                {
+                    "index": len(frames),
+                    "pc": None,
+                    "raw": line.strip()[:2000],
+                    "function": fn,
+                    "normalized": normalize_frame(f"{fn}+0x{kern_m.group('off')}"),
+                }
+            )
+            if len(frames) >= limit:
+                break
     return frames
+
+
+def extract_root_cause(
+    text: str,
+    fault: dict[str, Any],
+    frames: list[dict[str, Any]],
+    *,
+    source_root: Path | None = None,
+) -> dict[str, Any]:
+    """Identify the primary application fault site, source snippet, and variant bug pattern."""
+    runtime_markers = (
+        "__asan_", "__interceptor_", "__sanitizer", "libasan", "libc.so", "libc_start",
+        "operator new", "operator delete", "_start", "dump_stack", "kasan_report", "print_report",
+    )
+    app_frame: dict[str, Any] | None = None
+    for frame in frames:
+        raw_low = str(frame.get("raw") or "").lower()
+        if any(marker in raw_low for marker in runtime_markers):
+            continue
+        app_frame = frame
+        break
+    if app_frame is None and frames:
+        app_frame = frames[0]
+
+    source_file = app_frame.get("file") if isinstance(app_frame, dict) else None
+    source_line = app_frame.get("line") if isinstance(app_frame, dict) else None
+    snippet = None
+    offending_line = None
+    if isinstance(source_file, str) and isinstance(source_line, int) and source_line > 0:
+        candidates = [Path(source_file)]
+        if source_root is not None and not Path(source_file).is_absolute():
+            candidates.insert(0, source_root / source_file)
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    src_lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if 1 <= source_line <= len(src_lines):
+                        offending_line = src_lines[source_line - 1].strip()
+                        lo = max(1, source_line - 4)
+                        hi = min(len(src_lines), source_line + 4)
+                        snippet = "\n".join(f"{ln}: {src_lines[ln - 1]}" for ln in range(lo, hi + 1))
+                except OSError:
+                    pass
+                break
+
+    fclass = str(fault.get("class") or "unknown")
+    access = str(fault.get("access") or "unknown")
+    if "use-after-free" in fclass or "use-after-" in fclass or fclass == "double-free":
+        bug_pattern = "uaf-lifetime"
+    elif ("overflow" in fclass or "out-of-bounds" in fclass) and access == "write":
+        bug_pattern = "heap-oob-write"
+    elif ("overflow" in fclass or "out-of-bounds" in fclass) and access == "read":
+        bug_pattern = "heap-oob-read"
+    elif "overflow" in fclass or "out-of-bounds" in fclass:
+        bug_pattern = "buffer-overflow"
+    elif "race" in fclass:
+        bug_pattern = "data-race"
+    elif "uninit" in fclass:
+        bug_pattern = "uninitialized-read"
+    elif fclass == "undefined-behavior" and "integer" in text.lower():
+        bug_pattern = "integer-truncation"
+    else:
+        bug_pattern = fclass
+
+    return {
+        "bugPattern": bug_pattern,
+        "function": app_frame.get("function") if isinstance(app_frame, dict) else None,
+        "file": source_file,
+        "line": source_line,
+        "offendingCode": offending_line,
+        "sourceSnippet": snippet,
+    }
 
 
 def first_fault(text: str, signal_name: str | None, return_code: int | None) -> dict[str, Any]:
@@ -118,8 +362,10 @@ def first_fault(text: str, signal_name: str | None, return_code: int | None) -> 
         match = re.search(pattern, text)
         if match:
             matches.append((match.start(), fault_class, match))
+    generic_wrappers = {"rust-panic", "go-panic", "python-exception"}
     if matches:
-        _, fault_class, match = min(matches, key=lambda item: item[0])
+        specific = [m for m in matches if m[1] not in generic_wrappers]
+        _, fault_class, match = min(specific or matches, key=lambda item: item[0])
         matched_text = match.group(0)
     elif signal_name:
         fault_class = "bare-signal"
@@ -140,11 +386,18 @@ def first_fault(text: str, signal_name: str | None, return_code: int | None) -> 
     pc_match = PC_RE.search(text)
     if access == "execute" and fault_class != "control-flow-corruption":
         fault_class = "control-flow-corruption"
-    if fault_class in {"heap-use-after-free", "stack-use-after-return", "stack-use-after-scope", "use-after-free"}:
+    if fault_class in {
+        "heap-use-after-free",
+        "stack-use-after-return",
+        "stack-use-after-scope",
+        "use-after-free",
+        "kernel-slab-use-after-free",
+        "kernel-use-after-free",
+    }:
         family = "lifetime"
     elif fault_class in MEMORY_SAFETY_CLASSES:
         family = "memory-safety"
-    elif fault_class == "data-race":
+    elif fault_class in {"data-race", "kernel-data-race"}:
         family = "concurrency"
     elif fault_class == "undefined-behavior":
         family = "undefined-behavior"
@@ -324,9 +577,10 @@ def analyze_crash_directory(crash_dir: Path) -> dict[str, Any]:
     minimized = (crash_dir / "minimized.bin").is_file()
     control = primitive_control_evidence(crash_dir, fault)
     assessment = verdict(fault, control)
+    rca = extract_root_cause(text, fault, frames)
     return {
         "schemaVersion": 1,
-        "classifierVersion": 2,
+        "classifierVersion": 3,
         "crashId": record.get("crashId") or crash_dir.name,
         "analyzedAt": utc_now(),
         "rawEvidence": {
@@ -336,6 +590,7 @@ def analyze_crash_directory(crash_dir: Path) -> dict[str, Any]:
             "stdoutTruncatedAtCapture": record.get("stdoutTruncated"),
         },
         "firstFault": {**fault, "topFrame": frames[0] if frames else None},
+        "rootCause": rca,
         "stack": {
             "hash": stack_hash,
             "clusterId": f"SC-{stack_hash[:16]}",
