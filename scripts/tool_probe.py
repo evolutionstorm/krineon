@@ -62,6 +62,15 @@ COMMANDS: dict[str, list[list[str]]] = {
     "afl-showmap": [["afl-showmap", "-h"]],
     "llvm-profdata": [["llvm-profdata", "--version"]],
     "llvm-cov": [["llvm-cov", "--version"]],
+    "gdb": [["gdb", "--version"]],
+    "qemu-system-x86_64": [["qemu-system-x86_64", "--version"]],
+    "qemu-img": [["qemu-img", "--version"]],
+    "bpftrace": [["bpftrace", "--version"]],
+    "trace-cmd": [["trace-cmd", "--version"]],
+    "syz-manager": [["syz-manager", "-help"]],
+    "readelf": [["readelf", "--version"]],
+    "objdump": [["objdump", "--version"]],
+    "nm": [["nm", "--version"]],
     "FuzzilliCli": [["FuzzilliCli", "--help"]],
     "xcrun": [["xcrun", "--find", "clang"]],
     "lldb": [["lldb", "--version"]],
@@ -131,7 +140,12 @@ def command_probe(name: str, variants: list[list[str]]) -> dict[str, Any]:
             and completed.returncode in {0, 1, 2}
             and bool(re.search(r"(?:cpg-neo4j|Usage:|schema)", output, re.I))
         )
-        if completed.returncode == 0 or banner_success or picocli_success:
+        syzkaller_success = (
+            name == "syz-manager"
+            and completed.returncode in {0, 1, 2}
+            and bool(re.search(r"(?:Usage of|syz-manager|manager config)", output, re.I))
+        )
+        if completed.returncode == 0 or banner_success or picocli_success or syzkaller_success:
             result["available"] = True
             result["version"] = version_label(name, output, executable)
             result["probeExitCode"] = completed.returncode
@@ -171,6 +185,10 @@ def build_inventory() -> dict[str, Any]:
             "darwinArm64": "On Apple Silicon, retain arm64 Mach-O architecture evidence, Xcode tool versions, and Darwin Seatbelt checks for browser promotion.",
             "browserReplay": "scripts/chrome_v8_harness.py browser-replay uses direct CDP and does not require Playwright; register an exact sandboxed-chrome binary first.",
             "externalFuzzing": "scripts/fuzzer_orchestrator.py operates pinned AFL++, libFuzzer, and Fuzzilli targets with verified instrumentation, native parallelism, corpus sync, crash forwarding, and coverage rebuilds.",
+            "harnessSynthesis": "scripts/harness_synthesizer.py emits source-bound harness scaffolds and compile-gates them through the offline runtime plane; target ABI adapters remain review-required.",
+            "debuggerIntrospection": "scripts/debugger_introspection.py renders coordinator-signed GDB/LLDB recipes and parses explicitly mapped V8 range observations.",
+            "kernelSandbox": "The kernel-sandbox profile requires exact QEMU/qemu-img identities, KVM, disposable overlays, serial readiness, no guest network, and bounded observer or syzkaller runs.",
+            "binaryLayout": "scripts/binary_layout_analysis.py records build-bound ELF/Mach-O symbols, vtables, return windows, and reviewed struct/slab layouts without guessing runtime addresses.",
             "authority": "Source semantics and controlled runtime evidence decide the security claim.",
         },
     }

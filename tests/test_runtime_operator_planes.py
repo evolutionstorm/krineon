@@ -215,6 +215,26 @@ class RuntimeOperatorPlanesTest(unittest.TestCase):
         finally:
             runtime.close()
 
+    def test_runtime_output_files_are_content_addressed(self) -> None:
+        def runner(recipe, workspace, output):
+            del recipe, workspace
+            (output / "trace.json").write_text('{"node":17}\n', encoding="utf-8")
+            return ProcessObservation(0, b'{"result":"PASS","case":"positive","terminal":"owned"}', b"")
+
+        runtime = ExecutionRuntime(self.root, runner=runner)
+        try:
+            self.create_sessions(runtime.store)
+            result = runtime.run(self.recipe)
+            self.assertEqual(result["state"], "failed")  # alternate regex is intentionally absent.
+            self.assertEqual(result["outputArtifacts"][0]["path"], "trace.json")
+            artifact = result["outputArtifacts"][0]
+            self.assertEqual(
+                hashlib.sha256((self.root / artifact["relative_path"]).read_bytes()).hexdigest(),
+                artifact["sha256"],
+            )
+        finally:
+            runtime.close()
+
     def test_read_only_authenticated_operator_workbench(self) -> None:
         runtime = ExecutionRuntime(self.root, runner=self.runner)
         try:

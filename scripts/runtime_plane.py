@@ -449,6 +449,9 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
     memory = int(sandbox.get("memoryMb") or 0)
     cpus = float(sandbox.get("cpus") or 0)
     pids = int(sandbox.get("pids") or 0)
+    observer_profile = str(sandbox.get("observerProfile") or "none")
+    if observer_profile not in {"none", "debugger"}:
+        raise RuntimePlaneError("sandbox.observerProfile must be none or debugger")
     if not 1 <= timeout <= 7200:
         raise RuntimePlaneError("sandbox.timeoutSeconds must be between 1 and 7200")
     if not 128 <= memory <= 65_536:
@@ -536,6 +539,7 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
         "sandbox": {
             "mode": "docker-offline", "image": image, "timeoutSeconds": timeout,
             "memoryMb": memory, "cpus": cpus, "pids": pids,
+            "observerProfile": observer_profile,
         },
         "network": {"mode": network["mode"]},
         "targetHashes": dict(sorted(normalized_hashes.items())),
@@ -576,6 +580,12 @@ def docker_offline_runner(recipe: dict[str, Any], workspace: Path, output: Path)
         "--mount", f"type=bind,src={output},dst=/evidence",
         "--workdir", "/workspace",
     ]
+    if sandbox.get("observerProfile") == "debugger":
+        if Path(recipe["command"][0]).name not in {"gdb", "lldb"}:
+            raise RuntimePlaneError("debugger observer profile requires gdb or lldb as argv[0]")
+        # The capability is scoped to the container's private PID namespace;
+        # host PID sharing remains absent and the network remains disabled.
+        command.extend(["--cap-add", "SYS_PTRACE"])
     for name, value in sorted(recipe["environment"].items()):
         command.extend(["--env", f"{name}={value}"])
     command.extend([sandbox["image"], *recipe["command"]])
@@ -633,6 +643,28 @@ class ExecutionRuntime:
 
     def close(self) -> None:
         self.store.close()
+
+    def retain_output_artifacts(self, output: Path) -> list[dict[str, Any]]:
+        retained: list[dict[str, Any]] = []
+        total = 0
+        files = sorted(path for path in output.rglob("*") if path.is_file() or path.is_symlink())
+        if len(files) > 256:
+            raise RuntimePlaneError("runtime output exceeds the 256-file retention limit")
+        for path in files:
+            if path.is_symlink() or not path.is_file():
+                raise RuntimePlaneError("runtime output may contain only regular files")
+            size = path.stat().st_size
+            total += size
+            if size > 256 * 1024 * 1024 or total > 512 * 1024 * 1024:
+                raise RuntimePlaneError("runtime output exceeds the bounded artifact size limit")
+            artifact = self.store.add_artifact(path.read_bytes(), "runtime-output")
+            retained.append(
+                {
+                    "path": path.relative_to(output).as_posix(),
+                    **dataclasses.asdict(artifact),
+                }
+            )
+        return retained
 
     def run(
         self,
@@ -753,6 +785,20 @@ class ExecutionRuntime:
             alternate_results = [{"assertion": "alternate-observer-runtime", "passed": False, "expected": "primary execution before observation", "observed": f"{type(exc).__name__}: {exc}"}]
             error_text = f"{type(exc).__name__}: {exc}"
             observation = ProcessObservation(125, b"", error_text.encode("utf-8"))
+        try:
+            output_artifacts = self.retain_output_artifacts(output_dir)
+        except RuntimePlaneError as exc:
+            output_artifacts = []
+            state = "failed"
+            error_text = (error_text + "; " if error_text else "") + str(exc)
+            assertion_results.append(
+                {
+                    "assertion": "bounded-output-retention",
+                    "passed": False,
+                    "expected": "at most 256 regular files and 512 MiB total",
+                    "observed": str(exc),
+                }
+            )
         stdout_artifact = self.store.add_artifact(observation.stdout, "tool-stdout")
         stderr_artifact = self.store.add_artifact(observation.stderr, "tool-stderr")
         observer_stdout_artifact = self.store.add_artifact(
@@ -789,6 +835,7 @@ class ExecutionRuntime:
             },
             "stdout": dataclasses.asdict(stdout_artifact),
             "stderr": dataclasses.asdict(stderr_artifact),
+            "outputArtifacts": output_artifacts,
             "error": error_text,
             "startedAt": started,
             "completedAt": utc_now(),
@@ -988,6 +1035,19 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--reviewer-session", required=True)
     status = commands.add_parser("status", help="show execution-plane state")
     status.add_argument("campaign")
+    kernel_prepare = commands.add_parser(
+        "kernel-prepare", help="validate and coordinator-sign a disposable QEMU/KVM recipe"
+    )
+    kernel_prepare.add_argument("campaign")
+    kernel_prepare.add_argument("spec")
+    kernel_prepare.add_argument("output")
+    kernel_run = commands.add_parser(
+        "kernel-run", help="execute a signed disposable QEMU/KVM overlay recipe"
+    )
+    kernel_run.add_argument("campaign")
+    kernel_run.add_argument("recipe")
+    kernel_run.add_argument("signature")
+    kernel_run.add_argument("output")
     return parser
 
 
@@ -1003,6 +1063,35 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "status":
             print(json.dumps(runtime_status(root), indent=2))
+            return 0
+        if args.command in {"kernel-prepare", "kernel-run"}:
+            try:
+                from .kernel_sandbox import (
+                    KernelSandboxError,
+                    prepare as kernel_prepare,
+                    run as kernel_run,
+                )
+            except ImportError:
+                from kernel_sandbox import KernelSandboxError, prepare as kernel_prepare, run as kernel_run
+            try:
+                if args.command == "kernel-prepare":
+                    spec = contained_path(root, args.spec, "kernel spec")
+                    output = contained_path(root, args.output, "kernel recipe output", must_exist=False)
+                    result = kernel_prepare(root, spec, output)
+                else:
+                    recipe = contained_path(root, args.recipe, "kernel recipe")
+                    signature = contained_path(root, args.signature, "kernel recipe signature")
+                    output = contained_path(root, args.output, "kernel output", must_exist=False)
+                    result = kernel_run(root, recipe, signature, output)
+            except (
+                KernelSandboxError,
+                OSError,
+                ValueError,
+                json.JSONDecodeError,
+                subprocess.SubprocessError,
+            ) as exc:
+                raise RuntimePlaneError(str(exc)) from exc
+            print(json.dumps(result, indent=2, default=str))
             return 0
         runtime = ExecutionRuntime(root)
         try:

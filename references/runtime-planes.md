@@ -38,6 +38,32 @@ through Krineon's signed HTTP or browser broker.
 Literal secret-like environment fields are rejected. Credentials remain in the
 existing private web identity and secret brokers.
 
+Files written to `/evidence` are retained as content-addressed runtime-output
+artifacts. Retention fails closed above 256 regular files, 256 MiB per file, or
+512 MiB total, and rejects symlinks. This is where compiled harnesses, V8 graph
+JSON, coverage, and debugger side artifacts must be written.
+
+A typed `debugger` observer profile is the sole exception to the no-capability
+rule. It accepts only `gdb` or `lldb` as the container command and adds
+`SYS_PTRACE` inside the container's private PID namespace. Host PID sharing,
+networking, writable source mounts, and arbitrary observer profiles remain
+disabled. Use `scripts/debugger_introspection.py` to render and sign its batch
+recipes instead of supplying raw debugger command streams.
+
+Kernel experiments use a separate contract and ledger-facing command path:
+
+```text
+scripts/runtime_plane.py kernel-prepare CAMPAIGN spec.json evidence/kernel/recipe.json
+scripts/runtime_plane.py kernel-run CAMPAIGN evidence/kernel/recipe.json \
+  evidence/kernel/recipe.json.sig evidence/kernel/run-r1
+```
+
+This path requires exact QEMU, qemu-img, and base-image hashes, KVM, serial
+readiness, fixed CPU/memory/time bounds, and guest network mode `none`. It boots
+only a temporary qcow2 overlay. Optional bpftrace/trace-cmd observers and
+syzkaller artifacts are hash-bound; networked syzkaller integrations are
+rejected. See `references/kernel-sandbox.md`.
+
 Initialize the runtime and register the external agent session:
 
 ```text

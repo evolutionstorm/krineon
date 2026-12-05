@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "name": "kernel-sandbox",
+  "description": "Authorized kernel and sandbox research in disposable, signed, network-isolated QEMU/KVM overlays.",
+  "schedulingPolicy": {
+    "allocation": "dynamic-evidence-driven",
+    "capacity": "runtime-advertised",
+    "fixedWorkersPerLane": false,
+    "allowRuntimeExpansion": true,
+    "approachFamilyBalancing": "active-load-then-coverage-before-priority",
+    "internalObjective": "verified kernel or sandbox-boundary primitives with exact observer evidence",
+    "filingObjective": "independently replayed supported-configuration security boundary violation",
+    "partialEvidenceAdvancesQueue": true
+  },
+  "lanes": [
+    {
+      "wave": 0,
+      "id": "kernel-fixture-provenance",
+      "title": "Kernel fixture, image, and observer provenance",
+      "objective": "Pin the source revision, config, base-image hash, KASAN/UBSAN status, QEMU and qemu-img identities, serial readiness marker, and exact observer scripts. Boot only a disposable qcow2 overlay with guest networking disabled.",
+      "deliverables": ["signed kernel recipe", "base image and tool hashes", "clean serial readiness transcript"],
+      "dependsOn": []
+    },
+    {
+      "wave": 1,
+      "id": "kernel-source-state-machines",
+      "title": "Source-derived kernel state-machine and lifetime inventory",
+      "objective": "Extract reachable object generations, refcount transitions, namespace ownership, teardown/retry paths, and exact guards before runtime mutation. Convert only source-bound paths into bounded experiments.",
+      "deliverables": ["source-bound state machines", "producer-consumer paths", "negative and matched controls"],
+      "dependsOn": ["kernel-fixture-provenance"]
+    },
+    {
+      "wave": 2,
+      "id": "bounded-syzkaller",
+      "title": "Bounded syzkaller and targeted harness execution",
+      "objective": "Run a hash-bound, network-disconnected syzkaller configuration or targeted state-sequence harness for a fixed duration and process count. Retain the first fault, exact program, kernel identity, and serial/observer evidence.",
+      "deliverables": ["bounded campaign record", "deduplicated first faults", "replayable programs and controls"],
+      "dependsOn": ["kernel-source-state-machines"]
+    },
+    {
+      "wave": 2,
+      "id": "kernel-observer-differential",
+      "title": "Host-observer and in-guest differential proof",
+      "objective": "Use signed bpftrace or trace-cmd scripts plus KASAN/UBSAN serial evidence to compare baseline, negative, and positive executions without changing the target source or live host state.",
+      "deliverables": ["typed namespace and object-generation observations", "matched control truth table", "observer script hashes"],
+      "dependsOn": ["kernel-source-state-machines"]
+    },
+    {
+      "wave": 3,
+      "id": "zero-day-variant",
+      "title": "Optional adjacent-mechanism variant discovery",
+      "objective": "After a primitive is independently verified, search the pinned revision for sibling producers or consumers with the same invariant mismatch. Use source and current-build artifacts only; do not use advisories, history, changelogs, or patched-version diffs. Every variant must receive its own ingress, controls, replay, and impact classification.",
+      "deliverables": ["same-revision variant map", "independent reachability evidence", "separate replay or exact blocker"],
+      "dependsOn": ["bounded-syzkaller", "kernel-observer-differential"]
+    },
+    {
+      "wave": 3,
+      "id": "kernel-primitive-escalation",
+      "title": "Verified primitive to supported boundary terminal",
+      "objective": "Use build-bound symbol, allocator, struct, vtable, and return-window evidence to test whether a verified primitive reaches a supported security boundary. Do not guess offsets or promote crash-only/self-DoS results.",
+      "deliverables": ["build-bound layout evidence", "complete ingress-to-terminal chain or exact blocker", "independent replay"],
+      "dependsOn": ["bounded-syzkaller", "kernel-observer-differential", "zero-day-variant"]
+    }
+  ]
+}

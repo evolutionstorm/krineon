@@ -376,7 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--program-url")
     parser.add_argument(
         "--profile",
-        choices=("auto", "critical-rce", "chrome-v8", "web-app"),
+        choices=("auto", "critical-rce", "chrome-v8", "web-app", "kernel-sandbox"),
         default="auto",
     )
     parser.add_argument(

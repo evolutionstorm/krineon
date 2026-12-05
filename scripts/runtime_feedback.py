@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from .source_ast import AstUnavailable, language_for_path, parse_path, walk
+except ImportError:
+    from source_ast import AstUnavailable, language_for_path, parse_path, walk
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 HARNESS = PROJECT / "scripts" / "research_harness.py"
@@ -27,6 +32,169 @@ def digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+GUARD_NODE_TYPES = {
+    "if_statement",
+    "while_statement",
+    "do_statement",
+    "for_statement",
+    "switch_statement",
+    "conditional_expression",
+    "match_expression",
+    "match_statement",
+}
+
+
+def _safe_coverage_source(root: Path, filename: str) -> Path | None:
+    raw = Path(filename)
+    candidates = [raw] if raw.is_absolute() else [root / raw]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root.resolve())
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _guard_at_line(path: Path, line: int) -> tuple[str | None, str | None]:
+    """Return the smallest AST guard and its exact source slice at ``line``."""
+    if language_for_path(path) is None:
+        return None, None
+    try:
+        parsed = parse_path(path)
+    except (OSError, AstUnavailable):
+        return None, None
+    matches = []
+    target = max(0, line - 1)
+    for node in walk(parsed.root):
+        if node.type not in GUARD_NODE_TYPES:
+            continue
+        if int(node.start_point[0]) <= target <= int(node.end_point[0]):
+            matches.append(node)
+    if not matches:
+        return None, None
+    guard = min(matches, key=lambda node: int(node.end_byte) - int(node.start_byte))
+    condition = (
+        guard.child_by_field_name("condition")
+        or guard.child_by_field_name("value")
+        or guard.child_by_field_name("predicate")
+    )
+    expression = parsed.text(condition or guard).strip()
+    return expression[:4096], parsed.text(guard)[:8192]
+
+
+def llvm_cov_branch_barriers(export: dict[str, Any], source_root: Path) -> list[dict[str, Any]]:
+    """Lift uncovered llvm-cov branches into source-bound refinement barriers.
+
+    LLVM's JSON schema has changed slightly over time, so only the stable prefix
+    of branch and segment tuples is consumed.  A barrier is reported only when
+    one side of a branch has executed and the other side has not, or when the
+    first counted zero segment follows a covered segment.  No reachability is
+    inferred from a merely red line.
+    """
+    barriers: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int]] = set()
+    for data in export.get("data", []) if isinstance(export.get("data"), list) else []:
+        if not isinstance(data, dict):
+            continue
+        for file_record in data.get("files", []) if isinstance(data.get("files"), list) else []:
+            if not isinstance(file_record, dict):
+                continue
+            filename = str(file_record.get("filename") or "")
+            path = _safe_coverage_source(source_root, filename)
+            if path is None:
+                continue
+            relative = path.relative_to(source_root.resolve()).as_posix()
+            source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            branches = file_record.get("branches")
+            if isinstance(branches, list):
+                for branch in branches:
+                    if not isinstance(branch, list) or len(branch) < 6:
+                        continue
+                    try:
+                        line, column = int(branch[0]), int(branch[1])
+                        true_count, false_count = int(branch[4]), int(branch[5])
+                    except (TypeError, ValueError):
+                        continue
+                    if min(true_count, false_count) != 0 or max(true_count, false_count) <= 0:
+                        continue
+                    key = (relative, line, column)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    expression, source_slice = _guard_at_line(path, line)
+                    barriers.append(
+                        {
+                            "kind": "uncovered-branch-arm",
+                            "file": relative,
+                            "line": line,
+                            "column": column,
+                            "expression": expression,
+                            "sourceSlice": source_slice,
+                            "sourceSha256": source_hash,
+                            "takenCount": max(true_count, false_count),
+                            "missingArm": "true" if true_count == 0 else "false",
+                            "evidence": "llvm-cov-export",
+                        }
+                    )
+            if not isinstance(branches, list) or not branches:
+                previous_covered = False
+                for segment in file_record.get("segments", []) if isinstance(file_record.get("segments"), list) else []:
+                    if not isinstance(segment, list) or len(segment) < 4:
+                        continue
+                    try:
+                        line, column, count = int(segment[0]), int(segment[1]), int(segment[2])
+                    except (TypeError, ValueError):
+                        continue
+                    has_count = bool(segment[3])
+                    if has_count and count == 0 and previous_covered:
+                        key = (relative, line, column)
+                        if key not in seen:
+                            seen.add(key)
+                            expression, source_slice = _guard_at_line(path, line)
+                            barriers.append(
+                                {
+                                    "kind": "first-uncovered-region",
+                                    "file": relative,
+                                    "line": line,
+                                    "column": column,
+                                    "expression": expression,
+                                    "sourceSlice": source_slice,
+                                    "sourceSha256": source_hash,
+                                    "evidence": "llvm-cov-export",
+                                }
+                            )
+                    previous_covered = has_count and count > 0
+    return sorted(barriers, key=lambda row: (row["file"], row["line"], row["column"]))
+
+
+def enrich_coverage_with_barriers(
+    coverage: dict[str, Any] | None, source_root: Path | None
+) -> dict[str, Any] | None:
+    if coverage is None or source_root is None:
+        return coverage
+    enriched = dict(coverage)
+    barriers = llvm_cov_branch_barriers(coverage, source_root.resolve())
+    enriched["coverageBarriers"] = barriers
+    if barriers:
+        existing = coverage.get("coverageHoles")
+        enriched["coverageHoles"] = [
+            *(existing if isinstance(existing, list) else []), *barriers
+        ]
+        enriched["harnessRefinement"] = {
+            "kind": "source-bound-branch-barrier",
+            "barrier": barriers[0],
+            "instruction": (
+                "Refine only the seed generator or mutator needed to satisfy this exact "
+                "expression; preserve the existing negative and baseline cases."
+            ),
+            "promotionAuthorized": False,
+        }
+    return enriched
 
 
 def unique_crashes(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -230,7 +398,7 @@ def coverage_state(record: dict[str, Any] | None) -> dict[str, Any]:
         or plateau_summary.get("reached")
         or record.get("plateauReached")
     )
-    holes = record.get("coverageHoles") or coverage.get("holes") or []
+    holes = record.get("coverageHoles") or record.get("coverageBarriers") or coverage.get("holes") or []
     return {
         "newEdges": new_edges,
         "plateau": plateau,
@@ -289,6 +457,22 @@ def decide(
             "machineEvidence": True,
             "successCriterion": "coordinator replay reproduces the violation while the enforcing negative control restores the invariant",
         }
+    elif coverage_row["holes"] and coverage_row["holes"][0].get("kind") in {
+        "uncovered-branch-arm",
+        "first-uncovered-region",
+    }:
+        barrier = coverage_row["holes"][0]
+        action = {
+            "kind": "refine-mutator-for-branch-barrier",
+            "reason": "llvm-cov identified an exact source-bound branch barrier",
+            "target": f"{barrier.get('file')}:{barrier.get('line')}",
+            "machineEvidence": True,
+            "branchBarrier": barrier,
+            "successCriterion": (
+                "a reviewed seed or custom-mutator refinement reaches this exact branch arm "
+                "without regressing the baseline and negative controls"
+            ),
+        }
     elif coverage_row["plateau"] and consumer is not None:
         action = {
             "kind": "change-harness-or-grammar",
@@ -298,6 +482,8 @@ def decide(
             "successCriterion": "a justified harness or structured grammar change reaches the source-mapped consumer and records new edges",
             "unresolvedPath": consumer.get("id"),
         }
+        if coverage_row["holes"]:
+            action["branchBarrier"] = coverage_row["holes"][0]
     elif coverage_row["newEdges"] > 0:
         action = {
             "kind": "continue-bounded-corpus-growth",
@@ -375,6 +561,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("semantic_ir", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--coverage", type=Path)
+    parser.add_argument(
+        "--coverage-source-root",
+        type=Path,
+        help="source root used to bind llvm-cov file/line barriers to exact AST guards",
+    )
     parser.add_argument("--crash", action="append", type=Path, default=[])
     parser.add_argument("--observation", action="append", type=Path, default=[])
     parser.add_argument("--campaign", type=Path)
@@ -383,6 +574,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ir = read_object(args.semantic_ir.expanduser().resolve())
         coverage = read_object(args.coverage.expanduser().resolve()) if args.coverage else None
+        coverage = enrich_coverage_with_barriers(
+            coverage,
+            args.coverage_source_root.expanduser().resolve()
+            if args.coverage_source_root
+            else None,
+        )
         crashes = [read_object(path.expanduser().resolve()) for path in args.crash]
         observations = [read_object(path.expanduser().resolve()) for path in args.observation]
         decision = decide(ir, coverage=coverage, crashes=crashes, observations=observations)

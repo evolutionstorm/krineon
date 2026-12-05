@@ -138,6 +138,17 @@ validation tasks; they never create findings directly.
 | `minidump_stackwalk` | Stable stack recovery from minidumps | Chromium and crash-reporting targets |
 | Node.js and a lockfile-aware package manager | Production JavaScript builds and persistent test workers | React, Next.js, Node.js, and web tooling |
 | Rust and Cargo | Reproducible Rust builds and sanitizer-compatible test targets | Rust projects |
+| QEMU/KVM, qemu-img, bpftrace, and syzkaller | Signed disposable kernel overlays and host-side observer evidence | `kernel-sandbox` campaigns |
+
+`scripts/harness_synthesizer.py` turns parser, protocol, and state-machine
+leads into source-hashed libFuzzer, multi-call state-sequence,
+FuzzTest/protobuf, or Fuzzilli-template scaffolds. A reviewed adapter supplies
+the target ABI; Krineon does not guess it. Compile verification runs through
+the digest-pinned offline runtime plane. `scripts/debugger_introspection.py`
+renders coordinator-signed GDB/LLDB observations and parses explicitly mapped
+V8 TurboFan/Maglev range traces. `scripts/binary_layout_analysis.py` produces
+offline build-ID, symbol, vtable, struct/slab, and return-window evidence bound
+to one artifact hash.
 
 For Chromium and V8, also install `depot_tools` (`gclient`, `gn`, and
 `autoninja`), Ninja, Clang, `llvm-symbolizer`, a sandboxed Chrome or Chromium

@@ -383,6 +383,10 @@ def normalize_lead(
         raw_evidence = []
     evidence = sorted(set(str(item) for item in [*default_evidence, *raw_evidence] if item))
     lead = dict(raw)
+    harness_relevant = any(
+        marker in f"{kind} {title} {family}".lower()
+        for marker in ("parser", "protocol", "state", "consumer-disagreement", "deserial", "decoder")
+    )
     lead.update(
         {
             "id": stable_lead_id(tool, kind, location, title),
@@ -404,6 +408,19 @@ def normalize_lead(
                 "gitHistoryUsed": False,
                 "patchedVersionDiffUsed": False,
                 "internetPatchDiffUsed": False,
+            },
+            "harnessSynthesis": {
+                "eligible": harness_relevant,
+                "preferredKind": (
+                    "state-sequence"
+                    if any(marker in f"{kind} {title}".lower() for marker in ("state", "protocol"))
+                    else "libfuzzer"
+                ),
+                "tool": "scripts/harness_synthesizer.py",
+                "requiresReviewedAdapter": True,
+                "reason": "convert the source-bound lead into a compile-gated target harness"
+                if harness_relevant
+                else "lead is not yet classified as a parser, protocol, or state-machine target",
             },
         }
     )
@@ -1218,11 +1235,19 @@ def ingest_run(campaign_root: Path, run_path: Path, max_leads: int) -> int:
         lead_id = str(lead["id"])
         task_id = "static-" + lead_id.removeprefix("SL-").lower()
         if not task_exists(database, task_id):
+            synthesis = lead.get("harnessSynthesis") if isinstance(lead.get("harnessSynthesis"), dict) else {}
+            harness_instruction = (
+                f" If the source path survives review, generate a {synthesis.get('preferredKind')} harness with "
+                "scripts/harness_synthesizer.py and require an offline compile pass before fuzzing."
+                if synthesis.get("eligible")
+                else ""
+            )
             objective = (
                 f"Validate or falsify evidence lead {lead_id} at {lead.get('location')}. "
                 f"Inspect the pinned source manually, establish attacker control and guards, then re-execute the recorded differential on a stock build. "
                 f"Provenance: {lead['provenance']['runRecord']}; evidence: {', '.join(lead.get('evidence', []))}. "
                 "Do not promote the analyzer or differential hit itself as a finding."
+                + harness_instruction
             )
             command = [
                 sys.executable,

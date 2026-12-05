@@ -296,6 +296,13 @@ def _new_candidate(
             "prove concrete from-state, to-state, trigger, and effects",
             "run the cheapest distinguishing experiment for unresolved behavior",
         ],
+        "harnessSynthesis": {
+            "eligible": True,
+            "preferredKind": "state-sequence",
+            "tool": "scripts/harness_synthesizer.py",
+            "requiresReviewedAdapter": True,
+            "reason": "drive the observed transitions as a bounded multi-call sequence after ABI review",
+        },
     }
 
 
@@ -752,6 +759,23 @@ def discover_state_machines(
                             "fileSha256": digest,
                         },
                     )
+
+    for row in candidates.values():
+        source_evidence = next(
+            (
+                item
+                for item in row.get("evidence", [])
+                if isinstance(item, dict) and item.get("fileSha256")
+            ),
+            None,
+        )
+        reference = str((source_evidence or {}).get("reference") or "")
+        line_match = re.search(r":(\d+)$", reference)
+        row["source"] = {
+            "path": row["component"],
+            "sha256": str((source_evidence or {}).get("fileSha256") or ""),
+            "line": int(line_match.group(1)) if line_match else 0,
+        }
 
     ranked = sorted(
         candidates.values(),

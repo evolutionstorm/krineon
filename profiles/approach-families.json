@@ -322,6 +322,14 @@
       "web-blinded-evaluation": ["validation-replay", "web-controlled-broker"],
       "web-evidence-finding-gate": ["validation-replay", "web-controlled-broker"],
       "web-root-synthesis": ["chain-composition", "validation-replay"]
+    },
+    "kernel-sandbox": {
+      "kernel-fixture-provenance": ["campaign-foundation", "stock-reachability"],
+      "kernel-source-state-machines": ["state-machine-invariants", "memory-lifetime", "sandbox-capability"],
+      "bounded-syzkaller": ["structured-generation", "memory-lifetime"],
+      "kernel-observer-differential": ["validation-replay", "sandbox-capability"],
+      "zero-day-variant": ["blocker-alternative-route", "dependency-integration"],
+      "kernel-primitive-escalation": ["memory-lifetime", "sandbox-capability", "execution-sink-backtrace", "chain-composition"]
     }
   }
 }

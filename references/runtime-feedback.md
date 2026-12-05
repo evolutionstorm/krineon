@@ -37,3 +37,11 @@ execute
 
 Coverage is a search signal. It does not establish attacker control,
 authorization failure, memory controllability, or impact.
+
+When the coverage input is raw `llvm-cov export` JSON, pass
+`--coverage-source-root`. Krineon records only asymmetric branches (one arm was
+taken and the other was not) or the first zero-count region after a covered
+region. It resolves the smallest Tree-sitter guard at that file and line, binds
+the source hash and exact expression, and emits a `harnessRefinement` record.
+That record instructs a worker to refine the mutator or seeds for the exact
+barrier; it does not claim the red branch is reachable.

@@ -213,7 +213,7 @@ WEB_REPORTABLE_GATES = WEB_CANDIDATE_GATES + (
     "source_refs_verified",
 )
 
-PROFILE_NAMES = ("critical-rce", "chrome-v8", "web-app")
+PROFILE_NAMES = ("critical-rce", "chrome-v8", "web-app", "kernel-sandbox")
 STATE_MACHINE_LANES = {
     "state-machine-analysis",
     "v8-state-machine-analysis",
@@ -2566,6 +2566,8 @@ def provision_workspace(
         )
     if campaign.get("profile") == "web-app":
         reference_names.extend(("web-app.md", "safety.md"))
+    if campaign.get("profile") == "kernel-sandbox":
+        reference_names.extend(("kernel-sandbox.md", "safety.md"))
         web_contract_path = root / "web-campaign.json"
         if web_contract_path.is_file():
             web_contract = read_json(web_contract_path)

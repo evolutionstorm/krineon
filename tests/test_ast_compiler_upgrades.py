@@ -53,6 +53,9 @@ def test_state_inventory_tracks_non_state_named_field_and_dominating_guard() -> 
         assert candidate["stateMutatingMethods"] == ["start", "reset"]
         assert candidate["dominatingGuards"][0]["astNode"] == "if_statement"
         assert set(candidate["observedStateTokens"]) == {"Cold", "Hot"}
+        assert candidate["source"]["path"] == "machine.cc"
+        assert len(candidate["source"]["sha256"]) == 64
+        assert candidate["harnessSynthesis"]["preferredKind"] == "state-sequence"
         assert record["astFilesScanned"] == 1
 
 
