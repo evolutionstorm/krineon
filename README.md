@@ -212,68 +212,43 @@ targets. Krineon records Mach-O architecture evidence and validates Chromium's
 Darwin Seatbelt sandbox without relying on Linux `/proc`. See
 [macOS arm64 campaigns](references/macos-arm64.md).
 
-## One-command setup for Codex, OpenCode, OMP, and Antigravity
+## Setup for Codex, OpenCode, OMP, and Antigravity
 
-Link Krineon into all four client skill directories at once (dry-run by default; pass `--apply` to create symlinks), verify active runtime detection, and generate compact client-native worker packets:
-
-```bash
-scripts/krineon setup-clients --client all --apply
-scripts/krineon --compact client-info
-scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet --client auto --task-id "$TASK_ID"
-```
-
-`scripts/krineon` automatically activates `.venv` and prepends `~/.local/share/krineon/tools/bin` to `PATH` inside every fresh Codex, OpenCode, OMP, or Antigravity subshell. Native OpenCode subagents (`.opencode/agents/`) and slash commands (`.opencode/commands/`), Antigravity workspace skill (`.agents/skills/krineon/SKILL.md`) and opt-in lifecycle hook (`.agents/hooks.json`), plus a shared root `AGENTS.md`, are included out of the box.
-
-## Start with Codex
-
-### Load the skill in Codex
-
-Run these commands once:
+Clone Krineon once and link it into all four client skill directories with one
+command (dry-run by default; pass `--apply` to create symlinks):
 
 ```bash
 git clone https://github.com/evolutionstorm/krineon.git
 cd krineon
-mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
-ln -s "$PWD" "${CODEX_HOME:-$HOME/.codex}/skills/krineon"
+scripts/krineon setup-clients --client all --apply
+scripts/krineon --compact client-info
 ```
 
-If the destination already exists, remove or rename that installation before
-you create the link. Start a new Codex session after installation.
+| Client | Global skill link | Launch & invoke | Runtime adapter & extras |
+| --- | --- | --- | --- |
+| **Antigravity** (`agy` / 2.0 / IDE) | `~/.gemini/config/skills/krineon` | `agy` → `krineon` skill | [references/antigravity.md](references/antigravity.md) · `.agents/skills/krineon/SKILL.md`, opt-in `.agents/hooks.json`, root `AGENTS.md` |
+| **Codex** | `${CODEX_HOME:-~/.codex}/skills/krineon` | `codex` → `$krineon` | [references/codex.md](references/codex.md) · root `AGENTS.md` |
+| **OpenCode** | `~/.config/opencode/skills/krineon` | `opencode` → `@krineon` | [references/opencode.md](references/opencode.md) · `.opencode/agents/`, `/krineon-*` commands (restart OpenCode after linking) |
+| **OMP** | `~/.omp/agent/skills/krineon` | `omp` → `/skill:krineon` | [references/omp.md](references/omp.md) · `omp read skill://krineon`; use `--wait-async` + `--max-time` headless |
 
-Open the authorized target checkout:
+`scripts/krineon` automatically activates `.venv` and prepends
+`~/.local/share/krineon/tools/bin` to `PATH` inside every fresh client subshell.
+In all four clients, the top-level session remains the coordinator—retaining
+authorization, literal credentials, browser state, MCP dispatch, budgets,
+cleanup, and final replay—while isolated workers receive redacted evidence and
+submit durably to `orchestration.db`.
 
-```bash
-cd /path/to/authorized-target
-codex
-```
+### Load the skill in Codex
 
-Start the campaign with this prompt:
-
-```text
-$krineon Read PROGRAM_RULES.md (if present) and run the full Krineon zero-day
-research methodology on this pinned checkout to find a complete Critical, RCE,
-sandbox-escape, or zero-day chain. Stay strictly first-principles (no git
-history, blame, or patch diffs) and test only in an owned local environment
-(never live systems). Follow references/codex.md and AGENTS.md: run
-`scripts/krineon --compact client-info`, initialize the fast local lab with
-`quickstart` and `build --extract-bitcode`, map architecture/trust boundaries
-and state machines, run all available static/CPG analyzers and `query-code`
-slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3 SMT barrier
-solving + `audit-binary`, and coordinate parallel isolated workers via
-`worker-packet --client codex` and `spawn_agent(fork_turns="none")` binding
-`codex:<id>` with `register-self`. Never promote static leads or single
-crashes: require `freeze`, `hypothesize` (baseline/negative/positive),
-`run-experiment`, independent fresh-identity `replay`, `hunt-variants`, and
-`verify-patch` before reporting.
-```
-
-The root Codex agent coordinates workers through the durable Krineon queue. For
-details, see the [Codex runtime adapter](references/codex.md).
+If you prefer manual linking in Codex, create `${CODEX_HOME:-$HOME/.codex}/skills/krineon`
+pointing at your Krineon checkout, restart Codex, open the authorized target
+checkout, and invoke `$krineon` using the Codex prompt below (see the
+[Codex runtime adapter](references/codex.md)).
 
 ### Start with only the program rules
 
-If you do not have a checkout, attach or paste the program rules and use this
-prompt:
+If you do not have a checkout yet, attach or paste `PROGRAM_RULES.md` in any
+client (swapping `$krineon` for `@krineon`, `/skill:krineon`, or `Use the krineon skill`):
 
 ```text
 $krineon Use the attached program rules as campaign intake. Resolve the
@@ -283,167 +258,6 @@ live-system access, or a broader authorization boundary.
 ```
 
 Krineon records an unresolved source or scope choice instead of guessing.
-
-## Start with OpenCode
-
-### Load the skill in OpenCode
-
-For use from any authorized target checkout, install the skill globally:
-
-```bash
-git clone https://github.com/evolutionstorm/krineon.git
-cd krineon
-mkdir -p "$HOME/.config/opencode/skills"
-ln -s "$PWD" "$HOME/.config/opencode/skills/krineon"
-```
-
-If the destination already exists, remove or rename that installation first.
-Quit and restart OpenCode after installing or changing the skill; discovery and
-configuration are loaded at startup.
-
-The repository also includes `.opencode/skills/krineon/SKILL.md`, so OpenCode
-can discover the skill automatically when started inside this checkout. Use
-the global link above when working in a separate target checkout.
-
-Open the authorized target:
-
-```bash
-cd /path/to/authorized-target
-opencode
-```
-
-Start the campaign with this prompt:
-
-```text
-@krineon Read PROGRAM_RULES.md (if present) and run the full Krineon zero-day
-research methodology on this pinned checkout to find a complete Critical, RCE,
-sandbox-escape, or zero-day chain. Stay strictly first-principles (no git
-history, blame, or patch diffs) and test only in an owned local environment
-(never live systems). Follow references/opencode.md and AGENTS.md: run
-`scripts/krineon --compact client-info`, initialize the fast local lab with
-`quickstart` and `build --extract-bitcode`, map architecture/trust boundaries
-and state machines, run all available static/CPG analyzers and `query-code`
-slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3 SMT barrier
-solving + `audit-binary`, and coordinate parallel OpenCode `task` workers via
-`worker-packet --client opencode` (`krineon-researcher` / `explore`, fresh
-`krineon-verifier` for replay) binding `opencode:<session-id>` with
-`register-self`. Never promote static leads or single crashes: require `freeze`,
-`hypothesize` (baseline/negative/positive), `run-experiment`, independent
-fresh-identity `replay`, `hunt-variants`, and `verify-patch` before reporting.
-```
-
-The primary OpenCode agent remains the coordinator. It uses `task` workers and
-the durable Krineon queue; a finished task is not a substitute for a submitted
-result or independent replay. If the skill is not listed, verify its
-frontmatter, the installation path, and that `permission.skill` does not deny
-`krineon`.
-
-For web campaigns, the primary OpenCode agent retains credentials, browser
-state, MCP dispatch, budgets, and cleanup. Subagents receive redacted evidence
-and propose experiments. See the
-[OpenCode runtime adapter](references/opencode.md).
-
-## Start with OMP
-
-Run these commands once:
-
-```bash
-git clone https://github.com/evolutionstorm/krineon.git
-cd krineon
-mkdir -p "$HOME/.omp/agent/skills"
-ln -s "$PWD" "$HOME/.omp/agent/skills/krineon"
-omp read skill://krineon
-```
-
-Open the authorized target checkout and start OMP:
-
-```bash
-cd /path/to/authorized-target
-omp
-```
-
-Start the campaign with this prompt:
-
-```text
-/skill:krineon Read PROGRAM_RULES.md (if present) and run the full Krineon
-zero-day research methodology on this pinned checkout to find a complete
-Critical, RCE, sandbox-escape, or zero-day chain. Stay strictly first-principles
-(no git history, blame, or patch diffs) and test only in an owned local
-environment (never live systems). Read skill://krineon/references/omp.md and
-AGENTS.md: run `scripts/krineon --compact client-info`, initialize the fast
-local lab with `quickstart` and `build --extract-bitcode`, map architecture,
-trust boundaries, and state machines, run all available static/CPG analyzers and
-`query-code` slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3
-SMT barrier solving + `audit-binary`, and dispatch parallel `task` batches with
-shared `context` via `worker-packet --client omp` where each child binds
-`omp:$PI_SESSION_ID` with `register-self`. Never promote static leads or single
-crashes: require `freeze`, `hypothesize` (baseline/negative/positive),
-`run-experiment`, independent fresh-session `replay`, `hunt-variants`, and
-`verify-patch` before reporting.
-```
-
-For a headless OMP campaign, configure `--wait-async` and an appropriate
-`--max-time` value so the session retains active workers.
-
-For web campaigns, the top-level OMP session retains credentials, browser
-state, MCP dispatch, budgets, and cleanup. Task workers receive redacted
-evidence and propose experiments. See the
-[OMP runtime adapter](references/omp.md).
-
-## Start with Antigravity
-
-Install the skill globally so Antigravity (`agy` CLI, Antigravity 2.0, or
-Antigravity IDE) discovers `krineon` in every workspace:
-
-```bash
-git clone https://github.com/evolutionstorm/krineon.git
-cd krineon
-scripts/krineon setup-clients --client antigravity --apply
-```
-
-This symlinks `~/.gemini/config/skills/krineon` to your Krineon checkout. Inside
-the Krineon repo itself, Antigravity also auto-discovers root `AGENTS.md`,
-`.agents/skills/krineon/SKILL.md`, and the opt-in guardrail hook in
-`.agents/hooks.json` (`"enabled": false` by default).
-
-Open the authorized target checkout and start Antigravity:
-
-```bash
-cd /path/to/authorized-target
-agy
-```
-
-Start the campaign with this prompt:
-
-```text
-Use the krineon skill. Read PROGRAM_RULES.md (if present) and run the full
-Krineon zero-day research methodology on this pinned checkout to find a complete
-Critical, RCE, sandbox-escape, or zero-day chain. Stay strictly first-principles
-(no git history, blame, or patch diffs) and keep all local-lab builds, probes,
-and fuzzing inside Standard Sandbox Mode (BypassSandbox: false) — never test
-live systems. Follow references/antigravity.md and AGENTS.md: run
-`scripts/krineon --compact client-info`, initialize the fast local lab with
-`quickstart` and `build --extract-bitcode`, map architecture/trust boundaries
-and state machines, run all available static/CPG analyzers and `query-code`
-slices, drive closed-loop `hunt` fuzzing + harness synthesis + Z3 SMT barrier
-solving + `audit-binary`, and coordinate isolated parallel workers via
-`worker-packet --client antigravity` using `invoke_subagent` (`TypeName="self"`,
-`Workspace="share"`, or `TypeName="research"` for read-only analysis) and
-`run_workflow` for multi-module fan-outs, with each subagent binding
-`antigravity:$ANTIGRAVITY_CONVERSATION_ID` via `register-self`. Never promote
-static leads or single crashes: require `freeze`, `hypothesize`
-(baseline/negative/positive), `run-experiment`, independent fresh-conversation
-`replay` via a brand-new `invoke_subagent`, `hunt-variants`, and `verify-patch`
-before reporting.
-```
-
-The root Antigravity conversation remains coordinator, keeping local-lab builds
-and fuzzing in Standard Sandbox Mode (`BypassSandbox: false`), delegating
-parallel slices via `invoke_subagent` (`Workspace="share"`) or `run_workflow`,
-and binding immutable `antigravity:$ANTIGRAVITY_CONVERSATION_ID` identities via
-`scripts/krineon register-self`. For web campaigns, the root conversation
-retains credentials, browser state, MCP dispatch, budgets, and cleanup. See the
-[Antigravity runtime adapter](references/antigravity.md).
 
 ## Copy-paste full zero-day research prompts
 
