@@ -6,6 +6,27 @@ vulnerabilities, remote code execution (RCE), sandbox escapes, and zero-days.
 Web-application campaigns additionally accept independently reproduced,
 program-eligible High-severity security invariant violations.
 
+## Division of labor
+
+Krineon is a research coordinator, falsification system, and evidence gate; it
+is not a standalone semantic vulnerability oracle. Its built-in extractors and
+adapters produce bounded, provenance-linked signals and coverage gaps. A
+frontier reasoning model still supplies most target-specific semantic analysis,
+cross-component chain construction, and custom harness work, including Joern
+queries, debugger or bpftrace probes, and C, JavaScript, or Python reproducers.
+An empty extractor result never means that a target is safe.
+
+This division of labor has already supported campaigns that produced concrete
+results such as the MongoDB 9.0.2 WiredTiger backup-metadata RCE, Node.js 26.2.0
+static-`onread` buffer aliasing through UAF/RCE, an upb stale `StringView` after
+failed `oneof` decode, gVisor hostinet `SO_REUSEPORT` UID collapse, and React
+Flight/Next.js serialization and cache chains. Krineon's contribution is the
+methodology that keeps that model-led work falsifiable: pinned artifacts,
+explicit invariants, enforcing controls, independent replay, retained raw
+evidence, and promotion gates. Improving the built-in semantic tooling reduces
+manual model work; it is not a prerequisite for the methodology to produce
+high-quality results.
+
 For shipped binaries, generated bundles, JavaScript or Electron packages, and
 other artifacts that source alone cannot explain, Krineon can consume evidence
 from an existing local REA installation. It binds the evidence to unchanged

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import shutil
 import subprocess
@@ -118,6 +119,68 @@ def controlled_pc_assertion(case: dict[str, Any]) -> bool:
     )
 
 
+def debugger_output_assertion(case: dict[str, Any]) -> bool:
+    assertions = case.get("assertions")
+    return isinstance(assertions, list) and any(
+        isinstance(value, dict)
+        and str(value.get("kind") or "").startswith("debugger-output-")
+        for value in assertions
+    )
+
+
+def debugger_observer(case: dict[str, Any]) -> bool:
+    observer = case.get("observer")
+    return isinstance(observer, dict) and observer.get("kind") == "debugger"
+
+
+def debugger_commands(
+    observer: dict[str, Any],
+    *,
+    kind: str,
+    controlled_pc: bool,
+    challenge: str,
+    case_name: str,
+    repetition: int,
+) -> list[str]:
+    """Return a bounded debugger command sequence with exactly one launch."""
+
+    configured = observer.get("commands")
+    if configured is None:
+        if kind == "gdb":
+            commands = ["set pagination off", "run", "info inferiors"]
+            if controlled_pc:
+                commands.append("info registers")
+        else:
+            commands = ["run", "process status"]
+            if controlled_pc:
+                commands.append("register read pc rip eip")
+    else:
+        if (
+            not isinstance(configured, list)
+            or not configured
+            or len(configured) > 64
+            or not all(
+                isinstance(value, str)
+                and value.strip()
+                and len(value) <= 4096
+                and not any(character in value for character in "\x00\r\n")
+                for value in configured
+            )
+        ):
+            raise RuntimeError(
+                "observer.commands must contain 1..64 bounded single-line commands"
+            )
+        commands = [
+            replace_tokens(value, challenge, case_name, repetition)
+            for value in configured
+        ]
+    if sum(command.strip() == "run" for command in commands) != 1:
+        raise RuntimeError(
+            "debugger observer commands must contain exactly one literal run command"
+        )
+    return commands
+
+
 def execute_with_debugger(
     *,
     root: Path,
@@ -127,25 +190,38 @@ def execute_with_debugger(
     environment: dict[str, str],
     timeout: float,
     stdin: bytes,
-) -> tuple[int | None, int, int, bool, bytes, dict[str, Any] | None, dict[str, Any]]:
-    """Run a chosen-PC case under a system-managed GDB or LLDB observer."""
+    run_dir: Path,
+) -> tuple[
+    int | None,
+    int,
+    int,
+    bool,
+    bytes,
+    bytes,
+    bytes,
+    dict[str, Any] | None,
+    dict[str, Any],
+]:
+    """Run a case under a hash-bound GDB or LLDB observer."""
 
-    if stdin:
-        raise RuntimeError("controlled-pc debugger cases require an empty stdinTemplate")
-    assertions = case.get("assertions", [])
-    if any(value.get("kind") != "controlled-pc" for value in assertions):
-        raise RuntimeError("controlled-pc debugger cases may contain only controlled-pc assertions")
     observer = case.get("observer")
     if not isinstance(observer, dict) or observer.get("kind") != "debugger":
-        raise RuntimeError("controlled-pc requires observer.kind=debugger")
+        raise RuntimeError("debugger assertions require observer.kind=debugger")
     kind = str(observer.get("tool") or "")
-    located = shutil.which(kind)
-    if located is None:
-        raise RuntimeError(f"required system debugger is unavailable: {kind}")
-    debugger = Path(located).resolve()
+    explicit_path = observer.get("path")
+    if explicit_path is not None:
+        debugger_candidate = Path(str(explicit_path)).expanduser()
+        if not debugger_candidate.is_absolute():
+            raise RuntimeError("observer.path must be an absolute debugger path")
+        debugger = debugger_candidate.resolve()
+    else:
+        located = shutil.which(kind)
+        if located is None:
+            raise RuntimeError(f"required installed debugger is unavailable: {kind}")
+        debugger = Path(located).resolve()
     trusted, reason = trusted_debugger_binary(root, debugger, kind)
     if not trusted:
-        raise RuntimeError("untrusted controlled-pc observer: " + reason)
+        raise RuntimeError(f"untrusted debugger observer {debugger}: {reason}")
     version = subprocess.run(
         [str(debugger), "--version"],
         check=False,
@@ -155,36 +231,63 @@ def execute_with_debugger(
     version_bytes = version.stdout + version.stderr
     if version.returncode != 0:
         raise RuntimeError("system debugger version probe failed")
+    commands = debugger_commands(
+        observer,
+        kind=kind,
+        controlled_pc=controlled_pc_assertion(case),
+        challenge=environment["KRINEON_CHALLENGE_HEX"],
+        case_name=environment["KRINEON_CASE"],
+        repetition=int(environment["KRINEON_REPETITION"]),
+    )
+    requested_commands = list(commands)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    inferior_stdin_path = run_dir / "inferior.stdin"
+    inferior_stdout_path = run_dir / "inferior.stdout"
+    inferior_stderr_path = run_dir / "inferior.stderr"
+    inferior_stdin_path.write_bytes(stdin)
+    stdin_argument = shlex.quote(str(inferior_stdin_path))
+    stdout_argument = shlex.quote(str(inferior_stdout_path))
+    stderr_argument = shlex.quote(str(inferior_stderr_path))
     if kind == "gdb":
+        inferior_arguments = shlex.join(command[1:])
+        launch_prefix = "run" + (
+            f" {inferior_arguments}" if inferior_arguments else ""
+        )
+        commands = [
+            (
+                f"{launch_prefix} < {stdin_argument} > {stdout_argument} "
+                f"2> {stderr_argument}"
+                if value.strip() == "run"
+                else value
+            )
+            for value in commands
+        ]
         observer_command = [
             str(debugger),
             "-q",
             "-nx",
             "-batch",
-            "-ex",
-            "set pagination off",
-            "-ex",
-            "run",
-            "-ex",
-            "info inferiors",
-            "-ex",
-            "info registers",
-            "--args",
-            *command,
+            "--se=" + command[0],
         ]
+        for value in commands:
+            observer_command.extend(["-ex", value])
     else:
+        commands = [
+            (
+                "process launch "
+                f"-i {stdin_argument} -o {stdout_argument} -e {stderr_argument}"
+                if value.strip() == "run"
+                else value
+            )
+            for value in commands
+        ]
         observer_command = [
             str(debugger),
             "--batch",
-            "-o",
-            "run",
-            "-o",
-            "process status",
-            "-o",
-            "register read pc rip eip",
-            "--",
-            *command,
         ]
+        for value in commands:
+            observer_command.extend(["-o", value])
+        observer_command.extend(["--", *command])
     process = subprocess.Popen(
         observer_command,
         cwd=cwd,
@@ -206,8 +309,30 @@ def execute_with_debugger(
             process.kill()
         debugger_stdout, debugger_stderr = process.communicate()
     raw = debugger_stdout + b"\n--- STDERR ---\n" + debugger_stderr
+    try:
+        target_stdout = inferior_stdout_path.read_bytes()
+    except OSError:
+        target_stdout = b""
+    try:
+        target_stderr = inferior_stderr_path.read_bytes()
+    except OSError:
+        target_stderr = b""
+    for temporary_path in (
+        inferior_stdin_path,
+        inferior_stdout_path,
+        inferior_stderr_path,
+    ):
+        try:
+            temporary_path.unlink()
+        except OSError:
+            pass
     observation = parse_debugger_observation(raw, kind)
     target_pid = int(observation.get("targetPid")) if observation else -1
+    target_return_code = (
+        int(observation["targetReturnCode"])
+        if observation and "targetReturnCode" in observation
+        else None
+    )
     retained = {
         "source": "trusted-debugger",
         "kind": kind,
@@ -215,10 +340,25 @@ def execute_with_debugger(
         "sha256": sha256_file(debugger),
         "versionSha256": sha256_bytes(version_bytes),
         "observerPid": process.pid,
+        "debuggerReturnCode": process.returncode,
         "command": observer_command,
+        "configuredCommands": requested_commands,
+        "executedCommands": commands,
+        "ownerUid": debugger.stat().st_uid if os.name == "posix" else None,
+        "trustReason": reason,
         "rawBytes": raw,
     }
-    return process.returncode, target_pid, process.pid, timed_out, raw, observation, retained
+    return (
+        target_return_code,
+        target_pid,
+        process.pid,
+        timed_out,
+        target_stdout,
+        target_stderr,
+        raw,
+        observation,
+        retained,
+    )
 
 
 def execute_case(
@@ -276,15 +416,26 @@ def execute_case(
         "KRINEON_CASE": name,
         "KRINEON_REPETITION": str(repetition),
     }
+    run_dir = output_dir / name / f"{repetition:04d}"
+    run_dir.mkdir(parents=True, exist_ok=True)
     started = time.time_ns()
     observer_record: dict[str, Any] | None = None
     trusted_observer: dict[str, Any] | None = None
-    if controlled_pc_assertion(case):
+    has_controlled_pc = controlled_pc_assertion(case)
+    has_debugger_assertion = debugger_output_assertion(case)
+    has_debugger_observer = debugger_observer(case)
+    if (has_controlled_pc or has_debugger_assertion) and not has_debugger_observer:
+        raise RuntimeError(
+            f"case {name} debugger assertions require observer.kind=debugger"
+        )
+    if has_debugger_observer:
         (
             return_code,
             target_pid,
             observer_pid,
             timed_out,
+            stdout,
+            stderr,
             observer_raw,
             trusted_observer,
             observer_record,
@@ -296,9 +447,8 @@ def execute_case(
             environment=environment,
             timeout=timeout,
             stdin=stdin,
+            run_dir=run_dir,
         )
-        stdout = b""
-        stderr = b""
     else:
         process = subprocess.Popen(
             command,
@@ -328,8 +478,6 @@ def execute_case(
         target_pid = process.pid
         observer_pid = process.pid
     finished = time.time_ns()
-    run_dir = output_dir / name / f"{repetition:04d}"
-    run_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = run_dir / "stdout.bin"
     stderr_path = run_dir / "stderr.bin"
     stdout_path.write_bytes(stdout)

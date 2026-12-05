@@ -26,6 +26,7 @@ CHALLENGE_BOUND_ASSERTIONS = {
     "stdout-contains-challenge",
     "controlled-write",
     "controlled-pc",
+    "debugger-output-contains-challenge",
 }
 
 
@@ -82,7 +83,13 @@ def integer_address(value: Any) -> int | None:
 
 
 def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None:
-    """Parse a stopped process and PC from raw GDB or LLDB output."""
+    """Parse a target PID and, when present, a PC from GDB or LLDB output.
+
+    General debugger observers may stop at a watchpoint or print state without
+    emitting a program-counter register.  A target PID is still mandatory so
+    the transcript remains bound to the launched inferior.  ``controlled-pc``
+    separately requires ``observedHex``.
+    """
 
     text = value.decode("utf-8", "replace")
     if kind == "gdb":
@@ -94,25 +101,49 @@ def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None
             text,
             re.MULTILINE,
         )
+        exited_normally = "exited normally" in text
+        exit_matches = re.findall(r"exited with code\s+([0-7]+)", text)
     elif kind == "lldb":
         pid_matches = re.findall(r"(?:Process\s+|KRINEON_TARGET_PID=)(\d+)", text)
         pc_matches = re.findall(
             r"\b(?:pc|rip|eip)\s*=\s*0x([0-9a-fA-F]+)\b", text
         )
+        exited_normally = False
+        exit_matches = re.findall(r"exited with status\s*=\s*(-?\d+)", text)
     else:
         return None
-    if not pid_matches or not pc_matches:
+    if not pid_matches:
         return None
-    return {
+    observation: dict[str, Any] = {
         "source": "trusted-debugger",
         "kind": kind,
         "targetPid": int(pid_matches[-1]),
-        "observedHex": pc_matches[-1].lower().lstrip("0") or "0",
+        "outputSha256": sha256_bytes(value),
+        # Used only while assertions are evaluated.  Attestations retain the
+        # transcript in a hash-bound artifact rather than embedding it here.
+        "rawBytes": value,
     }
+    if pc_matches:
+        observation["observedHex"] = pc_matches[-1].lower().lstrip("0") or "0"
+    if exited_normally:
+        observation["targetReturnCode"] = 0
+    elif exit_matches:
+        observation["targetReturnCode"] = int(
+            exit_matches[-1], 8 if kind == "gdb" else 10
+        )
+    return observation
 
 
 def trusted_debugger_binary(root: Path, path: Path, kind: str) -> tuple[bool, str]:
-    """Require an OS-managed debugger rather than a campaign-supplied observer."""
+    """Require an installed debugger rather than a campaign-supplied observer.
+
+    Package managers on supported developer hosts do not uniformly install
+    toolchains as root.  In particular, Homebrew on Apple Silicon commonly
+    installs LLDB under the developer UID.  Accept either the administrator or
+    the current effective user as owner, while still rejecting campaign-local
+    binaries and group/world-writable executables.  The runner also records the
+    debugger and version hashes, which validation recomputes.
+    """
 
     try:
         resolved = path.resolve(strict=True)
@@ -125,14 +156,37 @@ def trusted_debugger_binary(root: Path, path: Path, kind: str) -> tuple[bool, st
     if kind not in {"gdb", "lldb"} or resolved.name not in {kind, kind + ".exe"}:
         return False, "debugger kind and executable name disagree"
     metadata = resolved.stat()
+    trust_reason = "trusted installed debugger"
     if os.name == "posix":
-        if metadata.st_uid != 0:
-            return False, "debugger is not owned by the operating-system administrator"
+        allowed_owners = {0, os.geteuid()}
+        parent_metadata = resolved.parent.stat()
+        # Some sandboxed/user-namespace hosts expose administrator-owned
+        # installation trees through an overflow UID (commonly 65534).  Accept
+        # that mapped owner only when the executable and its non-writable
+        # installation directory have the same owner.  Writable temporary
+        # directories cannot use this exception.
+        mapped_system_owner = bool(
+            metadata.st_uid == parent_metadata.st_uid
+            and not parent_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            and resolved.parent not in {Path("/tmp"), Path("/var/tmp"), Path("/dev/shm")}
+        )
+        if metadata.st_uid not in allowed_owners:
+            if not mapped_system_owner:
+                return False, (
+                    "debugger owner UID "
+                    f"{metadata.st_uid} is neither root nor effective UID {os.geteuid()} "
+                    "and does not match an immutable installation directory"
+                )
+            trust_reason = "trusted immutable installation with mapped system owner"
+        elif metadata.st_uid == 0:
+            trust_reason = "trusted administrator-owned debugger"
+        else:
+            trust_reason = "trusted current-user-installed debugger"
         if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return False, "debugger is group- or world-writable"
     if not resolved.is_file():
         return False, "debugger is not a regular file"
-    return True, "trusted system debugger"
+    return True, trust_reason
 
 
 def _allocation(value: Any) -> dict[str, Any] | None:
@@ -189,6 +243,47 @@ def evaluate_assertion(
         matched = present if kind == "stdout-contains-challenge" else not present
         return matched, {"challengePresent": present}
 
+    if kind in {
+        "debugger-output-contains",
+        "debugger-output-not-contains",
+        "debugger-output-contains-challenge",
+        "debugger-output-not-contains-challenge",
+    }:
+        if (
+            not isinstance(trusted_observer, dict)
+            or trusted_observer.get("source") != "trusted-debugger"
+            or not isinstance(trusted_observer.get("rawBytes"), bytes)
+        ):
+            return False, {
+                "error": f"{kind} requires retained trusted debugger output"
+            }
+        if trusted_observer.get("targetPid") != process_id:
+            return False, {
+                "error": "debugger target PID does not identify the launched subject",
+                "targetPid": trusted_observer.get("targetPid"),
+                "launchedPid": process_id,
+            }
+        raw = trusted_observer["rawBytes"]
+        challenge_kind = "-challenge" in kind
+        needle = (
+            challenge_hex.encode("ascii")
+            if challenge_kind
+            else str(assertion.get("value") or "").encode()
+        )
+        present = bool(needle) and needle in raw
+        matched = present if "not-contains" not in kind else not present
+        observed = {
+            "observer": trusted_observer.get("kind"),
+            "targetPid": process_id,
+            "outputSha256": sha256_bytes(raw),
+            "present": present,
+        }
+        if challenge_kind:
+            observed["challengePresent"] = present
+        else:
+            observed["needleSha256"] = sha256_bytes(needle)
+        return matched, observed
+
     if kind == "controlled-pc":
         if not isinstance(trusted_observer, dict) or trusted_observer.get("source") != "trusted-debugger":
             return False, {
@@ -200,6 +295,8 @@ def evaluate_assertion(
                 "targetPid": trusted_observer.get("targetPid"),
                 "launchedPid": process_id,
             }
+        if "observedHex" not in trusted_observer:
+            return False, {"error": "trusted debugger output contains no PC register"}
         observed = str(trusted_observer.get("observedHex") or "").lower().lstrip("0") or "0"
         expected = challenge_hex.lower().lstrip("0") or "0"
         matched = observed == expected
@@ -446,11 +543,25 @@ def validate_attestation(
                 value.get("kind") == "controlled-pc"
                 for value in assertions_by_id.values()
             )
+            debugger_output_required = any(
+                str(value.get("kind") or "").startswith("debugger-output-")
+                for value in assertions_by_id.values()
+            )
+            recipe_observer = (
+                recipe_case.get("observer")
+                if isinstance(recipe_case.get("observer"), dict)
+                else None
+            )
+            debugger_declared = bool(
+                recipe_observer and recipe_observer.get("kind") == "debugger"
+            )
             trusted_observer: dict[str, Any] | None = None
             retained_observer = (
                 run.get("observer") if isinstance(run.get("observer"), dict) else None
             )
-            if controlled_pc_required:
+            if (controlled_pc_required or debugger_output_required) and not debugger_declared:
+                errors.append(prefix + ":debugger-not-declared")
+            if debugger_declared:
                 if retained_observer is None:
                     errors.append(prefix + ":trusted-debugger-missing")
                 else:
@@ -462,6 +573,19 @@ def validate_attestation(
                     try:
                         if sha256_file(debugger) != retained_observer.get("sha256"):
                             errors.append(prefix + ":trusted-debugger-hash")
+                        expected_owner = (
+                            debugger.stat().st_uid if os.name == "posix" else None
+                        )
+                        if retained_observer.get("ownerUid") != expected_owner:
+                            errors.append(prefix + ":trusted-debugger-owner")
+                        observer_command = retained_observer.get("command")
+                        if (
+                            not isinstance(observer_command, list)
+                            or not observer_command
+                            or Path(str(observer_command[0])).resolve()
+                            != debugger.resolve()
+                        ):
+                            errors.append(prefix + ":trusted-debugger-command")
                         version = subprocess.run(
                             [str(debugger), "--version"],
                             check=False,

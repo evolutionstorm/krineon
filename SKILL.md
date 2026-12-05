@@ -16,6 +16,15 @@ hypotheses without mislabeling them as findings. Never invent a missing link to
 advance the queue. Read
 [the promotion contract](references/critical-rce.md) before discovery.
 
+Krineon supplies coordination, falsification discipline, and evidence gates;
+it does not replace the frontier model's target-specific reasoning. Treat the
+built-in Python extractors and adapters as `source-signal-only` helpers. The
+coordinator and workers must still perform semantic source analysis, construct
+complete chains, and write target-specific Joern queries, debugger or bpftrace
+observers, and C, JavaScript, or Python harnesses when the mechanism requires
+them. Tool absence, adapter failure, and an empty extractor result are coverage
+facts, not evidence that a lane is safe or that the campaign cannot progress.
+
 ## Runtime setup
 
 Resolve `scripts/`, `references/`, `assets/`, and `profiles/` from the physical

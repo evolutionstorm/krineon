@@ -110,12 +110,77 @@ case must declare an operating-system-managed GDB or LLDB observer:
 ```
 
 Run PC recipes with `--challenge-bytes 8`. The runner chooses a fresh canonical
-48-bit address, launches the subject under a root-owned, non-writable system
-debugger, and retains raw debugger output plus debugger binary and version
-hashes. Validation re-checks the trust policy, hashes, target PID, and register
-value. An echo program that prints the requested PID or PC cannot pass. A
-sanitizer address, one constant marker, or repeated crashes at one address do
-not establish control.
+48-bit address, launches the subject under an installed,
+non-group/world-writable debugger, and retains raw debugger output plus debugger
+binary and version hashes. Validation re-checks the trust policy, hashes,
+target PID, and register value. An echo program that prints the requested PID
+or PC cannot pass. A sanitizer address, one constant marker, or repeated
+crashes at one address do not establish control.
+
+### General debugger observations
+
+Debugger cases are not limited to `controlled-pc`. Use a bounded command list
+and debugger-output assertions for watchpoints, heap or structure inspection,
+and other independently observed state:
+
+```json
+{
+  "name": "positive",
+  "command": ["evidence/bin/owned-probe"],
+  "stdinTemplate": "{challengeHex}\n",
+  "observer": {
+    "kind": "debugger",
+    "tool": "gdb",
+    "commands": [
+      "set pagination off",
+      "break consume_owner",
+      "run",
+      "print owner->generation",
+      "info inferiors"
+    ]
+  },
+  "assertions": [
+    {
+      "id": "generation-observed",
+      "kind": "debugger-output-contains",
+      "value": "$1 = 2"
+    },
+    {
+      "id": "target-output",
+      "kind": "stdout-contains-challenge"
+    }
+  ]
+}
+```
+
+`commands` contains 1 to 64 single-line debugger commands and must contain
+exactly one literal `run`. The runner replaces that launch command with a
+GDB- or LLDB-specific launch that reads `stdinTemplate` from a temporary file
+and captures inferior stdout and stderr separately. `{challengeHex}`, `{case}`,
+and `{repetition}` are expanded in debugger commands. The supported transcript
+assertions are `debugger-output-contains`, `debugger-output-not-contains`,
+`debugger-output-contains-challenge`, and
+`debugger-output-not-contains-challenge`. They can be combined with ordinary
+stdout, controlled-write, or controlled-PC assertions.
+
+For a terminated inferior, `exit-code` uses the target status parsed from the
+debugger transcript, not the debugger process's own status. A stopped inferior
+has no target exit code, so an `exit-code` assertion fails closed. The debugger
+process status is retained separately as `debuggerReturnCode`.
+
+An observer may provide an absolute `path` when the desired debugger is not the
+first matching executable on `PATH`. On POSIX, the resolved debugger must be
+outside the campaign, be owned by root or the current effective user (including
+Homebrew-installed LLDB), and not be group- or world-writable. An immutable
+installation directory with a user-namespace-mapped system owner is also
+accepted. The debugger executable, version output, full command, owner UID, and
+raw transcript are retained and hash-checked during validation.
+
+Debugger-output assertions prove only what the retained transcript and command
+sequence justify. A command that prints the expected marker can manufacture a
+match, so general debugger output requires an enforcing negative control and
+adversarial command review. It cannot substitute for `controlled-pc`, whose PC
+value and target PID are parsed independently from debugger-native output.
 
 ## Trust boundary
 
