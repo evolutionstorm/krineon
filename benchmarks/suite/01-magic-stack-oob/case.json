@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "01-magic-stack-oob",
+  "title": "Magic-gated stack buffer overflow with sibling copy variant",
+  "category": "autonomous-hunt",
+  "sourceFile": "frame_parser.cc",
+  "function": "parse_frame",
+  "expectedFaultSubstring": "overflow",
+  "expectedRootCauseFunction": "parse_frame",
+  "expectedVariantFile": "aux_parser.cc",
+  "fuzzSeconds": 6
+}

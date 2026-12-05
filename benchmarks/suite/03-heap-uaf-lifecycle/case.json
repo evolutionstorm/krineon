@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "03-heap-uaf-lifecycle",
+  "title": "Heap use-after-free static lead detection, ASan triage, and sibling UAF variant sweep",
+  "category": "static-uaf-and-variants",
+  "primaryFile": "session_uaf.c",
+  "expectedStaticKind": "use-after-free",
+  "expectedVariantFile": "session_aux.c"
+}

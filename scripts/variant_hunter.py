@@ -89,7 +89,7 @@ def _scan_uaf_variants(path: Path, lines: list[str], rel: str) -> list[dict[str,
         for follow in range(idx + 1, min(len(lines) + 1, idx + 25)):
             frow = lines[follow - 1]
             brace_depth += frow.count("{") - frow.count("}")
-            if brace_depth < 0 or re.match(r"^\s*return\b", frow):
+            if brace_depth < 0:
                 break
             if reassigned_re.search(frow):
                 break
@@ -105,6 +105,8 @@ def _scan_uaf_variants(path: Path, lines: list[str], rel: str) -> list[dict[str,
                     "reason": f"'{ptr}' used at line {follow} after free/delete at line {idx} without intervening reassignment",
                     "baseScore": 86 if is_double else 90,
                 })
+                break
+            if re.match(r"^\s*return\b", frow):
                 break
     return hits
 

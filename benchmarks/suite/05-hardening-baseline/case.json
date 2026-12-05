@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "05-hardening-baseline",
+  "title": "ELF compiler hardening differential audit (unhardened vs hardened build)",
+  "category": "binary-hardening-audit",
+  "sourceFile": "sample_service.c"
+}

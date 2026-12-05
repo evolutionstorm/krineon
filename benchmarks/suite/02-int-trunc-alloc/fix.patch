@@ -1,0 +1,12 @@
+--- a/decoder_a.c
++++ b/decoder_a.c
+@@ -3,7 +3,8 @@
+ #include <string.h>
+ 
+ int decode_a(const uint8_t *in, uint32_t count) {
+-    uint16_t sz = (uint16_t)(count * 8);
++    if (count > 16) return 0;
++    size_t sz = (size_t)count * 8;
+     uint8_t *buf = (uint8_t *)malloc(sz);
+     if (!buf) return -1;
+     memcpy(buf, in, count);

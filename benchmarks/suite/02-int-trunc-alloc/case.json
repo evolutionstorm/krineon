@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "02-int-trunc-alloc",
+  "title": "16-bit integer truncation before malloc with sibling variant and patch verification",
+  "category": "smt-variant-patch",
+  "primaryFile": "decoder_a.c",
+  "seedLine": 7,
+  "seedCode": "uint8_t *buf = (uint8_t *)malloc(sz);",
+  "bugPattern": "integer-truncation",
+  "expectedVariantLocation": "decoder_b.c:7",
+  "patchFile": "fix.patch",
+  "smtWitness": {
+    "variables": [
+      {"name": "count", "cType": "uint32_t"}
+    ],
+    "statements": [
+      "uint16_t sz = (uint16_t)(count * 8);"
+    ],
+    "branchConditions": [
+      "count > 0 && count <= 16384"
+    ],
+    "safetyInvariant": "(uint64_t)sz >= (uint64_t)count * 8"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "04-smt-branch-barrier",
+  "title": "Clang AST guard extraction and Z3 SMT branch-barrier seed synthesis",
+  "category": "smt-branch-barrier",
+  "sourceFile": "protocol_gate.cc",
+  "barrierLine": 6,
+  "expectedFunction": "evaluate_gate",
+  "expectedModel": {
+    "tag": 4242
+  }
+}

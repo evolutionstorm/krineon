@@ -688,6 +688,34 @@ def verify_patch_cmd(args: argparse.Namespace) -> int:
     return 0 if result.get("verified") else 1
 
 
+def audit_binary_cmd(args: argparse.Namespace) -> int:
+    """Audit ELF/Mach-O compiler hardening mitigations, sanitizers, and linked libraries."""
+    try:
+        from binary_layout_analysis import audit_mitigations
+    except ModuleNotFoundError:
+        from scripts.binary_layout_analysis import audit_mitigations
+    result = audit_mitigations(args.binary)
+    if args.output:
+        json_write(args.output.expanduser().resolve(), result)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def benchmark_cmd(args: argparse.Namespace) -> int:
+    """Run Krineon's built-in multi-class QA rediscovery benchmark suite."""
+    try:
+        from benchmark_runner import DEFAULT_SUITE_DIR, run_benchmark_suite
+    except ModuleNotFoundError:
+        from scripts.benchmark_runner import DEFAULT_SUITE_DIR, run_benchmark_suite
+    scorecard = run_benchmark_suite(
+        suite_dir=args.suite or DEFAULT_SUITE_DIR,
+        selected_cases=args.case,
+        output_path=args.output,
+    )
+    print(json.dumps(scorecard, indent=2))
+    return 0 if scorecard["summary"]["casesFailed"] == 0 else 1
+
+
 def freeze(args: argparse.Namespace) -> int:
     """Freeze campaign-relative target binaries in 1 command before promotion."""
     root = campaign_root(args.campaign)
@@ -1201,6 +1229,17 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--test-command-json")
     item.add_argument("--timeout", type=int, default=120)
     item.set_defaults(func=verify_patch_cmd)
+
+    item = sub.add_parser("audit-binary")
+    item.add_argument("binary", type=Path)
+    item.add_argument("--output", type=Path)
+    item.set_defaults(func=audit_binary_cmd)
+
+    item = sub.add_parser("benchmark")
+    item.add_argument("--suite", type=Path)
+    item.add_argument("--case", action="append")
+    item.add_argument("--output", type=Path)
+    item.set_defaults(func=benchmark_cmd)
 
     item = sub.add_parser("freeze")
     item.add_argument("artifacts", nargs="+")
