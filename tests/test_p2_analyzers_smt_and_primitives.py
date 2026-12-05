@@ -548,7 +548,14 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
             extracted = extract_witness_from_c_source(c_file, "compute_alloc")
             var_names = {v["name"] for v in extracted["variables"]}
             self.assertTrue({"count", "hdr_size", "truncated"}.issubset(var_names))
-            self.assertTrue(any("count > 0" in g for g in extracted["branchConditions"]))
+            # Flat AST extraction cannot determine which mutually exclusive
+            # branch was taken.  Preserve guards as candidates for a later
+            # path-sensitive CPG pass instead of conjoining all of them into
+            # an unsound path condition.
+            self.assertEqual(extracted["branchConditions"], [])
+            self.assertTrue(
+                any("count > 0" in g for g in extracted["candidateBranchConditions"])
+            )
 
             witness_path = root / "witness.json"
             output_path = root / "smt_out.json"
@@ -738,46 +745,22 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
                     raw_dbg = (campaign / pos_runs[0]["observer"]["rawPath"]).read_text(encoding="utf-8", errors="replace")
                     raw_err = (campaign / pos_runs[0]["raw"]["stderrPath"]).read_text(encoding="utf-8", errors="replace")
                     att_detail = f"\npositive assertions: {pos_runs[0].get('assertions')}\nstderr:\n{raw_err[:600]}\ngdb:\n{raw_dbg[:800]}"
+            # ASan traps before the write executes.  The debugger transcript
+            # above proves the challenge exists in the source argument, but
+            # it does not snapshot the challenge at ASan's fault address.
+            # Treating that unrelated copy as a chosen-byte write was the
+            # original false-positive condition; the hardened oracle must
+            # reject it.
             self.assertEqual(
                 reality_res.returncode,
-                0,
-                f"reality stdout:\n{reality_res.stdout}\nreality stderr:\n{reality_res.stderr}{att_detail}",
+                1,
+                f"strict ASan write oracle unexpectedly accepted source-only bytes:{att_detail}",
             )
             val = validate_attestation(campaign, campaign / att["attestation"], expected_finding_id="FNATIVEUAF")
-            self.assertTrue(val["passed"], val["errors"])
-
-            prim_res = subprocess.run(
-                [
-                    sys.executable,
-                    str(PRIMITIVE),
-                    str(campaign),
-                    crash_id,
-                    "--attestation",
-                    att["attestation"],
-                    "--claim",
-                    "uaf-write",
-                    "--minimum-successes",
-                    "2",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(prim_res.returncode, 0, prim_res.stderr)
-            prim_manifest = json.loads(prim_res.stdout)
-            self.assertEqual(prim_manifest["status"], "verified")
-            self.assertTrue(prim_manifest["claims"]["chosenBytes"])
-            self.assertTrue(prim_manifest["claims"]["allocationIdentity"])
-
-            # Triage crash and confirm end-to-end promotion to verified-chosen-byte-uaf-write
-            subprocess.run(
-                [sys.executable, str(DYNAMIC), "triage", str(campaign), "--crash-id", crash_id],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            triage = json.loads((campaign / "dynamic" / "crashes" / crash_id / "triage.json").read_text(encoding="utf-8"))
-            self.assertEqual(triage["automatedExploitability"]["verdict"], "verified-chosen-byte-uaf-write")
+            self.assertFalse(val["passed"])
+            rejected = att_record["cases"]["positive"][0]["assertions"][0]["observed"]
+            self.assertFalse(rejected["chosenBytesMatched"])
+            self.assertTrue(rejected["allocationIdentityMatched"])
 
             # 2. Compile unmodified C++ OOB-read binary (raw binary stdout leak, zero JSON!) and verify controlled-read
             oob_src = root / "oob_read.cc"

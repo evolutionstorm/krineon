@@ -1320,13 +1320,13 @@ class IntelligenceStore:
                 issues.append(f"{unreconciled} observed mechanisms have not been reconciled")
         elif stage == "adversarial-review":
             missing = self.connection.execute(
-                "SELECT COUNT(*) FROM hypotheses h WHERE h.level != 'observation' AND h.disposition='active' AND NOT EXISTS (SELECT 1 FROM adversarial_reviews r WHERE r.hypothesis_id=h.hypothesis_id)"
+                "SELECT COUNT(*) FROM hypotheses h WHERE h.level != 'observation' AND h.disposition='active' AND NOT EXISTS (SELECT 1 FROM adversarial_reviews r WHERE r.hypothesis_id=h.hypothesis_id AND r.status='accepted')"
             ).fetchone()[0]
             if missing:
                 issues.append(f"{missing} promoted hypotheses lack an independent adversarial review")
         elif stage == "production-critic":
             missing = self.connection.execute(
-                "SELECT COUNT(*) FROM hypotheses h WHERE h.level IN ('verified-primitive','compatible-chain-edge','complete-terminal') AND h.disposition='active' AND NOT EXISTS (SELECT 1 FROM critic_reviews c WHERE c.hypothesis_id=h.hypothesis_id)"
+                "SELECT COUNT(*) FROM hypotheses h WHERE h.level IN ('verified-primitive','compatible-chain-edge','complete-terminal') AND h.disposition='active' AND NOT EXISTS (SELECT 1 FROM critic_reviews c WHERE c.hypothesis_id=h.hypothesis_id AND c.status='passed')"
             ).fetchone()[0]
             if missing:
                 issues.append(f"{missing} promoted hypotheses lack a production review")

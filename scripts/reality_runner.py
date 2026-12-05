@@ -142,7 +142,13 @@ def debugger_commands(
     case_name: str,
     repetition: int,
 ) -> list[str]:
-    """Return a bounded debugger command sequence with exactly one launch."""
+    """Return a bounded, observation-only debugger command sequence.
+
+    Recipes are untrusted input.  In particular, debugger command languages
+    contain assignment, process-control, scripting and formatted-output
+    primitives that can manufacture the observation being verified.  Keep the
+    accepted language deliberately small and reject challenge interpolation.
+    """
 
     configured = observer.get("commands")
     if configured is None:
@@ -170,10 +176,33 @@ def debugger_commands(
             raise RuntimeError(
                 "observer.commands must contain 1..64 bounded single-line commands"
             )
-        commands = [
-            replace_tokens(value, challenge, case_name, repetition)
-            for value in configured
-        ]
+        commands = list(configured)
+    if any("{challengeHex}" in command for command in commands):
+        raise RuntimeError("debugger commands may not interpolate the challenge")
+
+    common_exact = {
+        "run",
+        "continue",
+        "info inferiors",
+        "info registers",
+        "process status",
+        "register read pc rip eip",
+        "set pagination off",
+    }
+    safe_patterns = (
+        re.compile(r"^(?:break|b) [A-Za-z_][A-Za-z0-9_:.@+-]{0,255}$"),
+        re.compile(r"^frame function [A-Za-z_][A-Za-z0-9_:.@+-]{0,255}$"),
+        re.compile(r"^x/(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-6])(?:b|h|w|g)?[xducs] (?:\$?[A-Za-z_][A-Za-z0-9_:.@+-]{0,255}|0x[0-9A-Fa-f]+)$"),
+        re.compile(r"^memory read(?: --size (?:1|2|4|8))?(?: --count (?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-6]))? (?:\$?[A-Za-z_][A-Za-z0-9_:.@+-]{0,255}|0x[0-9A-Fa-f]+)$"),
+    )
+    for command in commands:
+        stripped = command.strip()
+        if stripped in common_exact or any(pattern.fullmatch(stripped) for pattern in safe_patterns):
+            continue
+        raise RuntimeError(
+            "debugger observer command is not in the non-mutating allowlist: "
+            + stripped
+        )
     if sum(command.strip() == "run" for command in commands) != 1:
         raise RuntimeError(
             "debugger observer commands must contain exactly one literal run command"
@@ -191,6 +220,7 @@ def execute_with_debugger(
     timeout: float,
     stdin: bytes,
     run_dir: Path,
+    challenge: str,
 ) -> tuple[
     int | None,
     int,
@@ -235,7 +265,7 @@ def execute_with_debugger(
         observer,
         kind=kind,
         controlled_pc=controlled_pc_assertion(case),
-        challenge=environment["KRINEON_CHALLENGE_HEX"],
+        challenge=challenge,
         case_name=environment["KRINEON_CASE"],
         repetition=int(environment["KRINEON_REPETITION"]),
     )
@@ -406,6 +436,27 @@ def execute_case(
             f"case {name} command does not invoke subjectArtifact at argv index "
             f"{subject_argv_index}"
         )
+    if subject_argv_index == 0:
+        if resolved_executable != subject_path:
+            raise RuntimeError(
+                f"case {name} must execute subjectArtifact directly at argv[0]"
+            )
+    elif subject_argv_index == 1:
+        suffix = subject_path.suffix.lower()
+        launcher = resolved_executable.name.lower()
+        allowed_launcher = (
+            (suffix == ".py" and launcher.startswith("python"))
+            or (suffix in {".js", ".mjs", ".cjs"} and launcher in {"node", "nodejs"})
+            or (suffix in {".sh", ".bash"} and launcher in {"sh", "bash", "dash"})
+        )
+        if not allowed_launcher:
+            raise RuntimeError(
+                f"case {name} uses an unsupported interpreter wrapper for subjectArtifact"
+            )
+    else:
+        raise RuntimeError(
+            f"case {name} may place subjectArtifact only at argv[0] or argv[1]"
+        )
     stdin_template = str(case.get("stdinTemplate") or "")
     stdin = replace_tokens(stdin_template, challenge, name, repetition).encode()
     environment = {
@@ -413,7 +464,6 @@ def execute_case(
         "LANG": "C",
         "LC_ALL": "C",
         "ASAN_OPTIONS": "detect_leaks=0:symbolize=1",
-        "KRINEON_CHALLENGE_HEX": challenge,
         "KRINEON_CASE": name,
         "KRINEON_REPETITION": str(repetition),
     }
@@ -449,6 +499,7 @@ def execute_case(
             timeout=timeout,
             stdin=stdin,
             run_dir=run_dir,
+            challenge=challenge,
         )
     else:
         process = subprocess.Popen(

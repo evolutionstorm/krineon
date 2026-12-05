@@ -19,6 +19,7 @@ import java.nio.file.{Files, Paths}
       .replace("\"", "\\\"")
       .replace("\n", "\\n")
       .replace("\r", "\\r")
+      .replace("\t", "\\t")
 
   val freeCalls = cpg.call.filter(c => freeNames.contains(c.name)).l
 
@@ -33,18 +34,15 @@ import java.nio.file.{Files, Paths}
         if (freedExpr.isEmpty || freeLine <= 0) {
           Nil
         } else {
-          // Check whether pointer is nulled or reassigned before subsequent uses in the same method
+          // Require real CFG reachability instead of assuming source line order.
+          val reachableIds = freeCall.reachable.map(_.id).toSet
           val reassignments = method.call.nameExact("<operator>.assignment").filter { assign =>
             val lhs = assign.argument.order(1).code.headOption.getOrElse("").trim
-            val line = assign.lineNumber.getOrElse(0)
-            lhs == freedExpr && line > freeLine
-          }.lineNumber.l.sorted
-
-          val cutoffLine = reassignments.headOption.getOrElse(Int.MaxValue)
+            lhs == freedExpr && reachableIds.contains(assign.id)
+          }.id.toSet
 
           val postFreeUses = method.ast.isCall.filter { useCall =>
-            val line = useCall.lineNumber.getOrElse(0)
-            line > freeLine && line < cutoffLine && useCall.id != freeCall.id && {
+            reachableIds.contains(useCall.id) && !reassignments.contains(useCall.id) && useCall.id != freeCall.id && {
               val isNullAssign = useCall.name == "<operator>.assignment" &&
                 useCall.argument.order(1).code.headOption.map(_.trim).contains(freedExpr)
               !isNullAssign && useCall.argument.code.l.exists(c =>

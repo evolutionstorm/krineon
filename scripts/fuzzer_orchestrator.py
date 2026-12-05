@@ -372,6 +372,11 @@ def cmd_register(args: argparse.Namespace) -> int:
         "engineBinary": engine_binary,
         "cwd": str(cwd),
         "targetArgs": list(args.target_arg or []),
+        "inputMode": (
+            "stdin"
+            if args.engine == "aflpp" and "@@" not in list(args.target_arg or [])
+            else "file"
+        ),
         "engineArgs": list(args.engine_arg or []),
         "corpusGlobs": list(args.corpus_glob or []),
         "crashGlobs": list(args.crash_glob or []),
@@ -1120,7 +1125,8 @@ def scan_globs(base: Path, patterns: list[str]) -> list[Path]:
 def sync_engine_corpus(root: Path, name: str, profile: dict[str, Any], run_dir: Path) -> int:
     patterns, _ = output_patterns(profile)
     added = 0
-    for path in scan_globs(run_dir, patterns):
+    scan_base = Path(profile["cwd"]) if profile["engine"] == "go-fuzz" else run_dir
+    for path in scan_globs(scan_base, patterns):
         if path.stat().st_size > profile["maxInputBytes"]:
             continue
         _, created = add_to_corpus(
@@ -1132,7 +1138,7 @@ def sync_engine_corpus(root: Path, name: str, profile: dict[str, Any], run_dir: 
                 "kind": "fuzzer-discovery",
                 "engine": profile["engine"],
                 "run": run_dir.name,
-                "source": str(path.relative_to(run_dir)),
+                "source": str(path.relative_to(scan_base)),
             },
         )
         added += int(created)
@@ -1168,6 +1174,10 @@ def external_crash_record(
                 "classification": "unconfirmed external-fuzzer artifact",
             },
         )
+    try:
+        source_label = str(source.relative_to(run_dir))
+    except ValueError:
+        source_label = str(source)
     append_jsonl(
         destination / "origins.jsonl",
         {
@@ -1175,7 +1185,7 @@ def external_crash_record(
             "profile": name,
             "engine": profile["engine"],
             "run": run_dir.name,
-            "source": str(source.relative_to(run_dir)),
+            "source": source_label,
         },
     )
     return digest, destination, created
@@ -1187,7 +1197,7 @@ def replay_template(profile: dict[str, Any]) -> list[str]:
     if profile["engine"] == "libfuzzer":
         return [target, "-runs=1", "{input}"]
     replaced = ["{input}" if value == "@@" else value for value in target_args]
-    if "{input}" not in replaced:
+    if profile.get("inputMode") != "stdin" and "{input}" not in replaced:
         replaced.append("{input}")
     return [target, *replaced]
 
@@ -1204,21 +1214,25 @@ def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Pat
         "--name",
         f"external-{name}",
         "--input-mode",
-        "file",
+        str(profile.get("inputMode") or "file"),
         "--cwd",
         str(profile["cwd"]),
         "--timeout-ms",
-        "10000",
+        "5000",
         "--max-output-bytes",
         str(4 * 1024 * 1024),
         "--max-input-bytes",
         str(profile["maxInputBytes"]),
         "--target-artifact",
         str(profile["target"]["path"]),
+        "--env",
+        "ASAN_OPTIONS=detect_leaks=0:symbolize=0:abort_on_error=1",
         "--",
         *replay_template(profile),
     ]
-    completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
+    # The dynamic runner has a 5s target wall plus bounded cleanup, then may
+    # spend up to two 10s symbolizer attempts producing the retained triage.
+    completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=45)
     crash_id = None
     run_value = None
     for line in completed.stdout.splitlines():
@@ -1236,7 +1250,7 @@ def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Pat
         "crashId": crash_id,
         "confirmed": crash_id is not None,
     }
-    if crash_id:
+    if crash_id and not profile.get("deferMinimization"):
         minimize_command = [
             sys.executable,
             str(DYNAMIC_HARNESS),
@@ -1244,7 +1258,7 @@ def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Pat
             str(root),
             crash_id,
             "--max-tests",
-            "200",
+            "1",
         ]
         minimized = subprocess.run(
             minimize_command, check=False, capture_output=True, text=True, timeout=120
@@ -1268,6 +1282,11 @@ def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Pat
                     root, name, crash_id, cluster_id, triage_path, minimized_path
                 )
                 result["queue"] = queue_record
+    elif crash_id:
+        result["minimization"] = {
+            "status": "deferred",
+            "reason": "caller requested crash-first bounded forwarding",
+        }
     record = read_json(crash_dir / "external.json")
     record["replay"] = result
     record["classification"] = (
@@ -1373,7 +1392,8 @@ def ingest_crashes(
     _, patterns = output_patterns(profile)
     rows: list[dict[str, Any]] = []
     new_count = 0
-    for source in scan_globs(run_dir, patterns):
+    scan_base = Path(profile["cwd"]) if profile["engine"] == "go-fuzz" else run_dir
+    for source in scan_globs(scan_base, patterns):
         if source.stat().st_size > profile["maxInputBytes"]:
             continue
         external_id, destination, created = external_crash_record(

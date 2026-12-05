@@ -361,8 +361,11 @@ def _operation_policy(name: str, value: Any) -> OperationPolicy:
 
 
 def load_config(path: Path | str) -> BrokerConfig:
-    source = Path(path).expanduser().resolve()
-    if source.is_symlink() or not source.is_file():
+    candidate = Path(path).expanduser()
+    if candidate.is_symlink():
+        raise BrokerError("broker configuration must be a regular non-symlink file")
+    source = candidate.resolve()
+    if not source.is_file():
         raise BrokerError("broker configuration must be a regular non-symlink file")
     raw = require_dict(json.loads(source.read_text(encoding="utf-8")), "configuration")
     original_schema = raw.get("schemaVersion")

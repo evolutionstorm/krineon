@@ -85,7 +85,7 @@ def verify(args: argparse.Namespace) -> int:
             for item in recipe_case.get("assertions", [])
             if isinstance(item, dict) and item.get("kind") == control_kind
         }
-        if args.claim != "controlled-pc" and not control_ids:
+        if not control_ids:
             raise RuntimeError(f"{control_name} lacks a {control_kind} assertion")
         for assertion_id in control_ids:
             observations = result["assertions"].get(control_name, {}).get(assertion_id, [])

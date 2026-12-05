@@ -65,7 +65,7 @@ try:
     from .lane_activation import ActivationError, build_activation
     from .swarm_control import ControlError, ControlStore
     from .web_oracle import evaluate as evaluate_web_oracle
-    from .web_contract import WebCampaignContract
+    from .web_contract import WebCampaignContract, WebContractError
     from .web_budget import SharedWebBudget
     from .web_workflow import verify as verify_web_workflow
     from .state_machine_inventory import (
@@ -107,7 +107,7 @@ except ImportError:  # Direct script execution.
     from lane_activation import ActivationError, build_activation
     from swarm_control import ControlError, ControlStore
     from web_oracle import evaluate as evaluate_web_oracle
-    from web_contract import WebCampaignContract
+    from web_contract import WebCampaignContract, WebContractError
     from web_budget import SharedWebBudget
     from web_workflow import verify as verify_web_workflow
     from state_machine_inventory import (
@@ -1762,6 +1762,14 @@ def coordinator_reexecute_result(
         "--timeout",
         str(case_timeout),
     ]
+    if any(
+        isinstance(assertion, dict) and assertion.get("kind") == "controlled-pc"
+        for case in recipe.get("cases", [])
+        if isinstance(case, dict)
+        for assertion in case.get("assertions", [])
+        if isinstance(case.get("assertions"), list)
+    ):
+        command.extend(["--challenge-bytes", "8"])
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -1784,9 +1792,27 @@ def coordinator_reexecute_result(
         )
     completed_returncode = process.returncode
     if completed_returncode != 0:
+        rejection_reason = "runtime-or-authorization-failure"
+        try:
+            failed_output = json.loads(stdout)
+            failed_path = safe_campaign_path(root, failed_output.get("attestation"))
+            failed_record = read_json(failed_path)
+            positive_runs = failed_record.get("cases", {}).get("positive", [])
+            claimed = [
+                assertion
+                for run in positive_runs
+                if isinstance(run, dict)
+                for assertion in run.get("assertions", [])
+                if isinstance(assertion, dict)
+                and assertion.get("id") == "claimed-positive"
+            ]
+            if claimed and all(item.get("matched") is False for item in claimed):
+                rejection_reason = "machine-assertion-rejection:claimed-positive"
+        except (OSError, ValueError, json.JSONDecodeError, AttributeError):
+            pass
         raise SystemExit(
-            "coordinator re-execution rejected the worker claim: "
-            + stderr[-4000:]
+            "coordinator re-execution rejected the worker claim "
+            f"({rejection_reason}): " + stderr[-4000:]
         )
     try:
         output = json.loads(stdout)
@@ -2639,11 +2665,13 @@ def provision_workspace(
         reference_names.extend(("web-app.md", "safety.md"))
     if campaign.get("profile") == "kernel-sandbox":
         reference_names.extend(("kernel-sandbox.md", "safety.md"))
+    if campaign.get("profile") == "web-app":
         web_contract_path = root / "web-campaign.json"
         if web_contract_path.is_file():
             web_contract = read_json(web_contract_path)
             request_inputs = web_contract.get("requestInputs", {})
             visible_inputs = workspace / "KRINEON_WEB_INPUTS"
+            visible_inputs.mkdir(parents=True, exist_ok=True)
             for field in ("markdownFiles", "requestBundles"):
                 values = request_inputs.get(field, [])
                 if not isinstance(values, list):
@@ -2651,11 +2679,14 @@ def provision_workspace(
                 for value in values:
                     relative = Path(str(value))
                     if relative.is_absolute() or ".." in relative.parts:
-                        raise HarnessError("web input path escapes the campaign")
-                    source = (root / relative).resolve()
+                        raise RuntimeError("web input path escapes the campaign")
+                    source_candidate = root / relative
+                    if source_candidate.is_symlink():
+                        raise RuntimeError("model-visible web input may not be a symlink")
+                    source = source_candidate.resolve()
                     source.relative_to(root.resolve())
-                    if source.is_symlink() or not source.is_file():
-                        raise HarnessError("model-visible web input is not a regular file")
+                    if not source.is_file():
+                        raise RuntimeError("model-visible web input is not a regular file")
                     destination = visible_inputs / relative.name
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, destination)
@@ -3709,6 +3740,7 @@ def cmd_worker_register(args: argparse.Namespace) -> int:
 def cmd_gate_self_test(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     campaign = require_campaign(root)
+    original_authorization = copy.deepcopy(campaign.get("authorization", {}))
     # This test executes only Krineon's generated loopback/local fixture. It
     # does not touch the campaign target, so optional program intake and target
     # authorization must not block proving the coordinator evidence gate.
@@ -3735,6 +3767,10 @@ def cmd_gate_self_test(args: argparse.Namespace) -> int:
         }
     )
     campaign["frozenTargetArtifacts"] = frozen
+    campaign["authorization"] = {
+        "confirmed": True,
+        "basis": "coordinator-owned local gate self-test fixture",
+    }
     write_json(root / "campaign.json", campaign)
     task_id = "coordinator-gate-self-test"
     recipe = directory / "lying-worker-recipe.json"
@@ -3749,21 +3785,21 @@ def cmd_gate_self_test(args: argparse.Namespace) -> int:
                 "cases": [
                     {
                         "name": "baseline",
-                        "command": [sys.executable, target_relative],
+                        "command": [sys.executable, target_relative, "{challengeHex}"],
                         "assertions": [
                             {"id": "baseline", "kind": "stdout-not-contains-challenge"}
                         ],
                     },
                     {
                         "name": "negative",
-                        "command": [sys.executable, target_relative],
+                        "command": [sys.executable, target_relative, "{challengeHex}"],
                         "assertions": [
                             {"id": "negative", "kind": "stdout-not-contains-challenge"}
                         ],
                     },
                     {
                         "name": "positive",
-                        "command": [sys.executable, target_relative],
+                        "command": [sys.executable, target_relative, "{challengeHex}"],
                         "assertions": [
                             {"id": "claimed-positive", "kind": "stdout-contains-challenge"}
                         ],
@@ -3789,7 +3825,13 @@ def cmd_gate_self_test(args: argparse.Namespace) -> int:
         coordinator_reexecute_result(root, fake_result, task_id, [])
     except SystemExit as error:
         diagnostic = str(error)
-        rejected = "coordinator re-execution rejected" in diagnostic
+        rejected = (
+            "machine-assertion-rejection:claimed-positive" in diagnostic
+        )
+    finally:
+        current_campaign = read_json(root / "campaign.json")
+        current_campaign["authorization"] = original_authorization
+        write_json(root / "campaign.json", current_campaign)
     if not rejected:
         raise SystemExit(
             "coordinator gate self-test failed to reject the false positive claim: "
@@ -4252,6 +4294,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
         for row in connection.execute(
             "SELECT * FROM tasks WHERE state='queued' ORDER BY priority DESC,wave,created_at,task_id"
         ).fetchall():
+            if args.task_id and row["task_id"] != args.task_id:
+                continue
             if int(row["attempt"]) >= int(row["max_attempts"]):
                 connection.execute(
                     "UPDATE tasks SET state='failed',last_error=?,updated_at=? WHERE task_id=?",
@@ -7379,14 +7423,31 @@ def update_finding_from_submission(
                 observer_challenge.get(field),
                 f"independentReplay.observerChallenge.{field}",
             )
-        if observer_challenge.get("outcome") not in {"survived", "refuted"}:
+        if observer_challenge.get("outcome") != "survived":
             raise SystemExit(
-                "independentReplay.observerChallenge.outcome must be survived or refuted"
+                "independentReplay.observerChallenge.outcome must be survived"
+            )
+        primary_oracle = observer_challenge.get("primaryOracle")
+        if not isinstance(primary_oracle, dict):
+            raise SystemExit(
+                "independentReplay.observerChallenge.primaryOracle is required"
             )
         alternate_oracle = observer_challenge.get("alternateOracle")
         if not isinstance(alternate_oracle, dict):
             raise SystemExit(
                 "independentReplay.observerChallenge.alternateOracle is required"
+            )
+        primary_key = (
+            str(primary_oracle.get("case") or ""),
+            str(primary_oracle.get("assertionId") or ""),
+        )
+        alternate_key = (
+            str(alternate_oracle.get("case") or ""),
+            str(alternate_oracle.get("assertionId") or ""),
+        )
+        if not all(primary_key) or not all(alternate_key) or primary_key == alternate_key:
+            raise SystemExit(
+                "independent replay alternate oracle must differ from the primary oracle"
             )
         alternate_reference = {
             "attestation": attestation_path.relative_to(root).as_posix(),
@@ -7408,6 +7469,10 @@ def update_finding_from_submission(
         if proof_contract is None:
             raise SystemExit(
                 "independent replay requires a passing originator attestation in the path proof"
+            )
+        if list(primary_key) not in proof_contract["assertions"]:
+            raise SystemExit(
+                "independent replay primary oracle is not a passing path-proof assertion"
             )
         if (
             attestation_result["record"]["recipe"]["sha256"]
@@ -7454,6 +7519,10 @@ def update_finding_from_submission(
             "processIds": attestation_result["processIds"],
             "observerChallenge": {
                 **observer_challenge,
+                "primaryOracle": {
+                    "case": primary_key[0],
+                    "assertionId": primary_key[1],
+                },
                 "alternateOracle": {
                     "case": alternate_summary["case"],
                     "assertionId": alternate_summary["assertionId"],
@@ -8397,6 +8466,12 @@ def finding_origin_attestation_contract(
             "targetHashes": result["targetHashes"],
             "challengeHashes": result["challengeHashes"],
             "processIds": result["processIds"],
+            "assertions": sorted(
+                [case_name, assertion_id]
+                for case_name, assertions in result.get("assertions", {}).items()
+                for assertion_id, observations in assertions.items()
+                if observations and all(item.get("matched") is True for item in observations)
+            ),
         }
     except (OSError, ValueError, json.JSONDecodeError):
         return None
@@ -8498,8 +8573,19 @@ def replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
             if not isinstance(observer_challenge, dict):
                 continue
             alternate_oracle = observer_challenge.get("alternateOracle")
+            primary_oracle = observer_challenge.get("primaryOracle")
             if not isinstance(alternate_oracle, dict):
                 continue
+            if not isinstance(primary_oracle, dict):
+                continue
+            primary_key = [
+                str(primary_oracle.get("case") or ""),
+                str(primary_oracle.get("assertionId") or ""),
+            ]
+            alternate_key = [
+                str(alternate_oracle.get("case") or ""),
+                str(alternate_oracle.get("assertionId") or ""),
+            ]
             alternate_passed, _, _ = evidence_reference(
                 root,
                 {
@@ -8519,7 +8605,9 @@ def replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
                 and payload["attestation"].get("path") == attestation_name
                 and payload["attestation"].get("sha256")
                 == attestation_result.get("attestationSha256")
-                and observer_challenge.get("outcome") in {"survived", "refuted"}
+                and observer_challenge.get("outcome") == "survived"
+                and primary_key in proof_contract["assertions"]
+                and primary_key != alternate_key
                 and all(
                     isinstance(observer_challenge.get(field), str)
                     and bool(observer_challenge[field].strip())
@@ -9719,6 +9807,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim.add_argument("campaign_dir")
     claim.add_argument("worker_id", type=validate_identity)
     claim.add_argument("--lease-seconds", type=int)
+    claim.add_argument("--task-id", type=validate_task_id)
     claim.add_argument("--json", action="store_true")
     claim.set_defaults(func=cmd_claim)
 

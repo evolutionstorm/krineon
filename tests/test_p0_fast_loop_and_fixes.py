@@ -25,7 +25,11 @@ from scripts.web_budget import SharedWebBudget
 from scripts.web_contract import ExecutionLease, WebCampaignContract, WebContractError
 from scripts.web_execution_broker import WebExecutionBroker
 from scripts.web_workflow import approve
-from tests.test_web_app_profile import contract_value, workflow_value
+from tests.test_web_app_profile import (
+    contract_value,
+    workflow_value,
+    write_authorized_test_contract,
+)
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -129,8 +133,9 @@ class P0FastLoopAndFixesTests(unittest.TestCase):
                 )
                 (campaign / "PROGRAM_RULES.md").write_text("Owned lab.\n", encoding="utf-8")
                 contract_path = campaign / "web-campaign.json"
-                contract_path.write_text(json.dumps(contract_value(origin, confirmed=True), indent=2) + "\n")
-                contract = WebCampaignContract.load(contract_path)
+                contract = write_authorized_test_contract(
+                    campaign, contract_path, contract_value(origin, confirmed=True)
+                )
                 wf = workflow_value()
                 wf["steps"][3]["path"] = "/crash-500"
                 wf["steps"][3]["extract"] = []

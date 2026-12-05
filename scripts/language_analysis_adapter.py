@@ -120,7 +120,15 @@ def command_for_tool(
             "path": str(module),
             "sha256": sha256_file(module),
         }
-        command = [str(executable), "-m", str(module)]
+        result_path = output_dir / "phasar-results.sarif"
+        command = [
+            str(executable),
+            "-m",
+            str(module),
+            "--emit-sarif",
+            str(result_path),
+        ]
+        details["resultArtifact"] = str(result_path)
         if args.phasar_analysis:
             command.extend(["-D", args.phasar_analysis])
         if args.analysis_config:
@@ -514,6 +522,8 @@ def pysa_lead_candidates(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[tuple[str, str, str, str]] = set()
     for raw in records:
         if not isinstance(raw, dict):
+            continue
+        if raw.get("kind") == "model":
             continue
         # `load_json_records` walks nested dicts; skip SAPP outer wrapper so inner `data` is not counted twice.
         if raw.get("kind") == "issue" and isinstance(raw.get("data"), dict):

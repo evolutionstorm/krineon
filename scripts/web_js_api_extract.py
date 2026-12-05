@@ -76,12 +76,15 @@ def read_object(path: Path) -> dict[str, Any]:
 
 def ensure_under(root: Path, value: str) -> Path:
     path = Path(value)
-    candidate = path.resolve() if path.is_absolute() else (root / path).resolve()
+    raw_candidate = path if path.is_absolute() else root / path
+    if raw_candidate.is_symlink():
+        raise WebContractError(f"artifact is a symlink: {raw_candidate}")
+    candidate = raw_candidate.resolve()
     try:
         candidate.relative_to(root)
     except ValueError as exc:
         raise WebContractError("artifact paths must stay under artifactRoot") from exc
-    if not candidate.is_file() or candidate.is_symlink():
+    if not candidate.is_file():
         raise WebContractError(f"artifact is missing or unsafe: {candidate}")
     if candidate.stat().st_size > MAX_ARTIFACT_BYTES:
         raise WebContractError(f"artifact exceeds 16 MiB: {candidate}")

@@ -184,21 +184,21 @@ class CriticalRceContractTests(unittest.TestCase):
                     "cases": [
                         {
                             "name": "baseline",
-                            "command": [sys.executable, target_name],
+                            "command": [sys.executable, target_name, "{challengeHex}"],
                             "assertions": [
                                 {"id": "b", "kind": "stdout-not-contains-challenge"}
                             ],
                         },
                         {
                             "name": "negative",
-                            "command": [sys.executable, target_name],
+                            "command": [sys.executable, target_name, "{challengeHex}"],
                             "assertions": [
                                 {"id": "n", "kind": "stdout-not-contains-challenge"}
                             ],
                         },
                         {
                             "name": "positive",
-                            "command": [sys.executable, target_name],
+                            "command": [sys.executable, target_name, "{challengeHex}"],
                             "assertions": [
                                 {"id": "p", "kind": "stdout-contains-challenge"}
                             ],

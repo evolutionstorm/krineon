@@ -1243,6 +1243,10 @@ class WebCampaignContract:
         authorization = self.raw["authorization"]
         approval_record = authorization.get("approvalRecord")
         approval_signature = authorization.get("approvalSignature")
+        if not approval_record or not approval_signature:
+            raise WebContractError(
+                "live traffic requires a coordinator-signed authorization approval"
+            )
         if approval_record:
             campaign = self.path.parent.resolve()
             record_path = safe_campaign_path(

@@ -14,7 +14,7 @@ from scripts.web_contract import WebCampaignContract, WebContractError
 from scripts.web_identity import AuthInconclusive, IdentityBroker
 from scripts.web_request_import import import_burp, import_har, import_markdown, import_url
 from scripts.web_secret_store import SecretStore
-from tests.test_web_app_profile import contract_value
+from tests.test_web_app_profile import contract_value, write_authorized_test_contract
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -108,6 +108,13 @@ class WebRequestImportTests(unittest.TestCase):
     def write_contract(self, root: Path, *, confirmed: bool = True) -> tuple[Path, WebCampaignContract]:
         contract_path = root / "campaign" / "web-campaign.json"
         contract_path.parent.mkdir(parents=True)
+        if confirmed:
+            contract = write_authorized_test_contract(
+                contract_path.parent,
+                contract_path,
+                contract_value("http://127.0.0.1:8123", confirmed=True),
+            )
+            return contract_path, contract
         contract_path.write_text(
             json.dumps(contract_value("http://127.0.0.1:8123", confirmed=confirmed), indent=2)
             + "\n",

@@ -20,7 +20,12 @@ from scripts.web_budget import SharedWebBudget
 from scripts.web_contract import BudgetLedger, WebCampaignContract, WebContractError
 from scripts.web_policy import WebPolicyEngine, normalize_scope_path, validate_step_envelope
 from scripts.http_protocol_harness import BrokeredProtocolTransport
-from tests.test_web_app_profile import OwnedFixtureHandler, contract_value, workflow_value
+from tests.test_web_app_profile import (
+    OwnedFixtureHandler,
+    contract_value,
+    workflow_value,
+    write_authorized_test_contract,
+)
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -643,8 +648,8 @@ class WebPolicyBudgetTests(unittest.TestCase):
                 )
                 origin = f"http://127.0.0.1:{server.server_port}"
                 value = contract_value(origin, confirmed=True)
-                contract_path = root / "contract.json"
-                contract_path.write_text(json.dumps(value, indent=2) + "\n")
+                contract_path = campaign / "contract.json"
+                write_authorized_test_contract(campaign, contract_path, value)
                 spec = {
                     "schemaVersion": 1,
                     "targets": {

@@ -528,7 +528,11 @@ def primitive_control_evidence(crash_dir: Path, fault: dict[str, Any]) -> dict[s
 def verdict(fault: dict[str, Any], control: dict[str, Any]) -> dict[str, Any]:
     fault_class = str(fault["class"])
     access = str(fault.get("access"))
-    if control.get("status") == "verified" and control.get("chosenProgramCounter") is True:
+    if control.get("status") == "verified" and control.get("pointerDisclosure") is True:
+        name, recommendation = "verified-pointer-disclosure", "retain-verified-primitive"
+    elif control.get("status") == "verified" and control.get("controlledRead") is True:
+        name, recommendation = "verified-controlled-read", "retain-verified-primitive"
+    elif control.get("status") == "verified" and control.get("chosenProgramCounter") is True:
         name, recommendation = "verified-chosen-program-counter", "retain-verified-primitive"
     elif control.get("status") == "verified" and control.get("allocationIdentity") is True:
         name, recommendation = "verified-chosen-byte-uaf-write", "retain-verified-primitive"
@@ -562,12 +566,14 @@ def verdict(fault: dict[str, Any], control: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def analyze_crash_directory(crash_dir: Path) -> dict[str, Any]:
+def analyze_crash_directory(
+    crash_dir: Path, *, symbolize: bool = True
+) -> dict[str, Any]:
     record = read_json(crash_dir / "crash.json")
     stderr = (crash_dir / "stderr.bin").read_bytes() if (crash_dir / "stderr.bin").is_file() else b""
     stdout = (crash_dir / "stdout.bin").read_bytes() if (crash_dir / "stdout.bin").is_file() else b""
     text = (stderr + b"\n" + stdout).decode("utf-8", "replace")
-    frames = parse_frames(text)
+    frames = parse_frames(text, symbolize=symbolize)
     fault = first_fault(text, record.get("signal"), record.get("returnCode"))
     stack_material = "|".join(frame["normalized"] for frame in frames[:8])
     if not stack_material:
@@ -670,7 +676,12 @@ def _record_triage(crash_dir: Path, triage: dict[str, Any]) -> None:
     atomic_json(record_path, record)
 
 
-def triage_campaign(root: Path, selected: set[str] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def triage_campaign(
+    root: Path,
+    selected: set[str] | None = None,
+    *,
+    symbolize: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     triage_root = root / "dynamic" / "triage"
     triage_root.mkdir(parents=True, exist_ok=True)
     lock_path = triage_root / ".lock"
@@ -685,7 +696,7 @@ def triage_campaign(root: Path, selected: set[str] | None = None) -> tuple[list[
                 if existing.is_file():
                     triages.append(read_json(existing))
                 continue
-            triage = analyze_crash_directory(crash_dir)
+            triage = analyze_crash_directory(crash_dir, symbolize=symbolize)
             _record_triage(crash_dir, triage)
             triages.append(triage)
         # Preserve already-triaged records outside a selected refresh.
@@ -701,8 +712,10 @@ def triage_campaign(root: Path, selected: set[str] | None = None) -> tuple[list[
     return triages, index
 
 
-def triage_one(root: Path, crash_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    triages, index = triage_campaign(root, {crash_id})
+def triage_one(
+    root: Path, crash_id: str, *, symbolize: bool = True
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    triages, index = triage_campaign(root, {crash_id}, symbolize=symbolize)
     for triage in triages:
         if triage.get("crashId") == crash_id:
             return triage, index

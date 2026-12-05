@@ -467,6 +467,10 @@ def evaluate_assertion(
             }
         if "observedHex" not in trusted_observer:
             return False, {"error": "trusted debugger output contains no PC register"}
+        if not trusted_observer.get("crashedSignal"):
+            return False, {
+                "error": "controlled-pc requires a debugger-observed crash signal"
+            }
         observed = str(trusted_observer.get("observedHex") or "").lower().lstrip("0") or "0"
         expected = challenge_hex.lower().lstrip("0") or "0"
         matched = observed == expected
@@ -475,6 +479,7 @@ def evaluate_assertion(
             "observedHex": observed,
             "challengeHex": expected,
             "targetPid": process_id,
+            "crashedSignal": trusted_observer.get("crashedSignal"),
         }
 
     observation = json_observation(stdout)
@@ -606,6 +611,35 @@ def _challenge_in_debugger(
     return False, ""
 
 
+def _challenge_at_fault_address(
+    trusted_observer: dict[str, Any] | None,
+    address: int,
+    challenge_lower: str,
+    *,
+    access_size: int | None = None,
+) -> tuple[bool, str]:
+    """Require chosen bytes in a snapshot rooted at the reported fault address."""
+
+    if not isinstance(trusted_observer, dict):
+        return False, ""
+    snapshots = trusted_observer.get("snapshotsByAddress", {})
+    if not isinstance(snapshots, dict):
+        return False, ""
+    values = snapshots.get(address)
+    if values is None:
+        values = snapshots.get(str(address))
+    if values is None:
+        values = snapshots.get(hex(address))
+    if not isinstance(values, list):
+        return False, ""
+    expected = challenge_lower
+    if isinstance(access_size, int) and access_size > 0:
+        expected = expected[: access_size * 2]
+    return any(str(value).lower().startswith(expected) for value in values), (
+        "debugger-fault-address" if values else ""
+    )
+
+
 def _evaluate_native_sanitizer_or_debugger_assertion(
     assertion: dict[str, Any],
     *,
@@ -693,11 +727,8 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
         claim = str(assertion.get("claim") or "controlled-write")
         if asan is None and trusted_observer is None:
             return False, {"error": "stdout has no JSON observation"}
-        dbg_matched, dbg_locus = _challenge_in_debugger(
-            trusted_observer,
-            challenge_lower,
-            access_size=asan.get("accessSize") if isinstance(asan, dict) else None,
-        )
+        dbg_matched = False
+        dbg_locus = ""
 
         # Case 1: AddressSanitizer WRITE report + trusted debugger verification of chosen challenge bytes
         if asan is not None:
@@ -706,6 +737,12 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
             addr = asan.get("address")
             if not isinstance(addr, int):
                 return False, {"error": "ASan report lacks fault address"}
+            dbg_matched, dbg_locus = _challenge_at_fault_address(
+                trusted_observer,
+                addr,
+                challenge_lower,
+                access_size=asan.get("accessSize"),
+            )
             reg_start = asan.get("regionStart")
             reg_end = asan.get("regionEnd")
             if claim == "uaf-write":
@@ -756,11 +793,9 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
         )
         for snap_addr, snaps in snapshots_map.items():
             if len(snaps) >= 2 and challenge_lower in snaps[-1] and challenge_lower not in snaps[0]:
-                identity_ok = True
-                if claim == "uaf-write":
-                    raw_text = trusted_observer["rawBytes"].decode("utf-8", "replace")
-                    # Require explicit free/delete breakpoint hit between before & after snapshots
-                    identity_ok = bool(re.search(r"\b(?:free|operator delete|kfree)\b", raw_text))
+                # A debugger transcript cannot establish allocation identity.  UAF
+                # verification requires the allocator-specific ASan evidence above.
+                identity_ok = claim != "uaf-write"
                 return identity_ok, {
                     "claim": claim,
                     "observerSource": "trusted-debugger-memory-snapshots",

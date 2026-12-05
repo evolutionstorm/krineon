@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -305,13 +306,13 @@ def build_worker_packet(
     is_web = profile == "web-app" or campaign.get("mode") == "authorized-web"
 
     shared_context_lines = [
-        f"KRINEON_SKILL_ROOT={PROJECT}",
-        f"KRINEON_BIN={krineon_bin}",
-        f"CAMPAIGN={root}",
-        f"WORKSPACE={ws_path}",
-        f"TARGET_REVISION={target_rev}",
-        f"PROFILE={profile}",
-        f"ROLE={role}",
+        f"export KRINEON_SKILL_ROOT={shlex.quote(str(PROJECT))}",
+        f"export KRINEON_BIN={shlex.quote(krineon_bin)}",
+        f"export CAMPAIGN={shlex.quote(str(root))}",
+        f"export WORKSPACE={shlex.quote(ws_path)}",
+        f"export TARGET_REVISION={shlex.quote(target_rev)}",
+        f"export PROFILE={shlex.quote(profile)}",
+        f"export ROLE={shlex.quote(role)}",
     ]
     if is_web:
         shared_context_lines.append(
@@ -358,7 +359,7 @@ def build_worker_packet(
         dispatch = {
             "tool": "task",
             "arguments": {
-                "subagent_type": "krineon-verifier" if role == "reviewer" else ("explore" if is_web else "krineon-researcher"),
+                "subagent_type": "krineon-verifier" if role == "reviewer" else "krineon-researcher",
                 "description": f"Krineon {role}: {task_id or finding_id or profile}",
                 "prompt": compact_prompt,
             },
@@ -443,6 +444,8 @@ def register_self_worker(
         resolved_worker,
         "--agent",
         resolved_agent,
+        "--role",
+        role,
     ]
     reg_res = subprocess.run(reg_cmd, capture_output=True, text=True, check=False, timeout=30)
     if reg_res.returncode != 0 and "already" not in (reg_res.stderr or "").lower():
@@ -458,6 +461,8 @@ def register_self_worker(
             resolved_worker,
             "--json",
         ]
+        if claim_task != "next":
+            claim_cmd.extend(["--task-id", claim_task])
         c_res = subprocess.run(claim_cmd, capture_output=True, text=True, check=False, timeout=30)
         parsed: dict[str, Any] = {}
         try:

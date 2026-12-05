@@ -8,7 +8,6 @@ negotiates ALPN ``h2``. It never downgrades to HTTP/1.1.
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import socket
@@ -22,7 +21,8 @@ from urllib.parse import urlsplit
 
 try:
     from .web_budget import SharedWebBudget
-    from .web_contract import WebCampaignContract, WebContractError, atomic_json, sha256_bytes
+    from .web_contract import WebCampaignContract, WebContractError, atomic_json, redact, sha256_bytes
+    from .experiment_control import ensure_authority, sign_file
     from .web_execution_broker import body_bytes
     from .web_identity import IdentityBroker
     from .web_policy import WebPolicyEngine, validate_step_envelope
@@ -31,7 +31,8 @@ try:
     from .web_research_governance import binding_from
 except ImportError:
     from web_budget import SharedWebBudget
-    from web_contract import WebCampaignContract, WebContractError, atomic_json, sha256_bytes
+    from web_contract import WebCampaignContract, WebContractError, atomic_json, redact, sha256_bytes
+    from experiment_control import ensure_authority, sign_file
     from web_execution_broker import body_bytes
     from web_identity import IdentityBroker
     from web_policy import WebPolicyEngine, validate_step_envelope
@@ -102,6 +103,7 @@ def execute_step(
         transport="http",
     )
     body, content_type = body_bytes(step.get("body"))
+    credential_value = ""
     if len(body) > min(int(limits["maxInputBytes"]), int(admitted["maxRequestBodyBytes"])):
         raise WebContractError("HTTP/2 request exceeds its input cap")
     headers: list[tuple[str, str]] = [
@@ -120,6 +122,7 @@ def execute_step(
         headers.append(("content-type", content_type))
     if identity is not None:
         credential = identity_broker.resolve(identity)
+        credential_value = credential
         headers.extend((name.lower(), value) for name, value in identity_broker.injection_headers(identity, credential))
     request_bytes = len(body) + sum(len(name) + len(value) for name, value in headers)
     maximum = int(admitted["maxResponseBodyBytes"])
@@ -189,7 +192,25 @@ def execute_step(
         stream_id = connection.get_next_available_stream_id()
         connection.send_headers(stream_id, headers, end_stream=not body)
         if body:
-            connection.send_data(stream_id, body, end_stream=True)
+            offset = 0
+            while offset < len(body):
+                window = connection.local_flow_control_window(stream_id)
+                chunk_size = min(
+                    len(body) - offset,
+                    connection.max_outbound_frame_size,
+                    window,
+                )
+                if chunk_size <= 0:
+                    raise WebContractError(
+                        "HTTP/2 request exceeded the current flow-control window"
+                    )
+                final = offset + chunk_size == len(body)
+                connection.send_data(
+                    stream_id,
+                    body[offset : offset + chunk_size],
+                    end_stream=final,
+                )
+                offset += chunk_size
         raw.sendall(connection.data_to_send())
         ended = False
         deadline = time.monotonic() + int(limits["timeoutSeconds"])
@@ -226,6 +247,16 @@ def execute_step(
             raw.close()
         if cancellation_thread is not None:
             cancellation_thread.join(timeout=1)
+    def safe_headers(values: list[tuple[str, str]]) -> list[dict[str, str]]:
+        sensitive = {"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "api-key"}
+        return [
+            {
+                "name": name,
+                "value": "<redacted>" if name.lower() in sensitive else str(redact(value, [credential_value])),
+            }
+            for name, value in values
+        ]
+
     record = {
         "schemaVersion": 1,
         "workflowId": workflow["id"],
@@ -247,15 +278,21 @@ def execute_step(
         },
         "response": {
             "status": status,
-            "headers": response_headers,
-            "trailers": trailers,
-            "bodyBase64": base64.b64encode(bytes(response_body)).decode(),
+            "headers": safe_headers(response_headers),
+            "trailers": safe_headers(trailers),
             "bodySha256": sha256_bytes(bytes(response_body)),
             "bodySize": len(response_body),
         },
     }
     output.mkdir(parents=True, exist_ok=False)
-    atomic_json(output / "http2-observation.json", record, mode=0o600)
+    observation_path = output / "http2-observation.json"
+    atomic_json(observation_path, record, mode=0o600)
+    authority = ensure_authority(campaign)
+    sign_file(
+        Path(authority["privateKey"]),
+        observation_path,
+        observation_path.with_suffix(".json.sig"),
+    )
     return record
 
 

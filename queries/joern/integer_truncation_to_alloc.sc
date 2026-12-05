@@ -29,9 +29,10 @@ import java.nio.file.{Files, Paths}
 
   val sources = (wrapArithmetic.l ++ narrowCasts.l).distinct
 
-  val allocSinks = cpg.call.nameExact(
-    "malloc", "realloc", "kmalloc", "kzalloc", "kvmalloc", "valloc", "aligned_alloc"
-  ).argument(1)
+  val allocSinks = (
+    cpg.call.nameExact("malloc", "kmalloc", "kzalloc", "kvmalloc", "valloc").argument(1).l ++
+      cpg.call.nameExact("realloc", "aligned_alloc").argument(2).l
+  ).distinct
 
   val copySinks = cpg.call.nameExact(
     "memcpy", "memmove", "bcopy", "strncpy"
@@ -45,6 +46,7 @@ import java.nio.file.{Files, Paths}
       .replace("\"", "\\\"")
       .replace("\n", "\\n")
       .replace("\r", "\\r")
+      .replace("\t", "\\t")
 
   val leads = sinks.reachableByFlows(sources).l.flatMap { flow =>
     val elems = flow.elements

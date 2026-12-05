@@ -628,14 +628,14 @@ def parse_cppcheck_xml_leads(xml_text: str) -> list[dict[str, Any]]:
 
 def parse_joern_query_leads(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
-        return []
+        raise ValueError(f"Joern query output is absent: {path}")
     text = path.read_text(encoding="utf-8", errors="replace").strip()
     if not text:
-        return []
+        raise ValueError(f"Joern query output is empty: {path}")
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return []
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Joern query output is invalid JSON: {path}: {error}") from error
     items = parsed if isinstance(parsed, list) else parsed.get("leads", []) if isinstance(parsed, dict) else []
     leads: list[dict[str, Any]] = []
     for item in items:
@@ -1007,10 +1007,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     and cpg_path.is_file()
                     and joern_cli
                     and query_scripts
-                    and str(joern_language) in {"c", "cpp", "ghidra", "llvm"}
                 ):
                     for script_path in query_scripts:
                         query_name = script_path.stem
+                        native_query = query_name != "orm_filter_exposure"
+                        native_language = str(joern_language) in {"c", "cpp", "ghidra", "llvm"}
+                        if native_query != native_language:
+                            continue
                         out_json = run_dir / f"joern-{suffix}-{query_name}.json"
                         q_result = command_record(
                             f"joern-{suffix}-query-{query_name}",
@@ -1031,7 +1034,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                                 relative_evidence(campaign_root, cpg_path),
                                 relative_evidence(campaign_root, out_json),
                             ]
-                            q_result["staticLeadCandidates"] = parse_joern_query_leads(out_json)
+                            try:
+                                q_result["staticLeadCandidates"] = parse_joern_query_leads(out_json)
+                            except ValueError as error:
+                                q_result["status"] = "failed"
+                                q_result["reason"] = str(error)
                         tools.append(q_result)
         for index, joern_report in enumerate(args.joern_findings or (), 1):
             retained_joern = run_dir / f"joern-findings-{index}.json"

@@ -1652,6 +1652,10 @@ def discover(
                     64 * 1024 * 1024,
                 ),
             )
+            json_scalar_evidence = redact(
+                json_scalar_evidence,
+                secret_redactions,
+            )
             json_scalar_path = output / "json-response-scalar-evidence.json"
             atomic_json(json_scalar_path, json_scalar_evidence, mode=0o600)
             client_artifacts["runtimeObservations"] = [
@@ -1882,7 +1886,7 @@ def discover(
                 "browserBinarySha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "platform": platform.platform(),
                 "launchFlags": command[1:-1],
-                "url": admitted["url"],
+                "url": redact(admitted["url"], secret_redactions),
                 "identityId": identity.id if identity else "anonymous",
                 "expectedTenant": identity.expected_tenant if identity else "",
                 "credentialVersion": (
@@ -1977,6 +1981,7 @@ def discover(
                     "Source maps referenced by loaded scripts are not automatically requested.",
                 ],
             }
+            result = redact(result, secret_redactions)
             observation_path = output / "browser-observation.json"
             budget_path = output / "budget-ledger.json"
             atomic_json(budget_path, ledger.read(), mode=0o600)
@@ -2045,8 +2050,15 @@ def discover(
                 process.stderr.close()
             if cancellation_thread is not None:
                 cancellation_thread.join(timeout=1)
-            (output / "chromium.stdout.log").write_bytes(bytes(stdout_data))
-            (output / "chromium.stderr.log").write_bytes(bytes(stderr_data))
+            stdout_bytes = bytes(stdout_data)
+            stderr_bytes = bytes(stderr_data)
+            for secret in secret_redactions:
+                encoded = secret.encode("utf-8")
+                if encoded:
+                    stdout_bytes = stdout_bytes.replace(encoded, b"<redacted>")
+                    stderr_bytes = stderr_bytes.replace(encoded, b"<redacted>")
+            (output / "chromium.stdout.log").write_bytes(stdout_bytes)
+            (output / "chromium.stderr.log").write_bytes(stderr_bytes)
 
 
 def main(argv: list[str] | None = None) -> int:

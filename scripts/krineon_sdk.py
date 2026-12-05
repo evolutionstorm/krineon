@@ -31,6 +31,8 @@ try:
         verify_file,
     )
     from reality_evidence import validate_attestation
+    from web_contract import WebCampaignContract, redact
+    from web_policy import WebPolicyEngine
 except ModuleNotFoundError:
     from scripts.cpg_query_service import build_index, graph_query, joern_http_query
     from scripts.experiment_control import (
@@ -43,6 +45,8 @@ except ModuleNotFoundError:
         verify_file,
     )
     from scripts.reality_evidence import validate_attestation
+    from scripts.web_contract import WebCampaignContract, redact
+    from scripts.web_policy import WebPolicyEngine
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -190,16 +194,29 @@ def bridge_depth_observation(
     if not has_depth:
         return
     now = utc_now()
+    semantic_identity = hashlib.sha256(
+        json.dumps(
+            {
+                "kind": kind,
+                "mechanism": mechanism,
+                "summary": summary,
+                "resultPath": record_rel,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     connection.execute(
         """
         INSERT OR IGNORE INTO depth_observations(
-          observation_id, task_id, worker_id, kind, mechanism, summary,
+          observation_id, semantic_identity, task_id, worker_id, kind, mechanism, summary,
           confidence, state, produces_json, requires_json, source_refs_json,
-          evidence_json, payload_json, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          evidence_json, payload_json, result_path, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             obs_id,
+            semantic_identity,
             "explore",
             "krineon-sdk",
             kind,
@@ -212,6 +229,7 @@ def bridge_depth_observation(
             "[]",
             json.dumps([record_rel]),
             json.dumps({"tier": "explore"}),
+            record_rel,
             now,
             now,
         ),
@@ -355,6 +373,11 @@ def observe(args: argparse.Namespace) -> int:
     return 0
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def _validate_explore_http_scope(root: Path, url: str, method: str) -> None:
     web_contract_path = root / "web-campaign.json"
     if not web_contract_path.is_file():
@@ -365,26 +388,23 @@ def _validate_explore_http_scope(root: Path, url: str, method: str) -> None:
         if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise RuntimeError("HTTP probe without web-campaign.json is limited to loopback")
         return
-    contract = json.loads(web_contract_path.read_text(encoding="utf-8"))
-    if not (contract.get("authorization") or {}).get("confirmed"):
-        raise RuntimeError("web-campaign.json authorization.confirmed must be true before traffic")
+    contract = WebCampaignContract.load(web_contract_path)
+    contract.require_live_authorization()
     parsed = urllib.parse.urlsplit(url)
     origin_prefix = f"{parsed.scheme}://{parsed.netloc}".lower()
-    req_path = parsed.path or "/"
     upper_method = method.upper()
-    for origin in contract.get("origins", []):
-        admitted_url = str(origin.get("url") or "").rstrip("/").lower()
+    for origin_id, origin in contract.origins.items():
+        admitted_url = origin.origin.rstrip("/").lower()
         if admitted_url != origin_prefix:
             continue
-        excluded = [str(p) for p in origin.get("excludedPaths", [])]
-        if any(req_path.startswith(prefix) for prefix in excluded):
-            raise RuntimeError(f"path {req_path} is excluded by web-campaign.json")
-        allowed_prefixes = [str(p) for p in origin.get("allowedPathPrefixes", ["/"])]
-        if not any(req_path.startswith(prefix) for prefix in allowed_prefixes):
-            raise RuntimeError(f"path {req_path} is outside allowedPathPrefixes")
-        allowed_methods = {str(m).upper() for m in origin.get("allowedMethods", ["GET", "HEAD"])}
-        if upper_method not in allowed_methods:
-            raise RuntimeError(f"method {upper_method} is not admitted on origin {origin.get('id')}")
+        WebPolicyEngine(contract).admit(
+            origin_id=origin_id,
+            url=url,
+            method=upper_method,
+            effect_class="unknown",
+            operation_class="ordinary-http",
+            intent="bounded exploratory HTTP probe",
+        )
         return
     raise RuntimeError(f"URL origin {origin_prefix} is not admitted in web-campaign.json")
 
@@ -412,8 +432,9 @@ def probe(args: argparse.Namespace) -> int:
         req = urllib.request.Request(args.http_url, data=body_bytes, headers=headers, method=method)
         status_code = 0
         resp_headers: dict[str, str] = {}
+        opener = urllib.request.build_opener(_NoRedirect())
         try:
-            with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            with opener.open(req, timeout=args.timeout) as resp:
                 status_code = int(resp.status)
                 resp_body = resp.read(1024 * 1024)
                 resp_headers = dict(resp.headers.items())
@@ -421,7 +442,11 @@ def probe(args: argparse.Namespace) -> int:
             status_code = int(err.code)
             resp_body = err.read(1024 * 1024)
             resp_headers = dict(err.headers.items()) if err.headers else {}
-        body_cas = content_address_bytes(root, resp_body)
+        secret_values = [value for name, value in headers.items() if name.lower() in {
+            "authorization", "cookie", "proxy-authorization", "x-api-key", "api-key"
+        }]
+        safe_headers = redact(resp_headers, secret_values)
+        preview = redact(resp_body[:4096].decode("utf-8", "replace"), secret_values)
         record = {
             "schemaVersion": 1,
             "tier": "explore",
@@ -432,12 +457,14 @@ def probe(args: argparse.Namespace) -> int:
             "kind": "http-probe",
             "claim": args.claim,
             "mechanism": args.mechanism or "exploratory-http",
-            "request": {"url": args.http_url, "method": method, "bodyBytes": len(body_bytes or b"")},
+            "request": {"url": redact(args.http_url, secret_values), "method": method, "bodyBytes": len(body_bytes or b"")},
             "response": {
                 "status": status_code,
                 "serverErrorObserved": status_code >= 500,
-                "headers": resp_headers,
-                "body": body_cas,
+                "headers": safe_headers,
+                "bodySha256": hashlib.sha256(resp_body).hexdigest(),
+                "bodyBytes": len(resp_body),
+                "redactedPreview": preview,
             },
             "campaignBinding": campaign_binding(root),
         }
@@ -1165,8 +1192,7 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
     json_write(approval_path, approval)
     approval_signature = approval_path.with_suffix(".sig")
     sign_file(Path(control["privateKey"]), approval_path, approval_signature)
-    completed = subprocess.run(
-        [
+    runner_command = [
             sys.executable,
             str(REALITY_RUNNER),
             str(root),
@@ -1181,7 +1207,17 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
             str(args.repetitions),
             "--timeout",
             str(args.timeout),
-        ],
+        ]
+    if any(
+        isinstance(assertion, dict) and assertion.get("kind") == "controlled-pc"
+        for case in recipe.get("cases", [])
+        if isinstance(case, dict)
+        for assertion in case.get("assertions", [])
+        if isinstance(case.get("assertions"), list)
+    ):
+        runner_command.extend(["--challenge-bytes", "8"])
+    completed = subprocess.run(
+        runner_command,
         check=False,
         capture_output=True,
         text=True,

@@ -9,7 +9,7 @@ import sys
 
 
 def main() -> int:
-    challenge = os.environ["KRINEON_CHALLENGE_HEX"]
+    challenge = sys.argv[1]
     case = os.environ["KRINEON_CASE"]
     if case == "baseline":
         label = "baseline-ok"

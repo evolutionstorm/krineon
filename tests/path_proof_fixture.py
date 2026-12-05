@@ -56,7 +56,7 @@ def install_machine_path_evidence(
                 "cases": [
                     {
                         "name": "baseline",
-                        "command": [sys.executable, "evidence/bin/reality_target.py"],
+                        "command": [sys.executable, "evidence/bin/reality_target.py", "{challengeHex}"],
                         "assertions": [
                             {"id": "baseline-ok", "kind": "stdout-contains", "value": "baseline-ok"},
                             {"id": "baseline-exit", "kind": "exit-code", "equals": 0},
@@ -64,7 +64,7 @@ def install_machine_path_evidence(
                     },
                     {
                         "name": "negative",
-                        "command": [sys.executable, "evidence/bin/reality_target.py"],
+                        "command": [sys.executable, "evidence/bin/reality_target.py", "{challengeHex}"],
                         "assertions": [
                             {"id": "negative-blocked", "kind": "stdout-contains", "value": "negative-blocked"},
                             {"id": "negative-no-terminal", "kind": "stdout-not-contains", "value": "terminal:"},
@@ -72,7 +72,7 @@ def install_machine_path_evidence(
                     },
                     {
                         "name": "positive",
-                        "command": [sys.executable, "evidence/bin/reality_target.py"],
+                        "command": [sys.executable, "evidence/bin/reality_target.py", "{challengeHex}"],
                         "assertions": [
                             {"id": "positive-challenge", "kind": "stdout-contains-challenge"},
                             {"id": "positive-terminal", "kind": "stdout-contains", "value": "terminal:"},

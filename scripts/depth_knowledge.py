@@ -1165,7 +1165,12 @@ def compact_graph(connection: sqlite3.Connection, *, minimum: int = 8) -> list[s
             "mechanism": mechanism,
             "memberCount": len(members),
             "states": sorted({str(row["state"]) for row in members}),
-            "capabilities": sorted({cap for row in members for cap in json.loads(row["produces_json"])}),
+            "capabilities": sorted({
+                _capability_type(cap)
+                for row in members
+                for cap in json.loads(row["produces_json"])
+                if _capability_type(cap)
+            }),
             "evidence": sorted({path for row in members for path in json.loads(row["evidence_json"])}),
             "losslessExpansion": True,
         }

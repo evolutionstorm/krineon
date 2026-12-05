@@ -17,11 +17,14 @@ import java.nio.file.{Files, Paths}
       .replace("\"", "\\\"")
       .replace("\n", "\\n")
       .replace("\r", "\\r")
+      .replace("\t", "\\t")
 
-  val ingressCalls = cpg.call.nameExact(
-    "recv", "recvfrom", "recvmsg", "read", "pread", "fread", "fgets",
-    "getenv", "scanf", "fscanf", "sscanf", "SSL_read", "BIO_read"
-  )
+  val ingressCalls = (
+    cpg.call.nameExact("recv", "recvfrom", "read", "pread", "SSL_read", "BIO_read").argument(2).l ++
+      cpg.call.nameExact("fread", "fgets", "recvmsg").argument(1).l ++
+      cpg.call.nameExact("getenv").l ++
+      cpg.call.nameExact("scanf", "fscanf", "sscanf").argument.l
+  ).distinct
 
   val execAndPathSinks = cpg.call.nameExact(
     "system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve", "dlopen"

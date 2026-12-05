@@ -384,7 +384,7 @@ class DynamicHarnessTests(unittest.TestCase):
                     "cases": [
                         {
                             "name": name,
-                            "command": [sys.executable, "evidence/bin/primitive_probe.py"],
+                            "command": [sys.executable, "evidence/bin/primitive_probe.py", "{challengeHex}"],
                             "assertions": assertions,
                         }
                         for name, assertions in (

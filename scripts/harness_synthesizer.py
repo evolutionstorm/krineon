@@ -61,8 +61,7 @@ class FuzzedDataProvider {
     T out = 0;
     size_t n = std::min(sizeof(T), rem_);
     if (n > 0) {
-      std::memcpy(&out, ptr_, n);
-      ptr_ += n;
+      std::memcpy(&out, ptr_ + rem_ - n, n);
       rem_ -= n;
     }
     return out;
@@ -425,6 +424,7 @@ def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple
         p = params[idx]
         ptype = " ".join(str(p.get("type") or "").split())
         clean = ptype.replace("const ", "").replace("struct ", "").strip()
+        compact_type = ptype.replace(" ", "")
         vname = f"{prefix}_{idx}"
 
         # Detect (pointer, length) pair
@@ -457,7 +457,10 @@ def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple
             idx += 2
             continue
 
-        if "string_view" in clean:
+        if compact_type in {"constchar*", "charconst*"}:
+            decls.append(f"std::string {vname}_cstr = fdp.ConsumeRandomLengthString(1024);")
+            call_args.append(f"{vname}_cstr.c_str()")
+        elif "string_view" in clean:
             decls.append(f"std::string {vname}_str = fdp.ConsumeRandomLengthString(2048);")
             call_args.append(f"std::string_view({vname}_str)")
         elif "string" in clean:
@@ -466,9 +469,6 @@ def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple
         elif "vector<uint8_t>" in clean.replace(" ", ""):
             decls.append(f"std::vector<uint8_t> {vname} = fdp.ConsumeBytes<uint8_t>(fdp.ConsumeIntegralInRange<size_t>(0, 4096));")
             call_args.append(vname)
-        elif clean in {"const char*", "const char *"}:
-            decls.append(f"std::string {vname}_cstr = fdp.ConsumeRandomLengthString(1024);")
-            call_args.append(f"{vname}_cstr.c_str()")
         elif clean in {"bool", "_Bool"}:
             decls.append(f"bool {vname} = fdp.ConsumeBool();")
             call_args.append(vname)

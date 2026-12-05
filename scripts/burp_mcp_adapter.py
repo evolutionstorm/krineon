@@ -29,14 +29,16 @@ try:
     from .web_budget import SharedWebBudget
     from .web_contract import WebCampaignContract, WebContractError, canonical_origin
     from .web_identity import AuthInconclusive, IdentityBroker
+    from .web_policy import WebPolicyEngine
 except ImportError:
     from swarm_control import ControlError, ControlStore
     from web_budget import SharedWebBudget
     from web_contract import WebCampaignContract, WebContractError, canonical_origin
     from web_identity import AuthInconclusive, IdentityBroker
+    from web_policy import WebPolicyEngine
 
 
-CLIENTS = {"codex", "opencode", "omp"}
+CLIENTS = {"codex", "opencode", "omp", "antigravity"}
 MAX_TOOLS = 256
 MAX_SCHEMA_BYTES = 2 * 1024 * 1024
 MAX_PRIVATE_ARTIFACT_BYTES = 32 * 1024 * 1024
@@ -495,6 +497,14 @@ def prepare_call(root: Path, contract_path: Path, spec_path: Path) -> dict[str, 
             effect_class=effect,
             operation="http",
             operation_class=operation_class,
+        )
+        WebPolicyEngine(contract).admit(
+            origin_id=origin_id,
+            url=url,
+            method=method,
+            effect_class=effect,
+            operation_class=operation_class,
+            intent=intent,
         )
         IdentityBroker(contract).authorize(
             identity_id,

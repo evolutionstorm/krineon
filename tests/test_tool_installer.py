@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -191,6 +192,7 @@ class ToolInstallerTests(unittest.TestCase):
                         "description": "Extract local fake CodeQL bundle",
                         "url": bundle_zip.as_uri(),
                         "archiveKind": "zip",
+                        "expectedSha256": hashlib.sha256(bundle_zip.read_bytes()).hexdigest(),
                         "installDir": str(tools_dir / "codeql"),
                         "binDir": str(bin_dir),
                     },

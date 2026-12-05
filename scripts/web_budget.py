@@ -10,6 +10,7 @@ running and close their transport before returning.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -94,7 +95,7 @@ class SharedWebBudget:
         return connection
 
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -319,7 +320,7 @@ class SharedWebBudget:
                 binding = normalize_research_binding(research_binding)
             except WebResearchGovernanceError as exc:
                 raise WebContractError(str(exc)) from exc
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._expire(connection, now)
             self._assert_active(connection, now)
@@ -464,7 +465,7 @@ class SharedWebBudget:
         """Retain an operator checkpoint before execution capacity is exhausted."""
 
         now = time.time()
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             meta = self._meta(connection)
             maximum = float(self._limits()["active_seconds"])
             consumed = self._active_execution_seconds(connection, now)
@@ -528,7 +529,7 @@ class SharedWebBudget:
         ) or (websocket_bytes is not None and websocket_bytes < 0):
             raise WebContractError("actual byte counts cannot be negative")
         now = time.time()
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT * FROM operations WHERE id=?", (operation_id,)
@@ -594,7 +595,7 @@ class SharedWebBudget:
 
     def abort(self, operation_id: str, reason: str) -> dict[str, Any]:
         now = time.time()
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """UPDATE operations SET status='aborted', finished_at=?, reason=?
@@ -607,7 +608,7 @@ class SharedWebBudget:
 
     def heartbeat(self, operation_id: str, lease_seconds: int = 30) -> None:
         now = time.time()
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._assert_active(connection, now)
             changed = connection.execute(
@@ -625,7 +626,7 @@ class SharedWebBudget:
         interval = 1.0 / max_rate
         while True:
             now = time.time()
-            with self._connect() as connection:
+            with contextlib.closing(self._connect()) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._assert_active(connection, now)
                 row = connection.execute(
@@ -653,9 +654,12 @@ class SharedWebBudget:
         if not reason.strip():
             raise WebContractError("budget transition requires a reason")
         now = time.time()
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = self._meta(connection).get("state")
+            if current == state:
+                connection.rollback()
+                return self.read()
             if current == "cancelled":
                 raise WebContractError("cancelled budget cannot transition")
             if current != "active" and state == "paused":
@@ -665,7 +669,7 @@ class SharedWebBudget:
         return self.read()
 
     def is_cancelled(self, operation_id: str | None = None) -> bool:
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             meta = self._meta(connection)
             if meta.get("state") != "active":
                 return True
@@ -685,7 +689,7 @@ class SharedWebBudget:
         """
 
         policy = diversity_policy(self.contract.raw)
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             rows = [
                 dict(row)
                 for row in connection.execute(
@@ -804,7 +808,7 @@ class SharedWebBudget:
         }
 
     def read(self) -> dict[str, Any]:
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             meta = self._meta(connection)
             rows = [dict(row) for row in connection.execute("SELECT * FROM operations ORDER BY reserved_at,id")]
             active_seconds = self._active_execution_seconds(connection, time.time())

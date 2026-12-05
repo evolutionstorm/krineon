@@ -17,6 +17,7 @@ import java.nio.file.{Files, Paths}
       .replace("\"", "\\\"")
       .replace("\n", "\\n")
       .replace("\r", "\\r")
+      .replace("\t", "\\t")
 
   val sources = (
     cpg.method.parameter.filterNot(_.name == "this").l ++

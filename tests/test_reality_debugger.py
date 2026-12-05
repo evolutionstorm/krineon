@@ -19,6 +19,7 @@ from reality_evidence import (  # noqa: E402
     trusted_debugger_binary,
     validate_attestation,
 )
+from reality_runner import debugger_commands  # noqa: E402
 
 
 REALITY = PROJECT / "scripts" / "reality_runner.py"
@@ -64,6 +65,36 @@ class RealityDebuggerTests(unittest.TestCase):
         )
         self.assertFalse(matched)
         self.assertIn("no PC register", retained["error"])
+
+    def test_controlled_pc_requires_a_debugger_observed_crash(self) -> None:
+        raw = b"rip 0x4141414141414141\n[Inferior 1 (process 4321) exited normally]\n"
+        observation = parse_debugger_observation(raw, "gdb")
+        matched, retained = evaluate_assertion(
+            {"id": "pc", "kind": "controlled-pc"},
+            return_code=0,
+            process_id=4321,
+            challenge_hex="4141414141414141",
+            stdout=b"",
+            stderr=b"",
+            trusted_observer=observation,
+        )
+        self.assertFalse(matched)
+        self.assertIn("crash signal", retained["error"])
+
+    def test_debugger_recipe_cannot_mutate_state_or_print_the_challenge(self) -> None:
+        common = {
+            "kind": "gdb",
+            "controlled_pc": True,
+            "challenge": "4141414141414141",
+            "case_name": "positive",
+            "repetition": 0,
+        }
+        for commands in (
+            ["run", "set $rip = 0x4141414141414141"],
+            ["run", "printf \"rip 0x{challengeHex}\""],
+        ):
+            with self.assertRaises(RuntimeError):
+                debugger_commands({"commands": commands}, **common)
 
     def test_user_owned_debugger_is_trusted_but_campaign_copy_is_not(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

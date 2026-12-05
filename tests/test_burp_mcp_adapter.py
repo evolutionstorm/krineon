@@ -13,7 +13,7 @@ from scripts.burp_mcp_adapter import (
 )
 from scripts.web_budget import SharedWebBudget
 from scripts.web_contract import WebCampaignContract
-from tests.test_web_app_profile import contract_value
+from tests.test_web_app_profile import contract_value, write_authorized_test_contract
 
 
 def write_private(path: Path, value: str | dict) -> Path:
@@ -33,9 +33,9 @@ def campaign_fixture(tmp_path: Path) -> tuple[Path, Path, dict]:
         json.dumps({"schemaVersion": 1, "target": "owned-web-fixture"}) + "\n",
         encoding="utf-8",
     )
-    contract = contract_value("https://owned.test", confirmed=True)
+    contract = contract_value("https://localhost", confirmed=True)
     contract_path = root / "web-campaign.json"
-    contract_path.write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
+    write_authorized_test_contract(root, contract_path, contract)
     manifest = tmp_path / "burp-session.json"
     manifest.write_text(
         json.dumps(
@@ -63,7 +63,7 @@ def campaign_fixture(tmp_path: Path) -> tuple[Path, Path, dict]:
     return root, contract_path, session
 
 
-def request_arguments(root: Path, *, host: str = "owned.test") -> Path:
+def request_arguments(root: Path, *, host: str = "localhost") -> Path:
     return write_private(
         root / "private" / "burp-mcp" / "request.json",
         {
@@ -105,7 +105,7 @@ def test_burp_mcp_call_is_scope_budget_and_evidence_bound(tmp_path: Path) -> Non
     root, contract_path, session = campaign_fixture(tmp_path)
     arguments = request_arguments(root)
     prepared = prepare_call(root, contract_path, call_spec(root, session, arguments))
-    assert prepared["url"] == "https://owned.test/account"
+    assert prepared["url"] == "https://localhost/account"
     assert prepared["method"] == "GET"
     assert prepared["policy"]["findingPromotionAllowed"] is False
     public_record = root / "tools" / "burp-mcp" / "calls" / f"{prepared['capabilityId']}.json"
@@ -184,7 +184,7 @@ def test_burp_mcp_history_requires_filtered_exact_host_and_marks_truncation(
     root, contract_path, session = campaign_fixture(tmp_path)
     arguments = write_private(
         root / "private" / "burp-mcp" / "history.json",
-        {"regex": "owned\\.test", "count": 2, "offset": 0},
+        {"regex": "localhost", "count": 2, "offset": 0},
     )
     prepared = prepare_call(
         root,
@@ -230,7 +230,7 @@ def test_burp_mcp_history_rejects_broad_regex(tmp_path: Path) -> None:
     root, contract_path, session = campaign_fixture(tmp_path)
     arguments = write_private(
         root / "private" / "burp-mcp" / "broad-history.json",
-        {"regex": "owned\\.test|.*", "count": 2, "offset": 0},
+        {"regex": "localhost|.*", "count": 2, "offset": 0},
     )
     spec = call_spec(
         root,

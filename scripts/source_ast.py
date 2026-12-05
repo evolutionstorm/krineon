@@ -230,12 +230,26 @@ def _extract_guard_from_clang(path: Path, line: int, lines: list[str]) -> dict[s
     if ast_root is None:
         return None
     last_line = [0]
+    target_path = path.resolve()
+    last_file: list[Path | None] = [target_path]
     best: dict[str, Any] | None = None
 
     def _loc_line(loc_obj: Any) -> int:
         if not isinstance(loc_obj, dict):
-            return last_line[0]
+            return last_line[0] if last_file[0] == target_path else 0
         exp = loc_obj.get("expansionLoc") if isinstance(loc_obj.get("expansionLoc"), dict) else {}
+        spelling = loc_obj.get("spellingLoc") if isinstance(loc_obj.get("spellingLoc"), dict) else {}
+        file_value = loc_obj.get("file") or exp.get("file") or spelling.get("file")
+        if isinstance(file_value, str) and file_value:
+            candidate = Path(file_value)
+            if not candidate.is_absolute():
+                candidate = (path.parent / candidate)
+            try:
+                last_file[0] = candidate.resolve()
+            except OSError:
+                last_file[0] = candidate.absolute()
+        if last_file[0] != target_path:
+            return 0
         val = loc_obj.get("line") or exp.get("line")
         if isinstance(val, int) and val > 0:
             last_line[0] = val
@@ -268,6 +282,8 @@ def _extract_guard_from_clang(path: Path, line: int, lines: list[str]) -> dict[s
 
     def walk_clang(node: dict[str, Any], current_fn: str | None) -> None:
         nonlocal best
+        saved_line = last_line[0]
+        saved_file = last_file[0]
         rng = node.get("range")
         if isinstance(rng, dict):
             _loc_line(rng.get("begin"))
@@ -278,7 +294,8 @@ def _extract_guard_from_clang(path: Path, line: int, lines: list[str]) -> dict[s
         fn_name = current_fn
         if kind in {"FunctionDecl", "CXXMethodDecl"} and node.get("name"):
             fn_name = str(node["name"])
-        if kind in _CLANG_GUARD_KINDS and isinstance(rng, dict):
+        in_target_file = last_file[0] == target_path
+        if in_target_file and kind in _CLANG_GUARD_KINDS and isinstance(rng, dict):
             guard_slice, b_ln, e_ln = _slice_range(rng, start_ln)
             if b_ln <= line <= e_ln:
                 inner = [c for c in node.get("inner", []) if isinstance(c, dict)]
@@ -301,6 +318,8 @@ def _extract_guard_from_clang(path: Path, line: int, lines: list[str]) -> dict[s
         for child in node.get("inner", []) if isinstance(node.get("inner"), list) else []:
             if isinstance(child, dict):
                 walk_clang(child, fn_name)
+        last_line[0] = saved_line
+        last_file[0] = saved_file
 
     walk_clang(ast_root, None)
     if best is None:

@@ -259,19 +259,43 @@ def _run_libfuzzer_burst(
     if dict_path and dict_path.is_file() and dict_path.stat().st_size > 0:
         cmd.append(f"-dict={dict_path}")
     env = os.environ.copy()
-    env["ASAN_OPTIONS"] = "detect_leaks=0:symbolize=1"
+    # Disable in-process symbolization during discovery.  A wedged
+    # llvm-symbolizer otherwise prevents libFuzzer from atomically writing the
+    # crash artifact.  Retained triage symbolizes the bounded report later.
+    env["ASAN_OPTIONS"] = "detect_leaks=0:symbolize=0:abort_on_error=1"
     env.setdefault("LLVM_PROFILE_FILE", str(crashes_dir / ".fuzz-%p.profraw"))
     started = time.monotonic()
-    completed = subprocess.run(
-        cmd,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=max(duration_seconds + 30, 60),
-    )
+    timed_out = False
+    try:
+        completed = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(duration_seconds + 10, 15),
+        )
+        return_code = completed.returncode
+        stdout_text = completed.stdout or ""
+        stderr_text = completed.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        # A sanitizer/symbolizer may outlive libFuzzer's requested wall.  The
+        # timeout is a bounded campaign outcome, not a reason to discard crash
+        # artifacts that were already atomically emitted.
+        timed_out = True
+        return_code = 124
+        stdout_text = (
+            exc.stdout.decode("utf-8", "replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        stderr_text = (
+            exc.stderr.decode("utf-8", "replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
     elapsed = round(time.monotonic() - started, 3)
-    combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    combined = stdout_text + "\n" + stderr_text
     cov_matches = [int(v) for v in re.findall(r"\bcov:\s*(\d+)", combined)]
     crash_files = [
         p
@@ -280,11 +304,12 @@ def _run_libfuzzer_burst(
     ]
     return {
         "command": cmd,
-        "returnCode": completed.returncode,
+        "returnCode": return_code,
+        "timedOut": timed_out,
         "elapsedSeconds": elapsed,
         "maxCov": max(cov_matches) if cov_matches else 0,
         "crashArtifacts": [str(p) for p in crash_files],
-        "stderrTail": completed.stderr[-4000:],
+        "stderrTail": stderr_text[-4000:],
     }
 
 
@@ -487,6 +512,7 @@ def run_autonomous_hunt(
         # Stage 5: Crash Replay, Minimization, RCA, Primitive Recipe Draft, & Sibling Variant Hunting
         seen_clusters: set[str] = set()
         profile_obj = json.loads(profile_path(root, safe_prof).read_text(encoding="utf-8"))
+        profile_obj["deferMinimization"] = True
         for c_idx, crash_file in enumerate(all_crash_files[:4]):
             ext_dir = t_dir / f"crash-{c_idx:02d}"
             ext_dir.mkdir(parents=True, exist_ok=True)
@@ -496,12 +522,20 @@ def run_autonomous_hunt(
             crash_id = fwd.get("crashId")
             if not crash_id:
                 continue
-            triage, _ = triage_one(root, crash_id)
+            triage, _ = triage_one(root, crash_id, symbolize=False)
             cluster_id = str((triage.get("stack") or {}).get("clusterId") or crash_id)
             if cluster_id in seen_clusters:
                 continue
             seen_clusters.add(cluster_id)
             rca = triage.get("rootCause") or {}
+            if str(rca.get("function") or "") in {"", "unknown"}:
+                rca = {
+                    **rca,
+                    "function": t_fn,
+                    "file": t_file,
+                    "bugPattern": str(rca.get("bugPattern") or "buffer-overflow"),
+                }
+                triage["rootCause"] = rca
             draft = _build_primitive_recipe_draft(root, crash_id=crash_id, target_binary=binary, triage=triage)
             draft_path = root / "dynamic" / "crashes" / crash_id / "primitive-recipe-draft.json"
             write_json(draft_path, draft)

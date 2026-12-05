@@ -949,7 +949,24 @@ class ExpressionLifter:
         target_sort = f"(_ BitVec {default_bits})"
         return EmittedTerm(self._coerce_to_sort(term, target_sort), target_sort, term.signed)
 
+    def _integer_promote(self, term: EmittedTerm) -> EmittedTerm:
+        """Apply C integer promotion before the usual arithmetic conversions."""
+
+        width = bit_width(term.sort)
+        if width is None or width >= 32:
+            return term
+        target = "(_ BitVec 32)"
+        # Every 8- and 16-bit integer value fits in a 32-bit signed int.
+        return EmittedTerm(
+            self._coerce_to_sort(term, target),
+            target,
+            True,
+            term.c_type,
+        )
+
     def _align_pair(self, left: EmittedTerm, right: EmittedTerm) -> tuple[str, str, str, bool]:
+        left = self._integer_promote(left)
+        right = self._integer_promote(right)
         lw = bit_width(left.sort)
         rw = bit_width(right.sort)
         if lw is not None and rw is not None:
@@ -1084,7 +1101,7 @@ class ExpressionLifter:
             return EmittedTerm(f"((_ extract {bits - 1} 0) {operand.smt})", target_sort, signed, raw_type)
         if src_w < bits:
             # In C, integer widening sign-extends iff the SOURCE type is signed (unless explicit scast pattern)
-            use_sign_ext = operand.signed or signed
+            use_sign_ext = operand.signed
             ext = "sign_extend" if use_sign_ext else "zero_extend"
             return EmittedTerm(f"((_ {ext} {bits - src_w}) {operand.smt})", target_sort, signed, raw_type)
         return EmittedTerm(operand.smt, target_sort, signed, raw_type)
@@ -1293,7 +1310,11 @@ def extract_witness_from_c_source(
     walk(fn_node)
     return {
         "variables": variables,
-        "branchConditions": guards,
+        # A flat AST walk cannot tell which mutually-exclusive branch led to
+        # the requested sink.  Keep the candidates for review, but do not
+        # unsoundly conjoin every condition into one path.
+        "branchConditions": [],
+        "candidateBranchConditions": guards,
         "sourcePath": [f"{source_file.name}:{function_name}"],
     }
 

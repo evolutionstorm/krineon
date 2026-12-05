@@ -384,7 +384,20 @@ def capture_process(
     finally:
         if process.poll() is None:
             kill_process_group(process)
-        return_code = process.wait()
+        try:
+            return_code = process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            # Do not let a process that escaped or ignored group cleanup wedge
+            # the coordinator.  Kill the direct child as a final bounded
+            # fallback and fail closed if even reap does not complete.
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                return_code = process.wait(timeout=2)
+            except subprocess.TimeoutExpired as exc:
+                raise DynamicError("target could not be reaped after bounded cleanup") from exc
         if not group_cleaned:
             kill_process_group(process)
         for stream in streams:
@@ -677,7 +690,10 @@ def save_crash(
         record["lastSeenAt"] = occurrence["at"]
         write_json(record_path, record)
     append_jsonl(crash_dir / "occurrences.jsonl", occurrence)
-    triage_one(root, fingerprint)
+    # Retain immediate classification without allowing external symbolizers to
+    # extend the target runner's wall clock.  Explicit triage refreshes the
+    # same record with full symbolization.
+    triage_one(root, fingerprint, symbolize=False)
     return fingerprint, is_new
 
 

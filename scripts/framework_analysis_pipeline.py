@@ -191,7 +191,8 @@ def _ast_literal(source: str, node: Any) -> tuple[str, str]:
             return "string", decode_string(raw, 0, raw[0])[0]
         return "string", raw
     if node.type in {"template_string", "template_literal"}:
-        return "template", "<interpolated>" if "${" in raw else raw[1:-1]
+        content = raw[1:-1]
+        return "template", re.sub(r"\$\{.*?\}", "<interpolated>", content, flags=re.S)
     return "regex", raw
 
 
@@ -695,9 +696,12 @@ def expand_patterns(root: Path, patterns: Iterable[Any], maximum: int) -> tuple[
         if Path(value).is_absolute() or ".." in Path(value).parts:
             raise RuntimeError(f"analysis glob must be project-relative: {value}")
         for match in glob.glob(str(root / value), recursive=True):
-            path = Path(match).resolve()
+            raw_path = Path(match)
+            if raw_path.is_symlink():
+                continue
+            path = raw_path.resolve()
             path.relative_to(root)
-            if not path.is_file() or path.is_symlink():
+            if not path.is_file():
                 continue
             if len(files) >= maximum:
                 omitted += 1

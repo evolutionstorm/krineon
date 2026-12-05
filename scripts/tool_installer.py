@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -583,6 +585,7 @@ def build_install_plan(
                     "archiveKind": archive_kind,
                     "installDir": str(resolved_tools_dir / spec.id),
                     "binDir": str(bin_dir),
+                    "sha256Env": f"KRINEON_{spec.id.upper().replace('-', '_')}_SHA256",
                 })
 
     # Prepend batched system package install and Python venv setup in dependency order
@@ -700,14 +703,18 @@ def render_shell_script(plan: dict[str, Any]) -> str:
             dest = shlex.quote(step["installDir"])
             url = shlex.quote(step["url"])
             arc = step["archiveKind"]
+            digest_env = shlex.quote(step.get("sha256Env") or "KRINEON_BUNDLE_SHA256")
             lines.append(f"mkdir -p {dest}")
             if arc == "zip":
-                lines.append(f"curl -fsSL {url} -o {dest}/bundle.zip && unzip -qo {dest}/bundle.zip -d {dest} && rm -f {dest}/bundle.zip")
+                lines.append(f": \"${{{digest_env}:?set {digest_env} to the reviewed bundle SHA-256}}\"")
+                lines.append(f"curl -fsSL {url} -o {dest}/bundle.zip && printf '%s  %s\\n' \"${{{digest_env}}}\" {dest}/bundle.zip | sha256sum -c - && unzip -qo {dest}/bundle.zip -d {dest} && rm -f {dest}/bundle.zip")
             elif arc == "tar.xz":
-                lines.append(f"curl -fsSL {url} | tar -xJ -C {dest}")
+                lines.append(f": \"${{{digest_env}:?set {digest_env} to the reviewed bundle SHA-256}}\"")
+                lines.append(f"curl -fsSL {url} -o {dest}/bundle.tar.xz && printf '%s  %s\\n' \"${{{digest_env}}}\" {dest}/bundle.tar.xz | sha256sum -c - && tar -xJf {dest}/bundle.tar.xz -C {dest} && rm -f {dest}/bundle.tar.xz")
             elif arc == "binary":
                 target_bin = shlex.quote(str(Path(plan["binDir"]) / step["id"]))
-                lines.append(f"curl -fsSL {url} -o {target_bin} && chmod +x {target_bin}")
+                lines.append(f": \"${{{digest_env}:?set {digest_env} to the reviewed bundle SHA-256}}\"")
+                lines.append(f"curl -fsSL {url} -o {target_bin} && printf '%s  %s\\n' \"${{{digest_env}}}\" {target_bin} | sha256sum -c - && chmod +x {target_bin}")
         lines.append("")
     lines.append("# Activate installed tools in your shell:")
     lines.append(plan["pathExport"])
@@ -736,12 +743,28 @@ def _install_release_bundle(step: dict[str, Any], timeout: int) -> dict[str, Any
     bin_dir = Path(step["binDir"])
     install_dir.mkdir(parents=True, exist_ok=True)
     bin_dir.mkdir(parents=True, exist_ok=True)
+    expected = str(step.get("expectedSha256") or os.environ.get(str(step.get("sha256Env") or ""), "")).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise RuntimeError(
+            f"release bundle {step['id']} requires a reviewed expectedSha256 or {step.get('sha256Env')}"
+        )
 
     with tempfile.TemporaryDirectory(prefix=f"krineon-dl-{step['id']}-") as tmp:
         dl_path = Path(tmp) / f"payload.{arc}"
         urllib.request.urlretrieve(url, dl_path)
+        actual = hashlib.sha256(dl_path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise RuntimeError(
+                f"release bundle SHA-256 mismatch for {step['id']}: expected {expected}, got {actual}"
+            )
         if arc == "zip":
             with zipfile.ZipFile(dl_path, "r") as zf:
+                for member in zf.infolist():
+                    destination = (install_dir / member.filename).resolve()
+                    destination.relative_to(install_dir.resolve())
+                    mode = member.external_attr >> 16
+                    if (mode & 0o170000) == 0o120000:
+                        raise RuntimeError("release zip contains a symlink")
                 zf.extractall(install_dir)
             # Ensure extracted binaries under bin/ or joern-cli/ are executable
             for cand in install_dir.rglob("*"):
@@ -749,7 +772,12 @@ def _install_release_bundle(step: dict[str, Any], timeout: int) -> dict[str, Any
                     cand.chmod(cand.stat().st_mode | 0o755)
         elif arc == "tar.xz":
             with tarfile.open(dl_path, "r:xz") as tf:
-                tf.extractall(install_dir)
+                for member in tf.getmembers():
+                    destination = (install_dir / member.name).resolve()
+                    destination.relative_to(install_dir.resolve())
+                    if member.issym() or member.islnk() or member.isdev():
+                        raise RuntimeError("release tar contains a link or device entry")
+                tf.extractall(install_dir, filter="data")
         elif arc == "binary":
             dest = bin_dir / step["id"]
             shutil.copyfile(dl_path, dest)

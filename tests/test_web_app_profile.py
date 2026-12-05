@@ -30,10 +30,13 @@ from scripts.web_blind_evaluation import (
 from scripts.web_business_logic import compile_business_logic
 from scripts.web_cdp_runner import browser_network_flags, discover
 from scripts.web_contract import (
+    AUTHORIZATION_REVIEW_CHECKS,
     BudgetLedger,
     ExecutionLease,
     WebCampaignContract,
     WebContractError,
+    authorize_contract,
+    prepare_authorization_review,
 )
 from scripts.web_execution_broker import WebExecutionBroker
 from scripts.web_markdown_requests import convert
@@ -214,6 +217,59 @@ def contract_value(origin: str, *, confirmed: bool) -> dict[str, object]:
         "researcherHeaders": {"X-Researcher": "krineon-test"},
     }
     return value
+
+
+def write_authorized_test_contract(
+    campaign: Path, contract_path: Path, value: dict[str, object]
+) -> WebCampaignContract:
+    """Create a real coordinator-signed authorization for an owned test fixture."""
+
+    campaign.mkdir(parents=True, exist_ok=True)
+    campaign_record = campaign / "campaign.json"
+    if not campaign_record.is_file():
+        campaign_record.write_text(
+            json.dumps({"schemaVersion": 1, "target": "owned-web-test"}) + "\n",
+            encoding="utf-8",
+        )
+    rules = campaign / "PROGRAM_RULES.md"
+    if not rules.is_file():
+        rules.write_text("Owned local test fixture only.\n", encoding="utf-8")
+    prepared = json.loads(json.dumps(value))
+    authorization = prepared["authorization"]
+    assert isinstance(authorization, dict)
+    authorization.update(
+        {
+            "confirmed": False,
+            "confirmedBy": "",
+            "confirmedAt": None,
+            "validUntil": None,
+            "approvalRecord": None,
+            "approvalSignature": None,
+        }
+    )
+    contract_path.parent.mkdir(parents=True, exist_ok=True)
+    contract_path.write_text(json.dumps(prepared, indent=2) + "\n", encoding="utf-8")
+    review_path = campaign / "web" / "test-authorization-review.json"
+    review_path.parent.mkdir(parents=True, exist_ok=True)
+    prepare_authorization_review(contract_path, review_path)
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+    review.update(
+        {
+            "approvedBy": "test-coordinator",
+            "programRulesDate": dt.date.today().isoformat(),
+            "validUntil": (
+                dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
+            ).replace(microsecond=0).isoformat(),
+            "environmentOwner": "krineon-owned-test",
+            "ownedFixtureNamespace": "krineon-web-test",
+        }
+    )
+    review["review"] = {name: True for name in AUTHORIZATION_REVIEW_CHECKS}
+    review_path.write_text(json.dumps(review, indent=2) + "\n", encoding="utf-8")
+    authorize_contract(campaign, contract_path, review_path)
+    loaded = WebCampaignContract.load(contract_path)
+    loaded.require_live_authorization()
+    return loaded
 
 
 def workflow_value() -> dict[str, object]:
@@ -600,8 +656,10 @@ class WebAppProfileTests(unittest.TestCase):
 
             campaign = self.initialize_campaign(root)
             confirmed_path = campaign / "web-campaign.json"
-            confirmed_path.write_text(
-                json.dumps(contract_value(self.origin, confirmed=True), indent=2) + "\n"
+            write_authorized_test_contract(
+                campaign,
+                confirmed_path,
+                contract_value(self.origin, confirmed=True),
             )
             workflow_path = campaign / "web" / "approved-safe-workflow.json"
             workflow_path.write_text(
@@ -702,8 +760,10 @@ http:
             root = Path(tmp)
             campaign = self.initialize_campaign(root)
             contract_path = campaign / "web-campaign.json"
-            contract_path.write_text(
-                json.dumps(contract_value(self.origin, confirmed=True), indent=2) + "\n"
+            write_authorized_test_contract(
+                campaign,
+                contract_path,
+                contract_value(self.origin, confirmed=True),
             )
             workflow_path = campaign / "web" / "tenant-workflow.json"
             workflow_path.write_text(json.dumps(workflow_value(), indent=2) + "\n")
@@ -1038,8 +1098,7 @@ http:
             remote = contract_value("https://example.test", confirmed=True)
             remote["authorization"]["allowBrowserNavigation"] = True
             contract_path = root / "remote.json"
-            contract_path.write_text(json.dumps(remote, indent=2) + "\n")
-            contract = WebCampaignContract.load(contract_path)
+            contract = write_authorized_test_contract(root, contract_path, remote)
             workflow = workflow_value()
             step = workflow["steps"][0]
             step["type"] = "browser"
@@ -1097,8 +1156,7 @@ http:
                 }
             )
             contract_path = root / "remote.json"
-            contract_path.write_text(json.dumps(remote, indent=2) + "\n")
-            contract = WebCampaignContract.load(contract_path)
+            contract = write_authorized_test_contract(root, contract_path, remote)
             flags = browser_network_flags(
                 loopback_target=False,
                 broker=remote["networkContainment"]["browserBroker"],
@@ -1174,8 +1232,10 @@ http:
             root = Path(tmp)
             campaign = self.initialize_campaign(root)
             contract_path = campaign / "web-campaign.json"
-            contract_path.write_text(
-                json.dumps(contract_value(self.origin, confirmed=True), indent=2) + "\n"
+            write_authorized_test_contract(
+                campaign,
+                contract_path,
+                contract_value(self.origin, confirmed=True),
             )
             observations = {
                 "schemaVersion": 1,
@@ -1282,8 +1342,10 @@ http:
             root = Path(tmp)
             campaign = self.initialize_campaign(root)
             contract_path = campaign / "web-campaign.json"
-            contract_path.write_text(
-                json.dumps(contract_value(self.origin, confirmed=True), indent=2) + "\n"
+            write_authorized_test_contract(
+                campaign,
+                contract_path,
+                contract_value(self.origin, confirmed=True),
             )
             workflow_path = campaign / "web" / "tenant-workflow.json"
             workflow_path.write_text(json.dumps(workflow_value(), indent=2) + "\n")
@@ -1466,8 +1528,10 @@ http:
                 }
             ]
             contract_path = campaign / "web-campaign.json"
-            contract_path.write_text(
-                json.dumps(contract_value_document, indent=2) + "\n"
+            write_authorized_test_contract(
+                campaign,
+                contract_path,
+                contract_value_document,
             )
 
             def race_operation(actor: str, operation_id: str) -> dict[str, object]:

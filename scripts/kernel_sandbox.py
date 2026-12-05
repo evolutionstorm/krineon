@@ -287,6 +287,7 @@ def prepare(root: Path, spec: Path, output: Path) -> dict[str, Any]:
 def _read_until(connection: socket.socket, pattern: str, timeout: int, transcript: bytearray) -> bool:
     deadline = time.monotonic() + timeout
     compiled = re.compile(pattern.encode("utf-8"), re.MULTILINE)
+    start_offset = len(transcript)
     while time.monotonic() < deadline:
         connection.settimeout(min(1.0, max(0.1, deadline - time.monotonic())))
         try:
@@ -296,7 +297,7 @@ def _read_until(connection: socket.socket, pattern: str, timeout: int, transcrip
         if not value:
             return False
         transcript.extend(value)
-        if compiled.search(bytes(transcript)):
+        if compiled.search(bytes(transcript[start_offset:])):
             return True
     return False
 

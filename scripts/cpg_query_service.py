@@ -291,13 +291,12 @@ def integer_narrowing_flows(database: Path, target: str = "") -> dict[str, Any]:
 def joern_expression(kind: str, target: str, depth: int) -> str:
     """Return a bounded Joern query for a warm ``joern --server`` instance."""
     literal = json.dumps(target)
-    seeds = f"(cpg.method.fullNameExact({literal}) ++ cpg.method.nameExact({literal}) ++ cpg.call.nameExact({literal}))"
     expressions = {
-        "callers": f"{seeds}.caller.dedup.map(m => Map(\"name\" -> m.fullName, \"file\" -> m.filename, \"line\" -> m.lineNumber)).l",
-        "callees": f"{seeds}.callee.dedup.map(m => Map(\"name\" -> m.fullName, \"file\" -> m.filename, \"line\" -> m.lineNumber)).l",
-        "guards": f"{seeds}.controlledBy.dedup.map(n => Map(\"code\" -> n.code, \"line\" -> n.lineNumber)).l",
-        "aliases": f"{seeds}.reachableBy(cpg.identifier).take(500).map(n => Map(\"code\" -> n.code, \"line\" -> n.lineNumber)).l",
-        "slice": f"{seeds}.reachableByFlows(cpg.method.parameter).take({max(1, min(depth * 100, 1000))}).p",
+        "callers": f"cpg.call.nameExact({literal}).caller.dedup.map(m => Map(\"name\" -> m.fullName, \"file\" -> m.filename, \"line\" -> m.lineNumber)).l",
+        "callees": f"cpg.call.nameExact({literal}).callee.dedup.map(m => Map(\"name\" -> m.fullName, \"file\" -> m.filename, \"line\" -> m.lineNumber)).l",
+        "guards": f"cpg.call.nameExact({literal}).controlledBy.dedup.map(n => Map(\"code\" -> n.code, \"line\" -> n.lineNumber)).l",
+        "aliases": f"cpg.call.nameExact({literal}).reachableBy(cpg.identifier).take(500).map(n => Map(\"code\" -> n.code, \"line\" -> n.lineNumber)).l",
+        "slice": f"cpg.call.nameExact({literal}).reachableByFlows(cpg.method.parameter).take({max(1, min(depth * 100, 1000))}).p",
         "paired-consumers": f"cpg.fieldAccess.code({json.dumps('.*' + re.escape(target) + '.*')}).method.dedup.map(m => Map(\"name\" -> m.fullName, \"code\" -> m.code)).l",
         "integer-narrowing": "cpg.cast.code(\".*(?:int16|uint16|int32|uint32|trunc).*\").take(500).map(n => Map(\"code\" -> n.code, \"line\" -> n.lineNumber)).l",
     }

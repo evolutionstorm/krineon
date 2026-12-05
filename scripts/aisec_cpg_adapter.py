@@ -127,27 +127,57 @@ def classify_record(record: dict[str, Any]) -> str | None:
 
 
 def graph_records(value: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    nodes = items_for_keys(value, ("nodes", "vertices", "nodeData"))
-    edges = items_for_keys(value, ("edges", "relationships", "relations", "edgeData"))
-    if nodes or edges:
-        return nodes, edges
-    records: list[dict[str, Any]] = []
-    if isinstance(value, list):
-        records = [item for item in value if isinstance(item, dict)]
-    elif isinstance(value, dict):
-        for key in ("graph", "data", "elements"):
-            nested = value.get(key)
-            nested_nodes, nested_edges = graph_records(nested)
-            if nested_nodes or nested_edges:
-                return nested_nodes, nested_edges
-        records = [value]
-    for record in records:
-        kind = classify_record(record)
-        if kind == "node":
-            nodes.append(record)
-        elif kind == "edge":
-            edges.append(record)
-    return nodes, edges
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    anonymous_nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    edge_keys: set[tuple[str, str, str]] = set()
+    visited: set[int] = set()
+
+    def identifier(record: dict[str, Any]) -> str | None:
+        raw = record.get("@id", record.get("id"))
+        return str(raw) if raw is not None else None
+
+    def visit(current: Any, parent_id: str | None = None, relation: str = "") -> None:
+        if isinstance(current, (dict, list)):
+            identity = id(current)
+            if identity in visited:
+                return
+            visited.add(identity)
+        if isinstance(current, list):
+            for item in current:
+                visit(item, parent_id, relation)
+            return
+        if not isinstance(current, dict):
+            return
+        kind = classify_record(current)
+        current_id = identifier(current)
+        if kind == "edge":
+            edges.append(current)
+        elif kind == "node":
+            if current_id is not None:
+                nodes_by_id.setdefault(current_id, current)
+            else:
+                anonymous_nodes.append(current)
+            if parent_id is not None and current_id is not None and relation:
+                edge_key = (parent_id, current_id, relation)
+                if edge_key not in edge_keys:
+                    edge_keys.add(edge_key)
+                    edges.append(
+                        {
+                            "source": parent_id,
+                            "target": current_id,
+                            "labels": [relation],
+                            "inferredFromNestedOgm": True,
+                        }
+                    )
+        owner_id = current_id or parent_id
+        for key, nested in current.items():
+            if key in {"properties", "@id", "id"}:
+                continue
+            visit(nested, owner_id, str(key))
+
+    visit(value)
+    return [*nodes_by_id.values(), *anonymous_nodes], edges
 
 
 def labels(record: dict[str, Any]) -> list[str]:
@@ -363,7 +393,13 @@ def run_export(args: argparse.Namespace) -> int:
             "status": "timed-out",
         }
     command = [
-        str(executable), str(source), "--no-neo4j", "--export-json", str(raw_path)
+        str(executable),
+        str(source),
+        "--language",
+        args.language,
+        "--no-neo4j",
+        "--export-json",
+        str(raw_path),
     ]
     started = utc_now()
     try:

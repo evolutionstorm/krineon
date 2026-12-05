@@ -223,7 +223,7 @@ def _extract_barrier_seeds_and_tokens(
     for barrier in barriers:
         rel_file = str(barrier.get("file") or "")
         src_file = Path(rel_file) if Path(rel_file).is_absolute() else (source_root / rel_file)
-        guard_text = str(barrier.get("guard") or "")
+        guard_text = str(barrier.get("expression") or barrier.get("guard") or "")
         if src_file.is_file():
             lines = src_file.read_text(encoding="utf-8", errors="replace").splitlines()
             line_no = int(barrier.get("line") or 1)

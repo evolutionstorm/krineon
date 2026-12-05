@@ -609,6 +609,15 @@ class WebExecutionBroker:
         else:
             public_extractions, private_extractions = {}, {}
         retained_headers = [[name, "<redacted>" if name.lower() in {"authorization", "cookie", "proxy-authorization", "x-api-key", "api-key", *credential_header_names} else value] for name, value in headers]
+        retained_response_headers = [
+            [
+                name,
+                "<redacted>"
+                if name.lower() in {"set-cookie", "authorization", "proxy-authenticate", "x-api-key", "api-key"}
+                else redact(value, self.secrets),
+            ]
+            for name, value in response_headers
+        ]
         identity_record = {
             "id": identity_id,
             "expectedTenant": tenant,
@@ -626,11 +635,12 @@ class WebExecutionBroker:
             "redirect": redirect_policy,
             "transport": "http/1.1",
         }
+        network = redact(network, self.secrets)
         private = {
             "id": step_id,
             "request": {
-                "url": admitted["url"], "method": method, "headers": retained_headers,
-                "bodyBase64": base64.b64encode(body).decode("ascii"),
+                "url": redact(admitted["url"], self.secrets), "method": method, "headers": retained_headers,
+                "bodySha256": sha256_bytes(body), "bodySize": len(body),
                 "effectClass": effect, "operationClass": operation_class, "cleanup": cleanup,
                 "limits": limits, "clientFidelity": replay_context,
             },
@@ -639,9 +649,7 @@ class WebExecutionBroker:
             "observationContext": step.get("observationContext", {}),
             "network": network,
             "response": {
-                "status": status, "headers": response_headers,
-                "wireBodyBase64": base64.b64encode(wire_body).decode("ascii"),
-                "bodyBase64": base64.b64encode(response_body).decode("ascii"),
+                "status": status, "headers": retained_response_headers,
                 "wireBodySha256": sha256_bytes(wire_body),
                 "bodySha256": sha256_bytes(response_body), "bodySize": len(response_body),
                 "elapsedMs": elapsed_ms, "contentDecoding": decoded_as,

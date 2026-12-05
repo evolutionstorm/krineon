@@ -835,21 +835,21 @@ class HarnessTests(unittest.TestCase):
                     "cases": [
                         {
                             "name": "baseline",
-                            "command": [sys.executable, target_name],
+                            "command": [sys.executable, target_name, "{challengeHex}"],
                             "assertions": [
                                 {"id": "b", "kind": "stdout-not-contains-challenge"}
                             ],
                         },
                         {
                             "name": "negative",
-                            "command": [sys.executable, target_name],
+                            "command": [sys.executable, target_name, "{challengeHex}"],
                             "assertions": [
                                 {"id": "n", "kind": "stdout-not-contains-challenge"}
                             ],
                         },
                         {
                             "name": "positive",
-                            "command": [sys.executable, target_name],
+                            "command": [sys.executable, target_name, "{challengeHex}"],
                             "assertions": [
                                 {"id": "p", "kind": "stdout-contains-challenge"}
                             ],
@@ -1006,6 +1006,10 @@ class HarnessTests(unittest.TestCase):
                 "challengedAssumption": "the positive marker alone identifies the claimed mechanism",
                 "hypothesisFailureMode": "a generic process artifact could mimic the positive observation",
                 "observerFailureMode": "the observer could ignore execution in the negative control",
+                "primaryOracle": {
+                    "case": "positive",
+                    "assertionId": "positive-challenge",
+                },
                 "alternateOracle": {
                     "case": "negative",
                     "assertionId": "negative-no-terminal",
@@ -1757,7 +1761,7 @@ class HarnessTests(unittest.TestCase):
                         "cases": [
                             {
                                 "name": "baseline",
-                                "command": [sys.executable, "evidence/bin/reality_target.py"],
+                                "command": [sys.executable, "evidence/bin/reality_target.py", "{challengeHex}"],
                                 "assertions": [
                                     {
                                         "id": "baseline-no-challenge",
@@ -1767,7 +1771,7 @@ class HarnessTests(unittest.TestCase):
                             },
                             {
                                 "name": "negative",
-                                "command": [sys.executable, "evidence/bin/reality_target.py"],
+                                "command": [sys.executable, "evidence/bin/reality_target.py", "{challengeHex}"],
                                 "assertions": [
                                     {
                                         "id": "negative-no-challenge",
@@ -1777,7 +1781,7 @@ class HarnessTests(unittest.TestCase):
                             },
                             {
                                 "name": "positive",
-                                "command": [sys.executable, "evidence/bin/reality_target.py"],
+                                "command": [sys.executable, "evidence/bin/reality_target.py", "{challengeHex}"],
                                 "assertions": [
                                     {
                                         "id": "positive-challenge",
@@ -2496,7 +2500,7 @@ class HarnessTests(unittest.TestCase):
                         "cases": [
                             {
                                 "name": "baseline",
-                                "command": [sys.executable, target_name],
+                                "command": [sys.executable, target_name, "{challengeHex}"],
                                 "assertions": [
                                     {
                                         "id": "baseline",
@@ -2506,7 +2510,7 @@ class HarnessTests(unittest.TestCase):
                             },
                             {
                                 "name": "negative",
-                                "command": [sys.executable, target_name],
+                                "command": [sys.executable, target_name, "{challengeHex}"],
                                 "assertions": [
                                     {
                                         "id": "negative",
@@ -2516,7 +2520,7 @@ class HarnessTests(unittest.TestCase):
                             },
                             {
                                 "name": "positive",
-                                "command": [sys.executable, target_name],
+                                "command": [sys.executable, target_name, "{challengeHex}"],
                                 "assertions": [
                                     {
                                         "id": "positive",

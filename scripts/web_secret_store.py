@@ -69,7 +69,10 @@ class SecretStore:
         forbidden_root: Path | str | None = None,
         forbidden_roots: list[Path | str] | tuple[Path | str, ...] = (),
     ):
-        self.root = Path(root).expanduser().resolve()
+        raw_root = Path(root).expanduser()
+        if raw_root.is_symlink():
+            raise WebContractError("secret store root cannot be a symlink")
+        self.root = raw_root.resolve()
         denied_roots = list(forbidden_roots)
         if forbidden_root is not None:
             denied_roots.append(forbidden_root)
@@ -79,8 +82,6 @@ class SecretStore:
                 raise WebContractError(
                     "secret store must be outside the campaign and worktree"
                 )
-        if self.root.exists() and self.root.is_symlink():
-            raise WebContractError("secret store root cannot be a symlink")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
         self.values = self.root / "values"

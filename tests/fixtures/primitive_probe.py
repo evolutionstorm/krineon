@@ -6,10 +6,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 
 
 def main() -> int:
-    challenge = os.environ["KRINEON_CHALLENGE_HEX"]
+    challenge = sys.argv[1]
     case = os.environ["KRINEON_CASE"]
     if case != "positive":
         print(json.dumps({"targetPid": os.getpid(), "writeObserved": False}))
