@@ -272,7 +272,9 @@ def source_language_inventory(source: Path) -> dict[str, Any]:
     }
 
 
-def discover_llvm_module(source: Path, explicit: Path | None) -> tuple[Path | None, str | None]:
+def discover_llvm_module(
+    source: Path, explicit: Path | None, campaign_root: Path | None = None
+) -> tuple[Path | None, str | None]:
     """Select one exact LLVM module without silently composing incompatible builds."""
     if explicit is not None:
         module = explicit.expanduser().resolve()
@@ -290,12 +292,28 @@ def discover_llvm_module(source: Path, explicit: Path | None) -> tuple[Path | No
         and path.suffix.lower() in {".ll", ".bc"}
         and not any(part in IGNORED_SOURCE_PARTS for part in path.relative_to(source).parts)
     ]
+    if not modules and campaign_root is not None and (campaign_root / "evidence" / "builds").is_dir():
+        modules = sorted(
+            path.resolve()
+            for path in (campaign_root / "evidence" / "builds").rglob("module.bc")
+            if path.is_file()
+        )
     modules.sort(key=str)
     if len(modules) == 1:
         return modules[0], None
     if not modules:
         return None, "no pinned LLVM .ll or .bc module was found; pass --llvm-module"
     return None, "multiple LLVM modules were found; pass --llvm-module to select one exact build artifact"
+
+
+def discover_compile_commands(source: Path, campaign_root: Path | None = None) -> Path | None:
+    if source.is_dir() and (source / "compile_commands.json").is_file():
+        return (source / "compile_commands.json").resolve()
+    if campaign_root is not None and (campaign_root / "evidence" / "builds").is_dir():
+        found = sorted((campaign_root / "evidence" / "builds").rglob("compile_commands.json"))
+        if found:
+            return found[-1].resolve()
+    return None
 
 
 def language_adapter_result(
@@ -621,7 +639,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         if args.aisec_cpg_language
         else language_inventory["aisecCpgFamilies"]
     )
-    llvm_module, llvm_module_reason = discover_llvm_module(source, args.llvm_module)
+    llvm_module, llvm_module_reason = discover_llvm_module(
+        source, args.llvm_module, campaign_root=campaign_root
+    )
+    compile_commands_db = discover_compile_commands(source, campaign_root=campaign_root)
 
     if "trailmark" in selected:
         executable = shutil.which("trailmark")
@@ -793,16 +814,20 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
             )
         else:
+            cppcheck_cmd = [
+                executable,
+                "--enable=warning,style,performance,portability",
+                "--xml",
+                "--xml-version=2",
+            ]
+            if compile_commands_db is not None and compile_commands_db.read_text(encoding="utf-8").strip() not in {"", "[]"}:
+                cppcheck_cmd.append(f"--project={compile_commands_db}")
+            else:
+                cppcheck_cmd.append(str(source))
             tools.append(
                 command_record(
                     "cppcheck",
-                    [
-                        executable,
-                        "--enable=warning,style,performance,portability",
-                        "--xml",
-                        "--xml-version=2",
-                        str(source),
-                    ],
+                    cppcheck_cmd,
                     run_dir,
                     max(args.timeout, 300),
                 )

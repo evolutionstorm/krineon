@@ -35,6 +35,9 @@ use `scripts/krineon` directly instead of hand-assembling 266-key JSON records,
 
 ```bash
 scripts/krineon --campaign "$CAMPAIGN" quickstart --checkout "$TARGET" --confirm-local-lab
+scripts/krineon --campaign "$CAMPAIGN" build --source "$TARGET" --extract-bitcode
+scripts/krineon --campaign "$CAMPAIGN" synthesize-harness --source-root "$TARGET" \
+  --source-file src/parser.cc --function parse_packet --kind libfuzzer-fdp
 scripts/krineon --campaign "$CAMPAIGN" probe --claim "test boundary input" -- ./target_bin seed.bin
 scripts/krineon --campaign "$CAMPAIGN" observe --kind guard --source src/parser.cc:40-58 --claim "narrowed length"
 scripts/krineon --campaign "$CAMPAIGN" query-code --kind slice --target decode_frame --depth 6

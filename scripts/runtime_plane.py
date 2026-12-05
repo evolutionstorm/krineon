@@ -462,11 +462,16 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
             raise RuntimePlaneError(f"invalid environment value: {name}")
         normalized_environment[str(name)] = value_text
     sandbox = value.get("sandbox")
-    if not isinstance(sandbox, dict) or sandbox.get("mode") != "docker-offline":
-        raise RuntimePlaneError("sandbox.mode must be docker-offline")
+    allowed_modes = {"docker-offline", "docker-build", "local-build"}
+    if not isinstance(sandbox, dict) or sandbox.get("mode") not in allowed_modes:
+        raise RuntimePlaneError("sandbox.mode must be docker-offline, docker-build, or local-build")
+    sandbox_mode = str(sandbox["mode"])
     image = str(sandbox.get("image") or "")
-    if not IMAGE_DIGEST.fullmatch(image):
-        raise RuntimePlaneError("sandbox.image must use an exact @sha256 digest")
+    if sandbox_mode in {"docker-offline", "docker-build"}:
+        if not IMAGE_DIGEST.fullmatch(image):
+            raise RuntimePlaneError("sandbox.image must use an exact @sha256 digest")
+    elif image and not IMAGE_DIGEST.fullmatch(image):
+        raise RuntimePlaneError("sandbox.image must be empty or use an exact @sha256 digest")
     timeout = int(sandbox.get("timeoutSeconds") or 0)
     memory = int(sandbox.get("memoryMb") or 0)
     cpus = float(sandbox.get("cpus") or 0)
@@ -474,6 +479,33 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
     observer_profile = str(sandbox.get("observerProfile") or "none")
     if observer_profile not in {"none", "debugger"}:
         raise RuntimePlaneError("sandbox.observerProfile must be none or debugger")
+    build_volume: str | None = None
+    cache_mounts: list[dict[str, Any]] = []
+    if sandbox_mode in {"docker-build", "local-build"}:
+        build_volume = safe_id(sandbox.get("buildVolume") or "default", "sandbox.buildVolume")
+        raw_caches = sandbox.get("cacheMounts", [])
+        if not isinstance(raw_caches, list) or len(raw_caches) > 16:
+            raise RuntimePlaneError("sandbox.cacheMounts must be a list of at most 16 entries")
+        seen_caches: set[str] = set()
+        for idx, item in enumerate(raw_caches):
+            if not isinstance(item, dict):
+                raise RuntimePlaneError(f"sandbox.cacheMounts[{idx}] must be an object")
+            cache_name = safe_id(item.get("name"), f"sandbox.cacheMounts[{idx}].name")
+            if cache_name in seen_caches:
+                raise RuntimePlaneError(f"duplicate cache mount name: {cache_name}")
+            seen_caches.add(cache_name)
+            readonly = bool(item.get("readOnly", False))
+            source_rel = item.get("source")
+            if source_rel:
+                src_path = contained_path(root, source_rel, f"sandbox.cacheMounts[{idx}].source")
+                if not src_path.is_dir():
+                    raise RuntimePlaneError(f"cache mount source must be a directory: {source_rel}")
+                norm_src = src_path.relative_to(root).as_posix()
+            else:
+                managed = root / "evidence" / "runtime" / "caches" / cache_name
+                managed.mkdir(parents=True, exist_ok=True)
+                norm_src = managed.relative_to(root).as_posix()
+            cache_mounts.append({"name": cache_name, "source": norm_src, "readOnly": readonly})
     if not 1 <= timeout <= 7200:
         raise RuntimePlaneError("sandbox.timeoutSeconds must be between 1 and 7200")
     if not 128 <= memory <= 65_536:
@@ -567,6 +599,18 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
         require_workspace_command_binding(
             normalized_alternate["command"], "alternateObserver.command"
         )
+    normalized_sandbox: dict[str, Any] = {
+        "mode": sandbox_mode,
+        "image": image,
+        "timeoutSeconds": timeout,
+        "memoryMb": memory,
+        "cpus": cpus,
+        "pids": pids,
+        "observerProfile": observer_profile,
+    }
+    if build_volume is not None:
+        normalized_sandbox["buildVolume"] = build_volume
+        normalized_sandbox["cacheMounts"] = cache_mounts
     normalized: dict[str, Any] = {
         "schemaVersion": 1,
         "recipeId": recipe_id,
@@ -576,11 +620,7 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
         "workspace": workspace.relative_to(root).as_posix(),
         "command": command,
         "environment": normalized_environment,
-        "sandbox": {
-            "mode": "docker-offline", "image": image, "timeoutSeconds": timeout,
-            "memoryMb": memory, "cpus": cpus, "pids": pids,
-            "observerProfile": observer_profile,
-        },
+        "sandbox": normalized_sandbox,
         "network": {"mode": network["mode"]},
         "targetHashes": dict(sorted(normalized_hashes.items())),
         "assertions": assertions,
@@ -604,25 +644,50 @@ def verify_target_hashes(root: Path, recipe: dict[str, Any]) -> dict[str, str]:
     return observed
 
 
+def _campaign_root_from_output(output: Path, workspace: Path) -> Path:
+    for candidate in (*output.parents, *workspace.parents):
+        if (candidate / "campaign.json").is_file():
+            return candidate
+    return workspace.parent
+
+
 def docker_offline_runner(recipe: dict[str, Any], workspace: Path, output: Path) -> ProcessObservation:
-    if shutil.which("docker") is None:
-        raise RuntimePlaneError("docker is required for docker-offline execution")
     sandbox = recipe["sandbox"]
+    mode = sandbox.get("mode", "docker-offline")
+    if mode == "local-build":
+        return local_build_runner(recipe, workspace, output)
+    if shutil.which("docker") is None:
+        raise RuntimePlaneError(f"docker is required for {mode} execution")
+    tmp_size = "4096m" if mode == "docker-build" else "512m"
     command = [
         "docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", f"{os.getuid()}:{os.getgid()}", "--pids-limit", str(sandbox["pids"]),
         "--memory", f"{sandbox['memoryMb']}m", "--cpus", str(sandbox["cpus"]),
-        "--tmpfs", f"/tmp:rw,exec,nosuid,nodev,size=512m,uid={os.getuid()},gid={os.getgid()},mode=1777",
+        "--tmpfs", f"/tmp:rw,exec,nosuid,nodev,size={tmp_size},uid={os.getuid()},gid={os.getgid()},mode=1777",
         "--mount", f"type=bind,src={workspace},dst=/workspace,readonly",
         "--mount", f"type=bind,src={output},dst=/evidence",
         "--workdir", "/workspace",
     ]
+    if mode == "docker-build":
+        root = _campaign_root_from_output(output, workspace)
+        build_dir = root / "evidence" / "runtime" / "build-volumes" / str(sandbox.get("buildVolume") or "default")
+        build_dir.mkdir(parents=True, exist_ok=True)
+        command.extend([
+            "--mount", f"type=bind,src={build_dir},dst=/build",
+            "--env", "KRINEON_BUILD_DIR=/build",
+            "--env", "KRINEON_EVIDENCE_DIR=/evidence",
+        ])
+        for cache in sandbox.get("cacheMounts", []):
+            cache_src = (root / str(cache["source"])).resolve()
+            cache_src.mkdir(parents=True, exist_ok=True)
+            mount_spec = f"type=bind,src={cache_src},dst=/cache/{cache['name']}"
+            if cache.get("readOnly"):
+                mount_spec += ",readonly"
+            command.extend(["--mount", mount_spec])
     if sandbox.get("observerProfile") == "debugger":
         if Path(recipe["command"][0]).name not in {"gdb", "lldb"}:
             raise RuntimePlaneError("debugger observer profile requires gdb or lldb as argv[0]")
-        # The capability is scoped to the container's private PID namespace;
-        # host PID sharing remains absent and the network remains disabled.
         command.extend(["--cap-add", "SYS_PTRACE"])
     for name, value in sorted(recipe["environment"].items()):
         command.extend(["--env", f"{name}={value}"])
@@ -638,6 +703,65 @@ def docker_offline_runner(recipe: dict[str, Any], workspace: Path, output: Path)
         return ProcessObservation(completed.returncode, completed.stdout, completed.stderr)
     except subprocess.TimeoutExpired as exc:
         return ProcessObservation(124, exc.stdout or b"", exc.stderr or b"", timed_out=True)
+
+
+def local_build_runner(recipe: dict[str, Any], workspace: Path, output: Path) -> ProcessObservation:
+    sandbox = recipe["sandbox"]
+    root = _campaign_root_from_output(output, workspace)
+    build_dir = root / "evidence" / "runtime" / "build-volumes" / str(sandbox.get("buildVolume") or "default")
+    build_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = build_dir / ".tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(build_dir),
+        "TMPDIR": str(tmp_dir),
+        "KRINEON_WORKSPACE": str(workspace),
+        "KRINEON_BUILD_DIR": str(build_dir),
+        "KRINEON_EVIDENCE_DIR": str(output),
+    }
+    for cache in sandbox.get("cacheMounts", []):
+        cache_src = (root / str(cache["source"])).resolve()
+        cache_src.mkdir(parents=True, exist_ok=True)
+        key = re.sub(r"[^A-Za-z0-9_]", "_", str(cache["name"])).upper()
+        env[f"KRINEON_CACHE_{key}"] = str(cache_src)
+        if cache["name"] == "ccache":
+            env["CCACHE_DIR"] = str(cache_src)
+        elif cache["name"] == "cargo":
+            env["CARGO_HOME"] = str(cache_src)
+    for name, value in sorted(recipe["environment"].items()):
+        env[name] = value
+    def map_mount(token: str) -> str:
+        for prefix, target in (
+            ("/workspace", str(workspace)),
+            ("/build", str(build_dir)),
+            ("/evidence", str(output)),
+        ):
+            if token == prefix:
+                return target
+            if token.startswith(prefix + "/"):
+                return target + token[len(prefix) :]
+        return token
+
+    cmd = [map_mount(item) for item in recipe["command"]]
+    process = subprocess.Popen(
+        cmd,
+        cwd=str(workspace),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=sandbox["timeoutSeconds"])
+        return ProcessObservation(process.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, 9)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = process.communicate()
+        return ProcessObservation(124, stdout or b"", stderr or b"", timed_out=True)
 
 
 def evaluate_assertions(assertions: dict[str, Any], observation: ProcessObservation) -> list[dict[str, Any]]:
@@ -682,20 +806,36 @@ class ExecutionRuntime:
     def close(self) -> None:
         self.store.close()
 
-    def retain_output_artifacts(self, output: Path) -> list[dict[str, Any]]:
+    def retain_output_artifacts(self, output: Path, *, build_mode: bool = False) -> list[dict[str, Any]]:
         retained: list[dict[str, Any]] = []
         total = 0
+        max_files = 2048 if build_mode else 256
+        max_single = (1024 if build_mode else 256) * 1024 * 1024
+        max_total = (2048 if build_mode else 512) * 1024 * 1024
         files = sorted(path for path in output.rglob("*") if path.is_file() or path.is_symlink())
-        if len(files) > 256:
-            raise RuntimePlaneError("runtime output exceeds the 256-file retention limit")
+        if len(files) > max_files:
+            raise RuntimePlaneError(f"runtime output exceeds the {max_files}-file retention limit")
         for path in files:
-            if path.is_symlink() or not path.is_file():
+            if path.is_symlink():
+                if not build_mode:
+                    raise RuntimePlaneError("runtime output may contain only regular files")
+                resolved = path.resolve()
+                try:
+                    resolved.relative_to(output.resolve())
+                except ValueError as exc:
+                    raise RuntimePlaneError("build output symlink escapes /evidence") from exc
+                if not resolved.is_file():
+                    continue
+                target_file = resolved
+            elif path.is_file():
+                target_file = path
+            else:
                 raise RuntimePlaneError("runtime output may contain only regular files")
-            size = path.stat().st_size
+            size = target_file.stat().st_size
             total += size
-            if size > 256 * 1024 * 1024 or total > 512 * 1024 * 1024:
+            if size > max_single or total > max_total:
                 raise RuntimePlaneError("runtime output exceeds the bounded artifact size limit")
-            artifact = self.store.add_artifact(path.read_bytes(), "runtime-output")
+            artifact = self.store.add_artifact(target_file.read_bytes(), "runtime-output")
             retained.append(
                 {
                     "path": path.relative_to(output).as_posix(),
@@ -830,7 +970,8 @@ class ExecutionRuntime:
             error_text = f"{type(exc).__name__}: {exc}"
             observation = ProcessObservation(125, b"", error_text.encode("utf-8"))
         try:
-            output_artifacts = self.retain_output_artifacts(output_dir)
+            is_build = recipe["sandbox"]["mode"] in {"docker-build", "local-build"}
+            output_artifacts = self.retain_output_artifacts(output_dir, build_mode=is_build)
         except RuntimePlaneError as exc:
             output_artifacts = []
             state = "failed"

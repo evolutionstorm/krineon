@@ -86,6 +86,7 @@ def normalize_recipe(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
         "schemaVersion", "producer", "recipeId", "baseImage", "baseImageSha256",
         "baseFormat", "qemu", "qemuSha256", "qemuImg", "qemuImgSha256",
         "resources", "network", "serial", "hostObservers", "syzkaller", "expected",
+        "sharedArtifacts", "kernelImage", "kernelImageSha256", "initrd", "initrdSha256", "append",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -187,18 +188,52 @@ def normalize_recipe(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
         procs = int(syzkaller.get("procs") or 0)
         if not 30 <= duration <= 14_400 or not 1 <= procs <= 32:
             raise KernelSandboxError("syzkaller duration/procs exceed bounds")
+        syz_mode = str(syzkaller.get("mode") or ("standalone" if not normalized_steps else "after-serial"))
+        if syz_mode not in {"standalone", "after-serial"}:
+            raise KernelSandboxError("syzkaller.mode must be standalone or after-serial")
         normalized_syzkaller = {
             "binary": binary.relative_to(root).as_posix(), "binarySha256": sha256_file(binary),
             "config": config.relative_to(root).as_posix(), "configSha256": sha256_file(config),
-            "durationSeconds": duration, "procs": procs,
+            "durationSeconds": duration, "procs": procs, "mode": syz_mode,
         }
+    shared_raw = raw.get("sharedArtifacts", [])
+    if not isinstance(shared_raw, list) or len(shared_raw) > 32:
+        raise KernelSandboxError("sharedArtifacts must be a list of at most 32 files")
+    normalized_shared: list[dict[str, str]] = []
+    for idx, item in enumerate(shared_raw):
+        if not isinstance(item, dict):
+            raise KernelSandboxError(f"sharedArtifacts[{idx}] must be an object")
+        art_path = campaign_path(root, item.get("path"), f"sharedArtifacts[{idx}].path")
+        art_sha = sha256_file(art_path)
+        if item.get("sha256") and item.get("sha256") != art_sha:
+            raise KernelSandboxError(f"sharedArtifacts[{idx}] hash mismatch")
+        normalized_shared.append({"path": art_path.relative_to(root).as_posix(), "sha256": art_sha})
+    kernel_image_rel: str | None = None
+    kernel_image_sha: str | None = None
+    if raw.get("kernelImage"):
+        kimg = campaign_path(root, raw.get("kernelImage"), "kernelImage")
+        kernel_image_sha = sha256_file(kimg)
+        if raw.get("kernelImageSha256") and raw.get("kernelImageSha256") != kernel_image_sha:
+            raise KernelSandboxError("kernelImage hash mismatch")
+        kernel_image_rel = kimg.relative_to(root).as_posix()
+    initrd_rel: str | None = None
+    initrd_sha: str | None = None
+    if raw.get("initrd"):
+        ird = campaign_path(root, raw.get("initrd"), "initrd")
+        initrd_sha = sha256_file(ird)
+        if raw.get("initrdSha256") and raw.get("initrdSha256") != initrd_sha:
+            raise KernelSandboxError("initrd hash mismatch")
+        initrd_rel = ird.relative_to(root).as_posix()
+    append_cmdline = str(raw.get("append") or "").strip()
+    if "\x00" in append_cmdline or "\n" in append_cmdline or len(append_cmdline) > 1024:
+        raise KernelSandboxError("append cmdline is invalid")
     expected = raw.get("expected", {})
     if not isinstance(expected, dict):
         raise KernelSandboxError("expected must be an object")
     patterns = expected.get("serialContains", [])
     if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
         raise KernelSandboxError("expected.serialContains must be a string array")
-    return {
+    result_norm: dict[str, Any] = {
         "schemaVersion": 1, "producer": "krineon-kernel-sandbox", "recipeId": recipe_id,
         "baseImage": base.relative_to(root).as_posix(), "baseImageSha256": observed,
         "baseFormat": base_format, "qemu": str(qemu), "qemuSha256": sha256_file(qemu),
@@ -209,6 +244,17 @@ def normalize_recipe(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
         "hostObservers": normalized_observers, "syzkaller": normalized_syzkaller,
         "expected": {"serialContains": patterns, "rejectKernelFaults": bool(expected.get("rejectKernelFaults", True))},
     }
+    if normalized_shared:
+        result_norm["sharedArtifacts"] = normalized_shared
+    if kernel_image_rel:
+        result_norm["kernelImage"] = kernel_image_rel
+        result_norm["kernelImageSha256"] = kernel_image_sha
+    if initrd_rel:
+        result_norm["initrd"] = initrd_rel
+        result_norm["initrdSha256"] = initrd_sha
+    if append_cmdline:
+        result_norm["append"] = append_cmdline
+    return result_norm
 
 
 def prepare(root: Path, spec: Path, output: Path) -> dict[str, Any]:
@@ -268,6 +314,26 @@ def _stop(process: subprocess.Popen[bytes] | None) -> None:
             pass
 
 
+def _collect_syzkaller_crashes(workdir: Path) -> list[dict[str, Any]]:
+    crashes_root = workdir / "crashes"
+    if not crashes_root.is_dir():
+        return []
+    collected: list[dict[str, Any]] = []
+    for crash_dir in sorted(crashes_root.iterdir()):
+        if not crash_dir.is_dir():
+            continue
+        desc = (crash_dir / "description").read_text(encoding="utf-8", errors="replace").strip() if (crash_dir / "description").is_file() else crash_dir.name
+        has_syz = (crash_dir / "repro.prog").is_file() or (crash_dir / "repro.syz").is_file()
+        has_c = (crash_dir / "repro.cprog").is_file()
+        collected.append({
+            "id": crash_dir.name,
+            "description": desc,
+            "hasSyzRepro": has_syz,
+            "hasCRepro": has_c,
+        })
+    return collected
+
+
 def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[str, Any]:
     passed, errors, recipe = verify_signed_record(root, recipe_path, signature, producer="krineon-kernel-sandbox")
     if not passed:
@@ -282,6 +348,7 @@ def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[st
     qemu_process: subprocess.Popen[bytes] | None = None
     qemu_stdout_handle = None
     qemu_stderr_handle = None
+    syzkaller_crashes: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="krineon-kernel-") as temporary:
         work = Path(temporary)
         overlay = work / "overlay.qcow2"
@@ -293,6 +360,13 @@ def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[st
         )
         if created.returncode != 0:
             raise KernelSandboxError("qemu-img overlay creation failed: " + created.stderr.decode("utf-8", "replace")[-2000:])
+        shared_dir = work / "shared-artifacts"
+        if normalized.get("sharedArtifacts"):
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            for item in normalized["sharedArtifacts"]:
+                src = root / item["path"]
+                dst = shared_dir / Path(item["path"]).name
+                shutil.copy2(src, dst)
         for observer in normalized["hostObservers"]:
             command = [observer["binary"], str(root / observer["script"]), *observer["arguments"]]
             name = f"observer-{observer['kind']}-{observer['scriptSha256'][:12]}"
@@ -309,63 +383,71 @@ def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[st
                     started_stderr.close()
                 raise
             observer_processes.append((observer, process, stdout_handle, stderr_handle))
-        command = [
-            normalized["qemu"], "-accel", "kvm", "-m", str(normalized["resources"]["memoryMb"]),
-            "-smp", str(normalized["resources"]["cpus"]), "-drive", f"file={overlay},format=qcow2,if=virtio,cache=none",
-            "-nographic", "-monitor", "none", "-serial", f"unix:{serial_socket},server=on,wait=off",
-            "-nic", "none", "-no-reboot",
-        ]
-        qemu_stdout_handle = (output / "qemu.stdout").open("wb")
-        qemu_stderr_handle = (output / "qemu.stderr").open("wb")
-        try:
-            qemu_process = subprocess.Popen(
-                command,
-                stdout=qemu_stdout_handle,
-                stderr=qemu_stderr_handle,
-                start_new_session=True,
-            )
-        except Exception:
-            qemu_stdout_handle.close()
-            qemu_stderr_handle.close()
-            for _, started, started_stdout, started_stderr in observer_processes:
-                _stop(started)
-                started_stdout.close()
-                started_stderr.close()
-            raise
+
+        syz_cfg = normalized.get("syzkaller")
+        skip_manual_qemu = bool(syz_cfg and syz_cfg.get("mode") == "standalone")
         connection: socket.socket | None = None
         try:
-            deadline = time.monotonic() + normalized["resources"]["timeoutSeconds"]
-            while not serial_socket.exists() and time.monotonic() < deadline and qemu_process.poll() is None:
-                time.sleep(0.05)
-            if not serial_socket.exists():
-                raise KernelSandboxError("QEMU serial socket did not become ready")
-            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            connection.connect(str(serial_socket))
-            if not _read_until(connection, normalized["serial"]["readyRegex"], normalized["serial"]["readyTimeoutSeconds"], transcript):
-                raise KernelSandboxError("serial readiness marker was not observed")
-            for step in normalized["serial"]["steps"]:
-                connection.sendall(step["send"].encode("utf-8") + b"\n")
-                if not _read_until(connection, step["expectRegex"], step["timeoutSeconds"], transcript):
-                    raise KernelSandboxError(f"serial expectation failed after: {step['send'][:80]}")
-            if normalized["syzkaller"]:
-                syz = normalized["syzkaller"]
-                syz_config = json.loads((root / syz["config"]).read_text(encoding="utf-8"))
-                syz_config["procs"] = syz["procs"]
+            if not skip_manual_qemu:
+                command = [
+                    normalized["qemu"], "-accel", "kvm", "-m", str(normalized["resources"]["memoryMb"]),
+                    "-smp", str(normalized["resources"]["cpus"]), "-drive", f"file={overlay},format=qcow2,if=virtio,cache=none",
+                    "-nographic", "-monitor", "none", "-serial", f"unix:{serial_socket},server=on,wait=off",
+                    "-nic", "none", "-no-reboot",
+                ]
+                if normalized.get("sharedArtifacts"):
+                    command.extend([
+                        "-virtfs",
+                        f"local,path={shared_dir},mount_tag=krineon_artifacts,security_model=none,readonly=on",
+                    ])
+                if normalized.get("kernelImage"):
+                    command.extend(["-kernel", str(root / normalized["kernelImage"])])
+                if normalized.get("initrd"):
+                    command.extend(["-initrd", str(root / normalized["initrd"])])
+                if normalized.get("append"):
+                    command.extend(["-append", str(normalized["append"])])
+                qemu_stdout_handle = (output / "qemu.stdout").open("wb")
+                qemu_stderr_handle = (output / "qemu.stderr").open("wb")
+                qemu_process = subprocess.Popen(
+                    command,
+                    stdout=qemu_stdout_handle,
+                    stderr=qemu_stderr_handle,
+                    start_new_session=True,
+                )
+                deadline = time.monotonic() + normalized["resources"]["timeoutSeconds"]
+                while not serial_socket.exists() and time.monotonic() < deadline and qemu_process.poll() is None:
+                    time.sleep(0.05)
+                if not serial_socket.exists():
+                    raise KernelSandboxError("QEMU serial socket did not become ready")
+                connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                connection.connect(str(serial_socket))
+                if not _read_until(connection, normalized["serial"]["readyRegex"], normalized["serial"]["readyTimeoutSeconds"], transcript):
+                    raise KernelSandboxError("serial readiness marker was not observed")
+                for step in normalized["serial"]["steps"]:
+                    connection.sendall(step["send"].encode("utf-8") + b"\n")
+                    if not _read_until(connection, step["expectRegex"], step["timeoutSeconds"], transcript):
+                        raise KernelSandboxError(f"serial expectation failed after: {step['send'][:80]}")
+            if syz_cfg:
+                syz_config = json.loads((root / syz_cfg["config"]).read_text(encoding="utf-8"))
+                syz_workdir = output / "syz-workdir"
+                syz_workdir.mkdir(parents=True, exist_ok=True)
+                syz_config["workdir"] = str(syz_workdir)
+                syz_config["procs"] = syz_cfg["procs"]
                 if isinstance(syz_config.get("vm"), dict):
                     requested_count = int(syz_config["vm"].get("count") or 1)
-                    syz_config["vm"]["count"] = max(1, min(requested_count, syz["procs"]))
+                    syz_config["vm"]["count"] = max(1, min(requested_count, syz_cfg["procs"]))
                 bounded_config = work / "syzkaller-bounded.cfg"
                 bounded_config.write_text(
                     json.dumps(syz_config, indent=2, sort_keys=True) + "\n",
                     encoding="utf-8",
                 )
                 syz_process = subprocess.Popen(
-                    [str(root / syz["binary"]), "-config", str(bounded_config)],
+                    [str(root / syz_cfg["binary"]), "-config", str(bounded_config)],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                    env={"PATH": os.environ.get("PATH", ""), "KRINEON_SYZ_PROCS": str(syz["procs"])},
+                    env={"PATH": os.environ.get("PATH", ""), "KRINEON_SYZ_PROCS": str(syz_cfg["procs"])},
                 )
                 try:
-                    syz_out, syz_err = syz_process.communicate(timeout=syz["durationSeconds"])
+                    syz_out, syz_err = syz_process.communicate(timeout=syz_cfg["durationSeconds"])
                 except subprocess.TimeoutExpired:
                     _stop(syz_process)
                     syz_out = syz_process.stdout.read() if syz_process.stdout else b""
@@ -375,6 +457,7 @@ def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[st
                 (output / "syzkaller-bounded-config.json").write_bytes(
                     bounded_config.read_bytes()
                 )
+                syzkaller_crashes = _collect_syzkaller_crashes(syz_workdir)
         finally:
             if connection is not None:
                 connection.close()
@@ -398,8 +481,8 @@ def run(root: Path, recipe_path: Path, signature: Path, output: Path) -> dict[st
         "schemaVersion": 1, "producer": "krineon-kernel-sandbox", "recipeId": normalized["recipeId"],
         "baseImageSha256": normalized["baseImageSha256"], "overlayDisposed": True,
         "network": "none", "serialLog": str(transcript_path), "serialSha256": sha256_file(transcript_path),
-        "missingExpected": missing, "kernelFaultMarkers": faults, "passed": passed_result,
-        "promotionAuthorized": False,
+        "missingExpected": missing, "kernelFaultMarkers": faults, "syzkallerCrashes": syzkaller_crashes,
+        "passed": passed_result, "promotionAuthorized": False,
     }
     base_hash_after = sha256_file(root / normalized["baseImage"])
     result["baseImageStable"] = base_hash_after == normalized["baseImageSha256"]

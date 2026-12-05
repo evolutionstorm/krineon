@@ -514,6 +514,123 @@ def probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def build_target(args: argparse.Namespace) -> int:
+    """Build and freeze a CMake/Make/Autotools/Meson/Cargo/single-file project with compile_commands.json + bitcode."""
+    try:
+        from component_freeze import build_and_freeze
+    except ModuleNotFoundError:
+        from scripts.component_freeze import build_and_freeze
+    root = campaign_root(args.campaign)
+    source = args.source.expanduser().resolve()
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    name = args.name or source.stem or "target"
+    out_dir = root / "evidence" / "builds" / f"{name}-{stamp}"
+    build_vol = root / "evidence" / "runtime" / "build-volumes" / name
+    cache_vol = root / "evidence" / "runtime" / "caches" / name
+    if source.is_dir():
+        spec: dict[str, Any] = {
+            "name": name,
+            "buildSystem": args.build_system,
+            "requireSanitizers": not args.no_sanitizers,
+        }
+        if args.target:
+            spec["target"] = args.target
+        comp_root = source
+        spec_path = None
+    else:
+        comp_root = source.parent
+        spec = json.loads(source.read_text(encoding="utf-8"))
+        spec_path = source
+    manifest = build_and_freeze(
+        spec,
+        comp_root,
+        out_dir,
+        compiler_override=args.compiler,
+        build_dir=build_vol,
+        cache_dir=cache_vol,
+        extract_bitcode=args.extract_bitcode,
+        timeout=args.timeout,
+        spec_path=spec_path,
+    )
+    rel_manifest = (out_dir / "frozen-component.json").relative_to(root).as_posix()
+    with database(root) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO sdk_observations VALUES(?,?,?,?,?,?)",
+            (
+                "BUILD-" + uuid.uuid4().hex[:16],
+                utc_now(),
+                "build-provenance",
+                f"Built {name} ({manifest.get('buildSystem')})",
+                rel_manifest,
+                sha256_file(out_dir / "frozen-component.json"),
+            ),
+        )
+    print(json.dumps({"output": out_dir.relative_to(root).as_posix(), "manifest": manifest}, indent=2))
+    return 0
+
+
+def synthesize_harness_cmd(args: argparse.Namespace) -> int:
+    """Auto-discover target ABI, synthesize FuzzedDataProvider/Cargo/Fuzzilli/Syzkaller harness, and iteratively repair build & coverage."""
+    try:
+        from build_repair_loop import run_harness_repair_loop
+        from harness_synthesizer import harness_extension, synthesize, write_supporting_files
+    except ModuleNotFoundError:
+        from scripts.build_repair_loop import run_harness_repair_loop
+        from scripts.harness_synthesizer import harness_extension, synthesize, write_supporting_files
+    root = campaign_root(args.campaign)
+    src_root = args.source_root.expanduser().resolve()
+    rel_src = args.source_file
+    src_file = (src_root / rel_src).resolve()
+    candidate = {
+        "schemaVersion": 1,
+        "id": args.id or f"auto-{Path(rel_src).stem}",
+        "source": {"path": src_file.relative_to(src_root).as_posix(), "sha256": sha256_file(src_file), "line": 1},
+    }
+    spec: dict[str, Any] = {
+        "schemaVersion": 1,
+        "kind": args.kind,
+        "autoDiscoverAbi": True,
+    }
+    if args.function:
+        spec["function"] = args.function
+    if args.target_class:
+        spec["class"] = args.target_class
+    if args.frozen_manifest:
+        spec["frozenManifest"] = str(args.frozen_manifest.expanduser().resolve())
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = root / "evidence" / "harnesses" / f"{candidate['id']}-{stamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rendered, manifest = synthesize(candidate, spec, src_root)
+    h_file = out_dir / ("harness" + harness_extension(args.kind))
+    h_file.write_text(rendered, encoding="utf-8")
+    write_supporting_files(args.kind, manifest.get("adapter"), out_dir)
+    json_write(out_dir / "manifest.json", manifest)
+    repair = None
+    if args.repair and args.kind in {"libfuzzer-fdp", "libfuzzer", "libfuzzer-custom-mutator", "state-sequence"}:
+        repair = run_harness_repair_loop(
+            harness_path=h_file,
+            source_root=src_root,
+            output_dir=out_dir,
+            candidate=candidate,
+            spec=spec,
+            campaign=root,
+            max_iterations=args.max_iterations,
+            repair_agent_cmd=args.repair_agent_cmd,
+        )
+    print(
+        json.dumps(
+            {
+                "output": out_dir.relative_to(root).as_posix(),
+                "harness": h_file.relative_to(root).as_posix(),
+                "manifest": manifest,
+                "repair": repair,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def freeze(args: argparse.Namespace) -> int:
     """Freeze campaign-relative target binaries in 1 command before promotion."""
     root = campaign_root(args.campaign)
@@ -974,6 +1091,31 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--timeout", type=float, default=15.0)
     item.add_argument("command", nargs=argparse.REMAINDER)
     item.set_defaults(func=probe)
+
+    item = sub.add_parser("build")
+    item.add_argument("--source", required=True, type=Path)
+    item.add_argument("--name")
+    item.add_argument("--target")
+    item.add_argument("--build-system", default="auto")
+    item.add_argument("--compiler")
+    item.add_argument("--extract-bitcode", action="store_true")
+    item.add_argument("--no-sanitizers", action="store_true")
+    item.add_argument("--timeout", type=int, default=300)
+    item.set_defaults(func=build_target)
+
+    item = sub.add_parser("synthesize-harness")
+    item.add_argument("--source-root", required=True, type=Path)
+    item.add_argument("--source-file", required=True)
+    item.add_argument("--kind", default="libfuzzer-fdp")
+    item.add_argument("--function")
+    item.add_argument("--class", dest="target_class")
+    item.add_argument("--id")
+    item.add_argument("--frozen-manifest", type=Path)
+    item.add_argument("--repair", action="store_true", default=True)
+    item.add_argument("--no-repair", action="store_false", dest="repair")
+    item.add_argument("--max-iterations", type=int, default=6)
+    item.add_argument("--repair-agent-cmd")
+    item.set_defaults(func=synthesize_harness_cmd)
 
     item = sub.add_parser("freeze")
     item.add_argument("artifacts", nargs="+")
