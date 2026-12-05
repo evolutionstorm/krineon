@@ -267,6 +267,25 @@ def parse_svf_facts(combined: str, output_dir: Path) -> tuple[list[dict[str, Any
                     "allocationSite": str(record.get("allocationSite") or "unknown"),
                     "confidence": str(record.get("confidence") or "tool-reported"),
                     "crossBoundary": bool(record.get("crossBoundary", False)),
+                    "kind": str(record.get("kind") or "interprocedural-value-flow"),
+                    "evidenceArtifact": path.relative_to(output_dir).as_posix(),
+                })
+            locations = _sarif_thread_locations(record)
+            if len(locations) >= 2:
+                text = json.dumps(record, sort_keys=True).lower()
+                flows.append({
+                    "source": locations[0],
+                    "sink": locations[-1],
+                    "path": locations,
+                    "ruleId": str(record.get("ruleId") or ""),
+                    "message": str((record.get("message") or {}).get("text") or "")
+                    if isinstance(record.get("message"), dict)
+                    else "",
+                    "allocationSite": str(record.get("allocationSite") or "unknown"),
+                    "confidence": "svf-sarif-codeflow",
+                    "crossBoundary": any(
+                        word in text for word in ("host", "kernel", "guest", "sandbox", "network")
+                    ),
                     "evidenceArtifact": path.relative_to(output_dir).as_posix(),
                 })
     points_to: dict[str, set[str]] = {}
@@ -313,6 +332,34 @@ def parse_svf_facts(combined: str, output_dir: Path) -> tuple[list[dict[str, Any
     return list(unique.values()), flows
 
 
+def _sarif_thread_locations(record: dict[str, Any]) -> list[str]:
+    locations: list[str] = []
+    for code_flow in record.get("codeFlows", []) if isinstance(record.get("codeFlows"), list) else []:
+        if not isinstance(code_flow, dict):
+            continue
+        for thread_flow in code_flow.get("threadFlows", []) if isinstance(code_flow.get("threadFlows"), list) else []:
+            if not isinstance(thread_flow, dict):
+                continue
+            for location in thread_flow.get("locations", []) if isinstance(thread_flow.get("locations"), list) else []:
+                if not isinstance(location, dict):
+                    continue
+                physical = location.get("location", {}).get("physicalLocation", {})
+                artifact = physical.get("artifactLocation", {}).get("uri")
+                line = physical.get("region", {}).get("startLine")
+                if artifact:
+                    locations.append(f"{artifact}:{line or '?'}")
+    if not locations and isinstance(record.get("locations"), list):
+        for loc in record["locations"]:
+            if not isinstance(loc, dict):
+                continue
+            physical = loc.get("physicalLocation", {})
+            artifact = physical.get("artifactLocation", {}).get("uri")
+            line = physical.get("region", {}).get("startLine")
+            if artifact and line:
+                locations.append(f"{artifact}:{line}")
+    return locations
+
+
 def parse_phasar_facts(output_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     aliases: list[dict[str, Any]] = []
     flows: list[dict[str, Any]] = []
@@ -324,53 +371,253 @@ def parse_phasar_facts(output_dir: Path) -> tuple[list[dict[str, Any]], list[dic
             if fact:
                 fact["evidenceArtifact"] = path.relative_to(output_dir).as_posix()
                 aliases.append(fact)
-            locations: list[str] = []
-            for code_flow in record.get("codeFlows", []) if isinstance(record.get("codeFlows"), list) else []:
-                for thread_flow in code_flow.get("threadFlows", []):
-                    for location in thread_flow.get("locations", []):
-                        physical = location.get("location", {}).get("physicalLocation", {})
-                        artifact = physical.get("artifactLocation", {}).get("uri")
-                        line = physical.get("region", {}).get("startLine")
-                        if artifact:
-                            locations.append(f"{artifact}:{line or '?'}")
+            if all(key in record for key in ("source", "sink")):
+                flows.append({
+                    "source": str(record["source"]),
+                    "sink": str(record["sink"]),
+                    "allocationSite": str(record.get("allocationSite") or "unknown"),
+                    "confidence": str(record.get("confidence") or "tool-reported"),
+                    "crossBoundary": bool(record.get("crossBoundary", False)),
+                    "evidenceArtifact": path.relative_to(output_dir).as_posix(),
+                })
+            locations = _sarif_thread_locations(record)
             if len(locations) >= 2:
                 text = json.dumps(record, sort_keys=True).lower()
                 cross_boundary = any(word in text for word in ("host", "kernel", "guest", "sandbox", "network"))
                 flows.append({
                     "source": locations[0], "sink": locations[-1], "path": locations,
+                    "ruleId": str(record.get("ruleId") or ""),
+                    "message": str((record.get("message") or {}).get("text") or "")
+                    if isinstance(record.get("message"), dict)
+                    else "",
                     "allocationSite": str(record.get("allocationSite") or "unknown"),
                     "confidence": "phasar-sarif-codeflow",
                     "crossBoundary": cross_boundary,
                     "evidenceArtifact": path.relative_to(output_dir).as_posix(),
                 })
+            elif len(locations) == 1 and record.get("ruleId"):
+                flows.append({
+                    "source": locations[0], "sink": locations[0], "path": locations,
+                    "ruleId": str(record.get("ruleId") or ""),
+                    "message": str((record.get("message") or {}).get("text") or "")
+                    if isinstance(record.get("message"), dict)
+                    else "",
+                    "allocationSite": str(record.get("allocationSite") or "unknown"),
+                    "confidence": "phasar-sarif-finding",
+                    "crossBoundary": False,
+                    "evidenceArtifact": path.relative_to(output_dir).as_posix(),
+                })
     return aliases, flows
+
+
+INFER_SECURITY_SPECS: dict[str, tuple[str, str, int]] = {
+    "USE_AFTER_FREE": ("use-after-free", "memory-lifetime", 93),
+    "USE_AFTER_LIFETIME": ("use-after-lifetime", "memory-lifetime", 92),
+    "USE_AFTER_DELETE": ("use-after-delete", "memory-lifetime", 93),
+    "DOUBLE_FREE": ("double-free", "memory-lifetime", 91),
+    "VECTOR_INVALIDATION": ("iterator-invalidation", "memory-lifetime", 89),
+    "RETAIN_CYCLE": ("memory-lifetime-hazard", "memory-lifetime", 78),
+    "BUFFER_OVERRUN_L1": ("buffer-overrun", "representation-parser", 92),
+    "BUFFER_OVERRUN_L2": ("buffer-overrun", "representation-parser", 89),
+    "BUFFER_OVERRUN_L3": ("buffer-overrun", "representation-parser", 85),
+    "BUFFER_OVERRUN_S2": ("symbolic-buffer-overrun", "representation-parser", 87),
+    "BUFFER_OVERRUN_U5": ("tainted-buffer-overrun", "representation-parser", 86),
+    "INFERBO_ALLOC_MAY_BE_BIG": ("unchecked-allocation-size", "representation-parser", 86),
+    "INFERBO_ALLOC_MAY_BE_NEGATIVE": ("negative-allocation-size", "representation-parser", 88),
+    "INTEGER_OVERFLOW_L1": ("integer-overflow", "representation-parser", 90),
+    "INTEGER_OVERFLOW_L2": ("integer-overflow", "representation-parser", 87),
+    "INTEGER_OVERFLOW_U5": ("tainted-integer-overflow", "representation-parser", 86),
+    "NULL_DEREFERENCE": ("null-dereference", "memory-lifetime", 83),
+    "NULLPTR_DEREFERENCE": ("null-dereference", "memory-lifetime", 84),
+    "UNINITIALIZED_VALUE": ("uninitialized-read", "memory-lifetime", 84),
+    "PULSE_UNINITIALIZED_VALUE": ("uninitialized-read", "memory-lifetime", 85),
+    "TAINT_ERROR": ("taint-flow", "ingress-authority", 90),
+    "QUANDARY_TAINT_ERROR": ("taint-flow", "ingress-authority", 90),
+    "ARBITRARY_CODE_EXECUTION_UNDER_LOCK": ("code-execution-sink", "execution-sink-backtrace", 92),
+    "SHELL_INJECTION": ("command-injection", "execution-sink-backtrace", 92),
+    "SHELL_INJECTION_RISK": ("command-injection", "execution-sink-backtrace", 89),
+    "SQL_INJECTION": ("sql-injection", "execution-sink-backtrace", 90),
+    "SQL_INJECTION_RISK": ("sql-injection", "execution-sink-backtrace", 88),
+    "DATA_RACE": ("data-race", "memory-lifetime", 86),
+    "LOCKLESS_VIOLATION": ("concurrency-violation", "memory-lifetime", 84),
+}
+
+
+def infer_lead_candidates(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for row in issues:
+        if not isinstance(row, dict):
+            continue
+        bug_type = str(row.get("bug_type") or row.get("bug_type_hum") or "").strip().upper().replace(" ", "_")
+        if not bug_type:
+            continue
+        raw_line = row.get("line")
+        line = int(raw_line) if isinstance(raw_line, int) and raw_line > 0 else 0
+        raw_trace = row.get("bug_trace")
+        trace_steps: list[dict[str, Any]] = []
+        if isinstance(raw_trace, list):
+            for step in raw_trace:
+                if not isinstance(step, dict):
+                    continue
+                step_file = str(step.get("filename") or row.get("file") or "")
+                step_line = step.get("line_number")
+                if step_file and isinstance(step_line, int) and step_line > 0:
+                    trace_steps.append({
+                        "file": step_file,
+                        "line": step_line,
+                        "description": str(step.get("description") or ""),
+                        "level": int(step.get("level") or 0),
+                    })
+        # Require concrete line or trace provenance before emitting a queue candidate
+        if line <= 0 and not trace_steps:
+            continue
+        spec = INFER_SECURITY_SPECS.get(bug_type)
+        if spec is None:
+            if any(tok in bug_type for tok in ("FREE", "LIFETIME", "DANGLING")):
+                spec = ("memory-lifetime-bug", "memory-lifetime", 88)
+            elif any(tok in bug_type for tok in ("OVERRUN", "OVERFLOW", "OUT_OF_BOUNDS")):
+                spec = ("bounds-or-overflow", "representation-parser", 87)
+            elif "TAINT" in bug_type or "INJECTION" in bug_type:
+                spec = ("taint-flow", "ingress-authority", 88)
+            else:
+                continue
+        kind, family, score = spec
+        file_path = str(row.get("file") or (trace_steps[-1]["file"] if trace_steps else "unknown"))
+        loc_line = line if line > 0 else (trace_steps[-1]["line"] if trace_steps else 0)
+        location = f"{file_path}:{loc_line}" if loc_line > 0 else file_path
+        procedure = str(row.get("procedure") or "")
+        qualifier = str(row.get("qualifier") or f"Infer {bug_type} in {procedure or file_path}").strip()
+        candidates.append({
+            "tool": "infer",
+            "kind": kind,
+            "bugType": bug_type,
+            "title": qualifier[:180],
+            "location": location,
+            "procedure": procedure,
+            "approachFamily": family,
+            "priorityScore": score,
+            "runtimeValidated": False,
+            "trace": trace_steps,
+            "issueHash": str(row.get("hash") or ""),
+        })
+    return candidates
+
+
+def _unwrap_pysa_issue(row: dict[str, Any]) -> dict[str, Any]:
+    if row.get("kind") == "issue" and isinstance(row.get("data"), dict):
+        return row["data"]
+    return row
+
+
+def pysa_lead_candidates(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        # `load_json_records` walks nested dicts; skip SAPP outer wrapper so inner `data` is not counted twice.
+        if raw.get("kind") == "issue" and isinstance(raw.get("data"), dict):
+            continue
+        row = raw
+        callable_name = str(row.get("callable") or row.get("define") or "")
+        rule_code = row.get("code") if row.get("code") is not None else row.get("rule_code")
+        rule_name = str(row.get("name") or row.get("rule") or "")
+        filename = str(row.get("filename") or row.get("path") or "")
+        raw_line = row.get("line")
+        line = int(raw_line) if isinstance(raw_line, int) and raw_line > 0 else 0
+        traces = row.get("traces") if isinstance(row.get("traces"), list) else row.get("trace")
+        non_empty_trace = isinstance(traces, list) and len(traces) > 0
+        if not callable_name and rule_code is None and not rule_name:
+            continue
+        if not ((filename and line > 0) or non_empty_trace):
+            continue
+        location = f"{filename}:{line}" if filename and line > 0 else (callable_name or "unknown")
+        message = str(row.get("message") or rule_name or f"Pysa rule {rule_code} in {callable_name}").strip()
+        dedup_key = (location, callable_name, str(rule_code), message)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        family = (
+            "execution-sink-backtrace"
+            if any(tok in f"{rule_name} {message}".lower() for tok in ("exec", "command", "sql", "deserial", "code", "eval", "ssrf"))
+            else "ingress-authority"
+        )
+        candidates.append({
+            "tool": "pysa",
+            "kind": "taint-flow",
+            "ruleCode": rule_code,
+            "ruleName": rule_name,
+            "callable": callable_name,
+            "title": message[:180],
+            "location": location,
+            "approachFamily": family,
+            "priorityScore": 88,
+            "runtimeValidated": False,
+            "trace": traces if isinstance(traces, list) else [],
+        })
+    return candidates
 
 
 def static_lead_candidates(tool: str, aliases: list[dict[str, Any]], flows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
+    structured_confidences = {
+        "phasar-sarif-codeflow",
+        "phasar-sarif-finding",
+        "svf-sarif-codeflow",
+        "tool-reported",
+    }
     for flow in flows:
-        if flow.get("crossBoundary") is not True or flow.get("confidence") in {None, "low"}:
+        confidence = str(flow.get("confidence") or "")
+        if confidence in {"", "low"}:
             continue
+        is_cross = flow.get("crossBoundary") is True
+        is_structured = confidence in structured_confidences or bool(flow.get("evidenceArtifact"))
+        if not is_cross and not is_structured:
+            continue
+        if is_cross:
+            kind = "cross-boundary-value-flow"
+            family = "sandbox-capability"
+            score = 90
+            title = f"{tool.upper()} reports a cross-boundary value flow"
+        else:
+            kind = str(flow.get("kind") or "interprocedural-value-flow")
+            family = "execution-sink-backtrace"
+            score = 85
+            rule = str(flow.get("ruleId") or "").strip()
+            msg = str(flow.get("message") or "").strip()
+            title = (
+                msg[:160]
+                if msg
+                else f"{tool.upper()} reports {rule or kind} from {flow.get('source')} to {flow.get('sink')}"
+            )
         candidates.append({
             "tool": tool,
-            "kind": "cross-boundary-value-flow",
-            "title": f"{tool.upper()} reports a cross-boundary value flow",
+            "kind": kind,
+            "title": title,
             "location": str(flow.get("sink") or "unknown"),
-            "approachFamily": "sandbox-capability",
-            "priorityScore": 90,
+            "approachFamily": family,
+            "priorityScore": score,
             "runtimeValidated": False,
             "flow": flow,
         })
     for fact in aliases:
-        if fact.get("crossBoundary") is not True or fact.get("mayAlias") is not True:
+        if fact.get("mayAlias") is not True:
+            continue
+        is_cross = fact.get("crossBoundary") is True
+        is_structured = bool(fact.get("evidenceArtifact")) or fact.get("lifetimeHazard") is True
+        if not is_cross and not is_structured:
             continue
         candidates.append({
             "tool": tool,
-            "kind": "cross-boundary-alias",
-            "title": f"{tool.upper()} reports a cross-boundary alias pair",
+            "kind": "cross-boundary-alias" if is_cross else "aliasing-lifetime-hazard",
+            "title": (
+                f"{tool.upper()} reports a cross-boundary alias pair"
+                if is_cross
+                else f"{tool.upper()} reports aliasing pointers ({fact.get('pointerA')}, {fact.get('pointerB')}) on {fact.get('allocationSite')}"
+            ),
             "location": str(fact.get("allocationSite") or "unknown"),
             "approachFamily": "memory-lifetime",
-            "priorityScore": 88,
+            "priorityScore": 88 if is_cross else 84,
             "runtimeValidated": False,
             "aliasFact": fact,
         })
@@ -395,6 +642,7 @@ def normalize_output(
         "sourceLineReferences": len(locations),
     }
     coverage_gaps: list[str] = []
+    tool_candidates: list[dict[str, Any]] = []
     if tool == "go-callgraph":
         edges = []
         for line in stdout.splitlines():
@@ -429,6 +677,7 @@ def normalize_output(
                 ),
             }
         )
+        tool_candidates.extend(infer_lead_candidates(issue_rows))
         if not report.is_file():
             coverage_gaps.append("Infer completed without infer-out/report.json")
     elif tool == "pysa":
@@ -437,7 +686,9 @@ def normalize_output(
         issue_rows = [
             row
             for row in records
-            if any(key in row for key in ("rule", "rule_code", "trace", "callable"))
+            if isinstance(row, dict)
+            and not (row.get("kind") == "issue" and isinstance(row.get("data"), dict))
+            and any(key in row for key in ("rule", "rule_code", "code", "callable"))
         ]
         summary.update(
             {
@@ -446,6 +697,7 @@ def normalize_output(
                 "callableCount": len({str(row.get("callable")) for row in issue_rows if row.get("callable")}),
             }
         )
+        tool_candidates.extend(pysa_lead_candidates(records))
         coverage_gaps.extend(
             [
                 "unmodelled dependencies and framework APIs can hide flows",
@@ -479,7 +731,7 @@ def normalize_output(
         )
         if not details.get("analysisConfig"):
             coverage_gaps.append("no target-specific source/sink analysis configuration was supplied")
-    candidates = static_lead_candidates(tool, alias_facts, flow_facts)
+    candidates = [*tool_candidates, *static_lead_candidates(tool, alias_facts, flow_facts)]
     return {
         "schemaVersion": 1,
         "producer": "krineon-language-analysis-adapter",

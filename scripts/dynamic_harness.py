@@ -258,9 +258,29 @@ def verify_artifacts(config: dict[str, Any]) -> None:
             )
 
 
+def _uses_sanitizer_shadow_memory(config: dict[str, Any]) -> bool:
+    markers = (b"__asan_init", b"__msan_init", b"__tsan_init", b"__hwasan_init")
+    candidates: list[str] = []
+    cmd = config.get("command")
+    if isinstance(cmd, list) and cmd:
+        candidates.append(str(cmd[0]))
+    for item in config.get("targetArtifacts", []):
+        if isinstance(item, dict) and item.get("path"):
+            candidates.append(str(item["path"]))
+    for raw_path in dict.fromkeys(candidates):
+        try:
+            data = Path(raw_path).read_bytes()
+        except OSError:
+            continue
+        if any(marker in data for marker in markers):
+            return True
+    return False
+
+
 def apply_resource_limits(config: dict[str, Any]) -> Any:
     if os.name != "posix":
         return None
+    shadow_sanitizer = _uses_sanitizer_shadow_memory(config)
 
     def limits() -> None:
         import resource
@@ -273,7 +293,9 @@ def apply_resource_limits(config: dict[str, Any]) -> Any:
             operations.append(
                 (resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1))
             )
-        if config["memoryMb"] and hasattr(resource, "RLIMIT_AS"):
+        if config["memoryMb"] and not shadow_sanitizer and hasattr(resource, "RLIMIT_AS"):
+            # Sanitizer shadow tables & 64-bit arenas reserve multi-TiB virtual/anonymous mappings
+            # that fail under kernel RLIMIT_AS and RLIMIT_DATA (Linux 4.7+).
             address_space = config["memoryMb"] * 1024 * 1024
             operations.append((resource.RLIMIT_AS, (address_space, address_space)))
         for limit, value in operations:

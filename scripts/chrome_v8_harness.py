@@ -765,26 +765,44 @@ def cmd_browser_replay(args: argparse.Namespace) -> int:
     positive_matched = positive.get("expressionMatched") is True
     control_matched = control is not None and control.get("expressionMatched") is True
     no_crash = all(case.get("targetCrashed") is False for case in cases)
+    expect_crash = bool(getattr(args, "expect_renderer_crash", False))
+    positive_crashed = positive.get("targetCrashed") is True
+    control_alive = control is not None and control.get("targetCrashed") is False
+    if expect_crash:
+        reachability_ok = completed and positive_crashed and control_alive
+        promotion_ready = (
+            completed
+            and positive_crashed
+            and control_matched
+            and control_alive
+            and sandbox_verified
+            and not external_attempts
+        )
+    else:
+        reachability_ok = completed and positive_matched
+        promotion_ready = (
+            completed
+            and positive_matched
+            and control_matched
+            and sandbox_verified
+            and not external_attempts
+            and no_crash
+        )
     record.update(
         {
             "status": "completed" if completed else "failed",
             "endedAt": utc_now(),
             "summary": {
                 "positiveMatched": positive_matched,
+                "positiveRendererCrashed": positive_crashed,
+                "expectRendererCrash": expect_crash,
                 "controlPresent": control is not None,
                 "controlMatched": control_matched,
                 "sandboxVerified": sandbox_verified,
                 "externalRequestAttempts": external_attempts,
                 "targetStayedAlive": no_crash,
-                "webReachabilityConfirmed": completed and positive_matched,
-                "promotionReady": (
-                    completed
-                    and positive_matched
-                    and control_matched
-                    and sandbox_verified
-                    and not external_attempts
-                    and no_crash
-                ),
+                "webReachabilityConfirmed": reachability_ok,
+                "promotionReady": promotion_ready,
                 "securityConclusion": (
                     "owned-page reachability evidence only; renderer impact is not a sandbox escape"
                 ),
@@ -869,6 +887,11 @@ def build_parser() -> argparse.ArgumentParser:
     browser.add_argument("--expect-json", default="true")
     browser.add_argument("--control-expression")
     browser.add_argument("--control-expect-json", default="false")
+    browser.add_argument(
+        "--expect-renderer-crash",
+        action="store_true",
+        help="require positive page to crash the sandboxed renderer while control stays alive",
+    )
     browser.add_argument("--chrome-flag", action="append")
     browser.add_argument("--timeout-seconds", type=float, default=15.0)
     browser.add_argument("--max-output-bytes", type=int, default=4 * 1024 * 1024)

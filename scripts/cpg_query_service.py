@@ -76,7 +76,7 @@ def first(props: dict[str, Any], *names: str) -> Any:
     return None
 
 
-def build_index(input_path: Path, database: Path, *, provider: str, replace: bool = True) -> dict[str, Any]:
+def build_index(input_path: Path, database: Path, *, provider: str = "generic-cpg", replace: bool = True) -> dict[str, Any]:
     input_path = input_path.resolve()
     database.parent.mkdir(parents=True, exist_ok=True)
     raw = load_export(input_path)
@@ -148,6 +148,22 @@ def matching_nodes(connection: sqlite3.Connection, target: str) -> list[dict[str
     return result
 
 
+def nodes_by_ids(connection: sqlite3.Connection, identifiers: list[str]) -> list[dict[str, Any]]:
+    unique_ids = list(dict.fromkeys(str(identifier) for identifier in identifiers if identifier))
+    if not unique_ids:
+        return []
+    placeholders = ",".join("?" for _ in unique_ids)
+    result = rows(
+        connection,
+        f"SELECT * FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
+        tuple(unique_ids),
+    )
+    for item in result:
+        item["labels"] = json.loads(item["labels"])
+        item["properties"] = json.loads(item["properties"])
+    return result
+
+
 def adjacent(connection: sqlite3.Connection, identifiers: list[str], *, incoming: bool,
              families: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     if not identifiers:
@@ -169,18 +185,22 @@ def graph_query(database: Path, kind: str, target: str, depth: int = 6) -> dict[
         if kind in {"callers", "callees"}:
             edges = adjacent(connection, seed_ids, incoming=kind == "callers", families=("call",))
             peer_ids = [edge["source" if kind == "callers" else "target"] for edge in edges]
-            peers = [item for identifier in peer_ids for item in matching_nodes(connection, identifier)]
+            peers = nodes_by_ids(connection, peer_ids)
             return {"kind": kind, "target": target, "seeds": seeds, "edges": edges, "nodes": peers}
         if kind in {"aliases", "guards"}:
             families = ("dfg", "ast") if kind == "aliases" else ("cdg", "cfg")
             edges = adjacent(connection, seed_ids, incoming=True, families=families)
             candidates = [edge["source"] for edge in edges]
-            nodes = [item for identifier in candidates for item in matching_nodes(connection, identifier)]
+            nodes = nodes_by_ids(connection, candidates)
             if kind == "guards":
                 nodes = [item for item in nodes if re.search(r"\b(if|switch|case|while|for)\b", str(item.get("code") or ""), re.I)
                          or any("CONTROL" in label.upper() for label in item.get("labels", []))]
             return {"kind": kind, "target": target, "seeds": seeds, "edges": edges, "nodes": nodes}
         if kind == "slice":
+            has_semantic_edges = bool(
+                rows(connection, "SELECT 1 FROM edges WHERE family IN ('dfg', 'cdg', 'call') LIMIT 1", ())
+            )
+            slice_families = ("dfg", "cdg", "call") if has_semantic_edges else ("dfg", "call", "cdg", "ast", "cfg")
             queue = deque((identifier, [identifier], 0) for identifier in seed_ids)
             visited = set(seed_ids)
             paths: list[list[str]] = []
@@ -190,8 +210,7 @@ def graph_query(database: Path, kind: str, target: str, depth: int = 6) -> dict[
                 if level >= depth:
                     paths.append(path)
                     continue
-                incoming = adjacent(connection, [identifier], incoming=True,
-                                    families=("dfg", "call", "ast", "cdg", "cfg"))
+                incoming = adjacent(connection, [identifier], incoming=True, families=slice_families)
                 all_edges.extend(incoming)
                 if not incoming:
                     paths.append(path)
@@ -200,8 +219,9 @@ def graph_query(database: Path, kind: str, target: str, depth: int = 6) -> dict[
                     if predecessor not in visited:
                         visited.add(predecessor)
                         queue.append((predecessor, [predecessor, *path], level + 1))
-            nodes = [item for identifier in sorted(visited) for item in matching_nodes(connection, identifier)]
-            guards = [item for item in nodes if re.search(r"\b(if|switch|case)\b", str(item.get("code") or ""), re.I)]
+            nodes = nodes_by_ids(connection, sorted(visited))
+            guards = [item for item in nodes if re.search(r"\b(if|switch|case)\b", str(item.get("code") or ""), re.I)
+                      or any("CONTROL" in label.upper() for label in item.get("labels", []))]
             return {"kind": kind, "target": target, "depth": depth, "seeds": seeds,
                     "paths": paths, "nodes": nodes, "edges": all_edges, "dominatingGuards": guards}
         if kind in {"paired-consumers", "integer-narrowing"}:
@@ -215,13 +235,44 @@ def graph_query(database: Path, kind: str, target: str, depth: int = 6) -> dict[
                 matches = [item for item in decoded if target.lower() in json.dumps(item, sort_keys=True).lower()]
                 return {"kind": kind, "target": target, "consumers": matches,
                         "distinctGuardSets": sorted({str(item["properties"].get("guards", "")) for item in matches})}
-            narrowing = []
-            for item in decoded:
-                blob = " ".join((str(item.get("code") or ""), json.dumps(item["properties"])))
-                match = re.search(r"(?:u?int)(16|32)_t|\bi(16|32)\b|\btrunc\b", blob, re.I)
-                if match:
-                    narrowing.append(item)
-            return {"kind": kind, "target": target, "flows": narrowing}
+            narrowing_pattern = re.compile(
+                r"(?:u?int)(8|16|32)_t|\b(?:u|i)(8|16|32)\b|\(\s*(?:unsigned\s+)?(?:short|int|char)\s*\)|\btrunc\b",
+                re.I,
+            )
+            narrowing_candidates = [
+                item
+                for item in decoded
+                if narrowing_pattern.search(" ".join((str(item.get("code") or ""), json.dumps(item["properties"]))))
+            ]
+            if not target or target in {"*", "all"}:
+                return {"kind": kind, "target": target, "flows": narrowing_candidates}
+            target_ids = set(seed_ids)
+            lowered_target = target.lower()
+            matched_flows: list[dict[str, Any]] = []
+            for candidate in narrowing_candidates:
+                blob = " ".join((str(candidate.get("code") or ""), str(candidate.get("symbol") or ""), json.dumps(candidate["properties"]))).lower()
+                if lowered_target in blob or candidate["id"] in target_ids:
+                    matched_flows.append(candidate)
+                    continue
+                # Check forward data/call reachability from narrowing cast to target consumer
+                frontier = deque([(candidate["id"], 0)])
+                seen = {candidate["id"]}
+                reaches_target = False
+                while frontier:
+                    curr_id, hop = frontier.popleft()
+                    if curr_id in target_ids:
+                        reaches_target = True
+                        break
+                    if hop >= depth:
+                        continue
+                    for edge in adjacent(connection, [curr_id], incoming=False, families=("dfg", "call")):
+                        nxt = edge["target"]
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            frontier.append((nxt, hop + 1))
+                if reaches_target:
+                    matched_flows.append(candidate)
+            return {"kind": kind, "target": target, "flows": matched_flows}
     raise RuntimeError(f"unsupported query kind: {kind}")
 
 

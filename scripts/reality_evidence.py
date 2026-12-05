@@ -84,8 +84,174 @@ def integer_address(value: Any) -> int | None:
     return None
 
 
+def parse_asan_observation(stderr: bytes) -> dict[str, Any] | None:
+    """Extract structured fault, region, shadow-byte, and lifecycle stack facts from ASan stderr."""
+    text = stderr.decode("utf-8", "replace")
+    header = re.search(
+        r"==(\d+)==ERROR:\s*(AddressSanitizer|UndefinedBehaviorSanitizer|MemorySanitizer|ThreadSanitizer):\s*"
+        r"([A-Za-z0-9_-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?",
+        text,
+    )
+    if header is None:
+        return None
+    target_pid = int(header.group(1))
+    sanitizer = header.group(2)
+    bug_class = header.group(3)
+    fault_addr = integer_address(header.group(4)) if header.group(4) else None
+
+    access = re.search(
+        r"^(READ|WRITE)\s+of\s+size\s+(\d+)\s+at\s+(0x[0-9a-fA-F]+)",
+        text,
+        re.MULTILINE,
+    )
+    access_mode = access.group(1) if access else None
+    access_size = int(access.group(2)) if access else None
+    access_addr = integer_address(access.group(3)) if access else fault_addr
+
+    region = re.search(
+        r"(0x[0-9a-fA-F]+)\s+is\s+located\s+(\d+)\s+bytes\s+"
+        r"(inside|to the right|to the left|after|before)\s+of\s+(\d+)-byte\s+region\s+"
+        r"\[(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+)\)",
+        text,
+    )
+    region_offset = int(region.group(2)) if region else None
+    region_relation = region.group(3) if region else None
+    region_size = int(region.group(4)) if region else None
+    region_start = integer_address(region.group(5)) if region else None
+    region_end = integer_address(region.group(6)) if region else None
+
+    shadow_match = re.search(r"=>0x[0-9a-fA-F]+:[^\n]*\[([0-9a-fA-F]{2})\]", text)
+    shadow_byte = shadow_match.group(1).lower() if shadow_match else None
+
+    def _hash_section_frames(section_pattern: str) -> tuple[str | None, int]:
+        sec = re.search(section_pattern, text, re.IGNORECASE)
+        if sec is None:
+            return None, 0
+        frames: list[str] = []
+        for line in text[sec.end():].splitlines():
+            stripped = line.strip()
+            if not stripped:
+                if frames:
+                    break
+                continue
+            if stripped.startswith("#"):
+                # Normalize runtime ASLR hex addresses while retaining symbol/file identity
+                normalized = re.sub(r"^#(\d+)\s+0x[0-9a-fA-F]+\s*", r"#\1 ", stripped)
+                frames.append(normalized)
+            elif frames:
+                break
+        if not frames:
+            return None, 0
+        return sha256_bytes("\n".join(frames).encode("utf-8")), len(frames)
+
+    free_hash, free_count = _hash_section_frames(r"freed by thread [^\n]* here:")
+    alloc_hash, alloc_count = _hash_section_frames(r"(?:previously )?allocated by thread [^\n]* here:")
+
+    return {
+        "source": "asan-stderr",
+        "sanitizer": sanitizer,
+        "targetPid": target_pid,
+        "bugClass": bug_class,
+        "accessMode": access_mode,
+        "accessSize": access_size,
+        "address": access_addr if access_addr is not None else fault_addr,
+        "regionOffset": region_offset,
+        "regionRelation": region_relation,
+        "regionSize": region_size,
+        "regionStart": region_start,
+        "regionEnd": region_end,
+        "shadowByte": shadow_byte,
+        "freeStackSha256": free_hash,
+        "freeFrameCount": free_count,
+        "allocationStackSha256": alloc_hash,
+        "allocationFrameCount": alloc_count,
+    }
+
+
+def _extract_debugger_memory_and_registers(text: str, kind: str) -> dict[str, Any]:
+    memory_hex_blobs: list[str] = []
+    snapshots_by_addr: dict[int, list[str]] = {}
+    observed_addresses: set[int] = set()
+    register_hex_blobs: list[str] = []
+
+    for line in text.splitlines():
+        # GDB examine format: `0x506000000020: 0x41 0x42 ...` or `0x7fff...: 0x4847464544434241`
+        gdb_mem = re.match(
+            r"^\s*(0x[0-9a-fA-F]+)(?:\s+<[^>]+>)?:\s+((?:0x[0-9a-fA-F]+\s*)+)$",
+            line,
+        )
+        if gdb_mem:
+            base = int(gdb_mem.group(1), 16)
+            observed_addresses.add(base)
+            units = re.findall(r"0x([0-9a-fA-F]+)", gdb_mem.group(2))
+            if units:
+                le_parts: list[str] = []
+                be_parts: list[str] = []
+                for unit in units:
+                    u = unit.lower()
+                    if len(u) % 2 == 1:
+                        u = "0" + u
+                    be_parts.append(u)
+                    raw_b = bytes.fromhex(u)
+                    # Multi-byte GDB words (x/wx, x/gx) are printed as target-endian integer values;
+                    # reverse to recover native little-endian memory byte order alongside big-endian.
+                    le_parts.append(raw_b[::-1].hex() if len(raw_b) in {2, 4, 8} else u)
+                be_hex = "".join(be_parts)
+                le_hex = "".join(le_parts)
+                memory_hex_blobs.append(be_hex)
+                if le_hex != be_hex:
+                    memory_hex_blobs.append(le_hex)
+                snapshots_by_addr.setdefault(base, []).append(le_hex if len(units[0]) > 2 else be_hex)
+            continue
+
+        # LLDB `memory read` format: `0x100004000: 41 42 43 44 45 46 47 48  ABCDEFGH`
+        lldb_mem = re.match(
+            r"^\s*(0x[0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)",
+            line,
+        )
+        if lldb_mem:
+            base = int(lldb_mem.group(1), 16)
+            observed_addresses.add(base)
+            hex_seq = "".join(re.findall(r"[0-9a-fA-F]{2}", lldb_mem.group(2))).lower()
+            if hex_seq:
+                memory_hex_blobs.append(hex_seq)
+                snapshots_by_addr.setdefault(base, []).append(hex_seq)
+
+    # Concatenate contiguous multi-line byte dumps so >8-byte challenges across 2 GDB lines match seamlessly
+    if memory_hex_blobs:
+        memory_hex_blobs.append("".join(memory_hex_blobs))
+
+    reg_pattern = (
+        r"^\s*(?:r[a-z0-9]{1,3}|e[a-z]{2}|x\d+|w\d+)\s+0x([0-9a-fA-F]+)\b"
+        if kind == "gdb"
+        else r"\b(?:r[a-z0-9]{1,3}|e[a-z]{2}|x\d+|w\d+)\s*=\s*0x([0-9a-fA-F]+)\b"
+    )
+    for raw_reg in re.findall(reg_pattern, text, re.MULTILINE):
+        val = int(raw_reg, 16)
+        if val > 0:
+            observed_addresses.add(val)
+        for byte_width in (8, 4):
+            if val < (1 << (byte_width * 8)):
+                register_hex_blobs.append(val.to_bytes(byte_width, "little").hex())
+                register_hex_blobs.append(val.to_bytes(byte_width, "big").hex())
+
+    sig_match = re.search(
+        r"(?:Program received signal\s+(SIG[A-Z0-9]+)|stop reason = signal\s+(SIG[A-Z0-9]+)|stop reason = (EXC_[A-Z_]+))",
+        text,
+    )
+    crashed_signal = next((g for g in sig_match.groups() if g), None) if sig_match else None
+
+    return {
+        "memoryHexBlobs": memory_hex_blobs,
+        "snapshotsByAddress": snapshots_by_addr,
+        "observedAddresses": sorted(observed_addresses),
+        "registerHexBlobs": register_hex_blobs,
+        "crashedSignal": crashed_signal,
+    }
+
+
 def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None:
-    """Parse a target PID and, when present, a PC from GDB or LLDB output.
+    """Parse a target PID and, when present, PC/memory/register state from GDB or LLDB output.
 
     General debugger observers may stop at a watchpoint or print state without
     emitting a program-counter register.  A target PID is still mandatory so
@@ -116,6 +282,7 @@ def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None
         return None
     if not pid_matches:
         return None
+    extra = _extract_debugger_memory_and_registers(text, kind)
     observation: dict[str, Any] = {
         "source": "trusted-debugger",
         "kind": kind,
@@ -124,6 +291,7 @@ def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None
         # Used only while assertions are evaluated.  Attestations retain the
         # transcript in a hash-bound artifact rather than embedding it here.
         "rawBytes": value,
+        **extra,
     }
     if pc_matches:
         observation["observedHex"] = pc_matches[-1].lower().lstrip("0") or "0"
@@ -311,7 +479,15 @@ def evaluate_assertion(
 
     observation = json_observation(stdout)
     if observation is None:
-        return False, {"error": "stdout has no JSON observation"}
+        return _evaluate_native_sanitizer_or_debugger_assertion(
+            assertion,
+            return_code=return_code,
+            process_id=process_id,
+            challenge_hex=challenge_hex,
+            stdout=stdout,
+            stderr=stderr,
+            trusted_observer=trusted_observer,
+        )
     if observation.get("targetPid") != process_id:
         return False, {
             "error": "observation targetPid does not identify the launched process",
@@ -406,6 +582,258 @@ def evaluate_assertion(
             "afterHex": after_hex,
             "challengeHex": challenge,
         }
+    return False, {"error": f"unsupported assertion kind: {kind}"}
+
+
+def _challenge_in_debugger(
+    trusted_observer: dict[str, Any] | None,
+    challenge_lower: str,
+    *,
+    access_size: int | None = None,
+) -> tuple[bool, str]:
+    if not isinstance(trusted_observer, dict):
+        return False, ""
+    candidates = [challenge_lower]
+    if isinstance(access_size, int) and access_size >= 8 and len(challenge_lower) > access_size * 2:
+        candidates.append(challenge_lower[: access_size * 2])
+    for needle in candidates:
+        for blob in trusted_observer.get("memoryHexBlobs", []):
+            if needle in str(blob).lower():
+                return True, "debugger-memory"
+        for blob in trusted_observer.get("registerHexBlobs", []):
+            if needle in str(blob).lower():
+                return True, "debugger-register"
+    return False, ""
+
+
+def _evaluate_native_sanitizer_or_debugger_assertion(
+    assertion: dict[str, Any],
+    *,
+    return_code: int | None,
+    process_id: int,
+    challenge_hex: str,
+    stdout: bytes,
+    stderr: bytes,
+    trusted_observer: dict[str, Any] | None,
+) -> tuple[bool, dict[str, Any]]:
+    """Evaluate memory/disclosure assertions directly from ASan stderr + trusted debugger/output."""
+    kind = str(assertion.get("kind") or "")
+    challenge_lower = challenge_hex.lower()
+    try:
+        challenge_bytes = bytes.fromhex(challenge_lower)
+    except ValueError:
+        return False, {"error": "challengeHex is not valid hexadecimal"}
+
+    if trusted_observer is not None:
+        if trusted_observer.get("source") != "trusted-debugger":
+            return False, {"error": "untrusted observer supplied"}
+        if trusted_observer.get("targetPid") != process_id:
+            return False, {
+                "error": "debugger target PID does not identify the launched subject",
+                "targetPid": trusted_observer.get("targetPid"),
+                "launchedPid": process_id,
+            }
+
+    asan = parse_asan_observation(stderr)
+    if asan is not None and asan.get("targetPid") != process_id:
+        return False, {
+            "error": "ASan report PID does not identify the launched process",
+            "asanPid": asan.get("targetPid"),
+            "launchedPid": process_id,
+        }
+
+    debugger_crashed = bool(
+        isinstance(trusted_observer, dict) and trusted_observer.get("crashedSignal")
+    )
+    effective_rc = (
+        return_code
+        if return_code is not None
+        else (trusted_observer.get("targetReturnCode") if isinstance(trusted_observer, dict) else None)
+    )
+
+    if kind == "no-memory-write":
+        clean_exit = effective_rc == 0 and asan is None and not debugger_crashed
+        dbg_has_challenge, _ = _challenge_in_debugger(trusted_observer, challenge_lower)
+        write_observed = not clean_exit or (
+            asan is not None and asan.get("accessMode") == "WRITE"
+        ) or dbg_has_challenge
+        return not write_observed, {
+            "writeObserved": write_observed,
+            "observerSource": "native-clean-exit",
+            "returnCode": effective_rc,
+        }
+
+    if kind == "no-memory-read":
+        leaked_in_stdout = (
+            challenge_bytes in stdout or challenge_lower.encode("ascii") in stdout.lower()
+        )
+        dbg_has_challenge, _ = _challenge_in_debugger(trusted_observer, challenge_lower)
+        clean_exit = effective_rc == 0 and asan is None and not debugger_crashed
+        read_observed = not clean_exit or leaked_in_stdout or dbg_has_challenge
+        return not read_observed, {
+            "readObserved": read_observed,
+            "observerSource": "native-clean-exit",
+            "returnCode": effective_rc,
+        }
+
+    if kind == "no-pointer-disclosure":
+        leaked_in_stdout = (
+            challenge_bytes in stdout or challenge_lower.encode("ascii") in stdout.lower()
+        )
+        dbg_has_challenge, _ = _challenge_in_debugger(trusted_observer, challenge_lower)
+        clean_exit = effective_rc == 0 and asan is None and not debugger_crashed
+        disclosed = not clean_exit or leaked_in_stdout or dbg_has_challenge
+        return not disclosed, {
+            "pointerDisclosed": disclosed,
+            "observerSource": "native-clean-exit",
+            "returnCode": effective_rc,
+        }
+
+    if kind == "controlled-write":
+        claim = str(assertion.get("claim") or "controlled-write")
+        if asan is None and trusted_observer is None:
+            return False, {"error": "stdout has no JSON observation"}
+        dbg_matched, dbg_locus = _challenge_in_debugger(
+            trusted_observer,
+            challenge_lower,
+            access_size=asan.get("accessSize") if isinstance(asan, dict) else None,
+        )
+
+        # Case 1: AddressSanitizer WRITE report + trusted debugger verification of chosen challenge bytes
+        if asan is not None:
+            if asan.get("accessMode") != "WRITE":
+                return False, {"error": "ASan fault is not a memory WRITE", "asan": asan}
+            addr = asan.get("address")
+            if not isinstance(addr, int):
+                return False, {"error": "ASan report lacks fault address"}
+            reg_start = asan.get("regionStart")
+            reg_end = asan.get("regionEnd")
+            if claim == "uaf-write":
+                uaf_classes = {
+                    "heap-use-after-free",
+                    "stack-use-after-return",
+                    "stack-use-after-scope",
+                    "container-overflow",
+                }
+                bounds_ok = (
+                    asan.get("bugClass") in uaf_classes
+                    and isinstance(reg_start, int)
+                    and isinstance(reg_end, int)
+                    and reg_start <= addr < reg_end
+                )
+                identity_ok = bool(
+                    asan.get("bugClass") == "heap-use-after-free"
+                    and asan.get("shadowByte") == "fd"
+                    and asan.get("allocationStackSha256")
+                    and asan.get("freeStackSha256")
+                    and asan.get("allocationStackSha256") != asan.get("freeStackSha256")
+                )
+            else:
+                bounds_ok = True
+                identity_ok = True
+            bytes_ok = dbg_matched
+            return bounds_ok and bytes_ok and identity_ok, {
+                "claim": claim,
+                "observerSource": f"asan+{dbg_locus or 'no-debugger'}",
+                "boundsMatched": bounds_ok,
+                "chosenBytesMatched": bytes_ok,
+                "allocationIdentityMatched": identity_ok,
+                "writeAddress": addr,
+                "regionStart": reg_start,
+                "regionEnd": reg_end,
+                "asanBugClass": asan.get("bugClass"),
+                "asanShadowByte": asan.get("shadowByte"),
+                "allocationStackSha256": asan.get("allocationStackSha256"),
+                "freeStackSha256": asan.get("freeStackSha256"),
+                "challengeHex": challenge_lower,
+            }
+
+        # Case 2: Pure trusted debugger before/after memory snapshots at the same target address
+        snapshots_map = (
+            trusted_observer.get("snapshotsByAddress", {})
+            if isinstance(trusted_observer, dict)
+            else {}
+        )
+        for snap_addr, snaps in snapshots_map.items():
+            if len(snaps) >= 2 and challenge_lower in snaps[-1] and challenge_lower not in snaps[0]:
+                identity_ok = True
+                if claim == "uaf-write":
+                    raw_text = trusted_observer["rawBytes"].decode("utf-8", "replace")
+                    # Require explicit free/delete breakpoint hit between before & after snapshots
+                    identity_ok = bool(re.search(r"\b(?:free|operator delete|kfree)\b", raw_text))
+                return identity_ok, {
+                    "claim": claim,
+                    "observerSource": "trusted-debugger-memory-snapshots",
+                    "boundsMatched": True,
+                    "chosenBytesMatched": True,
+                    "allocationIdentityMatched": identity_ok,
+                    "writeAddress": snap_addr,
+                    "beforeHex": snaps[0][: len(challenge_lower)],
+                    "afterHex": challenge_lower,
+                    "challengeHex": challenge_lower,
+                }
+        return False, {"error": "trusted debugger did not observe before!=after challenge write"}
+
+    if kind in {"controlled-read", "pointer-disclosure"}:
+        in_stdout_raw = challenge_bytes in stdout
+        in_stdout_hex = challenge_lower.encode("ascii") in stdout.lower()
+        dbg_matched, dbg_locus = _challenge_in_debugger(
+            trusted_observer,
+            challenge_lower,
+            access_size=asan.get("accessSize") if isinstance(asan, dict) else None,
+        )
+        if not (in_stdout_raw or in_stdout_hex or dbg_matched):
+            if asan is None and trusted_observer is None and not stdout:
+                return False, {"error": "stdout has no JSON observation"}
+            return False, {"error": "disclosed output/debugger state did not contain challenge canary"}
+
+        challenge_ok = True
+        read_addr = asan.get("address") if isinstance(asan, dict) else None
+        bounds_ok = True
+        if isinstance(asan, dict):
+            bounds_ok = asan.get("accessMode") == "READ"
+        pointer_ok = True
+        pointer_value = None
+        if kind == "pointer-disclosure":
+            pointer_size = int(assertion.get("pointerBytes", 8))
+            if pointer_size not in {4, 8}:
+                return False, {"error": "pointerBytes must be 4 or 8"}
+            candidate_ptrs: list[int] = []
+            if isinstance(asan, dict):
+                for key in ("regionStart", "address"):
+                    if isinstance(asan.get(key), int):
+                        candidate_ptrs.append(int(asan[key]))
+            if isinstance(trusted_observer, dict):
+                candidate_ptrs.extend(
+                    int(a) for a in trusted_observer.get("observedAddresses", []) if int(a) >= 0x1000
+                )
+            pointer_ok = False
+            for cand in candidate_ptrs:
+                if cand >= (1 << (pointer_size * 8)):
+                    continue
+                le_ptr = cand.to_bytes(pointer_size, "little")
+                be_ptr = cand.to_bytes(pointer_size, "big")
+                hex_ptr = f"{cand:x}".encode("ascii")
+                if le_ptr in stdout or be_ptr in stdout or hex_ptr in stdout.lower():
+                    pointer_ok = True
+                    pointer_value = cand
+                    break
+        return challenge_ok and bounds_ok and pointer_ok, {
+            "claim": kind,
+            "observerSource": (
+                "stdout-raw-disclosure"
+                if (in_stdout_raw or in_stdout_hex)
+                else f"asan+{dbg_locus}"
+            ),
+            "challengeCanaryMatched": challenge_ok,
+            "boundsMatched": bounds_ok,
+            "pointerMatched": pointer_ok,
+            "pointerValue": pointer_value,
+            "readAddress": read_addr,
+            "disclosedBytesSha256": sha256_bytes(stdout if (in_stdout_raw or in_stdout_hex) else trusted_observer["rawBytes"]),
+            "challengeHex": challenge_lower,
+        }
+
     return False, {"error": f"unsupported assertion kind: {kind}"}
 
 

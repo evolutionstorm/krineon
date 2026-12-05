@@ -412,6 +412,7 @@ def execute_case(
         "PATH": os.environ.get("PATH", os.defpath),
         "LANG": "C",
         "LC_ALL": "C",
+        "ASAN_OPTIONS": "detect_leaks=0:symbolize=1",
         "KRINEON_CHALLENGE_HEX": challenge,
         "KRINEON_CASE": name,
         "KRINEON_REPETITION": str(repetition),

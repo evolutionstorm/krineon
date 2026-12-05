@@ -26,7 +26,10 @@ IGNORED_PARTS = {
     "infer-out",
 }
 SEMANTIC_EDGE_FAMILIES = {
-    "dfg": {"DFG", "DATA_FLOW", "DATAFLOW", "REACHES", "REFERS_TO"},
+    "dfg": {
+        "DFG", "DDG", "DATA_FLOW", "DATAFLOW", "DATA_DEPENDENCE",
+        "REACHES", "REACHING_DEF", "DEF_USE", "REFERS_TO", "POINTS_TO",
+    },
     "eog": {"EOG", "EVALUATION_ORDER", "EXECUTION_ORDER"},
     "cfg": {"CFG", "CONTROL_FLOW", "NEXT"},
     "cdg": {"CDG", "CONTROL_DEPENDENCE", "CONTROL_DEPENDENCY"},

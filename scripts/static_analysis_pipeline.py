@@ -7,11 +7,13 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -23,6 +25,7 @@ DIFFERENTIAL = PROJECT / "scripts" / "differential_witness.py"
 REA_ADAPTER = PROJECT / "scripts" / "rea_adapter.py"
 AISEC_CPG_ADAPTER = PROJECT / "scripts" / "aisec_cpg_adapter.py"
 LANGUAGE_ANALYSIS_ADAPTER = PROJECT / "scripts" / "language_analysis_adapter.py"
+JOERN_QUERIES_DIR = PROJECT / "queries" / "joern"
 ALLOWED_FAMILIES = {
     "ingress-authority",
     "execution-sink-backtrace",
@@ -509,6 +512,276 @@ def differential_leads(path: Path) -> list[dict[str, Any]]:
     return leads
 
 
+CPPCHECK_NON_DEFECT_IDS = {
+    "syntaxError",
+    "internalAstError",
+    "missingInclude",
+    "missingIncludeSystem",
+    "toomanyconfigs",
+    "normalCheckLevelMaxBranches",
+    "checkersReport",
+    "unmatchedSuppression",
+    "unusedFunction",
+    "variableScope",
+    "unreadVariable",
+    "constParameter",
+    "constParameterPointer",
+    "constVariablePointer",
+}
+
+CPPCHECK_DEFECT_SPECS: dict[str, tuple[str, str, int]] = {
+    "deallocuse": ("use-after-free", "memory-lifetime", 92),
+    "deallocret": ("use-after-free", "memory-lifetime", 91),
+    "doubleFree": ("double-free", "memory-lifetime", 91),
+    "memleakOnRealloc": ("realloc-lifetime-hazard", "memory-lifetime", 81),
+    "autoVariables": ("dangling-stack-pointer", "memory-lifetime", 89),
+    "returnDanglingLifetime": ("dangling-lifetime", "memory-lifetime", 90),
+    "danglingLifetime": ("dangling-lifetime", "memory-lifetime", 90),
+    "danglingTemporaryLifetime": ("dangling-lifetime", "memory-lifetime", 89),
+    "danglingTempReference": ("dangling-lifetime", "memory-lifetime", 89),
+    "invalidContainer": ("iterator-invalidation", "memory-lifetime", 88),
+    "bufferAccessOutOfBounds": ("buffer-out-of-bounds", "representation-parser", 92),
+    "negativeIndex": ("negative-array-index", "representation-parser", 89),
+    "pointerOutOfBounds": ("pointer-out-of-bounds", "representation-parser", 88),
+    "arrayIndexOutOfBounds": ("buffer-out-of-bounds", "representation-parser", 92),
+    "arrayIndexOutOfBoundsCond": ("conditional-buffer-out-of-bounds", "representation-parser", 87),
+    "arrayIndexThenCheck": ("late-bounds-guard", "representation-parser", 87),
+    "integerOverflow": ("integer-overflow", "representation-parser", 89),
+    "shiftTooManyBits": ("undefined-bit-shift", "representation-parser", 84),
+    "shiftTooManyBitsSigned": ("signed-shift-overflow", "representation-parser", 85),
+    "nullPointer": ("null-dereference", "memory-lifetime", 83),
+    "nullPointerArithmetic": ("null-pointer-arithmetic", "memory-lifetime", 83),
+    "nullPointerRedundantCheck": ("inconsistent-null-guard", "memory-lifetime", 82),
+    "uninitvar": ("uninitialized-read", "memory-lifetime", 85),
+    "uninitdata": ("uninitialized-read", "memory-lifetime", 85),
+    "uninitStructMember": ("uninitialized-struct-member", "memory-lifetime", 83),
+    "wrongPrintfScanfArgNum": ("format-string-mismatch", "execution-sink-backtrace", 86),
+    "invalidPrintfArgType_s": ("format-string-pointer-mismatch", "execution-sink-backtrace", 87),
+    "sizeofwithnumericparameter": ("allocation-sizeof-bug", "representation-parser", 85),
+}
+
+
+def parse_cppcheck_xml_leads(xml_text: str) -> list[dict[str, Any]]:
+    raw = xml_text.strip()
+    if not raw or "<results" not in raw:
+        return []
+    start = raw.find("<?xml")
+    if start < 0:
+        start = raw.find("<results")
+    try:
+        root = ET.fromstring(raw[start:])
+    except ET.ParseError:
+        return []
+    leads: list[dict[str, Any]] = []
+    for err in root.findall(".//error"):
+        defect_id = str(err.attrib.get("id") or "").strip()
+        severity = str(err.attrib.get("severity") or "").strip().lower()
+        if not defect_id or defect_id in CPPCHECK_NON_DEFECT_IDS:
+            continue
+        if severity not in {"error", "warning"}:
+            continue
+        locations: list[dict[str, Any]] = []
+        for loc in err.findall("location"):
+            loc_file = str(loc.attrib.get("file") or "").strip()
+            raw_line = str(loc.attrib.get("line") or "0").strip()
+            loc_line = int(raw_line) if raw_line.isdigit() else 0
+            if loc_file and loc_line > 0:
+                locations.append({
+                    "file": loc_file,
+                    "line": loc_line,
+                    "column": int(loc.attrib["column"]) if str(loc.attrib.get("column") or "").isdigit() else 0,
+                    "info": str(loc.attrib.get("info") or ""),
+                })
+        if not locations:
+            continue
+        spec = CPPCHECK_DEFECT_SPECS.get(defect_id)
+        if spec is None:
+            if severity != "error":
+                continue
+            cwe = str(err.attrib.get("cwe") or "")
+            if cwe in {"415", "416", "476", "457", "825"}:
+                spec = ("memory-lifetime-defect", "memory-lifetime", 86)
+            elif cwe in {"119", "120", "121", "122", "125", "190", "787"}:
+                spec = ("bounds-or-overflow-defect", "representation-parser", 87)
+            else:
+                spec = (f"cppcheck-{defect_id}", "representation-parser", 82)
+        kind, family, score = spec
+        primary = locations[0]
+        location = f"{primary['file']}:{primary['line']}"
+        msg = str(err.attrib.get("msg") or err.attrib.get("verbose") or defect_id).strip()
+        leads.append({
+            "tool": "cppcheck",
+            "kind": kind,
+            "defectId": defect_id,
+            "severity": severity,
+            "cwe": str(err.attrib.get("cwe") or ""),
+            "inconclusive": err.attrib.get("inconclusive") == "true",
+            "title": f"[{defect_id}] {msg}"[:180],
+            "location": location,
+            "approachFamily": family,
+            "priorityScore": score - (4 if err.attrib.get("inconclusive") == "true" else 0),
+            "runtimeValidated": False,
+            "trace": locations,
+        })
+    return leads
+
+
+def parse_joern_query_leads(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    items = parsed if isinstance(parsed, list) else parsed.get("leads", []) if isinstance(parsed, dict) else []
+    leads: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        location = str(item.get("location") or "").strip()
+        if not location or location == "unknown" or location.endswith(":0"):
+            continue
+        lead = dict(item)
+        lead.setdefault("tool", "joern")
+        lead.setdefault("kind", "cpg-dataflow-lead")
+        lead.setdefault("approachFamily", "representation-parser")
+        lead.setdefault("priorityScore", 88)
+        lead["runtimeValidated"] = False
+        leads.append(lead)
+    return leads
+
+
+def _sarif_cwe_ids(rule_meta: dict[str, Any], result: dict[str, Any]) -> list[str]:
+    tags: list[str] = []
+    for obj in (rule_meta, result):
+        props = obj.get("properties") if isinstance(obj, dict) else None
+        if isinstance(props, dict) and isinstance(props.get("tags"), list):
+            tags.extend(str(tag) for tag in props["tags"])
+    cwes: list[str] = []
+    for tag in tags:
+        match = re.search(r"cwe-0*(\d+)", tag, re.I)
+        if match:
+            cwes.append(match.group(1))
+    return sorted(set(cwes))
+
+
+def _sarif_classification(rule_id: str, message: str, cwes: list[str]) -> tuple[str, str, int]:
+    haystack = f"{rule_id} {message}".lower()
+    cwe_set = set(cwes)
+    if cwe_set.intersection({"415", "416", "825"}) or any(
+        tok in haystack for tok in ("use-after-free", "double-free", "dangling", "lifetime")
+    ):
+        return ("use-after-free", "memory-lifetime", 93)
+    if cwe_set.intersection({"119", "120", "121", "122", "125", "787"}) or any(
+        tok in haystack for tok in ("overflow", "out-of-bounds", "overrun", "unbounded-write")
+    ):
+        return ("buffer-out-of-bounds", "representation-parser", 91)
+    if cwe_set.intersection({"190", "191", "680", "681"}) or any(
+        tok in haystack for tok in ("integer", "truncat", "narrow", "wraparound")
+    ):
+        return ("integer-truncation-or-wrap", "representation-parser", 89)
+    if cwe_set.intersection({"78", "77", "89", "94", "502"}) or any(
+        tok in haystack for tok in ("command-line-injection", "sql-injection", "code-injection", "deserial", "format-string", "tainted-format")
+    ):
+        return ("tainted-execution-sink", "execution-sink-backtrace", 91)
+    if cwe_set.intersection({"22", "918", "285", "862", "863"}) or any(
+        tok in haystack for tok in ("path-injection", "ssrf", "auth", "privilege")
+    ):
+        return ("ingress-authority-flow", "ingress-authority", 88)
+    return ("sarif-security-finding", "representation-parser", 84)
+
+
+def parse_sarif_leads(path: Path, *, default_tool: str = "codeql") -> list[dict[str, Any]]:
+    record = read_json(path)
+    runs = record.get("runs") if isinstance(record, dict) else None
+    if not isinstance(runs, list):
+        return []
+    leads: list[dict[str, Any]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        driver = ((run.get("tool") or {}).get("driver") or {}) if isinstance(run.get("tool"), dict) else {}
+        driver_name = str(driver.get("name") or default_tool).strip().lower()
+        tool_name = "codeql" if "codeql" in driver_name else (driver_name.replace(" ", "-") or default_tool)
+        rules_by_id: dict[str, dict[str, Any]] = {}
+        for rule in driver.get("rules", []) if isinstance(driver.get("rules"), list) else []:
+            if isinstance(rule, dict) and rule.get("id"):
+                rules_by_id[str(rule["id"])] = rule
+        for result in run.get("results", []) if isinstance(run.get("results"), list) else []:
+            if not isinstance(result, dict):
+                continue
+            level = str(result.get("level") or "warning").lower()
+            if level in {"note", "none"}:
+                continue
+            rule_id = str(result.get("ruleId") or "sarif-finding")
+            rule_meta = rules_by_id.get(rule_id, {})
+            message_obj = result.get("message")
+            message = (
+                str(message_obj.get("text") or "")
+                if isinstance(message_obj, dict)
+                else str(message_obj or "")
+            ).strip()
+            primary_loc = ""
+            for loc in result.get("locations", []) if isinstance(result.get("locations"), list) else []:
+                if not isinstance(loc, dict):
+                    continue
+                phys = loc.get("physicalLocation") if isinstance(loc.get("physicalLocation"), dict) else {}
+                uri = str((phys.get("artifactLocation") or {}).get("uri") or "").strip()
+                line = (phys.get("region") or {}).get("startLine")
+                if uri and isinstance(line, int) and line > 0:
+                    primary_loc = f"{uri}:{line}"
+                    break
+            thread_steps: list[dict[str, Any]] = []
+            for cf in result.get("codeFlows", []) if isinstance(result.get("codeFlows"), list) else []:
+                if not isinstance(cf, dict):
+                    continue
+                for tf in cf.get("threadFlows", []) if isinstance(cf.get("threadFlows"), list) else []:
+                    if not isinstance(tf, dict):
+                        continue
+                    for step in tf.get("locations", []) if isinstance(tf.get("locations"), list) else []:
+                        if not isinstance(step, dict):
+                            continue
+                        loc_obj = step.get("location") if isinstance(step.get("location"), dict) else {}
+                        phys = loc_obj.get("physicalLocation") if isinstance(loc_obj.get("physicalLocation"), dict) else {}
+                        uri = str((phys.get("artifactLocation") or {}).get("uri") or "").strip()
+                        line = (phys.get("region") or {}).get("startLine")
+                        step_msg = loc_obj.get("message")
+                        step_text = str(step_msg.get("text") or "") if isinstance(step_msg, dict) else ""
+                        if uri and isinstance(line, int) and line > 0:
+                            thread_steps.append({"file": uri, "line": line, "message": step_text})
+                    if thread_steps:
+                        break
+                if thread_steps:
+                    break
+            if not primary_loc and thread_steps:
+                primary_loc = f"{thread_steps[-1]['file']}:{thread_steps[-1]['line']}"
+            if not primary_loc:
+                continue
+            cwes = _sarif_cwe_ids(rule_meta, result)
+            kind, family, score = _sarif_classification(rule_id, message, cwes)
+            if thread_steps and len(thread_steps) >= 2:
+                score = min(95, score + 2)
+            leads.append({
+                "tool": tool_name,
+                "kind": kind,
+                "ruleId": rule_id,
+                "level": level,
+                "cwes": cwes,
+                "title": (f"[{rule_id}] {message}" if message else rule_id)[:180],
+                "location": primary_loc,
+                "source": f"{thread_steps[0]['file']}:{thread_steps[0]['line']}" if thread_steps else primary_loc,
+                "sink": primary_loc,
+                "approachFamily": family,
+                "priorityScore": score,
+                "runtimeValidated": False,
+                "trace": thread_steps,
+            })
+    return leads
+
+
 def parse_z3_spec(path: Path, *, allow_unbound: bool) -> dict[str, Any]:
     spec = read_json(path)
     kind = spec.get("kind")
@@ -706,24 +979,70 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
             )
         else:
+            joern_cli = shutil.which("joern")
+            query_scripts = (
+                sorted(JOERN_QUERIES_DIR.glob("*.sc"))
+                if JOERN_QUERIES_DIR.is_dir()
+                else []
+            )
             for joern_language in joern_languages:
                 suffix = str(joern_language).replace("/", "-")
                 cpg_path = run_dir / f"joern-{suffix}-cpg.bin"
-                tools.append(
-                    command_record(
-                        f"joern-{suffix}-parse",
-                        [
-                            executable,
-                            str(source),
-                            "--output",
-                            str(cpg_path),
-                            "--language",
-                            str(joern_language),
-                        ],
-                        run_dir,
-                        max(args.timeout, 300),
-                    )
+                parse_result = command_record(
+                    f"joern-{suffix}-parse",
+                    [
+                        executable,
+                        str(source),
+                        "--output",
+                        str(cpg_path),
+                        "--language",
+                        str(joern_language),
+                    ],
+                    run_dir,
+                    max(args.timeout, 300),
                 )
+                tools.append(parse_result)
+                if (
+                    parse_result["status"] == "completed"
+                    and cpg_path.is_file()
+                    and joern_cli
+                    and query_scripts
+                    and str(joern_language) in {"c", "cpp", "ghidra", "llvm"}
+                ):
+                    for script_path in query_scripts:
+                        query_name = script_path.stem
+                        out_json = run_dir / f"joern-{suffix}-{query_name}.json"
+                        q_result = command_record(
+                            f"joern-{suffix}-query-{query_name}",
+                            [
+                                joern_cli,
+                                "--script",
+                                str(script_path),
+                                "--param",
+                                f"cpgFile={cpg_path}",
+                                "--param",
+                                f"outFile={out_json}",
+                            ],
+                            run_dir,
+                            max(args.timeout, 300),
+                        )
+                        if q_result["status"] == "completed" and out_json.is_file():
+                            q_result["evidence"] = [
+                                relative_evidence(campaign_root, cpg_path),
+                                relative_evidence(campaign_root, out_json),
+                            ]
+                            q_result["staticLeadCandidates"] = parse_joern_query_leads(out_json)
+                        tools.append(q_result)
+        for index, joern_report in enumerate(args.joern_findings or (), 1):
+            retained_joern = run_dir / f"joern-findings-{index}.json"
+            shutil.copyfile(joern_report.expanduser().resolve(), retained_joern)
+            j_leads = parse_joern_query_leads(retained_joern)
+            tools.append({
+                "name": f"joern-findings-{index}",
+                "status": "completed",
+                "evidence": [relative_evidence(campaign_root, retained_joern)],
+                "staticLeadCandidates": j_leads,
+            })
 
     if "aisec-cpg" in selected:
         executable = shutil.which("cpg-neo4j")
@@ -824,14 +1143,59 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 cppcheck_cmd.append(f"--project={compile_commands_db}")
             else:
                 cppcheck_cmd.append(str(source))
-            tools.append(
-                command_record(
-                    "cppcheck",
-                    cppcheck_cmd,
-                    run_dir,
-                    max(args.timeout, 300),
-                )
+            cppcheck_result = command_record(
+                "cppcheck",
+                cppcheck_cmd,
+                run_dir,
+                max(args.timeout, 300),
             )
+            if cppcheck_result["status"] == "completed":
+                stderr_xml = run_dir / str(cppcheck_result.get("stderr") or "")
+                stdout_xml = run_dir / str(cppcheck_result.get("stdout") or "")
+                xml_payload = ""
+                evidence_files: list[str] = []
+                for xml_candidate in (stderr_xml, stdout_xml):
+                    if xml_candidate.is_file():
+                        txt = xml_candidate.read_text(encoding="utf-8", errors="replace")
+                        if "<results" in txt:
+                            xml_payload = txt
+                            evidence_files.append(relative_evidence(campaign_root, xml_candidate))
+                            break
+                if xml_payload:
+                    cppcheck_result["evidence"] = evidence_files
+                    cppcheck_result["staticLeadCandidates"] = parse_cppcheck_xml_leads(xml_payload)
+            tools.append(cppcheck_result)
+
+    if "codeql" in selected or args.codeql_database or args.sarif_report:
+        if args.codeql_database:
+            codeql_bin = shutil.which("codeql")
+            if not codeql_bin:
+                tools.append({"name": "codeql", "status": "unavailable"})
+            else:
+                sarif_out = run_dir / "codeql-results.sarif"
+                cql_cmd = [
+                    codeql_bin,
+                    "database",
+                    "analyze",
+                    str(args.codeql_database.expanduser().resolve()),
+                    "--format=sarifv2.1.0",
+                    f"--output={sarif_out}",
+                ]
+                cql_result = command_record("codeql", cql_cmd, run_dir, max(args.timeout, 1200))
+                if cql_result["status"] == "completed" and sarif_out.is_file():
+                    cql_result["evidence"] = [relative_evidence(campaign_root, sarif_out)]
+                    cql_result["staticLeadCandidates"] = parse_sarif_leads(sarif_out, default_tool="codeql")
+                tools.append(cql_result)
+        for index, sarif_path in enumerate(args.sarif_report or (), 1):
+            retained_sarif = run_dir / f"sarif-{index}.sarif"
+            shutil.copyfile(sarif_path.expanduser().resolve(), retained_sarif)
+            s_leads = parse_sarif_leads(retained_sarif, default_tool="codeql")
+            tools.append({
+                "name": f"sarif-{index}",
+                "status": "completed",
+                "evidence": [relative_evidence(campaign_root, retained_sarif)],
+                "staticLeadCandidates": s_leads,
+            })
 
     if "svf" in selected:
         executable = shutil.which("wpa")
@@ -1350,10 +1714,27 @@ def parser() -> argparse.ArgumentParser:
         "--tool",
         action="append",
         choices=(
-            "trailmark", "joern", "aisec-cpg", "differential", "z3", "cppcheck", "rea",
+            "trailmark", "joern", "aisec-cpg", "differential", "z3", "cppcheck", "codeql", "rea",
             "svf", "phasar", "pysa", "infer", "go-callgraph",
         ),
         help="add an analysis lane; installed core analyzers cannot be disabled",
+    )
+    run.add_argument(
+        "--codeql-database",
+        type=Path,
+        help="optional prebuilt CodeQL database directory for SARIF v2.1.0 security query execution",
+    )
+    run.add_argument(
+        "--sarif-report",
+        action="append",
+        type=Path,
+        help="CodeQL or other SARIF v2.1.0 security report to normalize into static leads; repeatable",
+    )
+    run.add_argument(
+        "--joern-findings",
+        action="append",
+        type=Path,
+        help="Joern query JSON output from queries/joern/*.sc to normalize into static leads; repeatable",
     )
     run.add_argument(
         "--differential-spec",

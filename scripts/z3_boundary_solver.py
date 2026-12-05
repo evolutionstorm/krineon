@@ -124,10 +124,13 @@ def custom_smt(spec: dict[str, Any]) -> tuple[str, list[str]]:
             if "max" in variable:
                 bounds.append(f"(assert (<= {name} {int(variable['max'])}))")
         elif width is not None:
+            is_signed = bool(variable.get("signed", False))
+            ge_op = "bvsge" if is_signed else "bvuge"
+            le_op = "bvsle" if is_signed else "bvule"
             if "min" in variable:
-                bounds.append(f"(assert (bvuge {name} {bv_literal(int(variable['min']), width)}))")
+                bounds.append(f"(assert ({ge_op} {name} {bv_literal(int(variable['min']), width)}))")
             if "max" in variable:
-                bounds.append(f"(assert (bvule {name} {bv_literal(int(variable['max']), width)}))")
+                bounds.append(f"(assert ({le_op} {name} {bv_literal(int(variable['max']), width)}))")
         elif sort == "String":
             if "minLength" in variable:
                 bounds.append(f"(assert (>= (str.len {name}) {int(variable['minLength'])}))")
