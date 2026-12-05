@@ -52,9 +52,25 @@ offline until authorization is explicitly confirmed.
 
 ### Helper tools for maximum coverage
 
-Krineon does not install helper tools. Install the tools that apply to the
-target before starting a campaign. Run `scripts/tool_probe.py` to inventory
-the supported analysis tools that Krineon can detect automatically.
+Run `scripts/krineon install-tools` to preview and optionally install the helper tools required for your target, or run `scripts/tool_probe.py` to inventory what is already present without installing anything:
+
+```bash
+# 1. Dry-run preview (detects missing tools & prints exact install commands, no changes made)
+scripts/krineon install-tools
+scripts/krineon install-tools --tier all
+
+# 2. Install base native/fuzzing/debug/SMT + Python AST modules
+scripts/krineon install-tools --tier core --tier python --apply
+
+# 3. Or install the full stack (core + python + static + web + kernel + rust)
+scripts/krineon install-tools --tier all --apply
+
+# 4. Or install specific tools only, or export a reviewable shell script first
+scripts/krineon install-tools --tool joern --tool codeql --tool z3 --apply
+scripts/krineon install-tools --tier all --script-out install-krineon-tools.sh
+```
+
+By default `install-tools` performs a non-mutating dry-run; passing `--apply` executes only the missing steps, writes `~/.local/share/krineon/tools/env.sh`, and automatically runs `scripts/tool_probe.py` to verify newly available tools.
 
 | Tool | What it adds | Use it for |
 | --- | --- | --- |

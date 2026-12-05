@@ -34,10 +34,16 @@ use `scripts/krineon` directly instead of hand-assembling 266-key JSON records,
 3-case recipes, or duplicate `alternateObserver` containers:
 
 ```bash
+# Step 0 (optional, once per host): inspect and install missing helper tools
+scripts/krineon install-tools --tier all              # dry-run preview (no changes)
+scripts/krineon install-tools --tier core --tier python --apply
+scripts/krineon install-tools --tier all --apply      # install full analyzer/fuzzer stack
+
 scripts/krineon --campaign "$CAMPAIGN" quickstart --checkout "$TARGET" --confirm-local-lab
 scripts/krineon --campaign "$CAMPAIGN" build --source "$TARGET" --extract-bitcode
 scripts/krineon --campaign "$CAMPAIGN" synthesize-harness --source-root "$TARGET" \
   --source-file src/parser.cc --function parse_packet --kind libfuzzer-fdp
+scripts/krineon --campaign "$CAMPAIGN" hunt --source "$TARGET"
 scripts/krineon --campaign "$CAMPAIGN" probe --claim "test boundary input" -- ./target_bin seed.bin
 scripts/krineon --campaign "$CAMPAIGN" observe --kind guard --source src/parser.cc:40-58 --claim "narrowed length"
 scripts/krineon --campaign "$CAMPAIGN" query-code --kind slice --target decode_frame --depth 6

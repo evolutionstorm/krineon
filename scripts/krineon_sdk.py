@@ -716,6 +716,48 @@ def benchmark_cmd(args: argparse.Namespace) -> int:
     return 0 if scorecard["summary"]["casesFailed"] == 0 else 1
 
 
+def install_tools_cmd(args: argparse.Namespace) -> int:
+    """Preview or install Krineon helper tools (core, python, static, web, kernel, rust, all)."""
+    try:
+        from tool_installer import main as installer_main
+    except ModuleNotFoundError:
+        from scripts.tool_installer import main as installer_main
+
+    forwarded: list[str] = []
+    for tier in args.tier or []:
+        forwarded.extend(["--tier", tier])
+    for tool in args.tool or []:
+        forwarded.extend(["--tool", tool])
+    if args.venv:
+        forwarded.extend(["--venv", str(args.venv)])
+    if args.tools_dir:
+        forwarded.extend(["--tools-dir", str(args.tools_dir)])
+    if args.apply:
+        forwarded.append("--apply")
+    if args.no_sudo:
+        forwarded.append("--no-sudo")
+    if args.force:
+        forwarded.append("--force")
+    if args.fail_fast:
+        forwarded.append("--fail-fast")
+    if args.no_verify:
+        forwarded.append("--no-verify")
+    if args.timeout:
+        forwarded.extend(["--timeout", str(args.timeout)])
+    if args.script_out:
+        forwarded.extend(["--script-out", str(args.script_out)])
+    inv_out = args.inventory_out
+    if inv_out is None and args.apply:
+        cand_campaign = args.campaign.expanduser().resolve()
+        if (cand_campaign / "campaign.json").is_file():
+            inv_out = cand_campaign / "tools" / "tool-inventory.json"
+    if inv_out is not None:
+        forwarded.extend(["--inventory-out", str(inv_out)])
+    if args.json:
+        forwarded.append("--json")
+    return installer_main(forwarded)
+
+
 def freeze(args: argparse.Namespace) -> int:
     """Freeze campaign-relative target binaries in 1 command before promotion."""
     root = campaign_root(args.campaign)
@@ -1240,6 +1282,25 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--case", action="append")
     item.add_argument("--output", type=Path)
     item.set_defaults(func=benchmark_cmd)
+
+    item = sub.add_parser(
+        "install-tools",
+        help="preview or install Krineon helper tools (dry-run by default; pass --apply to execute)",
+    )
+    item.add_argument("--tier", action="append", choices=("core", "python", "static", "web", "kernel", "rust", "all"))
+    item.add_argument("--tool", action="append")
+    item.add_argument("--venv", type=Path)
+    item.add_argument("--tools-dir", type=Path)
+    item.add_argument("--apply", action="store_true")
+    item.add_argument("--no-sudo", action="store_true")
+    item.add_argument("--force", action="store_true")
+    item.add_argument("--fail-fast", action="store_true")
+    item.add_argument("--no-verify", action="store_true")
+    item.add_argument("--timeout", type=int, default=900)
+    item.add_argument("--script-out", type=Path)
+    item.add_argument("--inventory-out", type=Path)
+    item.add_argument("--json", action="store_true")
+    item.set_defaults(func=install_tools_cmd)
 
     item = sub.add_parser("freeze")
     item.add_argument("artifacts", nargs="+")

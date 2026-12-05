@@ -1,8 +1,28 @@
 # Install Krineon helper tools
 
-Krineon does not install third-party tools. Install only the tools needed for
-the target, pin their versions for each campaign, and run the tool inventory
-after installation:
+Krineon never installs third-party tools automatically during a campaign, but it
+provides an explicit opt-in setup step (`scripts/krineon install-tools`) so you
+can preview and install the exact helper tiers needed for your host in one
+command:
+
+```bash
+# Preview missing tools and exact commands (safe dry-run, no changes made)
+scripts/krineon install-tools --tier all
+
+# Install core native/fuzzing/SMT/debugger tools + Krineon Python venv
+scripts/krineon install-tools --tier core --tier python --apply
+
+# Install everything (core, python, static, web, kernel, rust)
+scripts/krineon install-tools --tier all --apply
+
+# Export a standalone reviewable shell script instead of running directly
+scripts/krineon install-tools --tier all --script-out /tmp/install-krineon-tools.sh
+```
+
+Available tiers: `core`, `python`, `static`, `web`, `kernel`, `rust`, `all`
+(or pass `--tool <id>` to select individual tools). After `--apply` completes,
+source `~/.local/share/krineon/tools/env.sh` and preserve the generated tool
+inventory:
 
 ```bash
 scripts/tool_probe.py --json --output tool-inventory.json
