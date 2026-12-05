@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,76 @@ def ensure_authority(root: Path) -> dict[str, str]:
         "publicKey": public.relative_to(root).as_posix(),
         "publicKeySha256": sha256_file(public),
         "privateKey": str(private),
+    }
+
+
+def _broker_request(payload: dict[str, Any]) -> dict[str, Any]:
+    endpoint = os.environ.get("KRINEON_COORDINATOR_SOCKET")
+    if not endpoint:
+        raise ExperimentControlError("KRINEON_COORDINATOR_SOCKET is not configured")
+    encoded = json.dumps(payload, separators=(",", ":")).encode() + b"\n"
+    if len(encoded) > 64 * 1024:
+        raise ExperimentControlError("coordinator request is too large")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(30)
+        client.connect(endpoint)
+        client.sendall(encoded)
+        chunks = bytearray()
+        while b"\n" not in chunks:
+            part = client.recv(64 * 1024)
+            if not part:
+                break
+            chunks.extend(part)
+            if len(chunks) > 256 * 1024:
+                raise ExperimentControlError("coordinator response is too large")
+    try:
+        response = json.loads(bytes(chunks).split(b"\n", 1)[0])
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ExperimentControlError("invalid coordinator response") from exc
+    if not isinstance(response, dict) or not response.get("ok"):
+        raise ExperimentControlError(str(response.get("error") if isinstance(response, dict) else response))
+    return response
+
+
+def public_authority(root: Path) -> dict[str, str]:
+    """Return public authority metadata without exposing private-key material."""
+    if os.environ.get("KRINEON_COORDINATOR_SOCKET"):
+        response = _broker_request({"operation": "authority", "campaign": str(root.resolve())})
+        value = response.get("authority")
+        if not isinstance(value, dict):
+            raise ExperimentControlError("coordinator omitted authority metadata")
+        return {str(key): str(item) for key, item in value.items()}
+    value = ensure_authority(root)
+    return {key: value[key] for key in ("algorithm", "publicKey", "publicKeySha256")}
+
+
+def sign_control_file(root: Path, value: Path, signature: Path) -> dict[str, str]:
+    """Sign through the coordinator boundary, or label the local compatibility fallback."""
+    root = root.resolve()
+    value = value.resolve()
+    signature_parent = signature.parent.resolve()
+    value.relative_to(root)
+    signature_parent.relative_to(root)
+    if value.is_symlink() or not value.is_file():
+        raise ExperimentControlError("signing input must be a regular campaign file")
+    if os.environ.get("KRINEON_COORDINATOR_SOCKET"):
+        response = _broker_request(
+            {
+                "operation": "sign",
+                "campaign": str(root),
+                "value": value.relative_to(root).as_posix(),
+                "signature": signature_parent.joinpath(signature.name).relative_to(root).as_posix(),
+            }
+        )
+        return {
+            "trustBoundary": "coordinator-unix-peer",
+            "signatureSha256": str(response.get("signatureSha256") or ""),
+        }
+    control = ensure_authority(root)
+    sign_file(Path(control["privateKey"]), value, signature)
+    return {
+        "trustBoundary": "local-unisolated-compatibility",
+        "signatureSha256": sha256_file(signature),
     }
 
 

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -20,13 +22,21 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from krineon.store.dag import initialize as initialize_canonical_schema
+    from krineon.store.dag import put_blob, upsert_node
+except ModuleNotFoundError:
+    initialize_canonical_schema = None
+    put_blob = None
+    upsert_node = None
+
+try:
     from cpg_query_service import build_index, graph_query, joern_http_query
     from experiment_control import (
         atomic_json,
         control_public_key,
-        ensure_authority,
+        public_authority,
         sha256_file,
-        sign_file,
+        sign_control_file,
         verify_controlled_observation,
         verify_file,
     )
@@ -38,9 +48,9 @@ except ModuleNotFoundError:
     from scripts.experiment_control import (
         atomic_json,
         control_public_key,
-        ensure_authority,
+        public_authority,
         sha256_file,
-        sign_file,
+        sign_control_file,
         verify_controlled_observation,
         verify_file,
     )
@@ -130,6 +140,8 @@ def database(root: Path) -> sqlite3.Connection:
         );
         """
     )
+    if initialize_canonical_schema is not None:
+        initialize_canonical_schema(connection)
     for alias, target in (
         ("observations", "sdk_observations"),
         ("hypotheses", "sdk_hypotheses"),
@@ -369,6 +381,23 @@ def observe(args: argparse.Namespace) -> int:
             summary=args.claim,
             record_rel=rel,
         )
+        if put_blob is not None and upsert_node is not None:
+            blob = put_blob(
+                connection,
+                path.read_bytes(),
+                media_type="application/json",
+                storage_path=rel,
+            )
+            upsert_node(
+                connection,
+                identifier,
+                "source-observation",
+                title=args.kind,
+                body=args.claim,
+                blob_sha256=blob,
+                campaign_epoch=record["campaignBinding"]["observationEpoch"],
+                attributes={"source": record["source"]},
+            )
     print(json.dumps({"id": identifier, "record": rel, "database": "orchestration.db"}, indent=2))
     return 0
 
@@ -1070,7 +1099,7 @@ def load_case(value: str, name: str) -> dict[str, Any]:
 
 
 def authority(root: Path) -> dict[str, str]:
-    value = ensure_authority(root)
+    value = public_authority(root)
     campaign_path = root / "campaign.json"
     campaign = json.loads(campaign_path.read_text(encoding="utf-8"))
     expected = {key: value[key] for key in ("algorithm", "publicKey", "publicKeySha256")}
@@ -1116,7 +1145,7 @@ def hypothesize(args: argparse.Namespace) -> int:
     recipe_path = root / "evidence" / "recipes" / f"{identifier}.json"
     json_write(recipe_path, recipe)
     signature = recipe_path.with_suffix(".sig")
-    sign_file(Path(control["privateKey"]), recipe_path, signature)
+    signing = sign_control_file(root, recipe_path, signature)
     with database(root) as connection:
         connection.execute(
             "INSERT INTO sdk_hypotheses VALUES(?,?,?,?,?,?,?)",
@@ -1138,6 +1167,7 @@ def hypothesize(args: argparse.Namespace) -> int:
                 "recipe": recipe_path.relative_to(root).as_posix(),
                 "recipeSha256": sha256_file(recipe_path),
                 "signature": signature.relative_to(root).as_posix(),
+                "signingTrustBoundary": signing["trustBoundary"],
             },
             indent=2,
         )
@@ -1191,7 +1221,7 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
     }
     json_write(approval_path, approval)
     approval_signature = approval_path.with_suffix(".sig")
-    sign_file(Path(control["privateKey"]), approval_path, approval_signature)
+    approval_signing = sign_control_file(root, approval_path, approval_signature)
     runner_command = [
             sys.executable,
             str(REALITY_RUNNER),
@@ -1265,10 +1295,11 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
             "sha256": sha256_file(attestation_path),
         },
         "rawArtifacts": sorted(raw_artifacts, key=lambda item: item["path"]),
+        "approvalSigningTrustBoundary": approval_signing["trustBoundary"],
     }
     json_write(observation_path, observation)
     observation_signature = observation_path.with_suffix(".sig")
-    sign_file(Path(control["privateKey"]), observation_path, observation_signature)
+    observation_signing = sign_control_file(root, observation_path, observation_signature)
     verification = verify_controlled_observation(root, observation_path, observation_signature)
     if not verification["passed"]:
         raise RuntimeError(
@@ -1298,6 +1329,7 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
                 "role": role,
                 "observation": observation_path.relative_to(root).as_posix(),
                 "attestation": attestation_path.relative_to(root).as_posix(),
+                "signingTrustBoundary": observation_signing["trustBoundary"],
             },
             indent=2,
         )
@@ -1529,7 +1561,21 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        return args.func(args)
+        if not args.compact:
+            return args.func(args)
+        # Compact is a global output contract, including commands that delegate
+        # to older helpers which still emit pretty JSON.
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = args.func(args)
+        raw = output.getvalue().strip()
+        if raw:
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = {"output": raw}
+            print(json.dumps(value, separators=(",", ":")))
+        return result
     except (
         OSError,
         ValueError,

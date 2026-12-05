@@ -28,6 +28,11 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 try:
+    from krineon.store.dag import initialize as initialize_canonical_schema
+except ModuleNotFoundError:
+    initialize_canonical_schema = None
+
+try:
     from .chain_reasoning import (
         analyze_chain,
         normalize_boundary,
@@ -334,6 +339,8 @@ def connect_orchestration(root: Path, *, required: bool = True) -> sqlite3.Conne
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA synchronous = FULL")
     initialize_orchestration_schema(connection)
+    if initialize_canonical_schema is not None:
+        initialize_canonical_schema(connection)
     return connection
 
 
@@ -2598,6 +2605,7 @@ def provision_workspace(
     task_id: str,
     attempt: int,
     packet: str,
+    lane_id: str | None = None,
 ) -> tuple[Path, str]:
     safe_worker = re.sub(r"[^A-Za-z0-9_.-]", "_", worker_id)
     safe_task = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
@@ -2650,6 +2658,36 @@ def provision_workspace(
         shutil.copy2(result_template, workspace / "KRINEON_TASK_RESULT.template.json")
     reference_root = workspace / "KRINEON_REFERENCES"
     reference_root.mkdir(exist_ok=True)
+    selected_context: list[str] = []
+    activation_path = root / "lane-activation.json"
+    if lane_id and activation_path.is_file() and not activation_path.is_symlink():
+        activation = read_json(activation_path)
+        for lane in activation.get("lanes", []):
+            if not isinstance(lane, dict) or str(lane.get("laneId")) != lane_id:
+                continue
+            values = lane.get("contextFiles", [])
+            if not isinstance(values, list):
+                raise RuntimeError("lane contextFiles must be an array")
+            context_root = workspace / "KRINEON_CONTEXT"
+            for value in values:
+                relative = Path(str(value))
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise RuntimeError(f"lane context path escapes the project: {value}")
+                source_candidate = PROJECT_ROOT / relative
+                if source_candidate.is_symlink():
+                    raise RuntimeError(f"lane context may not be a symlink: {value}")
+                source = source_candidate.resolve()
+                source.relative_to(PROJECT_ROOT.resolve())
+                if not source.is_file():
+                    raise RuntimeError(f"lane context is not a regular file: {value}")
+                destination = context_root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+                compatibility = reference_root / relative.name
+                if not compatibility.exists() and not compatibility.is_symlink():
+                    compatibility.symlink_to(os.path.relpath(destination, reference_root))
+                selected_context.append(relative.as_posix())
+            break
     reference_names = [
         "critical-rce.md",
         "approach-families.md",
@@ -2690,14 +2728,17 @@ def provision_workspace(
                     destination = visible_inputs / relative.name
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, destination)
-    for reference_name in reference_names:
-        source = (
-            PROJECT_ROOT / "agents" / reference_name
-            if reference_name.endswith("-agent.md")
-            else PROJECT_ROOT / "references" / reference_name
-        )
-        if source.is_file():
-            shutil.copy2(source, reference_root / reference_name)
+    # A planned lane carries an exact context pack.  The legacy broad bundle is
+    # retained only for old campaigns that predate lane activation.
+    if not selected_context:
+        for reference_name in reference_names:
+            source = (
+                PROJECT_ROOT / "agents" / reference_name
+                if reference_name.endswith("-agent.md")
+                else PROJECT_ROOT / "references" / reference_name
+            )
+            if source.is_file():
+                shutil.copy2(source, reference_root / reference_name)
     if campaign.get("profile") == "chrome-v8":
         chrome_result_template = ASSETS / "chrome-v8-result.template.json"
         if chrome_result_template.is_file():
@@ -2756,6 +2797,8 @@ def provision_workspace(
         "workspaceMode": mode,
         "scratchDir": "scratch",
         "dependencyWorktrees": dependency_mounts,
+        "laneId": lane_id,
+        "contextFiles": selected_context,
         "createdAt": utc_now(),
     }
     if shared_checkout_rel is not None:
@@ -4409,6 +4452,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
                 chosen["task_id"],
                 attempt,
                 chosen["packet"],
+                str(chosen["lane"]),
             )
         except Exception:
             connection.execute("BEGIN IMMEDIATE")

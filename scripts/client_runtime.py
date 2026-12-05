@@ -304,6 +304,17 @@ def build_worker_packet(
     target_rev = str(campaign.get("commit") or "pinned")
     profile = str(campaign.get("profile") or "critical-rce")
     is_web = profile == "web-app" or campaign.get("mode") == "authorized-web"
+    context_files: list[str] = []
+    activation_path = root / "lane-activation.json"
+    lane_id = str(task_row.get("lane") or "") if task_row else ""
+    if lane_id and activation_path.is_file() and not activation_path.is_symlink():
+        activation = json.loads(activation_path.read_text(encoding="utf-8"))
+        for lane in activation.get("lanes", []):
+            if isinstance(lane, dict) and str(lane.get("laneId")) == lane_id:
+                values = lane.get("contextFiles", [])
+                if isinstance(values, list):
+                    context_files = [str(value) for value in values]
+                break
 
     shared_context_lines = [
         f"export KRINEON_SKILL_ROOT={shlex.quote(str(PROJECT))}",
@@ -313,7 +324,12 @@ def build_worker_packet(
         f"export TARGET_REVISION={shlex.quote(target_rev)}",
         f"export PROFILE={shlex.quote(profile)}",
         f"export ROLE={shlex.quote(role)}",
+        "export KRINEON_CONTEXT_ROOT=\"$WORKSPACE/KRINEON_CONTEXT\"",
     ]
+    if context_files:
+        shared_context_lines.append(
+            "CONTEXT_FILES=" + shlex.quote(",".join(context_files))
+        )
     if is_web:
         shared_context_lines.append(
             "WEB_BOUNDARY=coordinator-only-auth-and-dispatch (no direct authenticated target traffic or literal secrets)"
@@ -339,10 +355,11 @@ def build_worker_packet(
 
     instructions = [
         f"1. Bind identity: `{register_cmd}`",
-        "2. Work strictly inside `$WORKSPACE` (no inherited parent chat/env).",
-        f"3. Objective: {objective}",
-        "4. Prefer fast SDK commands (`probe`, `observe`, `query-code`, `build`, `synthesize-harness`, `hunt`).",
-        f"5. Submit durably before replying: `{submit_cmd}`.",
+        "2. Work only in `$WORKSPACE`; ignore parent context.",
+        "3. Read `$CONTEXT_FILES` under `$KRINEON_CONTEXT_ROOT`; expand only when blocked.",
+        f"4. Objective: {objective}",
+        "5. Prefer SDK: `probe`, `observe`, `query-code`, `build`, `synthesize-harness`, `hunt`.",
+        f"6. Submit durably before replying: `{submit_cmd}`.",
     ]
     compact_prompt = "\n".join([*shared_context_lines, "", *instructions])
 
@@ -412,6 +429,7 @@ def build_worker_packet(
         "findingId": finding_id,
         "campaign": str(root),
         "workspace": ws_path,
+        "contextFiles": context_files,
         "promptChars": len(compact_prompt),
         "dispatch": dispatch,
     }

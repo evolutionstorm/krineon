@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "krineon"
+version = "0.4.0"
+description = "Evidence-driven security research coordinator"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+
+[project.scripts]
+krineon = "krineon.cli:main"
+krineon-coordinator = "krineon.cli:main"
+krineon-worker = "krineon.worker_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["krineon*", "scripts*"]

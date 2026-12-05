@@ -1203,8 +1203,9 @@ class HarnessTests(unittest.TestCase):
             self.assertTrue(
                 (
                     Path(claim["workspace"])
-                    / "KRINEON_REFERENCES"
-                    / "macos-arm64.md"
+                    / "KRINEON_CONTEXT"
+                    / "references"
+                    / "chrome-v8.md"
                 ).is_file()
             )
 
@@ -1565,10 +1566,15 @@ class HarnessTests(unittest.TestCase):
             self.assertTrue(
                 (
                     Path(assignment["workspace"])
-                    / "KRINEON_REFERENCES"
-                    / "critical-rce.md"
+                    / "KRINEON_CONTEXT"
+                    / "references"
+                    / "chain-reasoning.md"
                 ).is_file()
             )
+            assignment_meta = json.loads(
+                (Path(assignment["workspace"]) / "KRINEON_ASSIGNMENT.json").read_text()
+            )
+            self.assertNotIn("references/critical-rce.md", assignment_meta["contextFiles"])
 
             no_second = self.run_cli(
                 "claim", str(campaign), "worker-a", "--json", expected=3
