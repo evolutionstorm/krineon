@@ -380,9 +380,13 @@ def instrumentation_environment(kind: str, extra: dict[str, str]) -> dict[str, s
     elif kind == "libfuzzer-clang":
         compile_flags = (
             "-fsanitize=fuzzer-no-link,address,undefined "
+            "-fprofile-instr-generate -fcoverage-mapping "
             "-fno-omit-frame-pointer -gline-tables-only"
         )
-        link_flags = "-fsanitize=fuzzer,address,undefined"
+        link_flags = (
+            "-fsanitize=fuzzer,address,undefined "
+            "-fprofile-instr-generate -fcoverage-mapping"
+        )
         result.update(
             {
                 "CC": "clang",
@@ -396,9 +400,18 @@ def instrumentation_environment(kind: str, extra: dict[str, str]) -> dict[str, s
         flags = (
             "-fsanitize=address,undefined "
             "-fsanitize-coverage=trace-pc-guard,trace-cmp,indirect-calls,8bit-counters "
+            "-fprofile-instr-generate -fcoverage-mapping "
             "-fno-omit-frame-pointer -gline-tables-only"
         )
-        result.update({"CC": "clang", "CXX": "clang++", "CFLAGS": flags, "CXXFLAGS": flags})
+        result.update(
+            {
+                "CC": "clang",
+                "CXX": "clang++",
+                "CFLAGS": flags,
+                "CXXFLAGS": flags,
+                "LDFLAGS": "-fsanitize=address,undefined -fprofile-instr-generate -fcoverage-mapping",
+            }
+        )
     elif kind == "fuzzilli-reprl":
         result["KRINEON_FUZZILLI_REPRL_BUILD"] = "1"
     result.update(extra)
@@ -1873,8 +1886,12 @@ def cmd_coverage_rebuild(args: argparse.Namespace) -> int:
         if not raw_files:
             raise FuzzerError("LLVM coverage run produced no .profraw files")
         merged = output_dir / "merged.profdata"
+        input_list = output_dir / "profraw-inputs.txt"
+        input_list.write_text(
+            "\n".join(str(item) for item in raw_files) + "\n", encoding="utf-8"
+        )
         merge = subprocess.run(
-            [str(profdata_tool), "merge", "-sparse", *map(str, raw_files), "-o", str(merged)],
+            [str(profdata_tool), "merge", "-sparse", f"--input-files={input_list}", "-o", str(merged)],
             check=False,
             capture_output=True,
             text=True,

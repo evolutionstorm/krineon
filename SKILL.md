@@ -25,6 +25,30 @@ observers, and C, JavaScript, or Python harnesses when the mechanism requires
 them. Tool absence, adapter failure, and an empty extractor result are coverage
 facts, not evidence that a lane is safe or that the campaign cannot progress.
 
+## Fast Exploration vs. Promotion Gate (`scripts/krineon`)
+
+Decouple fast inner-loop exploration from strict candidate promotion. All campaign,
+runtime, intelligence, SDK, and shared-budget tables reside in one unified
+`orchestration.db`. During exploration (target < 60s to first dynamic test),
+use `scripts/krineon` directly instead of hand-assembling 266-key JSON records,
+3-case recipes, or duplicate `alternateObserver` containers:
+
+```bash
+scripts/krineon --campaign "$CAMPAIGN" quickstart --checkout "$TARGET" --confirm-local-lab
+scripts/krineon --campaign "$CAMPAIGN" probe --claim "test boundary input" -- ./target_bin seed.bin
+scripts/krineon --campaign "$CAMPAIGN" observe --kind guard --source src/parser.cc:40-58 --claim "narrowed length"
+scripts/krineon --campaign "$CAMPAIGN" query-code --kind slice --target decode_frame --depth 6
+scripts/krineon --campaign "$CAMPAIGN" submit-task --task-id "$TASK_ID" --worker-id "$WORKER_ID" \
+  --lease-token "$LEASE" --summary "Probed parser boundary" --conclusion "Observed truncation"
+```
+
+Exploratory probes (`tier: "explore"`) record content-addressed evidence in
+`orchestration.db` with `promotionEligible: false`. When an exploratory lead
+reveals a promising mechanism, transition to the strict outer promotion gate:
+`scripts/krineon freeze`, `scripts/krineon hypothesize` (`baseline` /
+`negative` / `positive`), `scripts/krineon run-experiment`, and fresh-identity
+`scripts/krineon replay` (`--worker-id reviewer-b --role reviewer`).
+
 ## Runtime setup
 
 Resolve `scripts/`, `references/`, `assets/`, and `profiles/` from the physical

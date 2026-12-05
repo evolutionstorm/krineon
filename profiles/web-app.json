@@ -117,10 +117,7 @@
       ],
       "priority": 125,
       "dependsOn": [
-        "web-contract-coordinator",
-        "web-identity-resource-inventory",
-        "web-api-browser-discovery",
-        "web-rea-client-reverse-engineering"
+        "web-contract-coordinator"
       ]
     },
     {
@@ -138,9 +135,7 @@
       "priority": 145,
       "dependsOn": [
         "web-contract-coordinator",
-        "web-api-browser-discovery",
-        "web-rea-client-reverse-engineering",
-        "web-normal-workflow-acquisition"
+        "web-api-browser-discovery"
       ]
     },
     {
@@ -274,16 +269,8 @@
       ],
       "priority": 110,
       "dependsOn": [
-        "web-identity-resource-inventory",
-        "web-api-browser-discovery",
-        "web-workflow-state-modeling",
-        "web-cache-serialization-tools",
-        "web-capability-sharing-discovery",
-        "web-integration-callback-discovery",
-        "web-upload-storage-discovery",
-        "web-async-lifecycle-discovery",
-        "web-protocol-differential-discovery",
-        "web-websocket-state-machine"
+        "web-contract-coordinator",
+        "web-api-browser-discovery"
       ]
     },
     {
@@ -350,7 +337,7 @@
         "optional scanner engine, template, containment, request-accounting, and semantic-replay provenance"
       ],
       "priority": 105,
-      "dependsOn": ["web-cheapest-discriminators"]
+      "dependsOn": ["web-contract-coordinator"]
     },
     {
       "wave": 2,

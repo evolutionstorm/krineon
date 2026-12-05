@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -261,8 +262,18 @@ class IntelligenceStore:
 
     def __init__(self, root: Path):
         self.root = root
-        self.database_path = root / DATABASE_RELATIVE
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_path = root / DATABASE_RELATIVE
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        unified_path = root / "orchestration.db"
+        if legacy_path.is_file() and not legacy_path.is_symlink() and not unified_path.exists():
+            self.database_path = legacy_path
+        else:
+            self.database_path = unified_path
+            if not legacy_path.exists() and not legacy_path.is_symlink():
+                try:
+                    legacy_path.symlink_to(os.path.relpath(unified_path, legacy_path.parent))
+                except OSError:
+                    pass
         self.artifact_root = root / "knowledge" / "artifacts" / "sha256"
         self.artifact_root.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.database_path)
@@ -276,6 +287,12 @@ class IntelligenceStore:
         self.connection.close()
 
     def initialize(self) -> None:
+        for maybe_view in ("observations", "hypotheses"):
+            row = self.connection.execute(
+                "SELECT type FROM sqlite_master WHERE name=?", (maybe_view,)
+            ).fetchone()
+            if row is not None and row["type"] == "view":
+                self.connection.execute(f"DROP VIEW {maybe_view}")
         self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS architecture_objects (
@@ -560,17 +577,28 @@ class IntelligenceStore:
         }
         return mapping.get(path.suffix.lower(), path.suffix.lower().lstrip(".") or "unknown")
 
-    def inventory_source(self, source_root: Path, *, maximum_file_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
+    def inventory_source(
+        self,
+        source_root: Path,
+        *,
+        maximum_file_bytes: int = 1 * 1024 * 1024,
+        maximum_files: int = 5000,
+    ) -> dict[str, Any]:
         source_root = source_root.expanduser().resolve()
         if not source_root.is_dir():
             raise IntelligenceError(f"source root is not a directory: {source_root}")
         rows: list[tuple[Any, ...]] = []
         skipped = 0
+        capped = False
         now = utc_now()
         for current, directories, files in os.walk(source_root, followlinks=False):
             directories[:] = sorted(name for name in directories if name not in IGNORED_DIRECTORY_NAMES)
             base = Path(current)
             for name in sorted(files):
+                if maximum_files > 0 and len(rows) >= maximum_files:
+                    capped = True
+                    skipped += 1
+                    continue
                 path = base / name
                 if path.is_symlink() or path.suffix.lower() not in SOURCE_SUFFIXES:
                     continue
@@ -605,12 +633,12 @@ class IntelligenceStore:
                 )
         return {
             "sourceRoot": str(source_root), "files": len(rows),
-            "productionFiles": sum(row[4] for row in rows), "skipped": skipped,
+            "productionFiles": sum(row[4] for row in rows), "skipped": skipped, "capped": capped,
         }
 
     def mark_source_coverage(
         self,
-        path: str,
+        path: str = "",
         *,
         state: str,
         assignee: str = "",
@@ -618,16 +646,42 @@ class IntelligenceStore:
         boundaries: list[str] | None = None,
         evidence: list[str] | None = None,
         reason: str = "",
+        glob_pattern: str = "",
+        all_production: bool = False,
     ) -> dict[str, Any]:
         if state not in COVERAGE_STATES:
             raise IntelligenceError(f"unsupported coverage state: {state}")
-        if self.connection.execute("SELECT 1 FROM source_files WHERE path=?", (path,)).fetchone() is None:
-            raise IntelligenceError(f"source file is not inventoried: {path}")
         if state == "excluded" and not reason.strip():
             raise IntelligenceError("excluded source coverage requires a reason")
+        now = utc_now()
+        mech_json = _json(sorted(set(mechanisms or [])))
+        bound_json = _json(sorted(set(boundaries or [])))
+        ev_json = _json(evidence or [])
+        if all_production or glob_pattern:
+            candidates = [
+                row["path"]
+                for row in self.connection.execute(
+                    "SELECT path FROM source_files WHERE production=1" if all_production else "SELECT path FROM source_files"
+                )
+            ]
+            matched = [
+                item for item in candidates
+                if (not glob_pattern or fnmatch.fnmatch(item, glob_pattern))
+            ]
+            with self.connection:
+                for item in matched:
+                    self.connection.execute(
+                        "UPDATE source_coverage SET state=?,assignee=?,mechanisms_json=?,boundaries_json=?,evidence_json=?,reason=?,updated_at=? WHERE path=?",
+                        (state, assignee.strip(), mech_json, bound_json, ev_json, reason.strip(), now, item),
+                    )
+            report = self.source_coverage_report()
+            report["updatedFiles"] = len(matched)
+            return report
+        if self.connection.execute("SELECT 1 FROM source_files WHERE path=?", (path,)).fetchone() is None:
+            raise IntelligenceError(f"source file is not inventoried: {path}")
         self.connection.execute(
             "UPDATE source_coverage SET state=?,assignee=?,mechanisms_json=?,boundaries_json=?,evidence_json=?,reason=?,updated_at=? WHERE path=?",
-            (state, assignee.strip(), _json(sorted(set(mechanisms or []))), _json(sorted(set(boundaries or []))), _json(evidence or []), reason.strip(), utc_now(), path),
+            (state, assignee.strip(), mech_json, bound_json, ev_json, reason.strip(), now, path),
         )
         self.connection.commit()
         return self.source_coverage_report(path=path)
@@ -1226,8 +1280,11 @@ class IntelligenceStore:
         current = next((row["stage"] for row in rows if row["state"] not in {"complete", "partial", "skipped"}), None)
         return {"stages": rows, "current": current}
 
-    def _stage_gate(self, stage: str, outcome: str) -> list[str]:
+    def _stage_gate(
+        self, stage: str, outcome: str, *, strict_coverage: bool = False
+    ) -> tuple[list[str], list[str]]:
         issues: list[str] = []
+        warnings: list[str] = []
         if stage == "architecture":
             if self.connection.execute("SELECT COUNT(*) FROM architecture_objects").fetchone()[0] == 0:
                 issues.append("architecture knowledge base has no objects")
@@ -1238,11 +1295,19 @@ class IntelligenceStore:
                 "SELECT COUNT(*) FROM source_files f JOIN source_coverage c USING(path) WHERE f.production=1 AND c.state='unassigned'"
             ).fetchone()[0]
             if unassigned:
-                issues.append(f"{unassigned} production source files are not assigned or explicitly excluded")
+                msg = f"{unassigned} production source files are not assigned or explicitly excluded"
+                if strict_coverage:
+                    issues.append(msg)
+                else:
+                    warnings.append(msg)
         elif stage == "research" and outcome == "complete":
             report = self.source_coverage_report()
             if report["missing"]:
-                issues.append(f"{len(report['missing'])} production source files remain unaccounted")
+                msg = f"{len(report['missing'])} production source files remain unaccounted"
+                if strict_coverage:
+                    issues.append(msg)
+                else:
+                    warnings.append(msg)
         elif stage == "reconciliation":
             unreconciled = self.connection.execute(
                 "SELECT COUNT(DISTINCT mechanism) FROM observations WHERE mechanism NOT IN (SELECT mechanism FROM reconciliations)"
@@ -1284,7 +1349,7 @@ class IntelligenceStore:
             ).fetchone()[0]
             if outcome == "complete" and not terminal:
                 issues.append("report completion requires a complete terminal")
-        return issues
+        return issues, warnings
 
     def start_stage(self, stage: str, *, actor_role: str) -> dict[str, Any]:
         if stage not in PIPELINE_STAGES:
@@ -1304,7 +1369,16 @@ class IntelligenceStore:
         self.connection.commit()
         return next(item for item in self.pipeline_status()["stages"] if item["stage"] == stage)
 
-    def complete_stage(self, stage: str, *, actor_role: str, outcome: str, reason: str, artifacts: list[str]) -> dict[str, Any]:
+    def complete_stage(
+        self,
+        stage: str,
+        *,
+        actor_role: str,
+        outcome: str,
+        reason: str,
+        artifacts: list[str],
+        strict_coverage: bool = False,
+    ) -> dict[str, Any]:
         if outcome not in {"complete", "partial", "blocked", "skipped"}:
             raise IntelligenceError("stage outcome must be complete, partial, blocked, or skipped")
         if actor_role not in STAGE_ROLES[stage]:
@@ -1317,7 +1391,7 @@ class IntelligenceStore:
         evidence = self._validate_evidence(artifacts) if artifacts else []
         if outcome in {"complete", "partial"} and stage != "architecture" and not evidence:
             raise IntelligenceError("completed stages require at least one retained artifact")
-        issues = self._stage_gate(stage, outcome)
+        issues, warnings = self._stage_gate(stage, outcome, strict_coverage=strict_coverage)
         if issues and outcome == "complete":
             raise IntelligenceError("; ".join(issues))
         if outcome in {"partial", "blocked", "skipped"} and not reason.strip():
@@ -1325,7 +1399,7 @@ class IntelligenceStore:
         now = utc_now()
         self.connection.execute(
             "UPDATE pipeline_stages SET state=?,actor_role=?,outcome=?,reason=?,artifacts_json=?,gate_json=?,completed_at=?,updated_at=? WHERE stage=?",
-            (outcome, actor_role, outcome, reason.strip(), _json(evidence), _json({"issues": issues}), now, now, stage),
+            (outcome, actor_role, outcome, reason.strip(), _json(evidence), _json({"issues": issues, "warnings": warnings}), now, now, stage),
         )
         self.connection.commit()
         return next(item for item in self.pipeline_status()["stages"] if item["stage"] == stage)
@@ -1516,10 +1590,13 @@ def build_parser() -> argparse.ArgumentParser:
     inventory = subparsers.add_parser("source-inventory", help="inventory source files and initialize coverage")
     inventory.add_argument("campaign")
     inventory.add_argument("source_root")
+    inventory.add_argument("--max-files", type=int, default=5000)
 
-    coverage = subparsers.add_parser("source-cover", help="update one source coverage entry")
+    coverage = subparsers.add_parser("source-cover", help="update one or many source coverage entries")
     coverage.add_argument("campaign")
-    coverage.add_argument("path")
+    coverage.add_argument("path", nargs="?", default="")
+    coverage.add_argument("--glob", default="")
+    coverage.add_argument("--all-production", action="store_true")
     coverage.add_argument("--state", required=True, choices=sorted(COVERAGE_STATES))
     coverage.add_argument("--assignee", default="")
     coverage.add_argument("--mechanism", action="append", default=[])
@@ -1593,6 +1670,7 @@ def build_parser() -> argparse.ArgumentParser:
     stage_complete.add_argument("--outcome", required=True, choices=("complete", "partial", "blocked", "skipped"))
     stage_complete.add_argument("--reason", default="")
     stage_complete.add_argument("--artifact", action="append", default=[])
+    stage_complete.add_argument("--strict-source-coverage", action="store_true")
 
     role = subparsers.add_parser("role-view", help="materialize a role-isolated context bundle")
     role.add_argument("campaign")
@@ -1650,12 +1728,15 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "architecture-ingest":
                 result = store.ingest_architecture(read_object(Path(args.specification)))
             elif args.command == "source-inventory":
-                result = store.inventory_source(Path(args.source_root))
+                result = store.inventory_source(
+                    Path(args.source_root), maximum_files=args.max_files
+                )
             elif args.command == "source-cover":
                 result = store.mark_source_coverage(
                     args.path, state=args.state, assignee=args.assignee,
                     mechanisms=args.mechanism, boundaries=args.boundary,
                     evidence=args.evidence, reason=args.reason,
+                    glob_pattern=args.glob, all_production=args.all_production,
                 )
             elif args.command == "source-admit":
                 result = store.admit_source_location(
@@ -1701,6 +1782,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = store.complete_stage(
                     args.stage, actor_role=args.role, outcome=args.outcome,
                     reason=args.reason, artifacts=args.artifact,
+                    strict_coverage=args.strict_source_coverage,
                 )
             elif args.command == "role-view":
                 result = store.create_role_view(

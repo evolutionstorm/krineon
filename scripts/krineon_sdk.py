@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ergonomic, transactional façade over Krineon's evidence and execution gates."""
+"""Ergonomic, transactional façade over Krineon's fast exploration and promotion gates."""
 
 from __future__ import annotations
 
@@ -12,26 +12,43 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
 try:
     from cpg_query_service import build_index, graph_query, joern_http_query
-    from experiment_control import (atomic_json, ensure_authority, sha256_file,
-                                    sign_file, verify_controlled_observation,
-                                    control_public_key, verify_file)
+    from experiment_control import (
+        atomic_json,
+        control_public_key,
+        ensure_authority,
+        sha256_file,
+        sign_file,
+        verify_controlled_observation,
+        verify_file,
+    )
     from reality_evidence import validate_attestation
 except ModuleNotFoundError:
     from scripts.cpg_query_service import build_index, graph_query, joern_http_query
-    from scripts.experiment_control import (atomic_json, ensure_authority, sha256_file,
-                                            sign_file, verify_controlled_observation,
-                                            control_public_key, verify_file)
+    from scripts.experiment_control import (
+        atomic_json,
+        control_public_key,
+        ensure_authority,
+        sha256_file,
+        sign_file,
+        verify_controlled_observation,
+        verify_file,
+    )
     from scripts.reality_evidence import validate_attestation
 
 
 PROJECT = Path(__file__).resolve().parents[1]
 REALITY_RUNNER = PROJECT / "scripts" / "reality_runner.py"
+BOOTSTRAP = PROJECT / "scripts" / "campaign_bootstrap.py"
+RESEARCH_HARNESS = PROJECT / "scripts" / "research_harness.py"
 
 
 def utc_now() -> str:
@@ -67,35 +84,80 @@ def safe_path(root: Path, value: str) -> Path:
 
 
 def database(root: Path) -> sqlite3.Connection:
-    path = root / "tools" / "coordinator.db"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    connection.executescript("""
-      PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS observations(
-        id TEXT PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
-        claim TEXT NOT NULL, record_path TEXT NOT NULL, record_sha256 TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS hypotheses(
-        id TEXT PRIMARY KEY, finding_id TEXT NOT NULL, created_at TEXT NOT NULL,
-        mechanism TEXT NOT NULL, recipe_path TEXT NOT NULL, recipe_sha256 TEXT NOT NULL,
-        signature_path TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS executions(
-        id TEXT PRIMARY KEY, hypothesis_id TEXT NOT NULL, created_at TEXT NOT NULL,
-        replay INTEGER NOT NULL, observation_path TEXT NOT NULL,
-        observation_sha256 TEXT NOT NULL, passed INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS code_queries(
-        id TEXT PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
-        target TEXT NOT NULL, database_path TEXT NOT NULL, result_path TEXT NOT NULL
-      );
-    """)
+    unified = root / "orchestration.db"
+    legacy = root / "tools" / "coordinator.db"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    if legacy.is_file() and not legacy.is_symlink() and not unified.exists():
+        db_path = legacy
+    else:
+        db_path = unified
+        if not legacy.exists() and not legacy.is_symlink():
+            try:
+                legacy.symlink_to(os.path.relpath(unified, legacy.parent))
+            except OSError:
+                pass
+    connection = sqlite3.connect(db_path)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA busy_timeout=5000")
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sdk_observations(
+          id TEXT PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
+          claim TEXT NOT NULL, record_path TEXT NOT NULL, record_sha256 TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sdk_hypotheses(
+          id TEXT PRIMARY KEY, finding_id TEXT NOT NULL, created_at TEXT NOT NULL,
+          mechanism TEXT NOT NULL, recipe_path TEXT NOT NULL, recipe_sha256 TEXT NOT NULL,
+          signature_path TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sdk_executions(
+          id TEXT PRIMARY KEY, hypothesis_id TEXT NOT NULL, created_at TEXT NOT NULL,
+          replay INTEGER NOT NULL, observation_path TEXT NOT NULL,
+          observation_sha256 TEXT NOT NULL, passed INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sdk_code_queries(
+          id TEXT PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
+          target TEXT NOT NULL, database_path TEXT NOT NULL, result_path TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sdk_probes(
+          id TEXT PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
+          claim TEXT NOT NULL, target TEXT NOT NULL, exit_code INTEGER NOT NULL,
+          record_path TEXT NOT NULL, record_sha256 TEXT NOT NULL
+        );
+        """
+    )
+    for alias, target in (
+        ("observations", "sdk_observations"),
+        ("hypotheses", "sdk_hypotheses"),
+        ("executions", "sdk_executions"),
+        ("code_queries", "sdk_code_queries"),
+    ):
+        existing = connection.execute(
+            "SELECT type FROM sqlite_master WHERE name=?", (alias,)
+        ).fetchone()
+        if existing is None:
+            connection.execute(f"CREATE VIEW {alias} AS SELECT * FROM {target}")
+    connection.commit()
     return connection
 
 
 def json_write(path: Path, value: Any) -> None:
     atomic_json(path, value)
+
+
+def content_address_bytes(root: Path, payload: bytes) -> dict[str, Any]:
+    digest = hashlib.sha256(payload).hexdigest()
+    destination = root / "evidence" / "cas" / "sha256" / digest[:2] / digest
+    if not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+        temporary.write_bytes(payload)
+        os.replace(temporary, destination)
+    return {
+        "path": destination.relative_to(root).as_posix(),
+        "sha256": digest,
+        "size": len(payload),
+    }
 
 
 def content_address(root: Path, source: Path) -> dict[str, Any]:
@@ -111,6 +173,49 @@ def content_address(root: Path, source: Path) -> dict[str, Any]:
         "sha256": digest,
         "size": source.stat().st_size,
     }
+
+
+def bridge_depth_observation(
+    connection: sqlite3.Connection,
+    *,
+    obs_id: str,
+    kind: str,
+    mechanism: str,
+    summary: str,
+    record_rel: str,
+) -> None:
+    has_depth = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='depth_observations'"
+    ).fetchone()
+    if not has_depth:
+        return
+    now = utc_now()
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO depth_observations(
+          observation_id, task_id, worker_id, kind, mechanism, summary,
+          confidence, state, produces_json, requires_json, source_refs_json,
+          evidence_json, payload_json, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            obs_id,
+            "explore",
+            "krineon-sdk",
+            kind,
+            mechanism,
+            summary[:500],
+            "source-supported" if kind != "exploratory-probe" else "runtime-observed",
+            "active",
+            "[]",
+            "[]",
+            "[]",
+            json.dumps([record_rel]),
+            json.dumps({"tier": "explore"}),
+            now,
+            now,
+        ),
+    )
 
 
 def parse_source(value: str) -> tuple[Path, int, int]:
@@ -136,8 +241,12 @@ def git_ancestry(path: Path) -> dict[str, Any]:
         ("root", ["rev-parse", "--show-toplevel"]),
         ("commit", ["rev-parse", "HEAD"]),
     ):
-        completed = subprocess.run(["git", "-C", str(path.parent), *arguments], check=False,
-                                   capture_output=True, text=True)
+        completed = subprocess.run(
+            ["git", "-C", str(path.parent), *arguments],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
         if completed.returncode == 0:
             result[key] = completed.stdout.strip()
     if result.get("root"):
@@ -148,33 +257,342 @@ def git_ancestry(path: Path) -> dict[str, Any]:
     return result
 
 
+def quickstart(args: argparse.Namespace) -> int:
+    root = args.campaign.expanduser().resolve()
+    bootstrap_cmd = [sys.executable, str(BOOTSTRAP), str(root), "--json"]
+    if args.profile:
+        bootstrap_cmd.extend(["--profile", args.profile])
+    if args.checkout:
+        bootstrap_cmd.extend(["--checkout", str(args.checkout.expanduser().resolve())])
+    if args.repo:
+        bootstrap_cmd.extend(["--repo", args.repo])
+    if args.commit:
+        bootstrap_cmd.extend(["--commit", args.commit])
+    if args.url:
+        bootstrap_cmd.extend(["--url", args.url])
+    if args.guidelines:
+        bootstrap_cmd.extend(["--guidelines", str(args.guidelines.expanduser().resolve())])
+    if args.confirm_local_lab:
+        bootstrap_cmd.append("--confirm-authorization")
+    completed = subprocess.run(bootstrap_cmd, check=False, capture_output=True, text=True)
+    if completed.returncode != 0:
+        raise RuntimeError(f"bootstrap failed: {completed.stderr[-2000:]}")
+    bootstrap_info = json.loads(completed.stdout)
+    gate = subprocess.run(
+        [sys.executable, str(RESEARCH_HARNESS), "gate-self-test", str(root)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    campaign_path = root / "campaign.json"
+    campaign = json.loads(campaign_path.read_text(encoding="utf-8"))
+    campaign["fastExplore"] = True
+    json_write(campaign_path, campaign)
+    with database(root):
+        pass
+    print(
+        json.dumps(
+            {
+                "campaign": str(root),
+                "profile": bootstrap_info.get("profile"),
+                "fastExplore": True,
+                "gateSelfTestPassed": gate.returncode == 0,
+                "database": "orchestration.db",
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def observe(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign)
     source, start, end = parse_source(args.source)
     lines = source.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
     if end > len(lines):
         raise RuntimeError(f"source ends at line {len(lines)}")
-    snippet = "".join(lines[start - 1:end]).encode()
+    snippet = "".join(lines[start - 1 : end]).encode()
     identifier = "OBS-" + hashlib.sha256(
         json.dumps([args.kind, str(source), start, end, args.claim, sha256_file(source)]).encode()
     ).hexdigest()[:20]
     record = {
-        "schemaVersion": 1, "producer": "krineon-sdk", "id": identifier,
-        "createdAt": utc_now(), "kind": args.kind, "claim": args.claim,
-        "source": {"path": str(source), "startLine": start, "endLine": end,
-                   "fileSha256": sha256_file(source),
-                   "snippetSha256": hashlib.sha256(snippet).hexdigest(),
-                   "ancestry": git_ancestry(source)},
+        "schemaVersion": 1,
+        "tier": "explore",
+        "producer": "krineon-sdk",
+        "id": identifier,
+        "createdAt": utc_now(),
+        "kind": args.kind,
+        "claim": args.claim,
+        "source": {
+            "path": str(source),
+            "startLine": start,
+            "endLine": end,
+            "fileSha256": sha256_file(source),
+            "snippetSha256": hashlib.sha256(snippet).hexdigest(),
+            "ancestry": git_ancestry(source),
+        },
         "contentAddressedSource": content_address(root, source),
         "campaignBinding": campaign_binding(root),
     }
     path = root / "evidence" / "observations" / f"{identifier}.json"
     json_write(path, record)
+    rel = path.relative_to(root).as_posix()
+    digest = sha256_file(path)
     with database(root) as connection:
-        connection.execute("INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?)",
-                           (identifier, record["createdAt"], args.kind, args.claim,
-                            path.relative_to(root).as_posix(), sha256_file(path)))
-    print(json.dumps({"id": identifier, "record": path.relative_to(root).as_posix()}, indent=2))
+        connection.execute(
+            "INSERT OR REPLACE INTO sdk_observations VALUES(?,?,?,?,?,?)",
+            (identifier, record["createdAt"], args.kind, args.claim, rel, digest),
+        )
+        bridge_depth_observation(
+            connection,
+            obs_id=identifier,
+            kind="source-observation",
+            mechanism=args.kind,
+            summary=args.claim,
+            record_rel=rel,
+        )
+    print(json.dumps({"id": identifier, "record": rel, "database": "orchestration.db"}, indent=2))
+    return 0
+
+
+def _validate_explore_http_scope(root: Path, url: str, method: str) -> None:
+    web_contract_path = root / "web-campaign.json"
+    if not web_contract_path.is_file():
+        campaign = json.loads((root / "campaign.json").read_text(encoding="utf-8"))
+        if not (campaign.get("authorization") or {}).get("confirmed"):
+            raise RuntimeError("HTTP probe requires confirmed campaign authorization")
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise RuntimeError("HTTP probe without web-campaign.json is limited to loopback")
+        return
+    contract = json.loads(web_contract_path.read_text(encoding="utf-8"))
+    if not (contract.get("authorization") or {}).get("confirmed"):
+        raise RuntimeError("web-campaign.json authorization.confirmed must be true before traffic")
+    parsed = urllib.parse.urlsplit(url)
+    origin_prefix = f"{parsed.scheme}://{parsed.netloc}".lower()
+    req_path = parsed.path or "/"
+    upper_method = method.upper()
+    for origin in contract.get("origins", []):
+        admitted_url = str(origin.get("url") or "").rstrip("/").lower()
+        if admitted_url != origin_prefix:
+            continue
+        excluded = [str(p) for p in origin.get("excludedPaths", [])]
+        if any(req_path.startswith(prefix) for prefix in excluded):
+            raise RuntimeError(f"path {req_path} is excluded by web-campaign.json")
+        allowed_prefixes = [str(p) for p in origin.get("allowedPathPrefixes", ["/"])]
+        if not any(req_path.startswith(prefix) for prefix in allowed_prefixes):
+            raise RuntimeError(f"path {req_path} is outside allowedPathPrefixes")
+        allowed_methods = {str(m).upper() for m in origin.get("allowedMethods", ["GET", "HEAD"])}
+        if upper_method not in allowed_methods:
+            raise RuntimeError(f"method {upper_method} is not admitted on origin {origin.get('id')}")
+        return
+    raise RuntimeError(f"URL origin {origin_prefix} is not admitted in web-campaign.json")
+
+
+def probe(args: argparse.Namespace) -> int:
+    """Fast, un-signed exploratory inner-loop probe (no 3-case JSONs or frozen targets required)."""
+    root = campaign_root(args.campaign)
+    campaign = json.loads((root / "campaign.json").read_text(encoding="utf-8"))
+    if not (campaign.get("authorization") or {}).get("confirmed") and not campaign.get("fastExplore"):
+        raise RuntimeError(
+            "exploratory probes require authorization.confirmed=true or quickstart fastExplore mode"
+        )
+    identifier = "PROBE-" + uuid.uuid4().hex[:20]
+    created_at = utc_now()
+    if args.http_url:
+        method = args.method.upper()
+        _validate_explore_http_scope(root, args.http_url, method)
+        headers: dict[str, str] = {}
+        for raw in args.header or []:
+            key, sep, val = raw.partition(":")
+            if not sep or not key.strip():
+                raise RuntimeError(f"invalid --header {raw!r}; expected 'Name: Value'")
+            headers[key.strip()] = val.strip()
+        body_bytes = args.data.encode("utf-8") if args.data is not None else None
+        req = urllib.request.Request(args.http_url, data=body_bytes, headers=headers, method=method)
+        status_code = 0
+        resp_headers: dict[str, str] = {}
+        try:
+            with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+                status_code = int(resp.status)
+                resp_body = resp.read(1024 * 1024)
+                resp_headers = dict(resp.headers.items())
+        except urllib.error.HTTPError as err:
+            status_code = int(err.code)
+            resp_body = err.read(1024 * 1024)
+            resp_headers = dict(err.headers.items()) if err.headers else {}
+        body_cas = content_address_bytes(root, resp_body)
+        record = {
+            "schemaVersion": 1,
+            "tier": "explore",
+            "promotionEligible": False,
+            "producer": "krineon-sdk-probe",
+            "id": identifier,
+            "createdAt": created_at,
+            "kind": "http-probe",
+            "claim": args.claim,
+            "mechanism": args.mechanism or "exploratory-http",
+            "request": {"url": args.http_url, "method": method, "bodyBytes": len(body_bytes or b"")},
+            "response": {
+                "status": status_code,
+                "serverErrorObserved": status_code >= 500,
+                "headers": resp_headers,
+                "body": body_cas,
+            },
+            "campaignBinding": campaign_binding(root),
+        }
+        exit_code = status_code
+        target_label = f"{method} {args.http_url}"
+    else:
+        cmd = list(args.command or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            raise RuntimeError("probe requires either --http-url or a command after '--'")
+        cwd = args.cwd.expanduser().resolve() if args.cwd else root
+        completed = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            check=False,
+            capture_output=True,
+            timeout=args.timeout,
+        )
+        stdout_cas = content_address_bytes(root, completed.stdout)
+        stderr_cas = content_address_bytes(root, completed.stderr)
+        exit_code = int(completed.returncode)
+        target_label = cmd[0]
+        record = {
+            "schemaVersion": 1,
+            "tier": "explore",
+            "promotionEligible": False,
+            "producer": "krineon-sdk-probe",
+            "id": identifier,
+            "createdAt": created_at,
+            "kind": "command-probe",
+            "claim": args.claim,
+            "mechanism": args.mechanism or "exploratory-probe",
+            "command": cmd,
+            "cwd": str(cwd),
+            "exitCode": exit_code,
+            "stdout": stdout_cas,
+            "stderr": stderr_cas,
+            "campaignBinding": campaign_binding(root),
+        }
+    path = root / "evidence" / "probes" / f"{identifier}.json"
+    json_write(path, record)
+    rel = path.relative_to(root).as_posix()
+    digest = sha256_file(path)
+    with database(root) as connection:
+        connection.execute(
+            "INSERT INTO sdk_probes VALUES(?,?,?,?,?,?,?,?)",
+            (identifier, created_at, record["kind"], args.claim, target_label, exit_code, rel, digest),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO sdk_observations VALUES(?,?,?,?,?,?)",
+            (identifier, created_at, record["kind"], args.claim, rel, digest),
+        )
+        bridge_depth_observation(
+            connection,
+            obs_id=identifier,
+            kind="exploratory-probe",
+            mechanism=record["mechanism"],
+            summary=args.claim,
+            record_rel=rel,
+        )
+    print(
+        json.dumps(
+            {
+                "id": identifier,
+                "tier": "explore",
+                "promotionEligible": False,
+                "exitCode": exit_code,
+                "record": rel,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def freeze(args: argparse.Namespace) -> int:
+    """Freeze campaign-relative target binaries in 1 command before promotion."""
+    root = campaign_root(args.campaign)
+    campaign_path = root / "campaign.json"
+    campaign = json.loads(campaign_path.read_text(encoding="utf-8"))
+    frozen_list = [
+        item
+        for item in campaign.get("frozenTargetArtifacts", [])
+        if isinstance(item, dict)
+    ]
+    by_path = {str(item.get("path")): item for item in frozen_list}
+    frozen_out: list[dict[str, str]] = []
+    for raw in args.artifacts:
+        target = safe_path(root, raw)
+        if not target.is_file():
+            raise RuntimeError(f"artifact does not exist: {raw}")
+        rel = target.relative_to(root).as_posix()
+        entry = {"path": rel, "sha256": sha256_file(target), "producer": "krineon-sdk-freeze"}
+        by_path[rel] = entry
+        frozen_out.append(entry)
+    campaign["frozenTargetArtifacts"] = [by_path[k] for k in sorted(by_path)]
+    json_write(campaign_path, campaign)
+    print(json.dumps({"frozen": frozen_out}, indent=2))
+    return 0
+
+
+def submit_task(args: argparse.Namespace) -> int:
+    """Concise task submission helper that auto-populates boilerplate taskResult fields."""
+    root = campaign_root(args.campaign)
+    payload = {
+        "taskResult": {
+            "tier": "explore",
+            "taskId": args.task_id,
+            "summary": args.summary,
+            "conclusion": args.conclusion,
+            "searchedSurface": args.surface or [args.task_id],
+            "sourceReferences": args.source_ref or ["exploratory-pass"],
+            "evidence": args.evidence or ["campaign.json"],
+            "hypotheses": [],
+            "nextTasks": [],
+            "analysisProvenance": {
+                "firstPrinciplesOnly": True,
+                "changelogUsed": False,
+                "gitHistoryUsed": False,
+                "advisoryMiningUsed": False,
+                "patchedVersionDiffUsed": False,
+                "internetPatchDiffUsed": False,
+            },
+        }
+    }
+    submission_dir = root / "evidence" / "sdk-submissions"
+    submission_dir.mkdir(parents=True, exist_ok=True)
+    result_path = submission_dir / f"{args.task_id}-{uuid.uuid4().hex[:8]}.json"
+    json_write(result_path, payload)
+    idem = args.idempotency_key or f"{args.task_id}-{args.worker_id}-explore"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(RESEARCH_HARNESS),
+            "submit",
+            str(root),
+            args.worker_id,
+            args.task_id,
+            "--lease-token",
+            args.lease_token,
+            "--result",
+            str(result_path),
+            "--idempotency-key",
+            idem,
+            "--outcome",
+            args.outcome,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"task submission failed: {completed.stderr.strip()}")
+    print(json.dumps({"submitted": True, "taskId": args.task_id, "output": completed.stdout.strip()}, indent=2))
     return 0
 
 
@@ -184,7 +602,10 @@ def find_query_database(root: Path, explicit: Path | None) -> Path:
         if not value.is_file():
             raise RuntimeError(f"query database is absent: {value}")
         return value
-    values = sorted((root / "tools" / "static").glob("**/*cpg-index.sqlite"), key=lambda path: path.stat().st_mtime)
+    values = sorted(
+        (root / "tools" / "static").glob("**/*cpg-index.sqlite"),
+        key=lambda path: path.stat().st_mtime,
+    )
     if not values:
         raise RuntimeError("no CPG query index exists; run the static pipeline first")
     return values[-1]
@@ -199,17 +620,31 @@ def query_code(args: argparse.Namespace) -> int:
         else graph_query(query_db, args.kind, args.target, args.depth)
     )
     identifier = "QUERY-" + uuid.uuid4().hex[:20]
-    record = {"schemaVersion": 1, "producer": "krineon-sdk", "id": identifier,
-              "createdAt": utc_now(), "database": str(query_db) if query_db else None,
-              "databaseSha256": sha256_file(query_db) if query_db else None,
-              "joernEndpoint": args.joern_endpoint,
-              "campaignBinding": campaign_binding(root), "result": result}
+    record = {
+        "schemaVersion": 1,
+        "producer": "krineon-sdk",
+        "id": identifier,
+        "createdAt": utc_now(),
+        "database": str(query_db) if query_db else None,
+        "databaseSha256": sha256_file(query_db) if query_db else None,
+        "joernEndpoint": args.joern_endpoint,
+        "campaignBinding": campaign_binding(root),
+        "result": result,
+    }
     path = root / "evidence" / "code-queries" / f"{identifier}.json"
     json_write(path, record)
     with database(root) as connection:
-        connection.execute("INSERT INTO code_queries VALUES(?,?,?,?,?,?)",
-                           (identifier, record["createdAt"], args.kind, args.target,
-                            str(query_db or args.joern_endpoint), path.relative_to(root).as_posix()))
+        connection.execute(
+            "INSERT INTO sdk_code_queries VALUES(?,?,?,?,?,?)",
+            (
+                identifier,
+                record["createdAt"],
+                args.kind,
+                args.target,
+                str(query_db or args.joern_endpoint),
+                path.relative_to(root).as_posix(),
+            ),
+        )
     print(json.dumps(record, indent=2))
     return 0
 
@@ -233,21 +668,41 @@ def index_code(args: argparse.Namespace) -> int:
 
 def status(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign)
-    coordinator = root / "tools" / "coordinator.db"
-    counts = {name: 0 for name in ("observations", "hypotheses", "executions", "code_queries")}
-    if coordinator.is_file():
+    table_map = {
+        "observations": "sdk_observations",
+        "hypotheses": "sdk_hypotheses",
+        "executions": "sdk_executions",
+        "code_queries": "sdk_code_queries",
+        "probes": "sdk_probes",
+    }
+    counts = {name: 0 for name in table_map}
+    if (root / "orchestration.db").is_file() or (root / "tools" / "coordinator.db").is_file():
         with database(root) as connection:
-            for name in counts:
-                counts[name] = int(connection.execute(f"SELECT count(*) FROM {name}").fetchone()[0])
-    indexes = sorted((root / "tools" / "static").glob("**/*cpg-index.sqlite")) if (root / "tools" / "static").is_dir() else []
+            for name, table in table_map.items():
+                counts[name] = int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+    indexes = (
+        sorted((root / "tools" / "static").glob("**/*cpg-index.sqlite"))
+        if (root / "tools" / "static").is_dir()
+        else []
+    )
     leads_path = root / "tools" / "static-leads.json"
     lead_count = 0
     if leads_path.is_file():
         leads = json.loads(leads_path.read_text(encoding="utf-8"))
         lead_count = len(leads.get("leads", [])) if isinstance(leads, dict) else 0
-    print(json.dumps({"campaign": str(root), "binding": campaign_binding(root),
-                      "coordinator": counts, "queryIndexCount": len(indexes),
-                      "staticLeadCount": lead_count}, indent=2))
+    print(
+        json.dumps(
+            {
+                "campaign": str(root),
+                "database": "orchestration.db",
+                "binding": campaign_binding(root),
+                "coordinator": counts,
+                "queryIndexCount": len(indexes),
+                "staticLeadCount": lead_count,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -283,7 +738,11 @@ def hypothesize(args: argparse.Namespace) -> int:
     if args.subject_artifact not in target_paths:
         raise RuntimeError("--subject-artifact must also be a --target-artifact")
     campaign = json.loads((root / "campaign.json").read_text(encoding="utf-8"))
-    frozen = {str(item.get("path")): str(item.get("sha256")) for item in campaign.get("frozenTargetArtifacts", []) if isinstance(item, dict)}
+    frozen = {
+        str(item.get("path")): str(item.get("sha256"))
+        for item in campaign.get("frozenTargetArtifacts", [])
+        if isinstance(item, dict)
+    }
     for value in target_paths:
         path = safe_path(root, value)
         if not path.is_file() or frozen.get(value) != sha256_file(path):
@@ -292,34 +751,59 @@ def hypothesize(args: argparse.Namespace) -> int:
     finding_id = args.finding_id or ("experiment-" + uuid.uuid4().hex[:12])
     identifier = "HYP-" + uuid.uuid4().hex[:20]
     recipe = {
-        "schemaVersion": 1, "findingId": finding_id, "mechanism": args.mechanism,
-        "createdAt": utc_now(), "targetArtifacts": target_paths,
+        "schemaVersion": 1,
+        "findingId": finding_id,
+        "mechanism": args.mechanism,
+        "createdAt": utc_now(),
+        "targetArtifacts": target_paths,
         "campaignBinding": campaign_binding(root),
         "subjectArtifact": args.subject_artifact,
         "subjectArgvIndex": args.subject_argv_index,
-        "cases": [load_case(args.baseline, "baseline"), load_case(args.negative, "negative"), load_case(args.positive, "positive")],
+        "cases": [
+            load_case(args.baseline, "baseline"),
+            load_case(args.negative, "negative"),
+            load_case(args.positive, "positive"),
+        ],
     }
     recipe_path = root / "evidence" / "recipes" / f"{identifier}.json"
     json_write(recipe_path, recipe)
     signature = recipe_path.with_suffix(".sig")
     sign_file(Path(control["privateKey"]), recipe_path, signature)
     with database(root) as connection:
-        connection.execute("INSERT INTO hypotheses VALUES(?,?,?,?,?,?,?)",
-                           (identifier, finding_id, recipe["createdAt"], args.mechanism,
-                            recipe_path.relative_to(root).as_posix(), sha256_file(recipe_path),
-                            signature.relative_to(root).as_posix()))
-    print(json.dumps({"id": identifier, "findingId": finding_id,
-                      "recipe": recipe_path.relative_to(root).as_posix(),
-                      "recipeSha256": sha256_file(recipe_path),
-                      "signature": signature.relative_to(root).as_posix()}, indent=2))
+        connection.execute(
+            "INSERT INTO sdk_hypotheses VALUES(?,?,?,?,?,?,?)",
+            (
+                identifier,
+                finding_id,
+                recipe["createdAt"],
+                args.mechanism,
+                recipe_path.relative_to(root).as_posix(),
+                sha256_file(recipe_path),
+                signature.relative_to(root).as_posix(),
+            ),
+        )
+    print(
+        json.dumps(
+            {
+                "id": identifier,
+                "findingId": finding_id,
+                "recipe": recipe_path.relative_to(root).as_posix(),
+                "recipeSha256": sha256_file(recipe_path),
+                "signature": signature.relative_to(root).as_posix(),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
 def hypothesis(root: Path, identifier: str) -> dict[str, Any]:
     with database(root) as connection:
         connection.row_factory = sqlite3.Row
-        row = connection.execute("SELECT * FROM hypotheses WHERE id=? OR finding_id=? ORDER BY created_at DESC LIMIT 1",
-                                 (identifier, identifier)).fetchone()
+        row = connection.execute(
+            "SELECT * FROM sdk_hypotheses WHERE id=? OR finding_id=? ORDER BY created_at DESC LIMIT 1",
+            (identifier, identifier),
+        ).fetchone()
     if row is None:
         raise RuntimeError(f"unknown hypothesis/finding: {identifier}")
     return dict(row)
@@ -338,31 +822,61 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
     control = authority(root)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     approval_path = root / "evidence" / "coordinator-approvals" / f"{recipe['findingId']}-{stamp}.json"
+    worker_id = args.worker_id or ("reviewer-sdk" if replay else "coordinator")
+    role = args.role or ("reviewer" if replay else "coordinator")
     approval = {
-        "schemaVersion": 1, "producer": "krineon-coordinator", "taskId": recipe["findingId"],
+        "schemaVersion": 1,
+        "producer": "krineon-coordinator",
+        "taskId": recipe["findingId"],
+        "workerId": worker_id,
+        "role": role,
         "approvedAt": utc_now(),
         "recipe": {"path": recipe_path.relative_to(root).as_posix(), "sha256": sha256_file(recipe_path)},
-        "subjectArtifact": recipe["subjectArtifact"], "subjectArgvIndex": recipe["subjectArgvIndex"],
-        "targetArtifacts": [{"path": value, "sha256": sha256_file(safe_path(root, value))} for value in recipe["targetArtifacts"]],
-        "repetitions": args.repetitions, "caseTimeoutSeconds": args.timeout,
+        "subjectArtifact": recipe["subjectArtifact"],
+        "subjectArgvIndex": recipe["subjectArgvIndex"],
+        "targetArtifacts": [
+            {"path": value, "sha256": sha256_file(safe_path(root, value))}
+            for value in recipe["targetArtifacts"]
+        ],
+        "repetitions": args.repetitions,
+        "caseTimeoutSeconds": args.timeout,
     }
     json_write(approval_path, approval)
     approval_signature = approval_path.with_suffix(".sig")
     sign_file(Path(control["privateKey"]), approval_path, approval_signature)
     completed = subprocess.run(
-        [sys.executable, str(REALITY_RUNNER), str(root), recipe["findingId"],
-         "--recipe", recipe_path.relative_to(root).as_posix(), "--worker-id", "coordinator",
-         "--role", "coordinator", "--repetitions", str(args.repetitions), "--timeout", str(args.timeout)],
-        check=False, capture_output=True, text=True,
+        [
+            sys.executable,
+            str(REALITY_RUNNER),
+            str(root),
+            recipe["findingId"],
+            "--recipe",
+            recipe_path.relative_to(root).as_posix(),
+            "--worker-id",
+            worker_id,
+            "--role",
+            role,
+            "--repetitions",
+            str(args.repetitions),
+            "--timeout",
+            str(args.timeout),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
         timeout=(3 * args.repetitions * args.timeout) + 30,
     )
     if completed.returncode != 0:
         raise RuntimeError(f"controlled experiment failed: {completed.stderr[-2000:]}")
     output = json.loads(completed.stdout)
     attestation_path = safe_path(root, output["attestation"])
-    validation = validate_attestation(root, attestation_path,
-                                      expected_finding_id=recipe["findingId"],
-                                      expected_worker_id="coordinator", expected_role="coordinator")
+    validation = validate_attestation(
+        root,
+        attestation_path,
+        expected_finding_id=recipe["findingId"],
+        expected_worker_id=worker_id,
+        expected_role=role,
+    )
     if not validation["passed"]:
         raise RuntimeError("attestation failed: " + ", ".join(validation["errors"]))
     raw_artifacts: list[dict[str, Any]] = []
@@ -379,11 +893,20 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
                 raw_artifacts.append({"path": value, "sha256": sha256_file(path)})
     observation_path = approval_path.with_name(approval_path.stem + "-observation.json")
     observation = {
-        "schemaVersion": 1, "producer": "krineon-controlled-runner", "taskId": recipe["findingId"],
+        "schemaVersion": 1,
+        "producer": "krineon-controlled-runner",
+        "taskId": recipe["findingId"],
         "observedAt": utc_now(),
-        "approval": {"path": approval_path.relative_to(root).as_posix(), "sha256": sha256_file(approval_path),
-                     "signature": approval_signature.relative_to(root).as_posix(), "signatureSha256": sha256_file(approval_signature)},
-        "attestation": {"path": attestation_path.relative_to(root).as_posix(), "sha256": sha256_file(attestation_path)},
+        "approval": {
+            "path": approval_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(approval_path),
+            "signature": approval_signature.relative_to(root).as_posix(),
+            "signatureSha256": sha256_file(approval_signature),
+        },
+        "attestation": {
+            "path": attestation_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(attestation_path),
+        },
         "rawArtifacts": sorted(raw_artifacts, key=lambda item: item["path"]),
     }
     json_write(observation_path, observation)
@@ -391,15 +914,37 @@ def execute(args: argparse.Namespace, *, replay: bool) -> int:
     sign_file(Path(control["privateKey"]), observation_path, observation_signature)
     verification = verify_controlled_observation(root, observation_path, observation_signature)
     if not verification["passed"]:
-        raise RuntimeError("controlled observation verification failed: " + ", ".join(verification["errors"]))
+        raise RuntimeError(
+            "controlled observation verification failed: " + ", ".join(verification["errors"])
+        )
     execution_id = "RUN-" + uuid.uuid4().hex[:20]
     with database(root) as connection:
-        connection.execute("INSERT INTO executions VALUES(?,?,?,?,?,?,?)",
-                           (execution_id, hypothesis_record["id"], utc_now(), int(replay),
-                            observation_path.relative_to(root).as_posix(), sha256_file(observation_path), 1))
-    print(json.dumps({"id": execution_id, "passed": True, "replay": replay,
-                      "observation": observation_path.relative_to(root).as_posix(),
-                      "attestation": attestation_path.relative_to(root).as_posix()}, indent=2))
+        connection.execute(
+            "INSERT INTO sdk_executions VALUES(?,?,?,?,?,?,?)",
+            (
+                execution_id,
+                hypothesis_record["id"],
+                utc_now(),
+                int(replay),
+                observation_path.relative_to(root).as_posix(),
+                sha256_file(observation_path),
+                1,
+            ),
+        )
+    print(
+        json.dumps(
+            {
+                "id": execution_id,
+                "passed": True,
+                "replay": replay,
+                "workerId": worker_id,
+                "role": role,
+                "observation": observation_path.relative_to(root).as_posix(),
+                "attestation": attestation_path.relative_to(root).as_posix(),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -407,23 +952,98 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--campaign", type=Path, default=Path.cwd())
     sub = root.add_subparsers(dest="command", required=True)
+
+    item = sub.add_parser("quickstart")
+    item.add_argument("--profile")
+    item.add_argument("--checkout", type=Path)
+    item.add_argument("--repo")
+    item.add_argument("--commit")
+    item.add_argument("--url")
+    item.add_argument("--guidelines", type=Path)
+    item.add_argument("--confirm-local-lab", action="store_true")
+    item.set_defaults(func=quickstart)
+
+    item = sub.add_parser("probe")
+    item.add_argument("--claim", required=True)
+    item.add_argument("--mechanism", default="")
+    item.add_argument("--http-url")
+    item.add_argument("--method", default="GET")
+    item.add_argument("--header", action="append", default=[])
+    item.add_argument("--data")
+    item.add_argument("--cwd", type=Path)
+    item.add_argument("--timeout", type=float, default=15.0)
+    item.add_argument("command", nargs=argparse.REMAINDER)
+    item.set_defaults(func=probe)
+
+    item = sub.add_parser("freeze")
+    item.add_argument("artifacts", nargs="+")
+    item.set_defaults(func=freeze)
+
+    item = sub.add_parser("submit-task")
+    item.add_argument("--task-id", required=True)
+    item.add_argument("--worker-id", required=True)
+    item.add_argument("--lease-token", required=True)
+    item.add_argument("--summary", required=True)
+    item.add_argument("--conclusion", required=True)
+    item.add_argument("--surface", action="append", default=[])
+    item.add_argument("--source-ref", action="append", default=[])
+    item.add_argument("--evidence", action="append", default=[])
+    item.add_argument("--outcome", default="completed", choices=("completed", "blocked", "failed"))
+    item.add_argument("--idempotency-key")
+    item.set_defaults(func=submit_task)
+
     item = sub.add_parser("observe")
-    item.add_argument("--kind", required=True); item.add_argument("--source", required=True); item.add_argument("--claim", required=True)
+    item.add_argument("--kind", required=True)
+    item.add_argument("--source", required=True)
+    item.add_argument("--claim", required=True)
     item.set_defaults(func=observe)
+
     item = sub.add_parser("query-code")
-    item.add_argument("--kind", required=True, choices=("slice", "callers", "callees", "aliases", "guards", "paired-consumers", "integer-narrowing"))
-    item.add_argument("--target", required=True); item.add_argument("--database", type=Path); item.add_argument("--joern-endpoint"); item.add_argument("--depth", type=int, default=6)
+    item.add_argument(
+        "--kind",
+        required=True,
+        choices=(
+            "slice",
+            "callers",
+            "callees",
+            "aliases",
+            "guards",
+            "paired-consumers",
+            "integer-narrowing",
+        ),
+    )
+    item.add_argument("--target", required=True)
+    item.add_argument("--database", type=Path)
+    item.add_argument("--joern-endpoint")
+    item.add_argument("--depth", type=int, default=6)
     item.set_defaults(func=query_code)
+
     item = sub.add_parser("index-code")
-    item.add_argument("--input", required=True, type=Path); item.add_argument("--database", type=Path); item.add_argument("--provider", default="generic-cpg")
+    item.add_argument("--input", required=True, type=Path)
+    item.add_argument("--database", type=Path)
+    item.add_argument("--provider", default="generic-cpg")
     item.set_defaults(func=index_code)
+
     item = sub.add_parser("hypothesize")
-    item.add_argument("--mechanism", required=True); item.add_argument("--baseline", required=True); item.add_argument("--negative", required=True); item.add_argument("--positive", required=True)
-    item.add_argument("--target-artifact", action="append", required=True); item.add_argument("--subject-artifact", required=True); item.add_argument("--subject-argv-index", type=int, default=0); item.add_argument("--finding-id")
+    item.add_argument("--mechanism", required=True)
+    item.add_argument("--baseline", required=True)
+    item.add_argument("--negative", required=True)
+    item.add_argument("--positive", required=True)
+    item.add_argument("--target-artifact", action="append", required=True)
+    item.add_argument("--subject-artifact", required=True)
+    item.add_argument("--subject-argv-index", type=int, default=0)
+    item.add_argument("--finding-id")
     item.set_defaults(func=hypothesize)
+
     for name, replay in (("run-experiment", False), ("replay", True)):
-        item = sub.add_parser(name); item.add_argument("id"); item.add_argument("--repetitions", type=int, default=1); item.add_argument("--timeout", type=float, default=10.0)
+        item = sub.add_parser(name)
+        item.add_argument("id")
+        item.add_argument("--repetitions", type=int, default=1)
+        item.add_argument("--timeout", type=float, default=10.0)
+        item.add_argument("--worker-id")
+        item.add_argument("--role")
         item.set_defaults(func=lambda args, replay=replay: execute(args, replay=replay))
+
     item = sub.add_parser("status")
     item.set_defaults(func=status)
     return root
@@ -433,7 +1053,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         return args.func(args)
-    except (OSError, ValueError, RuntimeError, json.JSONDecodeError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        json.JSONDecodeError,
+        sqlite3.Error,
+        subprocess.TimeoutExpired,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

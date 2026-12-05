@@ -565,10 +565,9 @@ class WebExecutionBroker:
             location=location,
         )
         health_reason = None
+        server_error_observed = bool(status is not None and status >= 500)
         if status == 429:
             health_reason = f"target returned 429 at step {step_id}"
-        elif status is not None and status >= 500:
-            health_reason = f"target returned elevated error {status} at step {step_id}"
         elif elapsed_ms > float(limits["timeoutSeconds"]) * 900:
             health_reason = f"unexpected latency at step {step_id}"
         if health_reason:
@@ -578,6 +577,9 @@ class WebExecutionBroker:
                 "reason": health_reason,
                 "httpStatus": status,
             }
+        elif server_error_observed and access_state["state"] == "application-response":
+            access_state["serverErrorObserved"] = True
+            access_state["httpStatus"] = status
         if health_reason and hasattr(self.ledger, "pause"):
             self.ledger.pause(health_reason)
         elif access_state["state"] in {"environment-blocked", "auth-inconclusive"} and hasattr(self.ledger, "pause"):

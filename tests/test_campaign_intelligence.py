@@ -130,7 +130,14 @@ class CampaignIntelligenceTest(unittest.TestCase):
             self.store.complete_stage(
                 "research-plan", actor_role="coordinator", outcome="complete",
                 reason="", artifacts=["evidence/stage.json"],
+                strict_coverage=True,
             )
+        completed = self.store.complete_stage(
+            "research-plan", actor_role="coordinator", outcome="complete",
+            reason="", artifacts=["evidence/stage.json"],
+        )
+        self.assertEqual(completed["state"], "complete")
+        self.assertTrue(completed["gate"]["warnings"])
         self.store.mark_source_coverage(
             "src/dispatch.py",
             state="assigned",
@@ -138,11 +145,6 @@ class CampaignIntelligenceTest(unittest.TestCase):
             mechanisms=["path-check-consumer-disagreement"],
             boundaries=["authorization-to-filesystem"],
         )
-        completed = self.store.complete_stage(
-            "research-plan", actor_role="coordinator", outcome="complete",
-            reason="", artifacts=["evidence/stage.json"],
-        )
-        self.assertEqual(completed["state"], "complete")
         self.assertEqual(self.store.pipeline_status()["current"], "research")
 
     def test_evidence_reconciliation_promotion_and_production_critic(self) -> None:

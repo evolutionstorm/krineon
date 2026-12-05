@@ -74,15 +74,22 @@ def table_exists(connection: sqlite3.Connection, name: str) -> bool:
 def runtime_snapshot(root: Path) -> dict[str, Any]:
     store = RuntimeStore(root)
     try:
+        table_map = {
+            "sessions": "runtime_sessions",
+            "runs": "runtime_runs",
+            "events": "runtime_events",
+            "artifacts": "runtime_artifacts",
+            "replays": "runtime_replays",
+        }
         counts = {
-            table: int(store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-            for table in ("sessions", "runs", "events", "artifacts", "replays")
+            label: int(store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for label, table in table_map.items()
         }
         return {
             "counts": counts,
-            "sessions": rows(store.connection, "SELECT session_id,task_id,worker_id,agent_identity,provider,model,state,updated_at FROM sessions ORDER BY updated_at DESC LIMIT 50"),
-            "runs": rows(store.connection, "SELECT run_id,task_id,worker_id,session_id,state,sandbox_mode,started_at,completed_at,exit_code FROM runs ORDER BY started_at DESC LIMIT 50"),
-            "replays": rows(store.connection, "SELECT * FROM replays ORDER BY created_at DESC LIMIT 50"),
+            "sessions": rows(store.connection, "SELECT session_id,task_id,worker_id,agent_identity,provider,model,state,updated_at FROM runtime_sessions ORDER BY updated_at DESC LIMIT 50"),
+            "runs": rows(store.connection, "SELECT run_id,task_id,worker_id,session_id,state,sandbox_mode,started_at,completed_at,exit_code FROM runtime_runs ORDER BY started_at DESC LIMIT 50"),
+            "replays": rows(store.connection, "SELECT * FROM runtime_replays ORDER BY created_at DESC LIMIT 50"),
         }
     finally:
         store.close()
@@ -93,7 +100,7 @@ def runtime_events(root: Path, after: int) -> dict[str, Any]:
     try:
         events = rows(
             store.connection,
-            "SELECT event_id,run_id,task_id,worker_id,created_at,event_type,tool_call_id,payload_json,artifact_refs_json FROM events WHERE event_id>? ORDER BY event_id LIMIT 250",
+            "SELECT event_id,run_id,task_id,worker_id,created_at,event_type,tool_call_id,payload_json,artifact_refs_json FROM runtime_events WHERE event_id>? ORDER BY event_id LIMIT 250",
             (max(0, after),),
         )
         for event in events:

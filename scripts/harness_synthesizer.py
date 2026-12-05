@@ -78,9 +78,15 @@ def string_list(value: Any, field: str, *, maximum: int = 64) -> list[str]:
 def include_lines(headers: list[str]) -> str:
     rendered = ["#include <cstddef>", "#include <cstdint>", "#include <cstdlib>"]
     for header in headers:
-        if not re.fullmatch(r"[A-Za-z0-9_./+-]+", header):
-            raise HarnessSynthesisError(f"unsafe header name: {header}")
-        rendered.append(f'#include "{header}"')
+        if header.startswith("<") and header.endswith(">"):
+            inner = header[1:-1]
+            if not re.fullmatch(r"[A-Za-z0-9_./+-]+", inner):
+                raise HarnessSynthesisError(f"unsafe header name: {header}")
+            rendered.append(f"#include <{inner}>")
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_./+-]+", header):
+                raise HarnessSynthesisError(f"unsafe header name: {header}")
+            rendered.append(f'#include "{header}"')
     return "\n".join(rendered)
 
 
@@ -268,6 +274,7 @@ def compile_recipe(
     spec: dict[str, Any],
     manifest: dict[str, Any],
     harness_name: str,
+    source_root: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     build = spec.get("build")
     if not isinstance(build, dict):
@@ -278,13 +285,36 @@ def compile_recipe(
     command = string_list(build.get("command"), "spec.build.command")
     if not command or not any("{harness}" in item for item in command):
         raise HarnessSynthesisError("spec.build.command must reference {harness}")
+    campaign_resolved = campaign.resolve()
+    output_resolved = output_dir.resolve()
     try:
-        workspace = output_dir.resolve().relative_to(campaign.resolve()).as_posix()
+        output_resolved.relative_to(campaign_resolved)
     except ValueError as exc:
         raise HarnessSynthesisError("output directory must be inside the campaign") from exc
-    command = [item.replace("{harness}", f"/workspace/{harness_name}") for item in command]
+    explicit_workspace = build.get("workspace")
+    workspace_path = output_resolved
+    if explicit_workspace:
+        candidate_ws = (campaign_resolved / str(explicit_workspace)).resolve()
+        try:
+            candidate_ws.relative_to(campaign_resolved)
+        except ValueError as exc:
+            raise HarnessSynthesisError("spec.build.workspace must stay inside the campaign") from exc
+        workspace_path = candidate_ws
+    elif source_root is not None:
+        source_resolved = source_root.resolve()
+        try:
+            source_resolved.relative_to(campaign_resolved)
+            output_resolved.relative_to(source_resolved)
+            workspace_path = source_resolved
+        except ValueError:
+            workspace_path = output_resolved
+    workspace = workspace_path.relative_to(campaign_resolved).as_posix()
+    harness_rel = (output_resolved / harness_name).relative_to(workspace_path).as_posix()
+    manifest_rel = (output_resolved / "manifest.json").relative_to(workspace_path).as_posix()
+    command = [item.replace("{harness}", f"/workspace/{harness_rel}") for item in command]
     recipe = {
         "schemaVersion": 1,
+        "tier": "explore",
         "recipeId": "compile-" + manifest["harnessSha256"][:20],
         "taskId": str(build.get("taskId") or "harness-synthesis"),
         "workerId": str(build.get("workerId") or "coordinator"),
@@ -302,15 +332,11 @@ def compile_recipe(
         },
         "network": {"mode": "none"},
         "targetHashes": {
-            harness_name: manifest["harnessSha256"],
-            "manifest.json": sha256_file(output_dir / "manifest.json"),
+            harness_rel: manifest["harnessSha256"],
+            manifest_rel: sha256_file(output_dir / "manifest.json"),
         },
         "assertions": {"exitCode": 0},
-        "alternateObserver": {
-            "command": command,
-            "environment": build.get("environment", {}),
-            "assertions": {"exitCode": 0},
-        },
+        "alternateObserver": None,
     }
     path = output_dir / "compile-recipe.json"
     path.write_text(json.dumps(recipe, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -343,14 +369,43 @@ def main(argv: list[str] | None = None) -> int:
         if args.prepare_compile or args.run_compile:
             if args.campaign is None:
                 raise HarnessSynthesisError("compile preparation requires --campaign")
-            recipe_path, _ = compile_recipe(
-                args.campaign.resolve(), output, spec, manifest, harness_name
+            recipe_path, compiled_recipe = compile_recipe(
+                args.campaign.resolve(),
+                output,
+                spec,
+                manifest,
+                harness_name,
+                source_root=args.source_root.resolve(),
             )
         runtime_result = None
         compile_verified = False
         if args.run_compile:
             assert args.campaign is not None and recipe_path is not None
             runtime = Path(__file__).with_name("runtime_plane.py")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(runtime),
+                    "session-create",
+                    str(args.campaign.resolve()),
+                    "--session",
+                    str(compiled_recipe["sessionId"]),
+                    "--task",
+                    str(compiled_recipe["taskId"]),
+                    "--worker",
+                    str(compiled_recipe["workerId"]),
+                    "--agent",
+                    f"harness-synthesizer:{compiled_recipe['workerId']}",
+                    "--provider",
+                    "local",
+                    "--model",
+                    "harness-synthesizer",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
             relative = recipe_path.relative_to(args.campaign.resolve())
             completed = subprocess.run(
                 [sys.executable, str(runtime), "run", str(args.campaign.resolve()), str(relative)],

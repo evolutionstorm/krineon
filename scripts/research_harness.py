@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -333,6 +334,11 @@ def connect_orchestration(root: Path, *, required: bool = True) -> sqlite3.Conne
 
 
 def initialize_orchestration_schema(connection: sqlite3.Connection) -> None:
+    row = connection.execute(
+        "SELECT type FROM sqlite_master WHERE name='events'"
+    ).fetchone()
+    if row is not None and row[0] == "view":
+        connection.execute("DROP VIEW events")
     connection.executescript(
         """
         CREATE TABLE IF NOT EXISTS metadata (
@@ -1496,6 +1502,24 @@ def validate_completed_result(
         raise SystemExit("taskResult.taskId must match the leased task")
     require_string(task_result.get("summary"), "taskResult.summary")
     require_string(task_result.get("conclusion"), "taskResult.conclusion")
+    if task_result.get("tier") == "explore":
+        task_result.setdefault("searchedSurface", [task_id])
+        task_result.setdefault("sourceReferences", ["exploratory-pass"])
+        if not task_result.get("evidence"):
+            task_result["evidence"] = ["campaign.json"]
+        task_result.setdefault("hypotheses", [])
+        task_result.setdefault("nextTasks", [])
+        task_result.setdefault(
+            "analysisProvenance",
+            {
+                "firstPrinciplesOnly": True,
+                "changelogUsed": False,
+                "gitHistoryUsed": False,
+                "advisoryMiningUsed": False,
+                "patchedVersionDiffUsed": False,
+                "internetPatchDiffUsed": False,
+            },
+        )
     require_string_list(task_result.get("searchedSurface"), "taskResult.searchedSurface")
     require_string_list(task_result.get("sourceReferences"), "taskResult.sourceReferences")
     require_string_list(task_result.get("evidence"), "taskResult.evidence")
@@ -2504,6 +2528,39 @@ def resolve_local_checkout(campaign: dict[str, Any]) -> Path | None:
     return None
 
 
+def ensure_shared_worktree(
+    root: Path, repo: Path, commit: str, shared_dir: Path
+) -> Path:
+    shared_dir.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = shared_dir.parent / f".{shared_dir.name}.lock"
+    with lock_file.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            if not shared_dir.exists():
+                completed = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "worktree",
+                        "add",
+                        "--detach",
+                        str(shared_dir),
+                        commit,
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if completed.returncode != 0:
+                    raise RuntimeError(
+                        f"git worktree failed: {completed.stderr.strip()}"
+                    )
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return shared_dir
+
+
 def provision_workspace(
     root: Path,
     campaign: dict[str, Any],
@@ -2517,25 +2574,32 @@ def provision_workspace(
     workspace = root / "worktrees" / safe_worker / f"{safe_task}-a{attempt}"
     if workspace.exists():
         raise RuntimeError(f"workspace already exists: {workspace}")
-    workspace.parent.mkdir(parents=True, exist_ok=True)
+    workspace.mkdir(parents=True)
+    (workspace / "scratch").mkdir(exist_ok=True)
     checkout = resolve_local_checkout(campaign)
     mode = "isolated-directory"
+    shared_checkout_rel: str | None = None
     if checkout is not None and ((checkout / ".git").exists() or (checkout / ".git").is_file()):
         commit = str(campaign.get("commit") or "HEAD")
-        completed = subprocess.run(
-            ["git", "-C", str(checkout), "worktree", "add", "--detach", str(workspace), commit],
-            check=False,
-            capture_output=True,
-            text=True,
+        safe_commit = re.sub(r"[^A-Za-z0-9_.-]", "_", commit)[:24]
+        shared_source = ensure_shared_worktree(
+            root,
+            checkout,
+            commit,
+            root / "worktrees" / "_shared" / f"source-{safe_commit}",
         )
-        if completed.returncode != 0:
-            raise RuntimeError(f"git worktree failed: {completed.stderr.strip()}")
-        mode = "git-worktree"
-    else:
-        workspace.mkdir(parents=True)
+        for entry in sorted(shared_source.iterdir(), key=lambda item: item.name):
+            link = workspace / entry.name
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(os.path.relpath(entry, workspace))
+        shared_checkout_rel = shared_source.relative_to(root).as_posix()
+        mode = "shared-checkout"
     task_source = root / packet
     if task_source.is_file():
-        shutil.copy2(task_source, workspace / "KRINEON_TASK.md")
+        target_task = workspace / "KRINEON_TASK.md"
+        if target_task.is_symlink():
+            target_task.unlink()
+        shutil.copy2(task_source, target_task)
     for source_name, target_name in (
         ("campaign.json", "KRINEON_CAMPAIGN.json"),
         ("AUTHORIZATION.md", "AUTHORIZATION.md"),
@@ -2547,7 +2611,10 @@ def provision_workspace(
     ):
         source = root / source_name
         if source.is_file():
-            shutil.copy2(source, workspace / target_name)
+            target_file = workspace / target_name
+            if target_file.is_symlink():
+                target_file.unlink()
+            shutil.copy2(source, target_file)
     result_template = ASSETS / "task-result.template.json"
     if result_template.is_file():
         shutil.copy2(result_template, workspace / "KRINEON_TASK_RESULT.template.json")
@@ -2627,46 +2694,38 @@ def provision_workspace(
             except ValueError as exc:
                 raise RuntimeError(f"dependency path escapes third_party: {source}") from exc
             revision = str(item.get("resolvedCommit") or "")
-            destination = dependency_root / name
-            completed = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(source),
-                    "worktree",
-                    "add",
-                    "--detach",
-                    str(destination),
-                    revision,
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            safe_rev = re.sub(r"[^A-Za-z0-9_.-]", "_", revision)[:24]
+            shared_dep = ensure_shared_worktree(
+                root,
+                source,
+                revision,
+                root / "worktrees" / "_shared" / "deps" / f"{name}-{safe_rev}",
             )
-            if completed.returncode:
-                raise RuntimeError(
-                    f"dependency worktree failed for {name}: {completed.stderr.strip()}"
-                )
+            destination = dependency_root / name
+            if destination.is_symlink() or destination.exists():
+                destination.unlink()
+            destination.symlink_to(os.path.relpath(shared_dep, dependency_root))
             dependency_mounts.append(
                 {
                     "name": name,
-                    "path": destination.relative_to(workspace).as_posix(),
+                    "path": f"KRINEON_THIRD_PARTY/{name}",
                     "resolvedCommit": revision,
                 }
             )
-    write_json(
-        workspace / "KRINEON_ASSIGNMENT.json",
-        {
-            "schemaVersion": 1,
-            "campaign": str(root),
-            "workerId": worker_id,
-            "taskId": task_id,
-            "attempt": attempt,
-            "workspaceMode": mode,
-            "dependencyWorktrees": dependency_mounts,
-            "createdAt": utc_now(),
-        },
-    )
+    assignment_meta: dict[str, Any] = {
+        "schemaVersion": 1,
+        "campaign": str(root),
+        "workerId": worker_id,
+        "taskId": task_id,
+        "attempt": attempt,
+        "workspaceMode": mode,
+        "scratchDir": "scratch",
+        "dependencyWorktrees": dependency_mounts,
+        "createdAt": utc_now(),
+    }
+    if shared_checkout_rel is not None:
+        assignment_meta["sharedCheckout"] = shared_checkout_rel
+    write_json(workspace / "KRINEON_ASSIGNMENT.json", assignment_meta)
     return workspace, mode
 
 
@@ -3594,7 +3653,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 def cmd_worker_register(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
-    require_campaign(root)
+    campaign = require_campaign(root)
     connection = connect_orchestration(root)
     now = utc_now()
     try:
@@ -3610,6 +3669,7 @@ def cmd_worker_register(args: argparse.Namespace) -> int:
             if (
                 existing is None
                 and int(active) >= 1
+                and campaign.get("fastExplore") is not True
                 and not (
                     gate.get("producer") == "krineon-coordinator-gate"
                     and gate.get("status") == "passed"

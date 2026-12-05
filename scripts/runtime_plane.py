@@ -140,8 +140,18 @@ class RuntimeStore:
         self.root = root
         self.runtime_root = root / "evidence" / "runtime"
         self.artifact_root = self.runtime_root / "artifacts" / "sha256"
-        self.database_path = self.runtime_root / "runtime.db"
         self.runtime_root.mkdir(parents=True, exist_ok=True)
+        legacy_path = self.runtime_root / "runtime.db"
+        unified_path = root / "orchestration.db"
+        if legacy_path.is_file() and not legacy_path.is_symlink() and not unified_path.exists():
+            self.database_path = legacy_path
+        else:
+            self.database_path = unified_path
+            if not legacy_path.exists() and not legacy_path.is_symlink():
+                try:
+                    legacy_path.symlink_to(os.path.relpath(unified_path, self.runtime_root))
+                except OSError:
+                    pass
         self.connection = sqlite3.connect(self.database_path)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -152,14 +162,14 @@ class RuntimeStore:
     def initialize(self) -> None:
         self.connection.executescript(
             """
-            CREATE TABLE IF NOT EXISTS artifacts (
+            CREATE TABLE IF NOT EXISTS runtime_artifacts (
               sha256 TEXT PRIMARY KEY,
               size INTEGER NOT NULL,
               relative_path TEXT NOT NULL,
               kind TEXT NOT NULL,
               created_at TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS sessions (
+            CREATE TABLE IF NOT EXISTS runtime_sessions (
               session_id TEXT PRIMARY KEY,
               task_id TEXT NOT NULL,
               worker_id TEXT NOT NULL,
@@ -172,7 +182,7 @@ class RuntimeStore:
               created_at TEXT NOT NULL,
               updated_at TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS runs (
+            CREATE TABLE IF NOT EXISTS runtime_runs (
               run_id TEXT PRIMARY KEY,
               task_id TEXT NOT NULL,
               worker_id TEXT NOT NULL,
@@ -189,9 +199,9 @@ class RuntimeStore:
               stderr_artifact TEXT,
               result_artifact TEXT,
               assertions_json TEXT NOT NULL DEFAULT '[]',
-              FOREIGN KEY(session_id) REFERENCES sessions(session_id)
+              FOREIGN KEY(session_id) REFERENCES runtime_sessions(session_id)
             );
-            CREATE TABLE IF NOT EXISTS events (
+            CREATE TABLE IF NOT EXISTS runtime_events (
               event_id INTEGER PRIMARY KEY AUTOINCREMENT,
               run_id TEXT,
               task_id TEXT,
@@ -202,7 +212,7 @@ class RuntimeStore:
               payload_json TEXT NOT NULL,
               artifact_refs_json TEXT NOT NULL DEFAULT '[]'
             );
-            CREATE TABLE IF NOT EXISTS replays (
+            CREATE TABLE IF NOT EXISTS runtime_replays (
               replay_id TEXT PRIMARY KEY,
               original_run_id TEXT NOT NULL,
               replay_run_id TEXT NOT NULL UNIQUE,
@@ -211,13 +221,25 @@ class RuntimeStore:
               verdict TEXT NOT NULL CHECK(verdict IN ('passed','failed','inconclusive')),
               reason TEXT NOT NULL,
               created_at TEXT NOT NULL,
-              FOREIGN KEY(original_run_id) REFERENCES runs(run_id),
-              FOREIGN KEY(replay_run_id) REFERENCES runs(run_id)
+              FOREIGN KEY(original_run_id) REFERENCES runtime_runs(run_id),
+              FOREIGN KEY(replay_run_id) REFERENCES runtime_runs(run_id)
             );
-            CREATE INDEX IF NOT EXISTS runtime_events_run_idx ON events(run_id,event_id);
-            CREATE INDEX IF NOT EXISTS runtime_runs_task_idx ON runs(task_id,started_at);
+            CREATE INDEX IF NOT EXISTS runtime_events_run_idx ON runtime_events(run_id,event_id);
+            CREATE INDEX IF NOT EXISTS runtime_runs_task_idx ON runtime_runs(task_id,started_at);
             """
         )
+        for alias, target in (
+            ("artifacts", "runtime_artifacts"),
+            ("sessions", "runtime_sessions"),
+            ("runs", "runtime_runs"),
+            ("events", "runtime_events"),
+            ("replays", "runtime_replays"),
+        ):
+            existing = self.connection.execute(
+                "SELECT type FROM sqlite_master WHERE name=?", (alias,)
+            ).fetchone()
+            if existing is None:
+                self.connection.execute(f"CREATE VIEW {alias} AS SELECT * FROM {target}")
         self.connection.commit()
 
     def close(self) -> None:
@@ -239,7 +261,7 @@ class RuntimeStore:
             raise RuntimePlaneError(f"artifact collision or corruption for {digest}")
         relative = destination.relative_to(self.root).as_posix()
         self.connection.execute(
-            "INSERT OR IGNORE INTO artifacts(sha256,size,relative_path,kind,created_at) VALUES(?,?,?,?,?)",
+            "INSERT OR IGNORE INTO runtime_artifacts(sha256,size,relative_path,kind,created_at) VALUES(?,?,?,?,?)",
             (digest, len(payload), relative, kind, utc_now()),
         )
         self.connection.commit()
@@ -249,7 +271,7 @@ class RuntimeStore:
         if not HEX_SHA256.fullmatch(digest):
             raise RuntimePlaneError("invalid artifact digest")
         row = self.connection.execute(
-            "SELECT relative_path FROM artifacts WHERE sha256=?", (digest,)
+            "SELECT relative_path FROM runtime_artifacts WHERE sha256=?", (digest,)
         ).fetchone()
         if row is None:
             raise RuntimePlaneError(f"unknown artifact: {digest}")
@@ -271,7 +293,7 @@ class RuntimeStore:
         artifacts: list[str] | None = None,
     ) -> int:
         cursor = self.connection.execute(
-            "INSERT INTO events(run_id,task_id,worker_id,created_at,event_type,tool_call_id,payload_json,artifact_refs_json) "
+            "INSERT INTO runtime_events(run_id,task_id,worker_id,created_at,event_type,tool_call_id,payload_json,artifact_refs_json) "
             "VALUES(?,?,?,?,?,?,?,?)",
             (
                 run_id,
@@ -310,13 +332,13 @@ class RuntimeStore:
         if parent_session_id:
             parent_session_id = safe_id(parent_session_id, "parentSessionId")
             if self.connection.execute(
-                "SELECT 1 FROM sessions WHERE session_id=?", (parent_session_id,)
+                "SELECT 1 FROM runtime_sessions WHERE session_id=?", (parent_session_id,)
             ).fetchone() is None:
                 raise RuntimePlaneError("parent model session does not exist")
         now = utc_now()
         try:
             self.connection.execute(
-                "INSERT INTO sessions(session_id,task_id,worker_id,agent_identity,provider,model,state,checkpoint_artifact,parent_session_id,created_at,updated_at) "
+                "INSERT INTO runtime_sessions(session_id,task_id,worker_id,agent_identity,provider,model,state,checkpoint_artifact,parent_session_id,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,'active',NULL,?,?,?)",
                 (session_id, task_id, worker_id, agent_identity, provider, model, parent_session_id, now, now),
             )
@@ -347,11 +369,11 @@ class RuntimeStore:
             control.connection.commit()
         finally:
             control.close()
-        return dict(self.connection.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone())
+        return dict(self.connection.execute("SELECT * FROM runtime_sessions WHERE session_id=?", (session_id,)).fetchone())
 
     def session(self, session_id: str, *, active: bool = True) -> sqlite3.Row:
         row = self.connection.execute(
-            "SELECT * FROM sessions WHERE session_id=?", (safe_id(session_id, "sessionId"),)
+            "SELECT * FROM runtime_sessions WHERE session_id=?", (safe_id(session_id, "sessionId"),)
         ).fetchone()
         if row is None:
             raise RuntimePlaneError(f"unknown model session: {session_id}")
@@ -363,7 +385,7 @@ class RuntimeStore:
         row = self.session(session_id)
         artifact = self.add_artifact(payload, "model-session-checkpoint")
         self.connection.execute(
-            "UPDATE sessions SET state='checkpointed',checkpoint_artifact=?,updated_at=? WHERE session_id=?",
+            "UPDATE runtime_sessions SET state='checkpointed',checkpoint_artifact=?,updated_at=? WHERE session_id=?",
             (artifact.sha256, utc_now(), session_id),
         )
         self.connection.commit()
@@ -379,7 +401,7 @@ class RuntimeStore:
     def close_session(self, session_id: str) -> dict[str, Any]:
         row = self.session(session_id)
         self.connection.execute(
-            "UPDATE sessions SET state='closed',updated_at=? WHERE session_id=?",
+            "UPDATE runtime_sessions SET state='closed',updated_at=? WHERE session_id=?",
             (utc_now(), session_id),
         )
         self.connection.commit()
@@ -405,7 +427,7 @@ Runner = Callable[[dict[str, Any], Path, Path], ProcessObservation]
 
 def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
     allowed = {
-        "schemaVersion", "recipeId", "taskId", "workerId", "sessionId", "workspace",
+        "schemaVersion", "tier", "recipeId", "taskId", "workerId", "sessionId", "workspace",
         "command", "environment", "sandbox", "network", "targetHashes", "assertions",
         "alternateObserver",
     }
@@ -478,37 +500,52 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
     assertions = value.get("assertions")
     if not isinstance(assertions, dict) or "exitCode" not in assertions:
         raise RuntimePlaneError("assertions.exitCode is required")
+    raw_tier = value.get("tier")
+    if raw_tier is not None and raw_tier not in {"explore", "verify"}:
+        raise RuntimePlaneError("recipe.tier must be explore or verify")
     alternate_observer = value.get("alternateObserver")
-    if not isinstance(alternate_observer, dict):
-        raise RuntimePlaneError("alternateObserver must be an object")
-    observer_unknown = sorted(set(alternate_observer) - {"command", "environment", "assertions"})
-    if observer_unknown:
-        raise RuntimePlaneError("unknown alternateObserver fields: " + ", ".join(observer_unknown))
-    observer_command = alternate_observer.get("command")
-    if (
-        not isinstance(observer_command, list)
-        or not observer_command
-        or not all(isinstance(item, str) and item for item in observer_command)
-    ):
-        raise RuntimePlaneError("alternateObserver.command must be a non-empty string array")
-    if len(observer_command) > 128 or sum(len(item) for item in observer_command) > 32_768:
-        raise RuntimePlaneError("alternateObserver.command exceeds the retained execution limit")
-    observer_environment = alternate_observer.get("environment", {})
-    if not isinstance(observer_environment, dict):
-        raise RuntimePlaneError("alternateObserver.environment must be an object")
-    normalized_observer_environment: dict[str, str] = {}
-    for name, raw in observer_environment.items():
-        if not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", str(name)):
-            raise RuntimePlaneError(f"invalid alternate observer environment name: {name}")
-        if SECRET_NAME.search(str(name)):
-            raise RuntimePlaneError(f"literal secret environment fields are forbidden: {name}")
-        value_text = str(raw)
-        if len(value_text) > 4096 or "\x00" in value_text:
-            raise RuntimePlaneError(f"invalid alternate observer environment value: {name}")
-        normalized_observer_environment[str(name)] = value_text
-    alternate_assertions = alternate_observer.get("assertions")
-    if not isinstance(alternate_assertions, dict) or "exitCode" not in alternate_assertions:
-        raise RuntimePlaneError("alternateObserver.assertions.exitCode is required")
+    normalized_alternate: dict[str, Any] | None = None
+    if alternate_observer is None:
+        if raw_tier == "verify":
+            raise RuntimePlaneError("verify-tier recipes require alternateObserver")
+        tier = "explore"
+    else:
+        if not isinstance(alternate_observer, dict):
+            raise RuntimePlaneError("alternateObserver must be an object or null")
+        tier = str(raw_tier or "verify")
+        observer_unknown = sorted(set(alternate_observer) - {"command", "environment", "assertions"})
+        if observer_unknown:
+            raise RuntimePlaneError("unknown alternateObserver fields: " + ", ".join(observer_unknown))
+        observer_command = alternate_observer.get("command")
+        if (
+            not isinstance(observer_command, list)
+            or not observer_command
+            or not all(isinstance(item, str) and item for item in observer_command)
+        ):
+            raise RuntimePlaneError("alternateObserver.command must be a non-empty string array")
+        if len(observer_command) > 128 or sum(len(item) for item in observer_command) > 32_768:
+            raise RuntimePlaneError("alternateObserver.command exceeds the retained execution limit")
+        observer_environment = alternate_observer.get("environment", {})
+        if not isinstance(observer_environment, dict):
+            raise RuntimePlaneError("alternateObserver.environment must be an object")
+        normalized_observer_environment: dict[str, str] = {}
+        for name, raw in observer_environment.items():
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", str(name)):
+                raise RuntimePlaneError(f"invalid alternate observer environment name: {name}")
+            if SECRET_NAME.search(str(name)):
+                raise RuntimePlaneError(f"literal secret environment fields are forbidden: {name}")
+            value_text = str(raw)
+            if len(value_text) > 4096 or "\x00" in value_text:
+                raise RuntimePlaneError(f"invalid alternate observer environment value: {name}")
+            normalized_observer_environment[str(name)] = value_text
+        alternate_assertions = alternate_observer.get("assertions")
+        if not isinstance(alternate_assertions, dict) or "exitCode" not in alternate_assertions:
+            raise RuntimePlaneError("alternateObserver.assertions.exitCode is required")
+        normalized_alternate = {
+            "command": observer_command,
+            "environment": normalized_observer_environment,
+            "assertions": alternate_assertions,
+        }
 
     def require_workspace_command_binding(candidate: list[str], field: str) -> None:
         executable = candidate[0]
@@ -526,8 +563,11 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
                 )
 
     require_workspace_command_binding(command, "command")
-    require_workspace_command_binding(observer_command, "alternateObserver.command")
-    normalized = {
+    if normalized_alternate is not None:
+        require_workspace_command_binding(
+            normalized_alternate["command"], "alternateObserver.command"
+        )
+    normalized: dict[str, Any] = {
         "schemaVersion": 1,
         "recipeId": recipe_id,
         "taskId": task_id,
@@ -544,12 +584,10 @@ def validate_recipe(root: Path, value: dict[str, Any]) -> dict[str, Any]:
         "network": {"mode": network["mode"]},
         "targetHashes": dict(sorted(normalized_hashes.items())),
         "assertions": assertions,
-        "alternateObserver": {
-            "command": observer_command,
-            "environment": normalized_observer_environment,
-            "assertions": alternate_assertions,
-        },
+        "alternateObserver": normalized_alternate,
     }
+    if tier == "explore":
+        normalized["tier"] = "explore"
     verify_target_hashes(root, normalized)
     return normalized
 
@@ -684,7 +722,7 @@ class ExecutionRuntime:
         if session["task_id"] != recipe["taskId"] or session["worker_id"] != recipe["workerId"]:
             raise RuntimePlaneError("recipe task/worker does not match the active model session")
         if replay_of:
-            original = self.store.connection.execute("SELECT * FROM runs WHERE run_id=?", (replay_of,)).fetchone()
+            original = self.store.connection.execute("SELECT * FROM runtime_runs WHERE run_id=?", (replay_of,)).fetchone()
             if original is None:
                 raise RuntimePlaneError(f"unknown original run: {replay_of}")
             original_session = self.store.session(original["session_id"], active=False)
@@ -715,7 +753,7 @@ class ExecutionRuntime:
         target_hashes = verify_target_hashes(self.root, recipe)
         started = utc_now()
         self.store.connection.execute(
-            "INSERT INTO runs(run_id,task_id,worker_id,session_id,recipe_sha256,recipe_artifact,target_hashes_json,state,sandbox_mode,started_at,assertions_json) "
+            "INSERT INTO runtime_runs(run_id,task_id,worker_id,session_id,recipe_sha256,recipe_artifact,target_hashes_json,state,sandbox_mode,started_at,assertions_json) "
             "VALUES(?,?,?,?,?,?,?,'running',?,?, '[]')",
             (
                 run_id, recipe["taskId"], recipe["workerId"], recipe["sessionId"],
@@ -741,45 +779,51 @@ class ExecutionRuntime:
         observer_observation = ProcessObservation(125, b"", b"")
         observer_error = ""
         observer_started = False
+        alternate_results: list[dict[str, Any]] = []
         try:
             workspace = contained_path(self.root, recipe["workspace"], "workspace")
             observation = self.runner(recipe, workspace, output_dir)
             assertion_results = evaluate_assertions(recipe["assertions"], observation)
-            observer_recipe = dict(recipe)
-            observer_recipe["command"] = recipe["alternateObserver"]["command"]
-            observer_recipe["environment"] = recipe["alternateObserver"]["environment"]
-            observer_started = True
-            self.store.event(
-                "alternate_observer_started",
-                run_id=run_id,
-                task_id=recipe["taskId"],
-                worker_id=recipe["workerId"],
-                tool_call_id=observer_tool_call_id,
-                payload={
-                    "commandDigest": sha256_bytes(canonical_bytes(observer_recipe["command"])),
-                    "network": recipe["network"]["mode"],
-                },
-            )
-            try:
-                observer_observation = self.runner(observer_recipe, workspace, output_dir)
-                alternate_results = evaluate_assertions(
-                    recipe["alternateObserver"]["assertions"], observer_observation
+            if recipe["alternateObserver"] is not None:
+                observer_recipe = dict(recipe)
+                observer_recipe["command"] = recipe["alternateObserver"]["command"]
+                observer_recipe["environment"] = recipe["alternateObserver"]["environment"]
+                observer_started = True
+                self.store.event(
+                    "alternate_observer_started",
+                    run_id=run_id,
+                    task_id=recipe["taskId"],
+                    worker_id=recipe["workerId"],
+                    tool_call_id=observer_tool_call_id,
+                    payload={
+                        "commandDigest": sha256_bytes(canonical_bytes(observer_recipe["command"])),
+                        "network": recipe["network"]["mode"],
+                    },
                 )
-            except Exception as exc:
-                observer_error = f"{type(exc).__name__}: {exc}"
-                observer_observation = ProcessObservation(125, b"", observer_error.encode("utf-8"))
-                alternate_results = [{
-                    "assertion": "alternate-observer-runtime",
-                    "passed": False,
-                    "expected": "successful independent observation",
-                    "observed": observer_error,
-                }]
-            state = "timed-out" if observation.timed_out or observer_observation.timed_out else (
-                "passed"
-                if all(item["passed"] for item in assertion_results)
-                and all(item["passed"] for item in alternate_results)
-                else "failed"
-            )
+                try:
+                    observer_observation = self.runner(observer_recipe, workspace, output_dir)
+                    alternate_results = evaluate_assertions(
+                        recipe["alternateObserver"]["assertions"], observer_observation
+                    )
+                except Exception as exc:
+                    observer_error = f"{type(exc).__name__}: {exc}"
+                    observer_observation = ProcessObservation(125, b"", observer_error.encode("utf-8"))
+                    alternate_results = [{
+                        "assertion": "alternate-observer-runtime",
+                        "passed": False,
+                        "expected": "successful independent observation",
+                        "observed": observer_error,
+                    }]
+                state = "timed-out" if observation.timed_out or observer_observation.timed_out else (
+                    "passed"
+                    if all(item["passed"] for item in assertion_results)
+                    and all(item["passed"] for item in alternate_results)
+                    else "failed"
+                )
+            else:
+                state = "timed-out" if observation.timed_out else (
+                    "passed" if all(item["passed"] for item in assertion_results) else "failed"
+                )
         except Exception as exc:
             assertion_results = [{"assertion": "runtime", "passed": False, "expected": "successful execution", "observed": f"{type(exc).__name__}: {exc}"}]
             alternate_results = [{"assertion": "alternate-observer-runtime", "passed": False, "expected": "primary execution before observation", "observed": f"{type(exc).__name__}: {exc}"}]
@@ -801,14 +845,22 @@ class ExecutionRuntime:
             )
         stdout_artifact = self.store.add_artifact(observation.stdout, "tool-stdout")
         stderr_artifact = self.store.add_artifact(observation.stderr, "tool-stderr")
-        observer_stdout_artifact = self.store.add_artifact(
-            observer_observation.stdout, "alternate-observer-stdout"
+        observer_stdout_artifact = (
+            self.store.add_artifact(observer_observation.stdout, "alternate-observer-stdout")
+            if observer_started
+            else None
         )
-        observer_stderr_artifact = self.store.add_artifact(
-            observer_observation.stderr, "alternate-observer-stderr"
+        observer_stderr_artifact = (
+            self.store.add_artifact(observer_observation.stderr, "alternate-observer-stderr")
+            if observer_started
+            else None
+        )
+        alternate_passed = bool(alternate_results) and all(
+            item["passed"] for item in alternate_results
         )
         result = {
             "schemaVersion": 1,
+            "tier": recipe.get("tier", "verify"),
             "runId": run_id,
             "taskId": recipe["taskId"],
             "workerId": recipe["workerId"],
@@ -824,15 +876,19 @@ class ExecutionRuntime:
             "timedOut": observation.timed_out,
             "assertionsPassed": all(item["passed"] for item in assertion_results),
             "assertions": assertion_results,
-            "alternateObserverPassed": all(item["passed"] for item in alternate_results),
-            "alternateObserver": {
-                "exitCode": observer_observation.exit_code,
-                "timedOut": observer_observation.timed_out,
-                "assertions": alternate_results,
-                "stdout": dataclasses.asdict(observer_stdout_artifact),
-                "stderr": dataclasses.asdict(observer_stderr_artifact),
-                "error": observer_error,
-            },
+            "alternateObserverPassed": alternate_passed,
+            "alternateObserver": (
+                {
+                    "exitCode": observer_observation.exit_code,
+                    "timedOut": observer_observation.timed_out,
+                    "assertions": alternate_results,
+                    "stdout": dataclasses.asdict(observer_stdout_artifact),
+                    "stderr": dataclasses.asdict(observer_stderr_artifact),
+                    "error": observer_error,
+                }
+                if observer_started and observer_stdout_artifact and observer_stderr_artifact
+                else None
+            ),
             "stdout": dataclasses.asdict(stdout_artifact),
             "stderr": dataclasses.asdict(stderr_artifact),
             "outputArtifacts": output_artifacts,
@@ -843,7 +899,7 @@ class ExecutionRuntime:
         result_artifact = self.store.add_artifact(canonical_bytes(result), "execution-result")
         atomic_json(run_dir / "result.json", result)
         self.store.connection.execute(
-            "UPDATE runs SET state=?,completed_at=?,exit_code=?,stdout_artifact=?,stderr_artifact=?,result_artifact=?,assertions_json=? WHERE run_id=?",
+            "UPDATE runtime_runs SET state=?,completed_at=?,exit_code=?,stdout_artifact=?,stderr_artifact=?,result_artifact=?,assertions_json=? WHERE run_id=?",
             (
                 state, result["completedAt"], observation.exit_code, stdout_artifact.sha256,
                 stderr_artifact.sha256, result_artifact.sha256,
@@ -851,7 +907,7 @@ class ExecutionRuntime:
             ),
         )
         self.store.connection.commit()
-        if observer_started:
+        if observer_started and observer_stdout_artifact and observer_stderr_artifact:
             self.store.event(
                 "alternate_observer_finished",
                 run_id=run_id,
@@ -910,7 +966,7 @@ class ExecutionRuntime:
         return result
 
     def replay(self, original_run_id: str, reviewer_session_id: str) -> dict[str, Any]:
-        original = self.store.connection.execute("SELECT * FROM runs WHERE run_id=?", (original_run_id,)).fetchone()
+        original = self.store.connection.execute("SELECT * FROM runtime_runs WHERE run_id=?", (original_run_id,)).fetchone()
         if original is None:
             raise RuntimePlaneError(f"unknown original run: {original_run_id}")
         reviewer = self.store.session(reviewer_session_id)
@@ -947,7 +1003,7 @@ class ExecutionRuntime:
         )
         replay_id = "replay-" + secrets.token_hex(12)
         self.store.connection.execute(
-            "INSERT INTO replays(replay_id,original_run_id,replay_run_id,reviewer_worker_id,reviewer_session_id,verdict,reason,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO runtime_replays(replay_id,original_run_id,replay_run_id,reviewer_worker_id,reviewer_session_id,verdict,reason,created_at) VALUES(?,?,?,?,?,?,?,?)",
             (replay_id, original_run_id, replay_result["runId"], reviewer["worker_id"], reviewer_session_id, verdict, reason, utc_now()),
         )
         self.store.connection.commit()
@@ -991,14 +1047,21 @@ class ExecutionRuntime:
 def runtime_status(root: Path) -> dict[str, Any]:
     store = RuntimeStore(root)
     try:
+        table_map = {
+            "sessions": "runtime_sessions",
+            "runs": "runtime_runs",
+            "events": "runtime_events",
+            "artifacts": "runtime_artifacts",
+            "replays": "runtime_replays",
+        }
         counts = {}
-        for table in ("sessions", "runs", "events", "artifacts", "replays"):
-            counts[table] = int(store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        for label, table in table_map.items():
+            counts[label] = int(store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
         active = [dict(row) for row in store.connection.execute(
-            "SELECT session_id,task_id,worker_id,agent_identity,provider,model,state,updated_at FROM sessions WHERE state!='closed' ORDER BY updated_at DESC"
+            "SELECT session_id,task_id,worker_id,agent_identity,provider,model,state,updated_at FROM runtime_sessions WHERE state!='closed' ORDER BY updated_at DESC"
         )]
         recent = [dict(row) for row in store.connection.execute(
-            "SELECT run_id,task_id,worker_id,state,started_at,completed_at FROM runs ORDER BY started_at DESC LIMIT 20"
+            "SELECT run_id,task_id,worker_id,state,started_at,completed_at FROM runtime_runs ORDER BY started_at DESC LIMIT 20"
         )]
         return {"database": store.database_path.relative_to(root).as_posix(), "counts": counts, "activeSessions": active, "recentRuns": recent}
     finally:

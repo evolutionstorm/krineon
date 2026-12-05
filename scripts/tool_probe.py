@@ -131,9 +131,9 @@ def command_probe(name: str, variants: list[list[str]]) -> dict[str, Any]:
             continue
         output = compact("\n".join((completed.stdout, completed.stderr)))
         banner_success = (
-            name == "afl-fuzz"
+            name in {"afl-fuzz", "afl-showmap"}
             and completed.returncode in {0, 1}
-            and bool(re.search(r"\b(?:afl-fuzz|AFL\+\+)\b", output, re.I))
+            and bool(re.search(r"\b(?:afl-fuzz|afl-showmap|AFL\+\+)\b", output, re.I))
         )
         picocli_success = (
             name == "cpg-neo4j"

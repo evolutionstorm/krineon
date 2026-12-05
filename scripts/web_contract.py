@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -154,22 +155,38 @@ class WebContractError(RuntimeError):
 class ExecutionLease:
     """Conservatively serialize all target-facing adapters for one campaign."""
 
-    def __init__(self, path: Path | str, adapter: str):
+    def __init__(
+        self,
+        path: Path | str,
+        adapter: str,
+        *,
+        timeout_seconds: float | None = None,
+    ):
         self.path = Path(path).expanduser().resolve()
         self.adapter = adapter
+        if timeout_seconds is None:
+            timeout_seconds = float(
+                os.environ.get("KRINEON_WEB_LEASE_TIMEOUT_SECONDS", "30.0")
+            )
+        self.timeout_seconds = max(0.0, float(timeout_seconds))
         self.stream: Any | None = None
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.stream = self.path.open("a+", encoding="utf-8")
-        try:
-            fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            self.stream.close()
-            self.stream = None
-            raise WebContractError(
-                "another web adapter holds the campaign execution lease"
-            ) from exc
+        deadline = time.monotonic() + self.timeout_seconds
+        while True:
+            try:
+                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    self.stream.close()
+                    self.stream = None
+                    raise WebContractError(
+                        "another web adapter holds the campaign execution lease"
+                    ) from exc
+                time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
         self.stream.seek(0)
         self.stream.truncate()
         self.stream.write(

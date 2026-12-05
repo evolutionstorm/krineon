@@ -1170,7 +1170,7 @@ class HarnessTests(unittest.TestCase):
             tasks = {item["taskId"]: item for item in launch["tasks"]}
             self.assertEqual(
                 tasks["structured-js-fuzzing"]["dependsOn"],
-                ["jit-compiler-invariants", "gc-object-lifetime"],
+                ["chrome-v8-setup"],
             )
             self.assertEqual(
                 tasks["v8-primitive-escalation"]["dependsOn"],
@@ -2131,7 +2131,9 @@ class HarnessTests(unittest.TestCase):
             )
             workspace = Path(assignment["workspace"])
             metadata = json.loads((workspace / "KRINEON_ASSIGNMENT.json").read_text())
-            self.assertEqual(metadata["workspaceMode"], "git-worktree")
+            self.assertEqual(metadata["workspaceMode"], "shared-checkout")
+            self.assertTrue((workspace / "scratch").is_dir())
+            self.assertTrue((campaign / metadata["sharedCheckout"]).is_dir())
             self.assertEqual((workspace / "target.txt").read_text(), "pinned source\n")
             actual_revision = subprocess.run(
                 ["git", "-C", str(workspace), "rev-parse", "HEAD"],

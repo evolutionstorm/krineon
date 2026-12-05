@@ -59,8 +59,30 @@ class SharedWebBudget:
 
     def __init__(self, contract: WebCampaignContract, path: Path | str):
         self.contract = contract
-        self.path = Path(path).expanduser().resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        requested = Path(path).expanduser()
+        requested.parent.mkdir(parents=True, exist_ok=True)
+        campaign_candidate = (
+            requested.parent.parent.parent
+            if requested.parts[-3:] == ("evidence", "web", "budget-ledger.sqlite3")
+            else None
+        )
+        if (
+            campaign_candidate is not None
+            and (
+                (campaign_candidate / "campaign.json").is_file()
+                or (campaign_candidate / "orchestration.db").is_file()
+            )
+            and not (requested.is_file() and not requested.is_symlink())
+        ):
+            unified = (campaign_candidate / "orchestration.db").resolve()
+            self.path = unified
+            if not requested.exists() and not requested.is_symlink():
+                try:
+                    requested.symlink_to(os.path.relpath(unified, requested.parent.resolve()))
+                except OSError:
+                    pass
+        else:
+            self.path = requested.resolve()
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:

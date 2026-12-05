@@ -151,7 +151,7 @@
       "dependsOn": ["v8-static-analysis-lead-generation", "jit-compiler-invariants", "gc-object-lifetime", "wasm-parser-compiler", "v8-sandbox-boundaries", "v8-execution-sink-backtrace", "v8-dependency-boundary-audit"]
     },
     {
-      "wave": 2,
+      "wave": 1,
       "id": "structured-js-fuzzing",
       "title": "Structured JavaScript and state-sequence fuzzing",
       "objective": "Use the operational external-fuzzer orchestrator with a pinned Fuzzilli/REPRL or equivalent structured engine, verified instrumentation, source-harvested and structured seeds, native parallel jobs, persistent content-addressed corpus exchange, replay-confirmed crash forwarding, and rebuilt coverage. The deterministic byte mutator is smoke-only and cannot satisfy this lane.",
@@ -163,10 +163,10 @@
         "replay-confirmed Krineon crash IDs",
         "execution-rate and rebuilt coverage measurements"
       ],
-      "dependsOn": ["jit-compiler-invariants", "gc-object-lifetime"]
+      "dependsOn": ["chrome-v8-setup"]
     },
     {
-      "wave": 2,
+      "wave": 1,
       "id": "v8-differential-fuzzing",
       "title": "Cross-tier, cross-build, and semantic differential fuzzing",
       "objective": "Compare interpreter, JIT tiers, stress/deopt configurations, release and DCHECK builds, and relevant architectures while filtering nondeterminism and implementation-permitted output differences.",
@@ -176,7 +176,7 @@
         "deterministic minimized reproducers",
         "false-positive suppression record"
       ],
-      "dependsOn": ["jit-compiler-invariants", "wasm-parser-compiler", "v8-execution-sink-backtrace"]
+      "dependsOn": ["chrome-v8-setup"]
     },
     {
       "wave": 2,

@@ -220,12 +220,14 @@ def verify_controlled_observation(
                 from .reality_evidence import validate_attestation
             except ImportError:
                 from reality_evidence import validate_attestation
+            expected_worker = str(linked_records.get("approval", {}).get("workerId") or "coordinator")
+            expected_role = str(linked_records.get("approval", {}).get("role") or "coordinator")
             attestation_validation = validate_attestation(
                 root,
                 linked_paths["attestation"],
                 expected_finding_id=str(record.get("taskId") or ""),
-                expected_worker_id="coordinator",
-                expected_role="coordinator",
+                expected_worker_id=expected_worker,
+                expected_role=expected_role,
             )
             if not attestation_validation.get("passed"):
                 errors.extend(

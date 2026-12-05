@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1010,6 +1011,17 @@ def main(argv: list[str] | None = None) -> int:
         }
         write_json(campaign_root / "onboarding.json", onboarding)
 
+        tool_inventory_path = campaign_root / "tools" / "tool-inventory.json"
+        tool_probe_path = campaign_root / "tools" / "tool-probe.json"
+        run_checked(
+            [
+                sys.executable,
+                str(TOOL_PROBE),
+                "--output",
+                str(tool_inventory_path),
+            ]
+        )
+        shutil.copy2(tool_inventory_path, tool_probe_path)
         run_checked(
             [
                 sys.executable,
@@ -1018,14 +1030,6 @@ def main(argv: list[str] | None = None) -> int:
                 str(campaign_root),
                 "--max-concurrency",
                 str(args.max_concurrency),
-            ]
-        )
-        run_checked(
-            [
-                sys.executable,
-                str(TOOL_PROBE),
-                "--output",
-                str(campaign_root / "tools" / "tool-probe.json"),
             ]
         )
         run_checked(

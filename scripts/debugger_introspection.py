@@ -39,7 +39,10 @@ class DebuggerIntrospectionError(RuntimeError):
 
 IMAGE_DIGEST = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 BREAKPOINT = re.compile(r"^(?:[A-Za-z_~][A-Za-z0-9_:~<>(),*& .+-]{0,255}|[^\n:]+:\d+)$")
-EXPRESSION = re.compile(r"^[A-Za-z0-9_:.>\-+*\[\]()& ]{1,256}$")
+EXPRESSION = re.compile(r"^[A-Za-z0-9_$:.>,\-+*/%@=<>\[\]()& ]{1,256}$")
+FORBIDDEN_DEBUGGER_CALL = re.compile(
+    r"\b(?:shell|system|popen|python|source|eval|exec|call\s+system)\b", re.I
+)
 RUNTIME_VALUE = re.compile(
     r"KRINEON_RUNTIME_VALUE\s+node=(?P<node>[A-Za-z0-9_.:-]+)\s+value=(?P<value>[-+0-9.eE]+)"
 )
@@ -118,7 +121,7 @@ def _observations(value: Any) -> list[dict[str, str]]:
             raise DebuggerIntrospectionError("observation names must be unique safe identifiers")
         if kind not in {"expression", "pointer", "generation", "allocation-size"}:
             raise DebuggerIntrospectionError(f"unsupported observation kind: {kind}")
-        if not EXPRESSION.fullmatch(expression):
+        if not EXPRESSION.fullmatch(expression) or FORBIDDEN_DEBUGGER_CALL.search(expression):
             raise DebuggerIntrospectionError(f"unsafe debugger expression: {expression!r}")
         names.add(name)
         result.append({"name": name, "expression": expression, "kind": kind})
@@ -150,8 +153,9 @@ def render_lldb(breakpoints: list[str], observations: list[dict[str, str]]) -> s
             lines.append(f"breakpoint set --file {filename} --line {line}")
         else:
             lines.append(f"breakpoint set --name {breakpoint}")
-        lines.extend(["breakpoint command add", 'script print("KRINEON_BREAK")'])
+        lines.extend(["breakpoint command add", f'script print("KRINEON_BREAK {breakpoint}")'])
         for observation in observations:
+            lines.append(f'script print("KRINEON_OBSERVE {observation["name"]} ")')
             lines.append(f"expression -- {observation['expression']}")
         lines.extend(["bt 16", "continue", "DONE"])
     lines.extend(["run", "register read", "quit"])
@@ -244,6 +248,7 @@ def prepare_debugger(root: Path, spec: dict[str, Any], output: Path) -> dict[str
             hashes[str(case["stdin"])] = str(case["stdinSha256"])
         recipe = {
             "schemaVersion": 1,
+            "tier": "explore",
             "recipeId": f"debug-{case['name']}-{target_hash[:12]}",
             "taskId": str(spec.get("taskId") or "debugger-introspection"),
             "workerId": str(spec.get("workerId") or "coordinator"),
@@ -263,7 +268,7 @@ def prepare_debugger(root: Path, spec: dict[str, Any], output: Path) -> dict[str
             "network": {"mode": "none"},
             "targetHashes": hashes,
             "assertions": {"exitCode": int(case.get("exitCode", 0))},
-            "alternateObserver": {"command": command, "environment": {}, "assertions": {"exitCode": int(case.get("exitCode", 0))}},
+            "alternateObserver": None,
         }
         recipe_path = output / f"runtime-{case['name']}.json"
         write_json(recipe_path, recipe)
@@ -298,6 +303,29 @@ def prepare_debugger(root: Path, spec: dict[str, Any], output: Path) -> dict[str
     return {"record": record, "recipe": str(recipe_path), "signature": str(signature)}
 
 
+def parse_debugger_stdout(text: str) -> dict[str, Any]:
+    breakpoints_hit: list[str] = []
+    observations: list[dict[str, str]] = []
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
+        if line.startswith("KRINEON_BREAK"):
+            bp = line[len("KRINEON_BREAK"):].strip()
+            breakpoints_hit.append(bp or "unnamed")
+        elif line.startswith("KRINEON_OBSERVE "):
+            rest = line[len("KRINEON_OBSERVE "):]
+            parts = rest.split(" ", 1)
+            name = parts[0]
+            value = parts[1].strip() if len(parts) > 1 and parts[1].strip() else ""
+            if not value and idx + 1 < len(lines):
+                idx += 1
+                value = lines[idx].strip()
+            observations.append({"name": name, "value": value})
+        idx += 1
+    return {"breakpointsHit": breakpoints_hit, "observations": observations}
+
+
 def run_debugger(root: Path, recipe: Path, signature: Path) -> dict[str, Any]:
     passed, errors, record = verify_signed_record(
         root, recipe, signature, producer="krineon-debugger-introspection"
@@ -307,6 +335,31 @@ def run_debugger(root: Path, recipe: Path, signature: Path) -> dict[str, Any]:
     runtime = Path(__file__).with_name("runtime_plane.py")
     results = []
     for runtime_recipe in record.get("runtimeRecipes", []):
+        recipe_obj = read_object(root / runtime_recipe)
+        subprocess.run(
+            [
+                sys.executable,
+                str(runtime),
+                "session-create",
+                str(root),
+                "--session",
+                str(recipe_obj.get("sessionId") or "debugger-introspection"),
+                "--task",
+                str(recipe_obj.get("taskId") or "debugger-introspection"),
+                "--worker",
+                str(recipe_obj.get("workerId") or "coordinator"),
+                "--agent",
+                f"debugger:{recipe_obj.get('workerId') or 'coordinator'}",
+                "--provider",
+                "local",
+                "--model",
+                "debugger-introspection",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         completed = subprocess.run(
             [sys.executable, str(runtime), "run", str(root), str(runtime_recipe)],
             check=False,
@@ -315,11 +368,16 @@ def run_debugger(root: Path, recipe: Path, signature: Path) -> dict[str, Any]:
             timeout=7500,
         )
         result = json.loads(completed.stdout) if completed.stdout.strip() else {}
+        parsed = {"breakpointsHit": [], "observations": []}
+        stdout_rel = (result.get("stdout") or {}).get("relative_path") if isinstance(result, dict) else None
+        if isinstance(stdout_rel, str) and (root / stdout_rel).is_file():
+            parsed = parse_debugger_stdout((root / stdout_rel).read_text(encoding="utf-8", errors="replace"))
         results.append(
             {
                 "recipe": runtime_recipe,
                 "returnCode": completed.returncode,
                 "runtime": result,
+                "parsed": parsed,
                 "stderrTail": completed.stderr[-2000:],
             }
         )
