@@ -26,6 +26,8 @@ CHALLENGE_BOUND_ASSERTIONS = {
     "stdout-contains-challenge",
     "controlled-write",
     "controlled-pc",
+    "controlled-read",
+    "pointer-disclosure",
     "debugger-output-contains-challenge",
 }
 
@@ -319,6 +321,53 @@ def evaluate_assertion(
     if kind == "no-memory-write":
         observed = observation.get("writeObserved") is True
         return not observed, {"writeObserved": observed}
+    if kind == "no-memory-read":
+        observed = observation.get("readObserved") is True
+        return not observed, {"readObserved": observed}
+    if kind == "no-pointer-disclosure":
+        observed = observation.get("pointerDisclosed") is True
+        return not observed, {"pointerDisclosed": observed}
+    if kind in {"controlled-read", "pointer-disclosure"}:
+        canary = _allocation(observation.get("canaryAllocation"))
+        disclosure = observation.get("read" if kind == "controlled-read" else "disclosure")
+        if canary is None or not isinstance(disclosure, dict):
+            return False, {"error": "canary allocation or disclosure observation is incomplete"}
+        canary_hex = str(observation.get("canaryHex") or "").lower()
+        bytes_hex = str(disclosure.get("bytesHex") or "").lower()
+        try:
+            leaked = bytes.fromhex(bytes_hex)
+            challenge = bytes.fromhex(challenge_hex)
+        except ValueError:
+            return False, {"error": "canary or disclosed bytes are not hexadecimal"}
+        challenge_ok = canary_hex == challenge_hex.lower() and challenge in leaked
+        address = integer_address(disclosure.get("address"))
+        if address is None:
+            return False, {"error": "disclosure address is invalid"}
+        bounds_ok = canary["address"] <= address and (
+            address + len(challenge) <= canary["address"] + canary["size"]
+        )
+        pointer_ok = True
+        pointer_value = None
+        if kind == "pointer-disclosure":
+            pointer_value = integer_address(disclosure.get("pointerValue"))
+            pointer_ok = pointer_value == canary["address"]
+            pointer_size = int(assertion.get("pointerBytes", 8))
+            if pointer_size not in {4, 8}:
+                return False, {"error": "pointerBytes must be 4 or 8"}
+            if pointer_value is not None:
+                encoded = pointer_value.to_bytes(pointer_size, "little", signed=False)
+                pointer_ok = pointer_ok and (encoded in leaked or encoded[::-1] in leaked)
+        return challenge_ok and bounds_ok and pointer_ok, {
+            "claim": kind,
+            "challengeCanaryMatched": challenge_ok,
+            "boundsMatched": bounds_ok,
+            "pointerMatched": pointer_ok,
+            "pointerValue": pointer_value,
+            "canaryAllocation": canary,
+            "readAddress": address,
+            "disclosedBytesSha256": sha256_bytes(leaked),
+            "challengeHex": challenge_hex.lower(),
+        }
     if kind == "controlled-write":
         original = _allocation(observation.get("originalAllocation"))
         replacement = _allocation(observation.get("replacementAllocation"))

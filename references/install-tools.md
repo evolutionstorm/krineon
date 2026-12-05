@@ -42,7 +42,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  PyYAML tree-sitter tree-sitter-languages z3-solver playwright
+  PyYAML tree-sitter tree-sitter-language-pack z3-solver playwright
 ```
 
 Playwright is optional. Krineon's owned-page browser runner can communicate

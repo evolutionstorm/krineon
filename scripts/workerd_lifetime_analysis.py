@@ -17,6 +17,11 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
+try:
+    from .source_ast import AstUnavailable, ancestors, descendants, parse_source, walk
+except ImportError:  # Direct script execution.
+    from source_ast import AstUnavailable, ancestors, descendants, parse_source, walk
+
 
 SOURCE_SUFFIXES = {".c++", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp"}
 TRACED_TYPE = re.compile(
@@ -86,11 +91,12 @@ def candidate(
     observation: str,
     instrumentation: list[dict[str, Any]],
     oracle_events: list[str],
+    analysis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     identity = hashlib.sha256(
         json.dumps([family, path.as_posix(), line, symbol], separators=(",", ":")).encode()
     ).hexdigest()[:18]
-    return {
+    value = {
         "id": "WL-" + identity,
         "family": family,
         "status": "source-candidate-runtime-oracle-required",
@@ -105,9 +111,12 @@ def candidate(
             "verdictBoundary": "runtime invariant violation, not vulnerability or RCE",
         },
     }
+    if analysis:
+        value["analysis"] = analysis
+    return value
 
 
-def analyze_file(relative: Path, text: str) -> list[dict[str, Any]]:
+def _analyze_file_lexical(relative: Path, text: str) -> list[dict[str, Any]]:
     values: list[dict[str, Any]] = []
     class_decl = re.compile(r"\b(?:class|struct)\s+(\w+)[^{;]*\{")
     for class_match, opening, end in balanced_spans(text, class_decl):
@@ -242,6 +251,312 @@ def analyze_file(relative: Path, text: str) -> list[dict[str, Any]]:
     return values
 
 
+CPP_FUNCTIONS = {"function_definition", "lambda_expression"}
+CPP_IDENTIFIERS = {
+    "identifier", "field_identifier", "type_identifier", "namespace_identifier",
+    "destructor_name", "operator_name",
+}
+
+
+def _owned_descendants(node: Any, *types: str) -> Iterable[Any]:
+    """Walk a function body without attributing nested lambda facts to it."""
+    wanted = set(types)
+    stack = list(reversed(node.children))
+    while stack:
+        current = stack.pop()
+        if current.type in CPP_FUNCTIONS:
+            continue
+        if current.type in wanted:
+            yield current
+        stack.extend(reversed(current.children))
+
+
+def _function_name(parsed: Any, node: Any, index: int) -> str:
+    declarator = node.child_by_field_name("declarator")
+    target = declarator or node
+    while target is not None and target.child_by_field_name("declarator") is not None:
+        target = target.child_by_field_name("declarator")
+    identifiers = [
+        parsed.text(item) for item in walk(target or node)
+        if item.type in CPP_IDENTIFIERS
+    ]
+    if identifiers:
+        return identifiers[0]
+    if node.type == "lambda_expression":
+        owner = next((p for p in ancestors(node) if p.type == "function_definition"), None)
+        return f"{_function_name(parsed, owner, index) if owner else '<global>'}::<lambda@{parsed.line(node)}>"
+    return f"<function@{index}>"
+
+
+def _call_target(parsed: Any, call: Any) -> str:
+    function = call.child_by_field_name("function")
+    text = parsed.text(function or call).strip()
+    names = re.findall(r"[A-Za-z_~][A-Za-z0-9_~]*", text)
+    return "::".join(names[-2:]) if names else text[:160]
+
+
+def _function_graph(parsed: Any) -> tuple[list[dict[str, Any]], dict[str, set[str]]]:
+    records: list[dict[str, Any]] = []
+    by_node: dict[int, str] = {}
+    for index, node in enumerate(n for n in walk(parsed.root) if n.type in CPP_FUNCTIONS):
+        name = _function_name(parsed, node, index)
+        # Give lambdas a stable qualified identity even if the parser exposes a
+        # capture identifier as its first named child.
+        if node.type == "lambda_expression":
+            owner = next((p for p in ancestors(node) if p.type == "function_definition"), None)
+            owner_name = by_node.get(id(owner), _function_name(parsed, owner, index) if owner else "<global>")
+            name = f"{owner_name}::<lambda@{parsed.line(node)}>"
+        by_node[id(node)] = name
+        calls = [_call_target(parsed, call) for call in _owned_descendants(node, "call_expression")]
+        capture = node.child_by_field_name("captures")
+        if capture is None and node.type == "lambda_expression":
+            capture = next((c for c in node.children if c.type == "lambda_capture_specifier"), None)
+        records.append({
+            "name": name, "node": node, "line": parsed.line(node), "calls": calls,
+            "captures": parsed.text(capture) if capture is not None else "",
+            "body": parsed.text(node),
+        })
+    names = {record["name"] for record in records}
+    short_names = {name.split("::")[-1]: name for name in names}
+    graph: dict[str, set[str]] = {name: set() for name in names}
+    for record in records:
+        for call in record["calls"]:
+            final = call.split("::")[-1]
+            if call in names:
+                graph[record["name"]].add(call)
+            elif final in short_names:
+                graph[record["name"]].add(short_names[final])
+    return records, graph
+
+
+def _reentry_path(
+    start: str, graph: dict[str, set[str]], direct_reentry: set[str], max_depth: int = 6
+) -> list[str] | None:
+    queue: list[list[str]] = [[start]]
+    seen = {start}
+    while queue:
+        path = queue.pop(0)
+        current = path[-1]
+        if current in direct_reentry and len(path) > 1:
+            return path
+        if len(path) > max_depth:
+            continue
+        for child in sorted(graph.get(current, set())):
+            if child not in seen:
+                seen.add(child)
+                queue.append(path + [child])
+    return None
+
+
+def _ast_field_name(parsed: Any, node: Any) -> str | None:
+    fields = list(descendants(node, "field_identifier"))
+    return parsed.text(fields[-1]) if fields else None
+
+
+def _analyze_file_ast(relative: Path, text: str) -> list[dict[str, Any]]:
+    parsed = parse_source(text, language="cpp", path=relative)
+    values: list[dict[str, Any]] = []
+    records, graph = _function_graph(parsed)
+    record_by_name = {record["name"]: record for record in records}
+    direct_reentry = {
+        record["name"] for record in records
+        if any(
+            marker in call or marker in record["body"]
+            for marker in (
+                "jsg::Lock", "v8::Function::Call", "PerformMicrotaskCheckpoint",
+                "runMicrotasks", "lock.run",
+            )
+            for call in record["calls"] + [""]
+        )
+    }
+
+    for owner in (node for node in walk(parsed.root) if node.type in {"class_specifier", "struct_specifier"}):
+        owner_name = next(
+            (parsed.text(node) for node in descendants(owner, "type_identifier")),
+            "<anonymous>",
+        )
+        fields: list[tuple[str, Any]] = []
+        for declaration in descendants(owner, "field_declaration"):
+            declaration_text = parsed.text(declaration)
+            if not re.search(r"jsg::(?:V8Ref|JsRef|V8RefTo)|v8::(?:TracedReference|Global|Persistent)", declaration_text):
+                continue
+            name = _ast_field_name(parsed, declaration)
+            if name:
+                fields.append((name, declaration))
+        visitors = [
+            record for record in records
+            if record["node"].start_byte >= owner.start_byte
+            and record["node"].end_byte <= owner.end_byte
+            and any(term in record["name"] for term in ("visitForGc", "visitForMemoryInfo", "trace"))
+        ]
+        visitor_text = "\n".join(record["body"] for record in visitors)
+        for name, declaration in fields:
+            if re.search(rf"\b{re.escape(name)}\b", visitor_text):
+                continue
+            values.append(candidate(
+                family="missing-gc-visitation", path=relative,
+                line=parsed.line(declaration), symbol=f"{owner_name}::{name}",
+                observation="a traced V8 handle is not referenced by a syntax-resolved class GC visitor",
+                instrumentation=[
+                    {"at": source(relative, parsed.line(declaration)), "emit": "register-traced"},
+                    {"at": f"{owner_name}::visitForGc", "emit": "gc-visit"},
+                    {"at": "post-GC use", "emit": "handle-use"},
+                ],
+                oracle_events=["register-traced", "gc-begin", "gc-visit", "gc-end", "handle-use"],
+                analysis={"provider": parsed.provider, "owner": owner_name, "visitorMethods": [r["name"] for r in visitors]},
+            ))
+
+    for record in records:
+        node = record["node"]
+        body = record["body"]
+        function = record["name"]
+        base_line = record["line"]
+
+        # AST call nodes distinguish actual move calls from comments and strings.
+        for call in _owned_descendants(node, "call_expression"):
+            call_text = parsed.text(call)
+            if not ("kj::mv" in call_text or "std::move" in call_text):
+                continue
+            if any(
+                parent.type == "lambda_capture_specifier"
+                for parent in ancestors(call)
+                if parent is not node
+            ):
+                continue
+            args = call.child_by_field_name("arguments")
+            identifiers = list(descendants(args or call, "identifier"))
+            if not identifiers:
+                continue
+            moved = parsed.text(identifiers[0])
+            later_uses = [
+                item for item in _owned_descendants(node, "identifier")
+                if item.start_byte > call.end_byte and parsed.text(item) == moved
+            ]
+            if later_uses:
+                values.append(candidate(
+                    family="traced-handle-move", path=relative, line=parsed.line(call),
+                    symbol=function,
+                    observation=f"moved-from handle {moved} is referenced later in the same AST function",
+                    instrumentation=[
+                        {"at": source(relative, parsed.line(call)), "emit": "handle-move"},
+                        {"at": source(relative, parsed.line(later_uses[0])), "emit": "handle-use"},
+                    ], oracle_events=["handle-register", "handle-move", "handle-use"],
+                    analysis={"provider": parsed.provider},
+                ))
+
+        declarations = [
+            declaration for declaration in _owned_descendants(
+                node, "declaration", "init_declarator", "lexical_declaration"
+            )
+            if re.search(r"\.(?:get|data|begin|GetBackingStore|Data)\s*\(", parsed.text(declaration))
+        ]
+        for declaration in declarations:
+            identifiers = list(descendants(declaration, "identifier"))
+            if not identifiers:
+                continue
+            borrowed = parsed.text(identifiers[0])
+            path = _reentry_path(function, graph, direct_reentry)
+            direct_call = next(
+                (call for call in _owned_descendants(node, "call_expression")
+                 if call.start_byte > declaration.end_byte and REENTRY.search(parsed.text(call))),
+                None,
+            )
+            if path is None and direct_call is None:
+                continue
+            boundary = direct_call.end_byte if direct_call is not None else declaration.end_byte
+            uses = [
+                use for use in _owned_descendants(node, "identifier")
+                if use.start_byte > boundary and parsed.text(use) == borrowed
+            ]
+            if not uses:
+                continue
+            is_buffer = bool(re.search(r"ArrayBuffer|BackingStore|\.Data\s*\(", parsed.text(declaration)))
+            family = "arraybuffer-detach-resize-ownership" if is_buffer else "borrowed-pointer-js-reentry"
+            values.append(candidate(
+                family=family, path=relative, line=parsed.line(declaration), symbol=function,
+                observation=f"borrowed value {borrowed} remains live across {' -> '.join(path) if path else 'a direct JavaScript reentry'}",
+                instrumentation=[
+                    {"at": source(relative, parsed.line(declaration)), "emit": "pointer-acquire" if is_buffer else "borrow"},
+                    {"at": " -> ".join(path) if path else source(relative, parsed.line(direct_call)), "emit": "js-reentry"},
+                    {"at": source(relative, parsed.line(uses[0])), "emit": "pointer-use"},
+                ],
+                oracle_events=(
+                    ["buffer-register", "pointer-acquire", "buffer-detach-or-resize or post-acquisition buffer-generation", "pointer-use"]
+                    if is_buffer else ["owner-register", "borrow", "js-reentry", "owner-generation", "pointer-use"]
+                ),
+                analysis={"provider": parsed.provider, "callPath": path or [function, "<direct-reentry>"], "maxTraversalDepth": 6},
+            ))
+
+        then_calls = [
+            call for call in _owned_descendants(node, "call_expression")
+            if re.search(r"(?:\.|->)then\s*\(", parsed.text(call))
+        ]
+        for call in then_calls:
+            lambdas = list(descendants(call, "lambda_expression"))
+            for continuation in lambdas:
+                capture = next(
+                    (child for child in continuation.children if child.type == "lambda_capture_specifier"),
+                    None,
+                )
+                capture_text = parsed.text(capture) if capture is not None else ""
+                if "this" in capture_text or "&" in capture_text:
+                    values.append(candidate(
+                        family="async-continuation-capture", path=relative,
+                        line=parsed.line(continuation), symbol=function,
+                        observation=f"kj::Promise continuation captures {capture_text or '<implicit>'} across suspension",
+                        instrumentation=[
+                            {"at": source(relative, parsed.line(call)), "emit": "promise-suspend"},
+                            {"at": source(relative, parsed.line(continuation)), "emit": "continuation-enter"},
+                        ],
+                        oracle_events=["owner-register", "promise-suspend", "owner-release-or-generation", "continuation-enter"],
+                        analysis={"provider": parsed.provider, "capture": capture_text, "continuation": _function_name(parsed, continuation, 0)},
+                    ))
+                enclosing_text = parsed.text(node)[: max(0, call.start_byte - node.start_byte)]
+                ownership = re.findall(r"(?:kj::Own|jsg::Ref)\s*<[^>]+>\s+(\w+)", enclosing_text)
+                transferred = [name for name in ownership if re.search(rf"\b{re.escape(name)}\b", parsed.text(continuation))]
+                if transferred:
+                    values.append(candidate(
+                        family="async-ownership-transfer", path=relative,
+                        line=parsed.line(continuation), symbol=function,
+                        observation=f"owned values {', '.join(transferred)} cross a kj::Promise suspension boundary",
+                        instrumentation=[
+                            {"at": source(relative, parsed.line(call)), "emit": "ownership-suspend"},
+                            {"at": source(relative, parsed.line(continuation)), "emit": "ownership-resume"},
+                        ], oracle_events=["owner-register", "ownership-suspend", "owner-generation", "ownership-resume"],
+                        analysis={"provider": parsed.provider, "ownedValues": transferred, "capture": capture_text},
+                    ))
+
+        if (function.startswith("~") or "cancel" in function.lower() or "disconnect" in function.lower()) and any(
+            CALLBACK.search(parsed.text(call)) for call in _owned_descendants(node, "call_expression")
+        ):
+            values.append(candidate(
+                family="cancellation-destructor-ordering", path=relative, line=base_line,
+                symbol=function, observation="a cancellation or destructor AST path schedules or enters a callback",
+                instrumentation=[{"at": source(relative, base_line), "emit": "cancel-or-destroy"}, {"at": "scheduled callback entry", "emit": "callback-enter"}],
+                oracle_events=["object-register", "cancel-or-destroy", "callback-enter"],
+                analysis={"provider": parsed.provider},
+            ))
+        if "IoContext" in body and any(
+            CALLBACK.search(parsed.text(call)) for call in _owned_descendants(node, "call_expression")
+        ) and not re.search(r"IoContext::current|runInContext|withIoContext|kj::Own\s*<\s*IoContext", body):
+            values.append(candidate(
+                family="iocontext-affinity", path=relative, line=base_line,
+                symbol=function, observation="an asynchronous AST callback uses IoContext without an explicit affinity transfer candidate",
+                instrumentation=[{"at": source(relative, base_line), "emit": "io-schedule"}, {"at": "callback entry", "emit": "callback-enter"}],
+                oracle_events=["io-context-register", "io-schedule", "callback-enter with context and explicitTransfer"],
+                analysis={"provider": parsed.provider},
+            ))
+    return values
+
+
+def analyze_file(relative: Path, text: str) -> list[dict[str, Any]]:
+    try:
+        values = _analyze_file_ast(relative, text)
+    except AstUnavailable:
+        values = _analyze_file_lexical(relative, text)
+    return list({value["id"]: value for value in values}.values())
+
+
 def run(args: argparse.Namespace) -> int:
     checkout = Path(args.checkout).expanduser().resolve()
     output = Path(args.output).expanduser().resolve()
@@ -256,9 +571,17 @@ def run(args: argparse.Namespace) -> int:
             continue
         relative = path.relative_to(checkout)
         text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            parse_source(text, language="cpp", path=relative)
+            frontend = "tree-sitter-cpp"
+        except AstUnavailable:
+            frontend = "lexical-fallback"
         found = analyze_file(relative, text)
         candidates.extend(found)
-        files.append({"path": relative.as_posix(), "sha256": sha256_file(path), "candidates": len(found)})
+        files.append({
+            "path": relative.as_posix(), "sha256": sha256_file(path),
+            "candidates": len(found), "frontend": frontend,
+        })
     record = {
         "schemaVersion": 1,
         "producer": "krineon-workerd-lifetime-analysis",
@@ -270,6 +593,7 @@ def run(args: argparse.Namespace) -> int:
         "vulnerabilityVerdictsProduced": False,
         "limitations": [
             "source candidates require the emitted runtime trace plan",
+            "the AST call graph is bounded to six in-checkout callees and unresolved virtual dispatch remains unknown",
             "absence of a named visitor or affinity helper is not itself a defect",
             "runtime invariant violations still require independent replay and impact analysis",
         ],

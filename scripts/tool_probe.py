@@ -77,7 +77,7 @@ COMMANDS: dict[str, list[list[str]]] = {
 
 PYTHON_MODULES = (
     "tree_sitter",
-    "tree_sitter_languages",
+    "tree_sitter_language_pack",
     "z3",
     "playwright",
 )

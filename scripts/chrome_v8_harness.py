@@ -40,6 +40,9 @@ SAFE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 BUILD_ROLES = (
     "release",
     "asan",
+    "ubsan",
+    "tsan",
+    "msan",
     "debug",
     "jitless",
     "sandboxed-chrome",

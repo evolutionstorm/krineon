@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind a crash lead to repeated chosen-byte or chosen-PC observations."""
+"""Bind a crash or disclosure lead to repeated challenge-bound observations."""
 
 from __future__ import annotations
 
@@ -28,11 +28,17 @@ def verify(args: argparse.Namespace) -> int:
     root = Path(args.campaign_dir).expanduser().resolve()
     if not (root / "campaign.json").is_file():
         raise RuntimeError(f"not a Krineon campaign: {root}")
-    if not re.fullmatch(r"[0-9a-f]{64}", args.crash_id):
-        raise RuntimeError("crash ID must be a full 64-character fingerprint")
-    crash_dir = root / "dynamic" / "crashes" / args.crash_id
-    if not (crash_dir / "crash.json").is_file():
-        raise RuntimeError("crash record is absent")
+    crash_mode = bool(re.fullmatch(r"[0-9a-f]{64}", args.crash_id))
+    if crash_mode:
+        result_dir = root / "dynamic" / "crashes" / args.crash_id
+        if not (result_dir / "crash.json").is_file():
+            raise RuntimeError("crash record is absent")
+    else:
+        if args.claim not in {"controlled-read", "pointer-disclosure"}:
+            raise RuntimeError("non-crash primitive IDs are limited to read/disclosure claims")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", args.crash_id):
+            raise RuntimeError("non-crash primitive ID is invalid")
+        result_dir = root / "evidence" / "primitives" / args.crash_id
     attestation_path = safe_campaign_path(root, args.attestation)
     result = validate_attestation(root, attestation_path)
     if not result["passed"]:
@@ -41,7 +47,11 @@ def verify(args: argparse.Namespace) -> int:
     cases = record["cases"]
     if any(len(cases[name]) < args.minimum_successes for name in ("baseline", "negative", "positive")):
         raise RuntimeError("each case has fewer runs than --minimum-successes")
-    positive_kind = "controlled-pc" if args.claim == "controlled-pc" else "controlled-write"
+    positive_kind = {
+        "controlled-pc": "controlled-pc",
+        "controlled-read": "controlled-read",
+        "pointer-disclosure": "pointer-disclosure",
+    }.get(args.claim, "controlled-write")
     positive_assertions = result["assertions"].get("positive", {})
     qualifying = [
         (assertion_id, observations)
@@ -66,19 +76,23 @@ def verify(args: argparse.Namespace) -> int:
         raise RuntimeError(f"positive case has no repeated {positive_kind} assertion")
     for control_name in ("baseline", "negative"):
         recipe_case = next(item for item in recipe["cases"] if item["name"] == control_name)
-        no_write_ids = {
+        control_kind = {
+            "controlled-read": "no-memory-read",
+            "pointer-disclosure": "no-pointer-disclosure",
+        }.get(args.claim, "no-memory-write")
+        control_ids = {
             str(item.get("id"))
             for item in recipe_case.get("assertions", [])
-            if isinstance(item, dict) and item.get("kind") == "no-memory-write"
+            if isinstance(item, dict) and item.get("kind") == control_kind
         }
-        if args.claim != "controlled-pc" and not no_write_ids:
-            raise RuntimeError(f"{control_name} lacks a no-memory-write assertion")
-        for assertion_id in no_write_ids:
+        if args.claim != "controlled-pc" and not control_ids:
+            raise RuntimeError(f"{control_name} lacks a {control_kind} assertion")
+        for assertion_id in control_ids:
             observations = result["assertions"].get(control_name, {}).get(assertion_id, [])
             if len(observations) < args.minimum_successes or not all(
                 item.get("matched") is True for item in observations
             ):
-                raise RuntimeError(f"{control_name} memory-write control did not hold")
+                raise RuntimeError(f"{control_name} {control_kind} control did not hold")
     challenges = {
         run["challengeHex"]
         for run in cases["positive"]
@@ -103,10 +117,17 @@ def verify(args: argparse.Namespace) -> int:
         item["observed"].get("chosenBytesMatched") is True for item in observations
     )
     chosen_pc = args.claim == "controlled-pc"
+    controlled_read = args.claim == "controlled-read" and all(
+        item["observed"].get("challengeCanaryMatched") is True for item in observations
+    )
+    pointer_disclosure = args.claim == "pointer-disclosure" and all(
+        item["observed"].get("pointerMatched") is True for item in observations
+    )
     manifest = {
         "schemaVersion": 1,
         "producer": "krineon-primitive-verifier",
-        "crashId": args.crash_id,
+        "subjectId": args.crash_id,
+        "subjectKind": "crash" if crash_mode else "non-crash-information-disclosure",
         "claim": args.claim,
         "status": "verified",
         "attestation": {
@@ -122,10 +143,15 @@ def verify(args: argparse.Namespace) -> int:
             "chosenBytes": chosen_bytes,
             "allocationIdentity": allocation_identity,
             "chosenProgramCounter": chosen_pc,
+            "controlledRead": controlled_read,
+            "pointerDisclosure": pointer_disclosure,
             "crossProcessStability": len(observations) >= args.minimum_successes,
         },
     }
-    write_json(crash_dir / "primitive-verification.json", manifest)
+    if crash_mode:
+        manifest["crashId"] = args.crash_id
+    result_dir.mkdir(parents=True, exist_ok=True)
+    write_json(result_dir / "primitive-verification.json", manifest)
     print(json.dumps(manifest, indent=2))
     return 0
 
@@ -133,10 +159,16 @@ def verify(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser(description=__doc__)
     value.add_argument("campaign_dir")
-    value.add_argument("crash_id")
+    value.add_argument(
+        "crash_id",
+        help="crash fingerprint, or a stable primitive ID for controlled-read/pointer-disclosure",
+    )
     value.add_argument("--attestation", required=True)
     value.add_argument(
-        "--claim", choices=("uaf-write", "controlled-write", "controlled-pc"), required=True
+        "--claim", choices=(
+            "uaf-write", "controlled-write", "controlled-pc",
+            "controlled-read", "pointer-disclosure",
+        ), required=True
     )
     value.add_argument("--minimum-successes", type=int, default=3)
     return value

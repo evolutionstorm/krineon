@@ -194,6 +194,8 @@ def primitive_control_evidence(crash_dir: Path, fault: dict[str, Any]) -> dict[s
         "chosenBytes": False,
         "allocationIdentity": False,
         "chosenProgramCounter": False,
+        "controlledRead": False,
+        "pointerDisclosure": False,
         "crossProcessStability": False,
         "freshProcesses": 0,
         "positiveSuccesses": 0,
@@ -238,6 +240,8 @@ def primitive_control_evidence(crash_dir: Path, fault: dict[str, Any]) -> dict[s
         chosen_bytes = claims.get("chosenBytes") is True
         allocation_identity = claims.get("allocationIdentity") is True
         chosen_pc = claims.get("chosenProgramCounter") is True
+        controlled_read = claims.get("controlledRead") is True
+        pointer_disclosure = claims.get("pointerDisclosure") is True
         stable = claims.get("crossProcessStability") is True
         if claim == "uaf-write" and not (chosen_bytes and allocation_identity and stable):
             errors.append("uaf-write lacks chosen bytes, allocation identity, or stability")
@@ -245,12 +249,18 @@ def primitive_control_evidence(crash_dir: Path, fault: dict[str, Any]) -> dict[s
             errors.append("controlled-write lacks chosen bytes or stability")
         if claim == "controlled-pc" and not (chosen_pc and stable):
             errors.append("controlled-pc lacks chosen PC or stability")
+        if claim == "controlled-read" and not (controlled_read and stable):
+            errors.append("controlled-read lacks a challenge canary or stability")
+        if claim == "pointer-disclosure" and not (pointer_disclosure and stable):
+            errors.append("pointer-disclosure lacks an address-bound canary or stability")
         return {
             "status": "verified" if not errors else "invalid",
             "claim": claim or None,
             "chosenBytes": chosen_bytes and not errors,
             "allocationIdentity": allocation_identity and not errors,
             "chosenProgramCounter": chosen_pc and not errors,
+            "controlledRead": controlled_read and not errors,
+            "pointerDisclosure": pointer_disclosure and not errors,
             "crossProcessStability": stable and not errors,
             "freshProcesses": int(manifest.get("freshProcesses") or 0),
             "positiveSuccesses": int(manifest.get("positiveSuccesses") or 0),

@@ -163,14 +163,51 @@ def inspect_architecture(binary: Path) -> dict[str, Any]:
     return {"architectures": sorted(architectures), "fileOutput": output.strip()}
 
 
-def sanitizer_probe(binary: Path, cwd: Path, flags: list[str]) -> dict[str, Any]:
+SANITIZER_CONFIG = {
+    "asan": {
+        "symbols": (b"__asan_init", b"__asan_report_"),
+        "environment": "ASAN_OPTIONS",
+        "markers": (b"AddressSanitizer", b"quarantine_size", b"detect_stack_use_after_return"),
+        "gn": ("is_asan",),
+        "command": ("sanitize=address", "asan"),
+        "capability": "addressSanitizer",
+    },
+    "ubsan": {
+        "symbols": (b"__ubsan_handle_",),
+        "environment": "UBSAN_OPTIONS",
+        "markers": (b"UndefinedBehaviorSanitizer", b"ubsan", b"print_stacktrace"),
+        "gn": ("is_ubsan", "is_ubsan_vptr"),
+        "command": ("sanitize=undefined", "ubsan"),
+        "capability": "undefinedBehaviorSanitizer",
+    },
+    "tsan": {
+        "symbols": (b"__tsan_init", b"__tsan_read"),
+        "environment": "TSAN_OPTIONS",
+        "markers": (b"ThreadSanitizer", b"history_size", b"report_bugs"),
+        "gn": ("is_tsan",),
+        "command": ("sanitize=thread", "tsan"),
+        "capability": "threadSanitizer",
+    },
+    "msan": {
+        "symbols": (b"__msan_init", b"__msan_warning"),
+        "environment": "MSAN_OPTIONS",
+        "markers": (b"MemorySanitizer", b"poison_in_dtor", b"track_origins"),
+        "gn": ("is_msan",),
+        "command": ("sanitize=memory", "msan"),
+        "capability": "memorySanitizer",
+    },
+}
+
+
+def sanitizer_probe(binary: Path, cwd: Path, flags: list[str], kind: str) -> dict[str, Any]:
+    config = SANITIZER_CONFIG[kind]
     data = binary.read_bytes()
-    symbol_present = b"__asan_init" in data or b"__asan_report_" in data
+    symbol_present = any(symbol in data for symbol in config["symbols"])
     environment = {
         "PATH": os.environ.get("PATH", os.defpath),
         "LANG": "C",
         "LC_ALL": "C",
-        "ASAN_OPTIONS": "help=1:detect_leaks=0:abort_on_error=0",
+        str(config["environment"]): "help=1:halt_on_error=0",
     }
     try:
         completed = subprocess.run(
@@ -191,18 +228,18 @@ def sanitizer_probe(binary: Path, cwd: Path, flags: list[str]) -> dict[str, Any]
             "outputSha256": sha256_bytes(output),
         }
     output = completed.stdout + completed.stderr
-    runtime_present = any(
-        marker in output
-        for marker in (
-            b"Available flags for AddressSanitizer",
-            b"quarantine_size",
-            b"detect_stack_use_after_return",
-        )
-    )
+    runtime_present = any(marker in output for marker in config["markers"])
     return {
+        "kind": kind,
         "symbolPresent": symbol_present,
         "runtimeHelpObserved": runtime_present,
-        "functional": symbol_present and runtime_present,
+        "processExecuted": True,
+        "functional": symbol_present and (runtime_present or kind != "asan"),
+        "verificationBasis": (
+            "instrumentation-symbol-and-runtime-help"
+            if runtime_present
+            else "instrumentation-symbol-and-bounded-process-execution"
+        ),
         "returnCode": completed.returncode,
         "outputSha256": sha256_bytes(output),
     }
@@ -309,11 +346,13 @@ def capture(args: argparse.Namespace) -> int:
     )
     gn_args = parse_gn_args(gn_args_path)
     flags = list(args.flag or [])
-    sanitizer = (
-        sanitizer_probe(binary, build_dir, flags)
-        if args.role == "asan"
-        else {"functional": False, "notRequiredForRole": True}
-    )
+    sanitizer_probes = {
+        config["capability"]: (
+            sanitizer_probe(binary, build_dir, flags, kind)
+            if args.role == kind else {"functional": False, "notRequiredForRole": True}
+        )
+        for kind, config in SANITIZER_CONFIG.items()
+    }
     reprl = (
         reprl_probe(binary, build_dir, flags)
         if args.role == "fuzzilli-reprl"
@@ -354,7 +393,7 @@ def capture(args: argparse.Namespace) -> int:
             "compiler": compiler_identity(commands),
         },
         "capabilities": {
-            "addressSanitizer": sanitizer,
+            **sanitizer_probes,
             "reprl": reprl,
             "sandbox": {
                 "v8EnableSandbox": gn_args.get("v8_enable_sandbox"),
@@ -471,16 +510,18 @@ def verify_manifest(campaign: Path, manifest_path: Path) -> tuple[dict[str, Any]
             errors.append("binary architecture observation changed")
     capabilities = record.get("capabilities") if isinstance(record.get("capabilities"), dict) else {}
     role = str(build.get("role") or "")
-    sanitizer = capabilities.get("addressSanitizer") or {}
+    sanitizer_capability = SANITIZER_CONFIG.get(role, {}).get("capability")
+    sanitizer = capabilities.get(sanitizer_capability) or {}
     reprl = capabilities.get("reprl") or {}
-    if role == "asan":
-        if effective_args.get("is_asan") is not True:
-            errors.append("ASan role lacks is_asan=true")
+    if role in SANITIZER_CONFIG:
+        config_row = SANITIZER_CONFIG[role]
+        if not any(effective_args.get(name) is True for name in config_row["gn"]):
+            errors.append(f"{role.upper()} role lacks an enabled GN sanitizer flag")
         commands = "\n".join(config.get("effectiveCommands", []))
-        if "sanitize=address" not in commands and "asan" not in commands.lower():
-            errors.append("effective commands lack AddressSanitizer instrumentation")
+        if not any(marker in commands.lower() for marker in config_row["command"]):
+            errors.append(f"effective commands lack {role.upper()} instrumentation")
         if sanitizer.get("functional") is not True:
-            errors.append("AddressSanitizer runtime probe did not pass")
+            errors.append(f"{role.upper()} runtime probe did not pass")
     if role == "fuzzilli-reprl":
         if effective_args.get("v8_fuzzilli") is not True:
             errors.append("REPRL role lacks v8_fuzzilli=true")
@@ -498,7 +539,10 @@ def parser() -> argparse.ArgumentParser:
     capture_parser.add_argument("--kind", choices=("d8", "chrome"), required=True)
     capture_parser.add_argument(
         "--role",
-        choices=("release", "asan", "debug", "jitless", "sandboxed-chrome", "fuzzilli-reprl", "other"),
+        choices=(
+            "release", "asan", "ubsan", "tsan", "msan", "debug", "jitless",
+            "sandboxed-chrome", "fuzzilli-reprl", "other",
+        ),
         required=True,
     )
     capture_parser.add_argument("--checkout", required=True)

@@ -19,8 +19,10 @@ from typing import Any, Iterable
 
 try:
     from .semantic_ir import build_semantic_ir
+    from .source_ast import ancestors, parse_source
 except ImportError:
     from semantic_ir import build_semantic_ir
+    from source_ast import ancestors, parse_source
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -52,6 +54,10 @@ class Token:
     value: str
     line: int
     column: int
+    scope_id: str = "module"
+    parent_scope_id: str | None = None
+    node_type: str = ""
+    control_path: tuple[str, ...] = ()
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -156,125 +162,106 @@ def decode_string(source: str, start: int, quote: str) -> tuple[str, int, int]:
     return "".join(result), index, lines
 
 
-def lex_javascript(source: str) -> list[Token]:
-    """Return structural tokens; comments and regex bodies are never treated as facts."""
+AST_SCOPE_NODES = {
+    "function_declaration", "function_expression", "arrow_function",
+    "method_definition", "generator_function_declaration",
+    "generator_function", "statement_block", "class_body", "catch_clause",
+}
+AST_CONTROL_NODES = {
+    "if_statement", "else_clause", "switch_statement", "switch_case",
+    "for_statement", "for_in_statement", "while_statement", "do_statement",
+    "try_statement", "catch_clause", "ternary_expression",
+}
+AST_IDENTIFIER_NODES = {
+    "identifier", "property_identifier", "shorthand_property_identifier",
+    "shorthand_property_identifier_pattern", "private_property_identifier",
+    "type_identifier", "namespace_name",
+}
+
+
+def _ast_literal(source: str, node: Any) -> tuple[str, str]:
+    raw = source.encode("utf-8")[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+    if node.type in {"string", "string_literal"}:
+        if raw.startswith('"'):
+            try:
+                return "string", json.loads(raw)
+            except json.JSONDecodeError:
+                pass
+        if raw and raw[0] in {"'", '"'}:
+            return "string", decode_string(raw, 0, raw[0])[0]
+        return "string", raw
+    if node.type in {"template_string", "template_literal"}:
+        return "template", "<interpolated>" if "${" in raw else raw[1:-1]
+    return "regex", raw
+
+
+def lex_javascript(source: str, *, language: str = "javascript") -> list[Token]:
+    """Return tokens from a real JavaScript/TypeScript syntax tree.
+
+    Scope and dominance metadata are attached at extraction time, avoiding the
+    old brace-counting `ScopedBindings` approximation. Parse errors remain in
+    the Tree-sitter tree and are represented by their valid leaf tokens.
+    """
+    parsed = parse_source(source, language=language)
+    data = source.encode("utf-8")
     tokens: list[Token] = []
-    index = 0
-    line = 1
-    column = 0
-    previous_can_end_expression = False
-    while index < len(source):
-        current = source[index]
-        if current in " \t\r\f\v":
-            index += 1
-            column += 1
-            continue
-        if current == "\n":
-            index += 1
-            line += 1
-            column = 0
-            previous_can_end_expression = False
-            continue
-        if source.startswith("//", index):
-            end = source.find("\n", index + 2)
-            index = len(source) if end < 0 else end
-            continue
-        if source.startswith("/*", index):
-            end = source.find("*/", index + 2)
-            end = len(source) - 2 if end < 0 else end
-            body = source[index:end + 2]
-            newline_count = body.count("\n")
-            if newline_count:
-                line += newline_count
-                column = len(body.rsplit("\n", 1)[-1])
+
+    def node_text(node: Any) -> str:
+        return data[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+    def scope_metadata(node: Any) -> tuple[str, str | None]:
+        chain = [parent for parent in ancestors(node) if parent.type in AST_SCOPE_NODES]
+        if not chain:
+            return "module", None
+        nearest = chain[0]
+        parent = chain[1] if len(chain) > 1 else None
+        scope = f"{nearest.type}:{nearest.start_point[0] + 1}:{nearest.start_point[1]}"
+        parent_id = (
+            f"{parent.type}:{parent.start_point[0] + 1}:{parent.start_point[1]}"
+            if parent is not None else "module"
+        )
+        return scope, parent_id
+
+    def controls(node: Any) -> tuple[str, ...]:
+        values = []
+        for parent in reversed([p for p in ancestors(node) if p.type in AST_CONTROL_NODES]):
+            values.append(f"{parent.type}:{parent.start_point[0] + 1}:{parent.start_point[1]}")
+        return tuple(values)
+
+    def emit(node: Any, kind: str, value: str) -> None:
+        scope, parent = scope_metadata(node)
+        tokens.append(Token(
+            kind, value, int(node.start_point[0]) + 1, int(node.start_point[1]),
+            scope, parent, node.type, controls(node),
+        ))
+
+    aggregate_literals = {"string", "string_literal", "template_string", "template_literal", "regex"}
+
+    def visit(node: Any) -> None:
+        if node.type in {"comment", "hash_bang_line"}:
+            return
+        if node.type in aggregate_literals:
+            kind, value = _ast_literal(source, node)
+            emit(node, kind, value)
+            return
+        if not node.children:
+            value = node_text(node)
+            if not value or value.isspace():
+                return
+            if node.type in AST_IDENTIFIER_NODES or (
+                node.is_named and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", value)
+            ):
+                kind = "identifier"
+            elif node.type in {"number", "number_literal"} or re.fullmatch(r"\d[\w._]*", value):
+                kind = "number"
             else:
-                column += len(body)
-            index = end + 2
-            continue
-        token_line, token_column = line, column
-        if current in {"'", '"'}:
-            value, end, added_lines = decode_string(source, index, current)
-            consumed = source[index:end]
-            tokens.append(Token("string", value, token_line, token_column))
-            line += added_lines
-            column = len(consumed.rsplit("\n", 1)[-1]) if added_lines else column + len(consumed)
-            index = end
-            previous_can_end_expression = True
-            continue
-        if current == "`":
-            end = index + 1
-            escaped = False
-            interpolation = False
-            while end < len(source):
-                char = source[end]
-                if not escaped and char == "`":
-                    end += 1
-                    break
-                if not escaped and source.startswith("${", end):
-                    interpolation = True
-                escaped = not escaped and char == "\\"
-                if char != "\\":
-                    escaped = False
-                end += 1
-            consumed = source[index:end]
-            tokens.append(Token("template", consumed[1:-1] if not interpolation else "<interpolated>", token_line, token_column))
-            newline_count = consumed.count("\n")
-            line += newline_count
-            column = len(consumed.rsplit("\n", 1)[-1]) if newline_count else column + len(consumed)
-            index = end
-            previous_can_end_expression = True
-            continue
-        if current.isalpha() or current in "_$":
-            end = index + 1
-            while end < len(source) and (source[end].isalnum() or source[end] in "_$"):
-                end += 1
-            value = source[index:end]
-            tokens.append(Token("identifier", value, token_line, token_column))
-            column += end - index
-            index = end
-            previous_can_end_expression = value not in {"return", "throw", "case", "delete", "void", "typeof", "new", "in", "of"}
-            continue
-        if current.isdigit():
-            end = index + 1
-            while end < len(source) and (source[end].isalnum() or source[end] in "._"):
-                end += 1
-            tokens.append(Token("number", source[index:end], token_line, token_column))
-            column += end - index
-            index = end
-            previous_can_end_expression = True
-            continue
-        if current == "/" and not previous_can_end_expression:
-            end = index + 1
-            escaped = False
-            in_class = False
-            while end < len(source):
-                char = source[end]
-                if not escaped:
-                    if char == "[":
-                        in_class = True
-                    elif char == "]":
-                        in_class = False
-                    elif char == "/" and not in_class:
-                        end += 1
-                        while end < len(source) and source[end].isalpha():
-                            end += 1
-                        break
-                    elif char == "\n":
-                        break
-                escaped = not escaped and char == "\\"
-                if char != "\\":
-                    escaped = False
-                end += 1
-            tokens.append(Token("regex", source[index:end], token_line, token_column))
-            column += end - index
-            index = end
-            previous_can_end_expression = True
-            continue
-        operator = next((value for value in ("===", "!==", "=>", "?.", "??", "&&", "||", "==", "!=", "<=", ">=", "**") if source.startswith(value, index)), current)
-        tokens.append(Token("punct", operator, token_line, token_column))
-        index += len(operator)
-        column += len(operator)
-        previous_can_end_expression = operator in {")", "]", "}"}
+                kind = "punct"
+            emit(node, kind, value)
+            return
+        for child in node.children:
+            visit(child)
+
+    visit(parsed.root)
     return tokens
 
 
@@ -361,76 +348,13 @@ def assignment_target(tokens: list[Token], call_start: int) -> str | None:
 
 
 def token_function_scopes(tokens: list[Token]) -> list[str]:
-    """Assign tokens to their nearest lexical function body.
-
-    This deliberately remains a conservative structural parser. Unsupported
-    syntax stays in module scope and therefore cannot be promoted as a proved
-    flow. Tree-sitter or Joern can later replace these candidates with a CPG
-    witness without changing the fact schema.
-    """
-
-    scopes = ["module" for _ in tokens]
-
-    def matching_brace(open_index: int) -> int | None:
-        depth = 0
-        for cursor in range(open_index, len(tokens)):
-            if tokens[cursor].value == "{":
-                depth += 1
-            elif tokens[cursor].value == "}":
-                depth -= 1
-                if depth == 0:
-                    return cursor
-        return None
-
-    ranges: list[tuple[int, int, str]] = []
-    for index, token in enumerate(tokens):
-        if token.value not in {"function", "=>"}:
-            continue
-        open_index = next(
-            (
-                cursor
-                for cursor in range(index + 1, min(len(tokens), index + 160))
-                if tokens[cursor].value in {"{", ";"}
-            ),
-            None,
-        )
-        if open_index is None or tokens[open_index].value != "{":
-            continue
-        close_index = matching_brace(open_index)
-        if close_index is None:
-            continue
-        scope_id = f"function:{token.line}:{token.column}:{index}"
-        ranges.append((open_index + 1, close_index, scope_id))
-    # Outer ranges are applied first, then inner ranges overwrite them.
-    for start, end, scope_id in sorted(ranges, key=lambda row: -(row[1] - row[0])):
-        for index in range(start, end):
-            scopes[index] = scope_id
-    return scopes
+    """Return Tree-sitter lexical scopes attached to each token."""
+    return [token.scope_id for token in tokens]
 
 
 def token_control_paths(tokens: list[Token]) -> list[list[str]]:
-    """Approximate block dominance without claiming a full CFG."""
-
-    paths: list[list[str]] = []
-    stack: list[str] = []
-    control_words = {"if", "else", "switch", "case", "for", "while", "try", "catch"}
-    for index, token in enumerate(tokens):
-        if token.value == "}":
-            if stack:
-                stack.pop()
-        paths.append(list(stack))
-        if token.value != "{":
-            continue
-        lookback = [
-            tokens[cursor].value
-            for cursor in range(max(0, index - 24), index)
-        ]
-        label = next(
-            (value for value in reversed(lookback) if value in control_words),
-            "block",
-        )
-        stack.append(f"{label}:{index}")
-    return paths
+    """Return syntax-ancestor control paths for each token."""
+    return [list(token.control_path) for token in tokens]
 
 
 def assignment_sources(tokens: list[Token], equals_index: int) -> tuple[list[str], bool]:
@@ -514,7 +438,12 @@ def scan_javascript(
     if size > maximum_bytes:
         return [], [inventory]
     source = path.read_text(encoding="utf-8", errors="replace")
-    tokens = lex_javascript(source)
+    language = (
+        "tsx" if path.suffix.lower() == ".tsx"
+        else "typescript" if path.suffix.lower() in {".ts", ".mts", ".cts"}
+        else "javascript"
+    )
+    tokens = lex_javascript(source, language=language)
     scope_ids = token_function_scopes(tokens)
     control_paths = token_control_paths(tokens)
     facts: list[dict[str, Any]] = []
@@ -1238,6 +1167,41 @@ def build_relations(root: Path, facts: list[dict[str, Any]]) -> list[dict[str, A
                         ),
                     }
                 )
+    module_identities = [row for row in facts if row["kind"] == "module-identity"]
+    identity_uses = [row for row in facts if row["kind"] == "module-identity-use"]
+    for use in identity_uses:
+        for identity in module_identities:
+            if str(use.get("identity")) != str(identity.get("identity")):
+                continue
+            relations.append({
+                "id": stable_id("FR", "manifest-module-identity", use["id"], identity["id"]),
+                "kind": "manifest-module-identity",
+                "sourceFact": use["id"],
+                "manifestFact": identity["id"],
+                "sourceModule": use.get("source"),
+                "identity": use.get("identity"),
+                "chunks": identity.get("chunks", []),
+                "status": "manifest-linked-runtime-chunk-confirmation-required",
+            })
+    server_references = [
+        row for row in facts if row["kind"] == "server-reference-identity"
+    ]
+    calls = [row for row in facts if row["kind"] == "call-operation"]
+    for reference in server_references:
+        identity = str(reference.get("identity") or "")
+        for call in calls:
+            if identity and identity in {str(value) for value in call.get("literalArguments", [])}:
+                relations.append({
+                    "id": stable_id("FR", "server-action-manifest-binding", reference["id"], call["id"]),
+                    "kind": "server-action-manifest-binding",
+                    "manifestFact": reference["id"],
+                    "callFact": call["id"],
+                    "sourceModule": call.get("source"),
+                    "identity": identity,
+                    "workers": reference.get("workers", {}),
+                    "layer": reference.get("layer", {}),
+                    "status": "manifest-linked-server-action",
+                })
     adjacency: dict[str, set[str]] = {}
     for relation in relations:
         if relation["kind"] == "module-edge" and relation.get("targetModule"):

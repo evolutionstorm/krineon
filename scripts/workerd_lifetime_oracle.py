@@ -54,6 +54,10 @@ def evaluate(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     assessed_borrows: set[str] = set()
     assessed_pointers: set[str] = set()
     assessed_callbacks: set[str] = set()
+    continuations: dict[str, dict[str, Any]] = {}
+    ownership_suspensions: dict[str, dict[str, Any]] = {}
+    assessed_continuations: set[str] = set()
+    assessed_ownership: set[str] = set()
 
     def add(
         outcome: str,
@@ -198,6 +202,56 @@ def evaluate(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
             context = str(event.get("context") or "")
             if callback and context:
                 scheduled[callback] = (context, event["traceLine"])
+        elif kind == "promise-suspend":
+            continuation = str(event.get("continuation") or "")
+            owner = str(event.get("owner") or obj)
+            if continuation and owner and event.get("generation") is not None:
+                continuations[continuation] = {
+                    "owner": owner,
+                    "generation": event.get("generation"),
+                    "capture": str(event.get("capture") or ""),
+                    "line": event["traceLine"],
+                }
+            else:
+                add("inconclusive", "async-continuation-capture", event, "suspension capture telemetry is incomplete", missing=["continuation", "owner", "generation"])
+        elif kind == "ownership-suspend":
+            owner = str(event.get("owner") or obj)
+            if owner and event.get("generation") is not None:
+                ownership_suspensions[owner] = {
+                    "generation": event.get("generation"), "line": event["traceLine"]
+                }
+            else:
+                add("inconclusive", "async-ownership-transfer", event, "ownership suspension telemetry is incomplete", missing=["owner", "generation"])
+        elif kind == "owner-release-or-generation":
+            if obj:
+                owner_generation[obj] = (
+                    "released" if event.get("released") is True else event.get("generation"),
+                    event["traceLine"],
+                )
+        elif kind == "continuation-enter":
+            continuation = str(event.get("continuation") or "")
+            suspended = continuations.get(continuation)
+            if suspended:
+                assessed_continuations.add(continuation)
+                current = owner_generation.get(suspended["owner"])
+                if current is None or current[1] <= suspended["line"]:
+                    add("inconclusive", "async-continuation-capture", event, "owner disposition after suspension was not observed", suspended["line"], ["owner-release-or-generation"])
+                elif current[0] == "released" or current[0] != suspended["generation"]:
+                    add("confirmed", "async-continuation-capture", event, "continuation entered after the captured owner was released or changed generation", suspended["line"])
+                else:
+                    add("preserved", "async-continuation-capture", event, "captured owner remained live at continuation entry", suspended["line"])
+        elif kind == "ownership-resume":
+            owner = str(event.get("owner") or obj)
+            suspended = ownership_suspensions.get(owner)
+            if suspended:
+                assessed_ownership.add(owner)
+                current = owner_generation.get(owner)
+                if current is None or current[1] <= suspended["line"]:
+                    add("inconclusive", "async-ownership-transfer", event, "owned value disposition at resume was not observed", suspended["line"], ["owner-generation"])
+                elif current[0] == "released" or current[0] != suspended["generation"]:
+                    add("confirmed", "async-ownership-transfer", event, "owned value resumed after release or generation change", suspended["line"])
+                else:
+                    add("preserved", "async-ownership-transfer", event, "owned value identity and generation survived suspension", suspended["line"])
 
         if kind == "callback-enter" and obj:
             if obj in dead:
@@ -232,6 +286,12 @@ def evaluate(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     for callback, (_, origin) in scheduled.items():
         if callback not in assessed_callbacks:
             add("inconclusive", "iocontext-affinity", terminal, "trace ended before callback execution or cancellation was observed", origin, ["callback-enter or callback-cancelled"])
+    for continuation, suspended in continuations.items():
+        if continuation not in assessed_continuations:
+            add("inconclusive", "async-continuation-capture", terminal, "trace ended before continuation entry or cancellation", suspended["line"], ["continuation-enter or continuation-cancelled"])
+    for owner, suspended in ownership_suspensions.items():
+        if owner not in assessed_ownership:
+            add("inconclusive", "async-ownership-transfer", terminal, "trace ended before ownership resume or disposal", suspended["line"], ["ownership-resume or ownership-dispose"])
     if not any(assessments.values()):
         add("inconclusive", "trace-coverage", terminal, "trace contains no complete lifetime experiment", missing=["family-specific event sequence"])
     return assessments

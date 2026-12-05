@@ -67,6 +67,35 @@ def smt_for_values(
     return smt, variables
 
 
+SUPPORTED_BIT_WIDTHS = {8, 16, 32, 64}
+
+
+def normalize_sort(raw: Any) -> str:
+    value = str(raw or "Int").strip()
+    shorthand = re.fullmatch(r"BitVec(?:\(|)?(8|16|32|64)\)?", value, re.I)
+    if shorthand:
+        return f"(_ BitVec {int(shorthand.group(1))})"
+    bitvec = re.fullmatch(r"\(_\s+BitVec\s+(8|16|32|64)\)", value)
+    if bitvec:
+        return f"(_ BitVec {int(bitvec.group(1))})"
+    if value in {"Int", "String"}:
+        return value
+    if value.startswith("(Array "):
+        parsed, consumed = _parse_sexpr(_sexpr_tokens(value))
+        if consumed and isinstance(parsed, list) and len(parsed) == 3 and parsed[0] == "Array":
+            index = normalize_sort(_sexpr_text(parsed[1]))
+            element = normalize_sort(_sexpr_text(parsed[2]))
+            return f"(Array {index} {element})"
+    raise RuntimeError(
+        "custom-smt sorts must be Int, String, (_ BitVec 8|16|32|64), or Array thereof"
+    )
+
+
+def bit_width(sort: str) -> int | None:
+    match = re.fullmatch(r"\(_ BitVec (8|16|32|64)\)", sort)
+    return int(match.group(1)) if match else None
+
+
 def custom_smt(spec: dict[str, Any]) -> tuple[str, list[str]]:
     variables = spec.get("variables")
     assertions = spec.get("assertions")
@@ -83,16 +112,29 @@ def custom_smt(spec: dict[str, Any]) -> tuple[str, list[str]]:
         name = str(variable.get("name") or "")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise RuntimeError(f"invalid custom-smt variable name: {name}")
-        if variable.get("sort", "Int") != "Int":
-            raise RuntimeError("custom-smt currently supports Int variables only")
+        sort = normalize_sort(variable.get("sort", "Int"))
         if name in names:
             raise RuntimeError(f"duplicate custom-smt variable: {name}")
         names.append(name)
-        declarations.append(f"(declare-const {name} Int)")
-        if "min" in variable:
-            bounds.append(f"(assert (>= {name} {int(variable['min'])}))")
-        if "max" in variable:
-            bounds.append(f"(assert (<= {name} {int(variable['max'])}))")
+        declarations.append(f"(declare-const {name} {sort})")
+        width = bit_width(sort)
+        if sort == "Int":
+            if "min" in variable:
+                bounds.append(f"(assert (>= {name} {int(variable['min'])}))")
+            if "max" in variable:
+                bounds.append(f"(assert (<= {name} {int(variable['max'])}))")
+        elif width is not None:
+            if "min" in variable:
+                bounds.append(f"(assert (bvuge {name} {bv_literal(int(variable['min']), width)}))")
+            if "max" in variable:
+                bounds.append(f"(assert (bvule {name} {bv_literal(int(variable['max']), width)}))")
+        elif sort == "String":
+            if "minLength" in variable:
+                bounds.append(f"(assert (>= (str.len {name}) {int(variable['minLength'])}))")
+            if "maxLength" in variable:
+                bounds.append(f"(assert (<= (str.len {name}) {int(variable['maxLength'])}))")
+        elif "min" in variable or "max" in variable:
+            raise RuntimeError("Array variables do not accept numeric min/max bounds")
     normalized_assertions: list[str] = []
     for assertion in assertions:
         value = str(assertion).strip()
@@ -129,18 +171,87 @@ def smt_for_spec(spec: dict[str, Any]) -> tuple[str, list[str]]:
     )
 
 
-def parse_model(output: str, variables: list[str]) -> dict[str, int]:
+def _sexpr_tokens(value: str) -> list[str]:
+    return re.findall(r'"(?:\\.|[^"\\])*"|\(|\)|[^\s()]+', value)
+
+
+def _parse_sexpr(tokens: list[str], index: int = 0) -> tuple[Any, int]:
+    if index >= len(tokens):
+        raise RuntimeError("truncated Z3 S-expression")
+    token = tokens[index]
+    if token != "(":
+        return token, index + 1
+    values: list[Any] = []
+    index += 1
+    while index < len(tokens) and tokens[index] != ")":
+        item, index = _parse_sexpr(tokens, index)
+        values.append(item)
+    if index >= len(tokens):
+        raise RuntimeError("unterminated Z3 S-expression")
+    return values, index + 1
+
+
+def _sexpr_text(value: Any) -> str:
+    if isinstance(value, list):
+        return "(" + " ".join(_sexpr_text(item) for item in value) + ")"
+    return str(value)
+
+
+def _model_atom(value: Any) -> Any:
+    if isinstance(value, str):
+        if re.fullmatch(r"-?\d+", value):
+            return int(value)
+        if value.startswith("#x"):
+            return int(value[2:], 16)
+        if value.startswith("#b"):
+            return int(value[2:], 2)
+        if value.startswith('"'):
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError:
+                return value[1:-1]
+        return value
+    if isinstance(value, list) and len(value) == 2 and value[0] == "-":
+        return -int(value[1])
+    if (
+        isinstance(value, list) and len(value) == 3 and value[0] == "_"
+        and isinstance(value[1], str) and value[1].startswith("bv")
+    ):
+        return int(value[1][2:])
+    return {"smtlibValue": _sexpr_text(value)}
+
+
+def parse_model(output: str, variables: list[str]) -> dict[str, Any]:
     if not output.lstrip().startswith("sat"):
         raise RuntimeError(f"Z3 did not find a model: {output.strip()}")
-    values: dict[str, int] = {}
+    tokens = _sexpr_tokens(output[output.find("\n") + 1 :])
+    expression, _ = _parse_sexpr(tokens)
+    pairs = expression if isinstance(expression, list) else []
+    by_name = {
+        str(pair[0]): pair[1] for pair in pairs
+        if isinstance(pair, list) and len(pair) == 2
+    }
+    values: dict[str, Any] = {}
     for name in variables:
-        match = re.search(
-            rf"\({re.escape(name)}\s+(?:(-?\d+)|\(-\s+(\d+)\))\)", output
-        )
-        if not match:
+        if name not in by_name:
             raise RuntimeError(f"Z3 output omitted {name}: {output.strip()}")
-        values[name] = int(match.group(1)) if match.group(1) else -int(match.group(2))
+        values[name] = _model_atom(by_name[name])
     return values
+
+
+def encode_model_value(value: Any, consumer_bits: int, sort: str) -> dict[str, Any]:
+    if isinstance(value, int):
+        result = encode_value(value, bit_width(sort) or consumer_bits)
+        result["sort"] = sort
+        return result
+    if isinstance(value, str):
+        return {
+            "sort": sort, "string": value,
+            "utf8Hex": value.encode("utf-8").hex(), "length": len(value),
+        }
+    if isinstance(value, dict):
+        return {"sort": sort, **value}
+    raise RuntimeError(f"unsupported Z3 model value for {sort}: {value!r}")
 
 
 def encode_value(value: int, consumer_bits: int) -> dict[str, Any]:
@@ -256,7 +367,15 @@ def solve(args: argparse.Namespace) -> dict[str, Any]:
     bits = int(spec.get("bits") or spec.get("consumerBits") or 64)
     if bits < 1 or bits > 256:
         raise RuntimeError("consumer bits must be between 1 and 256")
-    encoded = {name: encode_value(value, bits) for name, value in values.items()}
+    sorts = {
+        str(variable.get("name")): normalize_sort(variable.get("sort", "Int"))
+        for variable in spec.get("variables", [])
+        if isinstance(variable, dict) and variable.get("name")
+    }
+    encoded = {
+        name: encode_model_value(value, bits, sorts.get(name, "Int"))
+        for name, value in values.items()
+    }
     return {
         "schemaVersion": 2,
         "tool": "z3",
@@ -279,6 +398,13 @@ def solve(args: argparse.Namespace) -> dict[str, Any]:
 def emit_payloads(result: dict[str, Any], directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for name, encoded in result["model"].items():
+        if "decimalAscii" not in encoded:
+            if "utf8Hex" in encoded:
+                (directory / f"{name}.utf8.bin").write_bytes(bytes.fromhex(encoded["utf8Hex"]))
+            (directory / f"{name}.model.json").write_text(
+                json.dumps(encoded, indent=2) + "\n", encoding="utf-8"
+            )
+            continue
         (directory / f"{name}.decimal.txt").write_text(
             encoded["decimalAscii"] + "\n", encoding="ascii"
         )

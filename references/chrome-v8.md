@@ -55,6 +55,9 @@ Create at least three builds of the same pinned revision:
 
 - `release`: closest practical engine behavior to production;
 - `asan`: release-style build with AddressSanitizer;
+- `ubsan`: build with UndefinedBehaviorSanitizer;
+- `tsan`: race-focused build with ThreadSanitizer;
+- `msan`: uninitialized-read-focused build with MemorySanitizer;
 - `debug`: checks and invariant diagnostics;
 - optional `jitless`: a useful negative control, not a replacement for a
   source-level explanation;

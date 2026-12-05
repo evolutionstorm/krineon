@@ -13,6 +13,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+try:
+    from .source_ast import AstUnavailable, ancestors, descendants, parse_source, walk
+except ImportError:  # Direct script execution.
+    from source_ast import AstUnavailable, ancestors, descendants, parse_source, walk
+
 
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 MACHINE_KINDS = {
@@ -323,6 +328,231 @@ def _iter_source_files(
     return files, skipped
 
 
+TYPE_NODES = {
+    "class_declaration", "class_definition", "class_specifier", "struct_specifier",
+    "impl_item", "interface_declaration", "type_declaration",
+}
+FUNCTION_NODES = {
+    "function_definition", "function_declaration", "method_definition",
+    "method_declaration", "function_item", "function_definition_item",
+}
+ASSIGNMENT_NODES = {
+    "assignment_expression", "assignment", "augmented_assignment_expression",
+    "assignment_statement", "short_var_declaration", "let_declaration",
+}
+GUARD_NODES = {
+    "if_statement", "while_statement", "for_statement", "switch_statement",
+    "match_expression", "match_statement", "conditional_expression",
+}
+IDENTIFIER_NODES = {
+    "identifier", "field_identifier", "property_identifier", "type_identifier",
+    "shorthand_property_identifier", "constant", "identifier_pattern",
+}
+ENUM_NODES = {"enum_specifier", "enum_declaration", "enum_item"}
+ENUM_VALUE_NODES = {"enumerator", "enum_variant", "enum_member"}
+
+
+def _node_symbol(parsed: Any, node: Any) -> str:
+    name = node.child_by_field_name("name")
+    if name is None:
+        name = next(
+            (child for child in descendants(node, *IDENTIFIER_NODES)), None
+        )
+    return parsed.text(name).strip() if name is not None else "<anonymous>"
+
+
+def _enclosing_symbol(parsed: Any, node: Any, kinds: set[str]) -> str | None:
+    owner = next((parent for parent in ancestors(node) if parent.type in kinds), None)
+    return _node_symbol(parsed, owner) if owner is not None else None
+
+
+def _lhs_and_rhs(node: Any) -> tuple[Any | None, Any | None]:
+    left = node.child_by_field_name("left") or node.child_by_field_name("name")
+    right = node.child_by_field_name("right") or node.child_by_field_name("value")
+    named = node.named_children
+    if left is None and named:
+        left = named[0]
+    if right is None and len(named) > 1:
+        right = named[-1]
+    return left, right
+
+
+def _field_name(text: str) -> str | None:
+    names = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)
+    if not names:
+        return None
+    ignored = {"this", "self", "super", "const", "let", "var", "mut"}
+    retained = [name for name in names if name not in ignored]
+    return retained[-1] if retained else names[-1]
+
+
+def _value_token(text: str) -> str:
+    value = text.strip().rstrip(";,)")
+    quoted = re.fullmatch(r"[rubfRUBF]*(['\"])(.*)\1", value, re.S)
+    if quoted:
+        return " ".join(quoted.group(2).split())[:128]
+    names = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|-?\d+", value)
+    return (names[-1] if names else value)[:128]
+
+
+def _ast_state_candidates(
+    *, parsed: Any, relative: str, language: str, digest: str
+) -> list[dict[str, Any]]:
+    """Extract state facts from syntax nodes, including non-state-named fields."""
+    rows: dict[str, dict[str, Any]] = {}
+
+    def row_for(identity: str, kind: str, symbol: str | None) -> dict[str, Any]:
+        if identity not in rows:
+            rows[identity] = _new_candidate(relative, language, identity, kind, symbol)
+            rows[identity]["astProvider"] = parsed.provider
+            rows[identity]["stateMutatingMethods"] = []
+            rows[identity]["dominatingGuards"] = []
+            rows[identity]["switchArms"] = []
+        return rows[identity]
+
+    enum_values: dict[str, list[str]] = {}
+    for enum in (node for node in walk(parsed.root) if node.type in ENUM_NODES):
+        symbol = _node_symbol(parsed, enum)
+        values: list[str] = []
+        for member in descendants(enum, *ENUM_VALUE_NODES):
+            value = _node_symbol(parsed, member)
+            if value != "<anonymous>" and value not in values:
+                values.append(value)
+        if not values:
+            direct_ids = [
+                parsed.text(node) for node in descendants(enum, *IDENTIFIER_NODES)
+            ]
+            values = [value for value in direct_ids if value != symbol]
+        enum_values[symbol] = values
+        row = row_for(f"enum:{symbol}", "explicit", symbol)
+        for value in values:
+            _append_unique(row["observedStateTokens"], value)
+        evidence = {
+            "kind": "source", "reference": _source_reference(relative, parsed.line(enum)),
+            "observation": _source_observation(parsed.text(enum)), "fileSha256": digest,
+            "astNode": enum.type,
+        }
+        _append_unique(row["evidence"], evidence)
+
+    mutations: dict[str, int] = {}
+    for node in walk(parsed.root):
+        if node.type not in ASSIGNMENT_NODES:
+            continue
+        left, right = _lhs_and_rhs(node)
+        if left is None or right is None:
+            continue
+        field = _field_name(parsed.text(left))
+        if not field:
+            continue
+        owner = _enclosing_symbol(parsed, node, TYPE_NODES)
+        symbol = f"{owner}::{field}" if owner else field
+        method = _enclosing_symbol(parsed, node, FUNCTION_NODES)
+        rhs_text = parsed.text(right)
+        token = _value_token(rhs_text)
+        identity = f"field:{symbol}"
+        row = row_for(identity, "explicit", symbol)
+        reference = _source_reference(relative, parsed.line(node))
+        observation = _source_observation(parsed.text(node))
+        _append_unique(row["observedStateTokens"], token)
+        _append_unique(row["transitionSignals"], {
+            "reference": reference, "operation": node.type,
+            "toCandidate": token, "method": method, "observation": observation,
+        })
+        if method:
+            _append_unique(row["stateMutatingMethods"], method)
+        for guard in (parent for parent in ancestors(node) if parent.type in GUARD_NODES):
+            condition = guard.child_by_field_name("condition") or guard.child_by_field_name("value")
+            guard_text = _source_observation(parsed.text(condition or guard))
+            signal = {
+                "reference": _source_reference(relative, parsed.line(guard)),
+                "method": method, "guard": guard_text, "astNode": guard.type,
+            }
+            _append_unique(row["dominatingGuards"], signal)
+            _append_unique(row["guardSignals"], {
+                "reference": signal["reference"], "comparedWith": "unresolved",
+                "observation": guard_text, "dominatesMutation": reference,
+            })
+        for arm in (
+            parent for parent in ancestors(node)
+            if parent.type in {"case_statement", "match_arm", "switch_case"}
+        ):
+            _append_unique(row["switchArms"], {
+                "reference": _source_reference(relative, parsed.line(arm)),
+                "observation": _source_observation(parsed.text(arm)),
+            })
+        _append_unique(row["evidence"], {
+            "kind": "source", "reference": reference, "observation": observation,
+            "fileSha256": digest, "astNode": node.type,
+        })
+        mutations[identity] = mutations.get(identity, 0) + 1
+
+    # Guards can live in methods separate from the mutator. Link comparisons to
+    # a field candidate by syntax, not by a state/status naming convention.
+    for node in walk(parsed.root):
+        if node.type not in {
+            "binary_expression", "comparison_operator", "relational_expression",
+            "equality_expression", "match_expression", "switch_statement",
+        }:
+            continue
+        expression = parsed.text(node)
+        for identity, row in rows.items():
+            symbol = str(row.get("symbol") or "")
+            field = symbol.split("::")[-1]
+            if identity.startswith("field:") and re.search(rf"\b{re.escape(field)}\b", expression):
+                reference = _source_reference(relative, parsed.line(node))
+                _append_unique(row["guardSignals"], {
+                    "reference": reference, "comparedWith": "AST expression",
+                    "method": _enclosing_symbol(parsed, node, FUNCTION_NODES),
+                    "observation": _source_observation(expression),
+                })
+                _append_unique(row["evidence"], {
+                    "kind": "source", "reference": reference,
+                    "observation": _source_observation(expression),
+                    "fileSha256": digest, "astNode": node.type,
+                })
+
+    # Syntax-aware identifier co-occurrence retains broad family discovery
+    # without scanning comments, strings, or arbitrary source lines.
+    identifier_signals = [
+        (parsed.line(node), parsed.text(node))
+        for node in walk(parsed.root) if node.type in IDENTIFIER_NODES
+    ]
+    for family, patterns in IMPLICIT_FAMILIES.items():
+        pattern_hits: list[list[tuple[int, str]]] = []
+        for pattern in patterns:
+            hits = [(line, value) for line, value in identifier_signals if pattern.search(value)]
+            if not hits:
+                pattern_hits = []
+                break
+            pattern_hits.append(hits)
+        if not pattern_hits:
+            continue
+        row = row_for(f"implicit:{family}", family, None)
+        for hits in pattern_hits:
+            for line, value in hits[:4]:
+                signal = {
+                    "reference": _source_reference(relative, line), "family": family,
+                    "observation": value, "astNode": "identifier",
+                }
+                _append_unique(row["implicitSignals"], signal)
+                _append_unique(row["evidence"], {
+                    "kind": "source", "reference": signal["reference"],
+                    "observation": value, "fileSha256": digest,
+                    "astNode": "identifier",
+                })
+
+    # Drop one-off non-enum assignments with no guard; they are ordinary data,
+    # not a credible state machine. Distinct values or control use make them a
+    # candidate even when the field is named `kind`, `cursor`, or `generation`.
+    return [
+        row for identity, row in rows.items()
+        if not identity.startswith("field:")
+        or len(row["observedStateTokens"]) >= 2
+        or bool(row["guardSignals"])
+        or mutations.get(identity, 0) >= 2
+    ]
+
+
 def discover_state_machines(
     source_root: Path,
     *,
@@ -345,6 +575,8 @@ def discover_state_machines(
     languages: dict[str, int] = {}
     skipped: list[dict[str, str]] = []
     bytes_scanned = 0
+    ast_files = 0
+    degraded_files: list[dict[str, str]] = []
 
     def candidate_for(
         relative: str,
@@ -385,6 +617,25 @@ def discover_state_machines(
         languages[language] = languages.get(language, 0) + 1
         bytes_scanned += len(raw)
         digest = hashlib.sha256(raw).hexdigest()
+        grammar = {
+            "c-header": "cpp", "cpp-header": "cpp",
+            "objective-c": "c", "objective-cpp": "cpp",
+        }.get(language, language)
+        try:
+            parsed = parse_source(raw, language=grammar, path=relative)
+            ast_rows = _ast_state_candidates(
+                parsed=parsed, relative=relative, language=language, digest=digest
+            )
+        except AstUnavailable as exc:
+            degraded_files.append({"path": relative, "reason": str(exc)})
+        else:
+            ast_files += 1
+            for row in ast_rows:
+                candidates[(relative, row["id"])] = row
+            continue
+
+        # Explicit degraded mode for source languages without an installed
+        # grammar. Results from this path never carry astProvider metadata.
         family_hits: dict[str, dict[int, list[tuple[int, str]]]] = {
             family: {} for family in IMPLICIT_FAMILIES
         }
@@ -519,7 +770,7 @@ def discover_state_machines(
     retained = ranked[:max_candidates]
     return {
         "schemaVersion": 1,
-        "extractor": "krineon-universal-state-machine-source-v1",
+        "extractor": "krineon-universal-state-machine-ast-v2",
         "generatedAt": utc_now(),
         "sourceRoot": str(root),
         "revision": revision,
@@ -530,10 +781,13 @@ def discover_state_machines(
         "languages": dict(sorted(languages.items())),
         "excludedDirectories": sorted(excluded),
         "skippedFiles": skipped[:500],
+        "astFilesScanned": ast_files,
+        "degradedLexicalFiles": degraded_files[:500],
         "candidateCountBeforeLimit": len(ranked),
         "candidates": retained,
         "limitations": [
-            "lexical source signals do not establish function-scoped data flow or reachability",
+            "AST source signals do not by themselves establish cross-function reachability",
+            "languages without an installed Tree-sitter grammar use an explicitly recorded lexical fallback",
             "state tokens do not prove a transition between two concrete states",
             "implicit family co-occurrence is a prioritization hint, not an invariant failure",
             "generated, oversized, binary, excluded, and unsupported-language files require separate review",
@@ -545,7 +799,7 @@ def discover_state_machines(
 def empty_discovery(revision: str) -> dict[str, Any]:
     return {
         "schemaVersion": 1,
-        "extractor": "krineon-universal-state-machine-source-v1",
+        "extractor": "krineon-universal-state-machine-ast-v2",
         "generatedAt": "",
         "sourceRoot": "",
         "revision": revision,
@@ -556,6 +810,8 @@ def empty_discovery(revision: str) -> dict[str, Any]:
         "languages": {},
         "excludedDirectories": sorted(DEFAULT_EXCLUDED_DIRECTORIES),
         "skippedFiles": [],
+        "astFilesScanned": 0,
+        "degradedLexicalFiles": [],
         "candidateCountBeforeLimit": 0,
         "candidates": [],
         "limitations": [],

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Extract API-operation candidates from acquired client artifacts without executing them.
+"""Extract API-operation candidates from acquired client ASTs without executing them.
 
-The extractor uses Krineon's structural JavaScript tokenizer plus a bounded
-expression/call AST for supported syntax. Unsupported or dynamic expressions
-remain symbolic. Literal strings are hints and cannot become confirmed
-endpoints without a resolved call or runtime observation.
+Tree-sitter supplies JavaScript/TypeScript syntax and lexical scopes. A bounded
+resolver links import/export edges across acquired chunks; unsupported or
+dynamic expressions remain symbolic and can never become confirmed endpoints
+without a runtime observation.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ try:
         decode_source_map,
         dotted_name,
         lex_javascript,
+        manifest_facts,
         scan_javascript,
     )
     from .semantic_ir import stable_id
@@ -37,6 +38,7 @@ except ImportError:
         decode_source_map,
         dotted_name,
         lex_javascript,
+        manifest_facts,
         scan_javascript,
     )
     from semantic_ir import stable_id
@@ -141,30 +143,22 @@ def identifiers(tokens: list[Token]) -> list[str]:
     return sorted({token.value for token in tokens if token.kind == "identifier" and token.value not in ignored})
 
 
-class ScopedBindings:
-    """Conservative lexical bindings keyed by token position and brace scope."""
+class AstBindings:
+    """Lexical bindings keyed by Tree-sitter scopes attached to tokens."""
 
     def __init__(self, tokens: list[Token]):
-        self.scopes: list[int] = []
-        self.parents: dict[int, int | None] = {0: None}
-        self.values: dict[tuple[int, str], list[tuple[int, str | None]]] = {}
-        stack = [0]
-        next_scope = 1
+        self.scopes = [token.scope_id for token in tokens]
+        self.parents: dict[str, str | None] = {"module": None}
+        self.values: dict[tuple[str, str], list[tuple[int, str | None]]] = {}
         for token in tokens:
-            self.scopes.append(stack[-1])
-            if token.value == "{":
-                self.parents[next_scope] = stack[-1]
-                stack.append(next_scope)
-                next_scope += 1
-            elif token.value == "}" and len(stack) > 1:
-                stack.pop()
+            self.parents.setdefault(token.scope_id, token.parent_scope_id)
 
     def assign(self, index: int, name: str, value: str | None) -> None:
-        scope = self.scopes[min(max(index, 0), len(self.scopes) - 1)] if self.scopes else 0
+        scope = self.scopes[min(max(index, 0), len(self.scopes) - 1)] if self.scopes else "module"
         self.values.setdefault((scope, name), []).append((index, value))
 
     def lookup(self, index: int, name: str) -> str | None:
-        scope = self.scopes[min(max(index, 0), len(self.scopes) - 1)] if self.scopes else 0
+        scope = self.scopes[min(max(index, 0), len(self.scopes) - 1)] if self.scopes else "module"
         while scope is not None:
             candidates = [
                 row for row in self.values.get((scope, name), []) if row[0] < index
@@ -179,18 +173,18 @@ class ScopedBindings:
 
 
 def binding_value(
-    bindings: dict[str, str] | ScopedBindings,
+    bindings: dict[str, str] | AstBindings,
     name: str,
     at_index: int | None,
 ) -> str | None:
-    if isinstance(bindings, ScopedBindings):
+    if isinstance(bindings, AstBindings):
         return bindings.lookup(at_index if at_index is not None else len(bindings.scopes), name)
     return bindings.get(name)
 
 
 def resolve_expression(
     tokens: list[Token],
-    constants: dict[str, str] | ScopedBindings,
+    constants: dict[str, str] | AstBindings,
     *,
     maximum_depth: int = 8,
     at_index: int | None = None,
@@ -250,7 +244,7 @@ def resolve_expression(
 
 def resolve_url_expression(
     tokens: list[Token],
-    constants: dict[str, str] | ScopedBindings,
+    constants: dict[str, str] | AstBindings,
     artifact_url: str,
     *,
     at_index: int | None = None,
@@ -375,9 +369,9 @@ def literal_kind(value: str) -> str:
     return "literal-candidate"
 
 
-def constants_and_clients(tokens: list[Token]) -> tuple[ScopedBindings, ScopedBindings]:
-    constants = ScopedBindings(tokens)
-    clients = ScopedBindings(tokens)
+def constants_and_clients(tokens: list[Token]) -> tuple[AstBindings, AstBindings]:
+    constants = AstBindings(tokens)
+    clients = AstBindings(tokens)
     for index, token in enumerate(tokens):
         if token.value != "=" or index < 1 or tokens[index - 1].kind != "identifier":
             continue
@@ -449,7 +443,7 @@ def wrapper_names(tokens: list[Token]) -> set[str]:
 
 def wrapper_url_templates(
     tokens: list[Token],
-    constants: dict[str, str] | ScopedBindings,
+    constants: dict[str, str] | AstBindings,
     wrappers: set[str],
 ) -> dict[str, dict[str, Any]]:
     """Resolve small arrow wrappers without evaluating application code."""
@@ -507,7 +501,7 @@ def wrapper_url_templates(
 def graphql_operation_from_tokens(
     query_tokens: list[Token],
     operation_name_tokens: list[Token],
-    constants: dict[str, str] | ScopedBindings,
+    constants: dict[str, str] | AstBindings,
     *,
     at_index: int,
 ) -> tuple[str, list[str]]:
@@ -551,8 +545,8 @@ def body_object_tokens(tokens: list[Token]) -> list[Token]:
 def call_candidates(
     *,
     tokens: list[Token],
-    constants: dict[str, str] | ScopedBindings,
-    clients: dict[str, str] | ScopedBindings,
+    constants: dict[str, str] | AstBindings,
+    clients: dict[str, str] | AstBindings,
     wrappers: set[str],
     wrapper_templates: dict[str, dict[str, Any]],
     artifact: dict[str, Any],
@@ -586,7 +580,14 @@ def call_candidates(
         graphql_operation = ""
         operation_dependencies: list[str] = []
         rpc_action = ""
-        if callee == "fetch" or leaf in wrappers:
+        if leaf in {"createServerReference", "registerServerReference"}:
+            kind = "server-action"
+            method = "POST"
+            rpc_action = (
+                resolve_expression(args[0], constants, at_index=index)[0]
+                if args else "{unresolved-server-action}"
+            )
+        elif callee == "fetch" or leaf in wrappers:
             kind, method = "http-api", "GET"
             url_tokens = args[0] if args else []
             if len(args) > 1:
@@ -621,6 +622,19 @@ def call_candidates(
             kind = "websocket" if leaf == "WebSocket" else "event-stream"
             method = "CONNECT" if leaf == "WebSocket" else "GET"
             url_tokens = args[0] if args else []
+        elif leaf.startswith("$ACTION_") or callee.startswith("$ACTION_"):
+            kind = "server-action"
+            method = "POST"
+            rpc_action = callee
+        elif leaf in {"useMutation", "useQuery", "useSubscription"}:
+            is_trpc = bool(re.search(r"(?:^|\.)(?:trpc|tRPC)(?:\.|$)", callee))
+            kind = "rpc" if is_trpc else "graphql"
+            method = "POST"
+            rpc_action = receiver if is_trpc else ""
+            operation_tokens = args[0] if args else []
+            graphql_operation, operation_dependencies = graphql_operation_from_tokens(
+                operation_tokens, [], constants, at_index=index
+            )
         elif leaf in {"query", "mutate", "subscribe"} or "graphql" in callee.lower():
             kind = "graphql"
             method = "POST"
@@ -944,6 +958,48 @@ def extract(manifest_path: Path, root: Path) -> dict[str, Any]:
     unresolved: list[dict[str, Any]] = []
     framework_fact_count = 0
     framework_relation_count = 0
+    # Parse the complete acquired artifact set before resolving any one module.
+    # This makes import/export and chunk edges available to custom-client,
+    # tRPC, GraphQL, and Server Action resolution.
+    facts_by_source: dict[str, list[dict[str, Any]]] = {}
+    tokens_by_source: dict[str, list[Token]] = {}
+    wrappers_by_source: dict[str, set[str]] = {}
+    templates_by_source: dict[str, dict[str, dict[str, Any]]] = {}
+    all_framework_facts: list[dict[str, Any]] = []
+    for item in artifacts:
+        if not isinstance(item, dict) or item.get("retrievalApproved") is not True:
+            raise WebContractError("every artifact requires reviewed retrievalApproved=true")
+        item_path = ensure_under(root, str(item.get("path") or ""))
+        item_payload = item_path.read_bytes()
+        item_hash = sha256_bytes(item_payload)
+        if str(item.get("sha256") or item_hash) != item_hash:
+            raise WebContractError(f"artifact hash mismatch: {item_path}")
+        if item_path.suffix.lower() == ".json":
+            item_tokens = []
+            item_facts = manifest_facts(item_path, root)
+        else:
+            item_source = item_payload.decode("utf-8", errors="replace")
+            item_language = (
+                "tsx" if item_path.suffix.lower() == ".tsx"
+                else "typescript" if item_path.suffix.lower() in {".ts", ".mts", ".cts"}
+                else "javascript"
+            )
+            item_tokens = lex_javascript(item_source, language=item_language)
+            item_facts, _ = scan_javascript(
+                item_path, root, "acquired-client-artifact", set(), set(), MAX_ARTIFACT_BYTES
+            )
+        relative = item_path.relative_to(root).as_posix()
+        item_constants, _item_clients = constants_and_clients(item_tokens)
+        item_wrappers = wrapper_names(item_tokens)
+        facts_by_source[relative] = item_facts
+        tokens_by_source[relative] = item_tokens
+        wrappers_by_source[relative] = item_wrappers
+        templates_by_source[relative] = wrapper_url_templates(
+            item_tokens, item_constants, item_wrappers
+        )
+        all_framework_facts.extend(item_facts)
+    all_framework_relations = build_relations(root, all_framework_facts)
+
     for artifact in artifacts:
         if not isinstance(artifact, dict) or artifact.get("retrievalApproved") is not True:
             raise WebContractError("every artifact requires reviewed retrievalApproved=true")
@@ -953,22 +1009,30 @@ def extract(manifest_path: Path, root: Path) -> dict[str, Any]:
         expected = str(artifact.get("sha256") or content_hash)
         if expected != content_hash:
             raise WebContractError(f"artifact hash mismatch: {path}")
-        source = payload.decode("utf-8", errors="replace")
-        tokens = lex_javascript(source)
-        framework_facts, _inventory = scan_javascript(
-            path,
-            root,
-            "acquired-client-artifact",
-            set(),
-            set(),
-            MAX_ARTIFACT_BYTES,
-        )
-        framework_relations = build_relations(root, framework_facts)
+        relative = path.relative_to(root).as_posix()
+        tokens = tokens_by_source[relative]
+        framework_facts = facts_by_source[relative]
+        framework_relations = [
+            relation for relation in all_framework_relations
+            if relation.get("sourceModule") == relative
+            or relation.get("targetModule") == relative
+            or relation.get("source") == relative
+        ]
         framework_fact_count += len(framework_facts)
         framework_relation_count += len(framework_relations)
         constants, clients = constants_and_clients(tokens)
-        wrappers = wrapper_names(tokens)
-        wrapper_templates = wrapper_url_templates(tokens, constants, wrappers)
+        wrappers = set(wrappers_by_source[relative])
+        wrapper_templates = dict(templates_by_source[relative])
+        for relation in all_framework_relations:
+            if relation.get("kind") != "cross-module-call" or relation.get("sourceModule") != relative:
+                continue
+            target = str(relation.get("targetModule") or "")
+            imported = str(relation.get("resolvedExport") or "")
+            local = str(relation.get("localBinding") or "")
+            if imported in wrappers_by_source.get(target, set()) and local:
+                wrappers.add(local)
+                if imported in templates_by_source.get(target, {}):
+                    wrapper_templates[local] = templates_by_source[target][imported]
         map_path = ensure_under(root, str(artifact["sourceMapPath"])) if artifact.get("sourceMapPath") else None
         rows = call_candidates(
             tokens=tokens,
@@ -1032,12 +1096,22 @@ def extract(manifest_path: Path, root: Path) -> dict[str, Any]:
                     "provenance": artifact.get("sourceMapProvenance", "not-observed"),
                 },
                 "astFrontend": {
-                    "kind": "bounded-structural-expression-and-call-ast",
+                    "kind": (
+                        "reviewed-chunk-manifest"
+                        if path.suffix.lower() == ".json"
+                        else "tree-sitter-js-ts-with-inter-module-resolution"
+                    ),
+                    "provider": (
+                        "json-manifest"
+                        if path.suffix.lower() == ".json"
+                        else "tree-sitter-language-pack"
+                    ),
                     "tokens": len(tokens),
                     "resolvedConstants": len(constants),
                     "customWrappers": sorted(wrappers),
                     "resolvedWrapperTemplates": sorted(wrapper_templates),
-                    "unsupportedSyntaxMayRemain": True,
+                    "interModuleEdges": len(framework_relations),
+                    "unsupportedDynamicResolutionMayRemain": True,
                 },
                 "frameworkAnalysis": {
                     "facts": len(framework_facts),

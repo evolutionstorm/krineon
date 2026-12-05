@@ -642,6 +642,7 @@ Prefer disposable local virtual machines or containers for unsafe targets.
 - [Research methodology](references/methodology.md)
 - [Install helper tools](references/install-tools.md)
 - [Language-specific static analysis](references/language-analysis.md)
+- [Compiler-backed extraction and boundary solving](references/compiler-backed-analysis.md)
 - [Fraunhofer AISEC CPG integration](references/aisec-cpg.md)
 - [Critical/RCE promotion contract](references/critical-rce.md)
 - [Orchestration and independent replay](references/orchestration.md)

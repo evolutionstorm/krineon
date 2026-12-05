@@ -1619,11 +1619,16 @@ def coordinator_reexecute_result(
     }
     if set(by_name) != {"baseline", "negative", "positive"}:
         raise SystemExit("coordinator replay requires baseline, negative, and positive")
-    control_kinds = {"stdout-not-contains-challenge", "no-memory-write"}
+    control_kinds = {
+        "stdout-not-contains-challenge", "no-memory-write",
+        "no-memory-read", "no-pointer-disclosure",
+    }
     positive_kinds = {
         "stdout-contains-challenge",
         "controlled-write",
         "controlled-pc",
+        "controlled-read",
+        "pointer-disclosure",
     }
     for name in ("baseline", "negative"):
         assertions = by_name[name].get("assertions")
