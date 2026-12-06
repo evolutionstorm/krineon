@@ -27,9 +27,6 @@ from source_ast import extract_guard_at_line
 from variant_hunter import hunt_variants, verify_patch_fix
 
 DEFAULT_SUITE_DIR = PROJECT / "benchmarks" / "suite"
-HARNESS = PROJECT / "scripts" / "research_harness.py"
-STATIC_PIPELINE = PROJECT / "scripts" / "static_analysis_pipeline.py"
-FUZZER_ORCHESTRATOR = PROJECT / "scripts" / "fuzzer_orchestrator.py"
 
 
 def utc_now() -> str:
@@ -37,32 +34,26 @@ def utc_now() -> str:
 
 
 def _init_temp_campaign(tmp_root: Path, name: str) -> Path:
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    from krineon.store import CampaignStore
+
     campaign = tmp_root / "campaign"
-    subprocess.run(
-        [
-            sys.executable,
-            str(HARNESS),
-            "init",
-            str(campaign),
-            "--target",
-            name,
-            "--repo",
-            f"https://example.invalid/benchmarks/{name}",
-            "--commit",
-            "b" * 40,
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    cpath = campaign / "campaign.json"
-    cdata = json.loads(cpath.read_text(encoding="utf-8"))
-    cdata["mode"] = "local-lab"
-    cdata["authorization"]["confirmed"] = True
-    cdata["authorization"]["allowedEnvironment"] = "local-benchmark-suite"
-    cdata["authorization"]["basis"] = "built-in Krineon QA benchmark suite"
-    cpath.write_text(json.dumps(cdata, indent=2) + "\n", encoding="utf-8")
+    with CampaignStore(campaign):
+        pass
+    cdata = {
+        "schemaVersion": 2,
+        "target": name,
+        "repo": f"https://example.invalid/benchmarks/{name}",
+        "commit": "b" * 40,
+        "mode": "local-lab",
+        "authorization": {
+            "confirmed": True,
+            "allowedEnvironment": "local-benchmark-suite",
+            "basis": "built-in Krineon QA benchmark suite",
+        },
+    }
+    (campaign / "campaign.json").write_text(json.dumps(cdata, indent=2) + "\n", encoding="utf-8")
     return campaign
 
 
@@ -150,17 +141,17 @@ def _run_case_static_uaf(case_dir: Path, spec: dict[str, Any]) -> dict[str, Any]
         return {"status": "skipped", "reason": "cppcheck unavailable"}
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="krineon-bench-03-") as tmp:
+        import contextlib
+        import io
+        from static_analysis_pipeline import main as static_pipeline_main
+
         campaign = _init_temp_campaign(Path(tmp), spec["id"])
-        proc = subprocess.run(
-            [sys.executable, str(STATIC_PIPELINE), "run", str(campaign), "--source", str(case_dir), "--timeout", "30"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = static_pipeline_main(["run", str(campaign), "--source", str(case_dir), "--timeout", "30"])
         static_ok = False
-        if proc.returncode == 0 and proc.stdout.strip():
-            run_rec = json.loads(Path(proc.stdout.strip().splitlines()[-1]).read_text(encoding="utf-8"))
+        if rc == 0 and out_buf.getvalue().strip():
+            run_rec = json.loads(Path(out_buf.getvalue().strip().splitlines()[-1]).read_text(encoding="utf-8"))
             leads = run_rec.get("leads", [])
             static_ok = any(
                 lead.get("tool") == "cppcheck"
@@ -206,19 +197,22 @@ def _run_case_smt_branch_barrier(case_dir: Path, spec: dict[str, Any]) -> dict[s
             text=True,
             timeout=60,
         )
+        import contextlib
+        import io
+        from fuzzer_orchestrator import main as fuzzer_orchestrator_main
+
         ev = tmp_path / "ev.txt"
         ev.write_text("libfuzzer-clang\n", encoding="utf-8")
-        subprocess.run(
-            [
-                sys.executable, str(FUZZER_ORCHESTRATOR), "register", str(campaign), "gate",
-                "--engine", "libfuzzer", "--target", str(fuzzer_bin), "--revision", "bench",
-                "--preinstrumented-kind", "libfuzzer-clang", "--instrumentation-evidence", str(ev),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            reg_rc = fuzzer_orchestrator_main(
+                [
+                    "register", str(campaign), "gate",
+                    "--engine", "libfuzzer", "--target", str(fuzzer_bin), "--revision", "bench",
+                    "--preinstrumented-kind", "libfuzzer-clang", "--instrumentation-evidence", str(ev),
+                ]
+            )
+        if reg_rc != 0:
+            raise RuntimeError("fuzzer_orchestrator register failed")
         cov_json = tmp_path / "cov.json"
         ln = int(spec["barrierLine"])
         cov_json.write_text(

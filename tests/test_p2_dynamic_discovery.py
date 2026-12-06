@@ -9,7 +9,6 @@ from pathlib import Path
 
 from scripts.binary_layout_analysis import calculate_layouts
 from scripts.harness_synthesizer import HarnessSynthesisError, synthesize
-from scripts.research_harness import campaign_lanes
 from scripts.runtime_feedback import decide, enrich_coverage_with_barriers
 
 
@@ -106,11 +105,6 @@ class CoverageBarrierTests(unittest.TestCase):
 
 
 class KernelAndBinaryHelpersTests(unittest.TestCase):
-    def test_kernel_profile_has_complete_approach_mapping(self) -> None:
-        lanes = campaign_lanes("kernel-sandbox")
-        self.assertEqual(lanes[0]["id"], "kernel-fixture-provenance")
-        self.assertIn("zero-day-variant", {lane["id"] for lane in lanes})
-
     def test_struct_and_slab_layout_is_calculated_not_guessed(self) -> None:
         layouts = calculate_layouts(
             {

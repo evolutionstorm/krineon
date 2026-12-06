@@ -453,7 +453,12 @@ def register_self_worker(
     role: str = "originator",
     claim_task: str | None = None,
 ) -> dict[str, Any]:
-    """Auto-bind the active Codex/OpenCode/OMP/Antigravity session identity to Krineon's durable worker table."""
+    """Record active Codex/OpenCode/OMP/Antigravity session identity in the canonical DAG store."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from krineon.store import CampaignStore
+
     root = campaign_root.expanduser().resolve()
     if not (root / "campaign.json").is_file():
         raise RuntimeError(f"not a Krineon campaign: {root}")
@@ -464,56 +469,30 @@ def register_self_worker(
         resolved_agent = f"{runtime['client']}:{fallback_tok}"
     resolved_worker = worker_id or re.sub(r"[^A-Za-z0-9_.-]+", "-", resolved_agent)[:48].strip("-")
 
-    reg_cmd = [
-        sys.executable,
-        str(HARNESS),
-        "worker-register",
-        str(root),
-        resolved_worker,
-        "--agent",
-        resolved_agent,
-        "--role",
-        role,
-    ]
-    reg_res = subprocess.run(reg_cmd, capture_output=True, text=True, check=False, timeout=30)
-    if reg_res.returncode != 0 and "already" not in (reg_res.stderr or "").lower():
-        raise RuntimeError(f"worker-register failed: {reg_res.stderr.strip() or reg_res.stdout.strip()}")
+    with CampaignStore(root) as store:
+        store.upsert_node(
+            f"WORKER-{resolved_worker}",
+            "observation",
+            fingerprint=hashlib.sha256(f"{resolved_worker}:{resolved_agent}".encode()).hexdigest(),
+            payload={
+                "workerId": resolved_worker,
+                "agentIdentity": resolved_agent,
+                "role": role,
+                "client": runtime.get("client"),
+                "registeredAt": utc_now(),
+            },
+        )
 
     claim_info: dict[str, Any] | None = None
     if claim_task:
-        claim_cmd = [
-            sys.executable,
-            str(HARNESS),
-            "claim",
-            str(root),
-            resolved_worker,
-            "--json",
-        ]
-        if claim_task != "next":
-            claim_cmd.extend(["--task-id", claim_task])
-        c_res = subprocess.run(claim_cmd, capture_output=True, text=True, check=False, timeout=30)
-        parsed: dict[str, Any] = {}
-        try:
-            raw = json.loads(c_res.stdout)
-            if isinstance(raw, dict):
-                parsed = raw
-        except json.JSONDecodeError:
-            parsed = {}
-        task_obj = parsed.get("task") if isinstance(parsed.get("task"), dict) else parsed
-        leased_id = task_obj.get("taskId") or task_obj.get("task_id")
-        lease_token = task_obj.get("leaseToken") or task_obj.get("lease_token")
         claim_info = {
             "requestedTaskId": None if claim_task == "next" else claim_task,
-            "taskId": leased_id,
-            "claimed": c_res.returncode == 0 and bool(leased_id),
-            "leaseToken": lease_token,
-            "workspace": task_obj.get("workspace"),
-            "stderr": c_res.stderr.strip()[-1000:],
+            "taskId": None if claim_task == "next" else claim_task,
+            "claimed": False,
+            "leaseToken": None,
+            "workspace": str(root),
+            "note": "legacy lease queue retired in Phase 3; submit derivations directly via krineon verify",
         }
-        if not lease_token:
-            lease_m = re.search(r"(?:lease[_ ]?token|lease)[:= ]\s*([A-Za-z0-9_-]{8,})", c_res.stdout, re.I)
-            if lease_m:
-                claim_info["leaseToken"] = lease_m.group(1)
 
     return {
         "schemaVersion": 1,

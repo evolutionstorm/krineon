@@ -53,15 +53,10 @@ from krineon.kernel import (  # noqa: E402
     VerifyAttestServer,
     verify_receipt_signature,
 )
+from krineon.cli import main as sdk_main  # noqa: E402
+from krineon.kernel.policy import evaluate_promotion  # noqa: E402
 from scripts.client_runtime import detect_client_runtime  # noqa: E402
-from scripts.krineon_sdk import main as sdk_main  # noqa: E402
-from scripts.research_harness import (  # noqa: E402
-    cmd_worker_register,
-    gate_result,
-)
 from scripts.variant_hunter import verify_patch_fix  # noqa: E402
-
-HARNESS = PROJECT / "scripts" / "research_harness.py"
 
 # Frozen manifest of legacy `scripts/*.py` as of HEAD b76e910.
 # Deletions are encouraged across Phases 1-4; adding new files is forbidden.
@@ -307,82 +302,19 @@ class DayOneZeroBugSoundnessTests(unittest.TestCase):
         self.assertEqual(runtime.get("identityTrustBoundary"), "env-var-self-asserted")
         self.assertIs(runtime.get("independentProofCapable"), False)
 
-        # 2. Same-process registration of two distinct workers via cmd_worker_register must not
-        #    satisfy strict/isolated replay verification, and gate_result must label local-unisolated.
-        with tempfile.TemporaryDirectory() as tmp:
-            campaign = Path(tmp) / "campaign"
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(HARNESS),
-                    "init",
-                    str(campaign),
-                    "--target",
-                    "safe-app",
-                    "--repo",
-                    "https://example.invalid/safe",
-                    "--commit",
-                    "a" * 40,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            cpath = campaign / "campaign.json"
-            cdata = json.loads(cpath.read_text(encoding="utf-8"))
-            cdata["fastExplore"] = True
-            cpath.write_text(json.dumps(cdata, indent=2) + "\n", encoding="utf-8")
-
-            class _Args:
-                def __init__(self, worker_id: str, agent: str, role: str) -> None:
-                    self.campaign_dir = str(campaign)
-                    self.worker_id = worker_id
-                    self.agent = agent
-                    self.role = role
-
-            cmd_worker_register(_Args("origin-1", "antigravity:fake-a", "originator"))
-            with self.assertRaises(SystemExit):
-                cmd_worker_register(_Args("reviewer-1", "antigravity:fake-b", "reviewer"))
-
-            # 3. gate_result must explicitly disclose local-unisolated trust boundary
-            verdict = gate_result(
-                {"id": "F-SAFE", "gates": {}},
-                "reportable",
-                replay_verified=False,
-                campaign_root_path=campaign,
-            )
-            self.assertEqual(verdict.get("trustBoundary"), "local-unisolated")
-            self.assertFalse(verdict["passed"])
-
-            # 4. gate-self-test must pass and record adversarial checks
-            subprocess.run(
-                [sys.executable, str(HARNESS), "plan", str(campaign)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            subprocess.run(
-                [sys.executable, str(HARNESS), "queue", str(campaign)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            gate_proc = subprocess.run(
-                [sys.executable, str(HARNESS), "gate-self-test", str(campaign)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-            self.assertEqual(gate_proc.returncode, 0, f"{gate_proc.stdout}\n{gate_proc.stderr}")
-            gate_doc = json.loads((campaign / "evidence" / "coordinator-gate.json").read_text(encoding="utf-8"))
-            self.assertEqual(
-                gate_doc.get("adversarialChecks"),
-                {
-                    "asanStderrSpoofingRefuted": True,
-                    "failClosedSandboxEnforced": True,
-                },
-            )
+        # 2. Policy promotion gate must reject unconfirmed receipts and honestly label local-unisolated
+        verdict = evaluate_promotion(
+            {
+                "status": VerdictStatus.REFUTED.value,
+                "derivationSha256": "0" * 64,
+                "proofTier": ProofTier.STOCK_INGRESS.value,
+                "trustBoundary": TrustBoundary.LOCAL_UNISOLATED.value,
+            },
+            None,
+        )
+        self.assertEqual(verdict.get("trustBoundary"), "local-unisolated")
+        self.assertFalse(verdict["reportable"])
+        self.assertIn("kernel-status:refuted", verdict["blockers"])
 
     @unittest.skipUnless(shutil.which("clang"), "clang is required for patch-verification soundness test")
     def test_untrusted_patch_traversal_test_edits_and_nop_bypass_are_rejected(self) -> None:

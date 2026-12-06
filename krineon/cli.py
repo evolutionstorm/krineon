@@ -1,13 +1,579 @@
-"""Installed CLI entry point.
+"""Unified Krineon CLI (`init`, `prepass`, `hunt`, `verify`, `suppress`, `export`).
 
-The legacy scripts remain import-compatible while functionality is moved behind
-package boundaries.  This shim gives users one stable executable during that
-migration.
+Preserves `--compact` single-line JSON output across Codex, OpenCode, OMP, and
+Antigravity while operating exclusively on the single CAS + 4-table DAG store
+and clean-room Proof Kernel.
 """
 
 from __future__ import annotations
 
-def main() -> int:
-    from scripts.krineon_sdk import main as sdk_main
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
 
-    return sdk_main()
+from krineon.export import export_markdown, export_sarif
+from krineon.kernel import (
+    IngressSpec,
+    KernelError,
+    OracleId,
+    PolicySignOff,
+    ProofKernel,
+    TargetKind,
+    TargetSpec,
+    VerdictStatus,
+    VerifyAttestClient,
+    evaluate_promotion,
+)
+from krineon.store import (
+    CampaignStore,
+    find_active_suppression,
+    hash_source_snippet,
+)
+
+_MANIFEST_FILENAMES = frozenset(
+    {
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "Cargo.lock",
+        "go.sum",
+        "poetry.lock",
+        "requirements.txt",
+        "pyproject.toml",
+        "CMakeLists.txt",
+        "Makefile",
+    }
+)
+
+
+def _emit(payload: Any, *, compact: bool) -> None:
+    if isinstance(payload, str):
+        print(payload, end="" if payload.endswith("\n") else "\n")
+        return
+    if compact:
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _campaign_dir(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "campaign", None) or os.environ.get("KRINEON_CAMPAIGN")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (Path.cwd() / ".krineon-campaign").resolve()
+
+
+def _kernel_state_dir(args: argparse.Namespace, campaign: Path) -> Path:
+    if getattr(args, "state_dir", None):
+        return Path(args.state_dir).expanduser().resolve()
+    return campaign / "store" / "verifier"
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        meta_path = campaign / "campaign.json"
+        meta = {
+            "schemaVersion": 2,
+            "target": args.target or campaign.name,
+            "mode": "local-lab" if args.confirm_local_lab else "source",
+            "source": str(Path(args.source).expanduser().resolve()) if args.source else "",
+            "revision": args.revision or "",
+            "commit": args.revision or "",
+            "authorization": {
+                "confirmed": bool(args.confirm_local_lab),
+                "allowedEnvironment": "local-lab" if args.confirm_local_lab else "",
+                "basis": "local-lab" if args.confirm_local_lab else "pending",
+            },
+        }
+        meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        out = store.summary()
+        out["target"] = meta["target"]
+    _emit(out, compact=args.compact)
+    return 0
+
+
+def _cmd_register_target(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    state_dir = _kernel_state_dir(args, campaign)
+    kernel = ProofKernel(state_dir)
+
+    if args.spec_json:
+        raw = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+        spec = TargetSpec.from_dict(raw)
+    else:
+        if not args.spec_id or not args.source or not args.revision:
+            raise ValueError("register-target requires --spec-json or (--spec-id, --source, --revision)")
+        baseline = Path(args.baseline).read_bytes() if args.baseline else b"ok\n"
+        spec = TargetSpec(
+            spec_id=args.spec_id,
+            kind=TargetKind(args.kind),
+            source_uri=args.source,
+            revision=args.revision,
+            ingress=IngressSpec(kind=args.ingress, custom_harness=bool(args.custom_harness)),
+            build_command=tuple(args.build_cmd or ()),
+            test_command=tuple(args.test_cmd or ()),
+            benign_baseline=baseline,
+            pinned_test_paths=tuple(args.pinned_test_path or ()),
+        )
+
+    spec_sha = kernel.registry.register(spec)
+    with CampaignStore(campaign) as store:
+        blob_sha = store.put_blob(
+            json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            media_type="application/json",
+        )
+        store.upsert_node(
+            f"SPEC-{spec.spec_id}",
+            "target_spec",
+            fingerprint=spec_sha,
+            payload={"specId": spec.spec_id, "kind": spec.kind.value, "proofTier": spec.compute_proof_tier().value},
+            blob_sha256=blob_sha,
+        )
+    _emit(
+        {
+            "specId": spec.spec_id,
+            "specSha256": spec_sha,
+            "proofTier": spec.compute_proof_tier().value,
+            "stateDir": str(state_dir),
+        },
+        compact=args.compact,
+    )
+    return 0
+
+
+def _cmd_prepass(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve()
+    if not source_root.is_dir():
+        raise ValueError(f"prepass source directory does not exist: {source_root}")
+
+    manifests: list[str] = []
+    source_files: list[str] = []
+    skipped_suppressed = 0
+    leads_written = 0
+
+    with CampaignStore(campaign) as store:
+        for path in sorted(source_root.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(source_root).as_posix()
+            if any(part.startswith(".") or part in {"node_modules", "__pycache__", "build", "dist"} for part in path.relative_to(source_root).parts):
+                continue
+            if path.name in _MANIFEST_FILENAMES:
+                manifests.append(rel)
+                digest = hash_source_snippet(source_root, rel) or hashlib.sha256(path.read_bytes()).hexdigest()
+                active_sup = find_active_suppression(
+                    store.conn,
+                    oracle_id="manifest-review",
+                    file_path=rel,
+                    source_root=source_root,
+                )
+                if active_sup is not None:
+                    skipped_suppressed += 1
+                    continue
+                node_id = f"LEAD-{hashlib.sha256(f'manifest:{rel}:{digest}'.encode()).hexdigest()[:16]}"
+                store.upsert_node(
+                    node_id,
+                    "lead",
+                    fingerprint=digest,
+                    payload={
+                        "stage": "prepass",
+                        "oracleId": "manifest-review",
+                        "filePath": rel,
+                        "kind": "manifest",
+                    },
+                )
+                leads_written += 1
+            elif path.suffix.lower() in {".c", ".cc", ".cpp", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts"}:
+                source_files.append(rel)
+
+    _emit(
+        {
+            "stage": "prepass",
+            "source": str(source_root),
+            "manifestsFound": len(manifests),
+            "sourceFilesIndexed": len(source_files),
+            "leadsWritten": leads_written,
+            "skippedSuppressed": skipped_suppressed,
+            "manifests": manifests[:50],
+        },
+        compact=args.compact,
+    )
+    return 0
+
+
+def _cmd_hunt(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve()
+    if not source_root.is_dir():
+        raise ValueError(f"hunt source directory does not exist: {source_root}")
+
+    # Direct Python import (zero sys.executable subprocess hops)
+    import contextlib
+    import io
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from scripts.static_analysis_pipeline import main as static_pipeline_main
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        rc = static_pipeline_main(["run", str(campaign), "--source", str(source_root), "--timeout", str(int(args.timeout))])
+    result: dict[str, Any] = {}
+    if rc == 0 and out_buf.getvalue().strip():
+        run_record_path = Path(out_buf.getvalue().strip().splitlines()[-1])
+        if run_record_path.is_file():
+            result = json.loads(run_record_path.read_text(encoding="utf-8"))
+    leads_recorded = 0
+    skipped_suppressed = 0
+    with CampaignStore(campaign) as store:
+        for item in result.get("leads", []) if isinstance(result, dict) else []:
+            file_path = str(item.get("file") or item.get("filePath") or "")
+            oracle_hint = str(item.get("oracleId") or item.get("ruleId") or "static-lead")
+            if file_path and find_active_suppression(
+                store.conn,
+                oracle_id=oracle_hint,
+                file_path=file_path,
+                source_root=source_root,
+            ):
+                skipped_suppressed += 1
+                continue
+            fp = hashlib.sha256(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
+            store.upsert_node(
+                f"LEAD-{fp[:16]}",
+                "lead",
+                fingerprint=fp,
+                payload={"stage": "hunt", "oracleId": oracle_hint, "filePath": file_path, "detail": item},
+            )
+            leads_recorded += 1
+
+    _emit(
+        {
+            "stage": "hunt",
+            "source": str(source_root),
+            "leadsRecorded": leads_recorded,
+            "skippedSuppressed": skipped_suppressed,
+        },
+        compact=args.compact,
+    )
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    oracle = OracleId(args.oracle)
+    witness_bytes = Path(args.witness).read_bytes()
+    patch_bytes = Path(args.patch).read_bytes() if args.patch else None
+    socket_path = args.socket or (
+        Path(os.environ["KRINEON_VERIFIER_SOCKET"])
+        if os.environ.get("KRINEON_VERIFIER_SOCKET")
+        else None
+    )
+
+    if socket_path is not None:
+        client = VerifyAttestClient(Path(socket_path))
+        receipt = client.verify(
+            args.spec_id,
+            oracle,
+            witness_bytes,
+            patch_diff=patch_bytes,
+            expected_spec_sha256=args.expected_spec_sha256,
+            repetitions=int(args.repetitions),
+        )
+    else:
+        state_dir = _kernel_state_dir(args, campaign)
+        kernel = ProofKernel(state_dir, timeout_seconds=float(args.timeout))
+        receipt = kernel.verify(
+            args.spec_id,
+            oracle,
+            witness_bytes,
+            patch_diff=patch_bytes,
+            expected_spec_sha256=args.expected_spec_sha256,
+            repetitions=int(args.repetitions),
+        ).to_dict()
+
+    with CampaignStore(campaign) as store:
+        verdict_row = store.record_receipt(
+            receipt,
+            file_path=str(args.file_path or ""),
+            start_line=int(args.start_line) if args.start_line is not None else None,
+        )
+
+    output: dict[str, Any] = dict(receipt)
+    output["verdictId"] = verdict_row["id"]
+    if args.policy_reviewer and args.policy_severity:
+        policy = PolicySignOff(
+            derivation_sha256=str(receipt.get("derivationSha256") or ""),
+            reviewer_id=args.policy_reviewer,
+            severity=args.policy_severity,
+            program_scope_confirmed=bool(args.confirm_scope),
+            allow_non_stock_tier=bool(args.allow_non_stock_tier),
+        )
+        output["promotion"] = evaluate_promotion(receipt, policy)
+
+    _emit(output, compact=args.compact)
+    return 0 if receipt.get("status") == VerdictStatus.CONFIRMED.value else 1
+
+
+def _cmd_suppress(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(campaign) as store:
+        if args.list_only:
+            items = store.list_suppressions(source_root=source_root)
+            _emit({"suppressions": items}, compact=args.compact)
+            return 0
+        if not args.oracle or not args.file_path or not args.justification:
+            raise ValueError("suppress requires --oracle, --file-path, and --justification (or --list)")
+        node = store.suppress(
+            oracle_id=args.oracle,
+            file_path=args.file_path,
+            justification=args.justification,
+            source_root=source_root,
+            snippet_sha256=args.snippet_sha256,
+            start_line=args.start_line,
+            end_line=args.end_line,
+            author=args.author or "reviewer",
+        )
+    _emit(node, compact=args.compact)
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve() if args.source else None
+    out_path = Path(args.output).expanduser().resolve() if args.output else None
+    with CampaignStore(campaign) as store:
+        if args.format == "sarif":
+            doc = export_sarif(
+                store,
+                output_path=out_path,
+                source_root=source_root,
+                include_non_confirmed=bool(args.include_all),
+            )
+            if out_path is not None:
+                _emit(
+                    {
+                        "format": "sarif",
+                        "version": doc["version"],
+                        "output": str(out_path),
+                        "results": len(doc["runs"][0]["results"]),
+                    },
+                    compact=args.compact,
+                )
+            else:
+                _emit(doc, compact=args.compact)
+        else:
+            md = export_markdown(
+                store,
+                output_path=out_path,
+                source_root=source_root,
+                include_non_confirmed=bool(args.include_all),
+            )
+            if out_path is not None:
+                _emit(
+                    {"format": "markdown", "output": str(out_path), "bytes": len(md.encode("utf-8"))},
+                    compact=args.compact,
+                )
+            else:
+                _emit(md, compact=False)
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        summary = store.summary()
+    _emit(summary, compact=args.compact)
+    return 0
+
+
+def _cmd_client_info(args: argparse.Namespace) -> int:
+    from scripts.client_runtime import detect_client_runtime
+
+    _emit(detect_client_runtime(), compact=args.compact)
+    return 0
+
+
+def _cmd_setup_clients(args: argparse.Namespace) -> int:
+    from scripts.client_runtime import inspect_or_setup_clients
+
+    result = inspect_or_setup_clients(
+        clients=args.client or ["all"],
+        apply=bool(args.apply),
+        force=bool(args.force),
+        home=args.home,
+        codex_home=args.codex_home,
+    )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_install_tools(args: argparse.Namespace) -> int:
+    from scripts.tool_installer import main as installer_main
+
+    argv: list[str] = []
+    for tier in args.tier or []:
+        argv.extend(["--tier", tier])
+    for tool in args.tool or []:
+        argv.extend(["--tool", tool])
+    if args.venv:
+        argv.extend(["--venv", str(args.venv)])
+    if args.tools_dir:
+        argv.extend(["--tools-dir", str(args.tools_dir)])
+    if args.apply:
+        argv.append("--apply")
+    if args.no_sudo:
+        argv.append("--no-sudo")
+    if args.force:
+        argv.append("--force")
+    if args.fail_fast:
+        argv.append("--fail-fast")
+    if args.no_verify:
+        argv.append("--no-verify")
+    if args.timeout:
+        argv.extend(["--timeout", str(args.timeout)])
+    if args.script_out:
+        argv.extend(["--script-out", str(args.script_out)])
+    if args.inventory_out:
+        argv.extend(["--inventory-out", str(args.inventory_out)])
+    if args.json or args.compact:
+        argv.append("--json")
+    return int(installer_main(argv) or 0)
+
+
+def _cmd_freeze(_args: argparse.Namespace) -> int:
+    raise RuntimeError(
+        "worker-callable 'krineon freeze' is permanently retired; register immutable "
+        "TargetSpecs inside the Verifier via 'krineon register-target'"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(prog="krineon", description="Krineon Proof-Carrying Verification CLI")
+    root.add_argument("--campaign", type=Path, help="campaign directory (single CAS + 4-table DAG store)")
+    root.add_argument("--compact", action="store_true", help="emit single-line compact JSON")
+    sub = root.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="initialize single-CAS + 4-table DAG campaign store")
+    p_init.add_argument("--target", default="")
+    p_init.add_argument("--source", default="")
+    p_init.add_argument("--revision", default="")
+    p_init.add_argument("--confirm-local-lab", action="store_true")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_reg = sub.add_parser("register-target", help="register an immutable TargetSpec in Verifier state")
+    p_reg.add_argument("--spec-json", type=Path)
+    p_reg.add_argument("--spec-id")
+    p_reg.add_argument("--kind", default="git-build", choices=[k.value for k in TargetKind])
+    p_reg.add_argument("--source")
+    p_reg.add_argument("--revision")
+    p_reg.add_argument("--ingress", default="stdin")
+    p_reg.add_argument("--custom-harness", action="store_true")
+    p_reg.add_argument("--build-cmd", nargs="*")
+    p_reg.add_argument("--test-cmd", nargs="*")
+    p_reg.add_argument("--baseline", type=Path)
+    p_reg.add_argument("--pinned-test-path", action="append", default=[])
+    p_reg.add_argument("--state-dir", type=Path)
+    p_reg.set_defaults(func=_cmd_register_target)
+
+    p_pre = sub.add_parser("prepass", help="run fast Stage-0 manifest/source pre-pass into the DAG")
+    p_pre.add_argument("--source", required=True, type=Path)
+    p_pre.set_defaults(func=_cmd_prepass)
+
+    p_hunt = sub.add_parser("hunt", help="run stateless discovery and record non-suppressed leads")
+    p_hunt.add_argument("--source", required=True, type=Path)
+    p_hunt.add_argument("--timeout", type=int, default=60)
+    p_hunt.set_defaults(func=_cmd_hunt)
+
+    p_ver = sub.add_parser("verify", help="verify (TargetSpec, OracleId, Witness, Patch?) via ProofKernel")
+    p_ver.add_argument("--spec-id", required=True)
+    p_ver.add_argument("--oracle", required=True, choices=[o.value for o in OracleId])
+    p_ver.add_argument("--witness", required=True, type=Path)
+    p_ver.add_argument("--patch", type=Path)
+    p_ver.add_argument("--state-dir", type=Path)
+    p_ver.add_argument("--socket", type=Path)
+    p_ver.add_argument("--expected-spec-sha256")
+    p_ver.add_argument("--repetitions", type=int, default=2)
+    p_ver.add_argument("--timeout", type=float, default=15.0)
+    p_ver.add_argument("--file-path", default="")
+    p_ver.add_argument("--start-line", type=int)
+    p_ver.add_argument("--policy-reviewer")
+    p_ver.add_argument("--policy-severity")
+    p_ver.add_argument("--confirm-scope", action="store_true")
+    p_ver.add_argument("--allow-non-stock-tier", action="store_true")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    p_sup = sub.add_parser("suppress", help="record or inspect snippet-hashed cross-campaign suppressions")
+    p_sup.add_argument("--list", dest="list_only", action="store_true")
+    p_sup.add_argument("--oracle")
+    p_sup.add_argument("--file-path")
+    p_sup.add_argument("--justification")
+    p_sup.add_argument("--source", type=Path)
+    p_sup.add_argument("--snippet-sha256")
+    p_sup.add_argument("--start-line", type=int)
+    p_sup.add_argument("--end-line", type=int)
+    p_sup.add_argument("--author", default="reviewer")
+    p_sup.set_defaults(func=_cmd_suppress)
+
+    p_exp = sub.add_parser("export", help="export SARIF 2.1.0 or Markdown report from canonical store")
+    p_exp.add_argument("--format", default="sarif", choices=("sarif", "markdown"))
+    p_exp.add_argument("--output", type=Path)
+    p_exp.add_argument("--source", type=Path)
+    p_exp.add_argument("--include-all", action="store_true")
+    p_exp.set_defaults(func=_cmd_export)
+
+    p_st = sub.add_parser("status", help="summarize campaign DAG store, tables, and verdicts")
+    p_st.set_defaults(func=_cmd_status)
+
+    p_ci = sub.add_parser("client-info", help="inspect active Codex/OpenCode/OMP/Antigravity runtime")
+    p_ci.set_defaults(func=_cmd_client_info)
+
+    p_sc = sub.add_parser("setup-clients", help="link skill into Codex, OpenCode, OMP, and Antigravity")
+    p_sc.add_argument("--client", action="append", choices=("codex", "opencode", "omp", "antigravity", "all"))
+    p_sc.add_argument("--apply", action="store_true")
+    p_sc.add_argument("--force", action="store_true")
+    p_sc.add_argument("--home", type=Path)
+    p_sc.add_argument("--codex-home", type=Path)
+    p_sc.set_defaults(func=_cmd_setup_clients)
+
+    p_it = sub.add_parser("install-tools", help="preview or install Krineon helper tools")
+    p_it.add_argument("--tier", action="append", choices=("core", "python", "static", "web", "kernel", "rust", "all"))
+    p_it.add_argument("--tool", action="append")
+    p_it.add_argument("--venv", type=Path)
+    p_it.add_argument("--tools-dir", type=Path)
+    p_it.add_argument("--apply", action="store_true")
+    p_it.add_argument("--no-sudo", action="store_true")
+    p_it.add_argument("--force", action="store_true")
+    p_it.add_argument("--fail-fast", action="store_true")
+    p_it.add_argument("--no-verify", action="store_true")
+    p_it.add_argument("--timeout", type=int, default=900)
+    p_it.add_argument("--script-out", type=Path)
+    p_it.add_argument("--inventory-out", type=Path)
+    p_it.add_argument("--json", action="store_true")
+    p_it.set_defaults(func=_cmd_install_tools)
+
+    p_frz = sub.add_parser("freeze", help="retired worker freeze command (fails closed)")
+    p_frz.add_argument("artifacts", nargs="*")
+    p_frz.set_defaults(func=_cmd_freeze)
+
+    return root
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError, RuntimeError, KernelError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

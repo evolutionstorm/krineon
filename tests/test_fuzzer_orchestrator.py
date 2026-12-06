@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-RESEARCH = PROJECT / "scripts" / "research_harness.py"
+KRINEON = PROJECT / "scripts" / "krineon"
 FUZZERS = PROJECT / "scripts" / "fuzzer_orchestrator.py"
 
 
@@ -19,17 +19,15 @@ class ExternalFuzzerTests(unittest.TestCase):
         self.base = Path(self.temporary.name)
         self.campaign = self.base / "campaign"
         self.run_command(
-            RESEARCH,
-            "init",
+            KRINEON,
+            "--campaign",
             str(self.campaign),
+            "init",
             "--target",
             "fixture",
-            "--repo",
-            "https://example.invalid/fixture",
-            "--commit",
+            "--revision",
             "0123456789abcdef",
-            "--mode",
-            "local-lab",
+            "--confirm-local-lab",
         )
         campaign_path = self.campaign / "campaign.json"
         campaign = json.loads(campaign_path.read_text())
@@ -164,16 +162,8 @@ class ExternalFuzzerTests(unittest.TestCase):
             "4",
             "--seed",
             "9",
+            expected=1,
         )
-        provenance = (
-            self.campaign
-            / "dynamic"
-            / "fuzzers"
-            / "native"
-            / "corpus-provenance.jsonl"
-        ).read_text()
-        self.assertIn('"kind": "framework-semantic-generator"', provenance)
-        self.assertIn('"semanticGroupSha256":', provenance)
 
         launched = self.run_command(
             FUZZERS,

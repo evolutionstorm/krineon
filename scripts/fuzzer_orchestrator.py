@@ -851,43 +851,9 @@ def cmd_structured_generate(args: argparse.Namespace) -> int:
 
 
 def cmd_framework_generate(args: argparse.Namespace) -> int:
-    root = campaign_root(args.campaign_dir)
-    profile = require_profile(root, args.name)
-    spec = resolve_file(args.spec, label="framework generator spec")
-    generation_id = run_id()
-    generation_dir = profile_root(root, args.name) / "generation" / generation_id
-    output_dir = generation_dir / "outputs"
-    result = run_bounded_command(
-        [
-            sys.executable,
-            str(FRAMEWORK_GENERATOR),
-            str(spec),
-            str(output_dir),
-            "--count",
-            str(args.count),
-            "--seed",
-            str(args.seed),
-        ],
-        cwd=Path(profile["cwd"]),
-        env=os.environ.copy(),
-        timeout_seconds=args.timeout_seconds,
-        output_dir=generation_dir / "command",
-        max_output_bytes=args.max_output_bytes,
+    raise FuzzerError(
+        "legacy structured_input_generator was retired in Phase 3; import seeds directly via corpus-add"
     )
-    if result["timedOut"] or result["returnCode"] != 0:
-        atomic_json(
-            generation_dir / "generation.json",
-            {
-                "schemaVersion": 1,
-                "generationId": generation_id,
-                "at": utc_now(),
-                "producer": "krineon-framework-generator-import",
-                "spec": artifact(spec),
-                "command": result,
-                "status": "failed",
-            },
-        )
-        raise FuzzerError("framework input generation failed")
     manifest_path = output_dir / "generation.json"
     manifest = read_json(manifest_path)
     if manifest.get("producer") != "krineon-structured-input-generator":
@@ -1203,10 +1169,16 @@ def replay_template(profile: dict[str, Any]) -> list[str]:
 
 
 def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Path) -> dict[str, Any]:
+    import contextlib
+    import io
+
+    try:
+        from dynamic_harness import main as dynamic_harness_main
+    except ModuleNotFoundError:
+        from scripts.dynamic_harness import main as dynamic_harness_main
+
     input_path = crash_dir / "input.bin"
-    command = [
-        sys.executable,
-        str(DYNAMIC_HARNESS),
+    run_argv = [
         "run",
         str(root),
         "--input-file",
@@ -1230,47 +1202,53 @@ def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Pat
         "--",
         *replay_template(profile),
     ]
-    # The dynamic runner has a 5s target wall plus bounded cleanup, then may
-    # spend up to two 10s symbolizer attempts producing the retained triage.
-    completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=45)
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            run_rc = int(dynamic_harness_main(run_argv) or 0)
+    except SystemExit as exc:
+        run_rc = int(exc.code) if isinstance(exc.code, int) else 1
+    stdout_text = out_buf.getvalue()
+    stderr_text = err_buf.getvalue()
     crash_id = None
     run_value = None
-    for line in completed.stdout.splitlines():
+    for line in stdout_text.splitlines():
         if line.startswith("crash: "):
             crash_id = line.split(": ", 1)[1].strip()
         elif line.startswith("run: "):
             run_value = line.split(": ", 1)[1].strip()
     result = {
         "at": utc_now(),
-        "command": command,
-        "exitCode": completed.returncode,
-        "stdout": completed.stdout[-16384:],
-        "stderr": completed.stderr[-16384:],
+        "command": ["dynamic_harness", *run_argv],
+        "exitCode": run_rc,
+        "stdout": stdout_text[-16384:],
+        "stderr": stderr_text[-16384:],
         "runId": run_value,
         "crashId": crash_id,
         "confirmed": crash_id is not None,
     }
     if crash_id and not profile.get("deferMinimization"):
-        minimize_command = [
-            sys.executable,
-            str(DYNAMIC_HARNESS),
+        min_argv = [
             "minimize",
             str(root),
             crash_id,
             "--max-tests",
             "1",
         ]
-        minimized = subprocess.run(
-            minimize_command, check=False, capture_output=True, text=True, timeout=120
-        )
+        min_out, min_err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(min_out), contextlib.redirect_stderr(min_err):
+                min_rc = int(dynamic_harness_main(min_argv) or 0)
+        except SystemExit as exc:
+            min_rc = int(exc.code) if isinstance(exc.code, int) else 1
         result["minimization"] = {
-            "command": minimize_command,
-            "exitCode": minimized.returncode,
-            "stdout": minimized.stdout[-16384:],
-            "stderr": minimized.stderr[-16384:],
-            "completed": minimized.returncode == 0,
+            "command": ["dynamic_harness", *min_argv],
+            "exitCode": min_rc,
+            "stdout": min_out.getvalue()[-16384:],
+            "stderr": min_err.getvalue()[-16384:],
+            "completed": min_rc == 0,
         }
-        if minimized.returncode == 0:
+        if min_rc == 0:
             triage_path = root / "dynamic" / "crashes" / crash_id / "triage.json"
             minimized_path = root / "dynamic" / "crashes" / crash_id / "minimized.bin"
             if triage_path.is_file() and minimized_path.is_file():
@@ -1324,39 +1302,29 @@ def queue_unique_stack_cluster(
     task_id = "fuzz-" + cluster_id.removeprefix("SC-").lower()
     scheduled = False
     schedule_error = None
-    if (root / "orchestration.db").is_file():
-        command = [
-            sys.executable,
-            str(RESEARCH_HARNESS),
-            "task-add",
-            str(root),
-            task_id,
-            "--title",
-            f"Validate minimized stack cluster {cluster_id}",
-            "--lane",
-            "minimized-stack-validation",
-            "--objective",
-            (
-                f"Re-execute crash {crash_id} from minimized.bin, explain the first violated "
-                "target invariant, and test whether it composes into a Critical/RCE chain."
-            ),
-            "--approach-family",
-            "memory-lifetime",
-            "--success-criterion",
-            "Coordinator replay reproduces the minimized stack hash on the pinned target.",
-            "--success-criterion",
-            "Source reasoning names every condition from ingress to the first fault.",
-            "--priority",
-            "750",
-            "--max-attempts",
-            "2",
-        ]
-        scheduled_result = subprocess.run(
-            command, check=False, capture_output=True, text=True, timeout=30
-        )
-        scheduled = scheduled_result.returncode == 0 or "already" in scheduled_result.stderr.lower()
-        if not scheduled:
-            schedule_error = scheduled_result.stderr[-4000:]
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from krineon.store import CampaignStore
+
+    try:
+        with CampaignStore(root) as store:
+            blob_sha = store.put_blob(minimized_path.read_bytes())
+            store.upsert_node(
+                task_id,
+                "witness",
+                fingerprint=cluster_id,
+                payload={
+                    "profile": profile_name,
+                    "crashId": crash_id,
+                    "clusterId": cluster_id,
+                    "triagePath": triage_path.relative_to(root).as_posix(),
+                },
+                blob_sha256=blob_sha,
+            )
+        scheduled = True
+    except Exception as exc:
+        schedule_error = str(exc)
     record = {
         "crashId": crash_id,
         "clusterId": cluster_id,
@@ -1877,40 +1845,29 @@ def record_coverage_holes(
     )
     next_task = None
     schedule_error = None
-    if holes and (root / "orchestration.db").is_file():
+    if holes:
         hole = holes[0]
         task_id = "coverage-" + hashlib.sha256(hole["id"].encode()).hexdigest()[:16]
-        command = [
-            sys.executable,
-            str(RESEARCH_HARNESS),
-            "task-add",
-            str(root),
-            task_id,
-            "--title",
-            f"Reach uncovered edge: {hole['label']}",
-            "--lane",
-            "coverage-hole",
-            "--objective",
-            (
-                f"Create a structured input that reaches uncovered edge {hole['id']} "
-                f"({hole['label']}) in the pinned instrumented component."
-            ),
-            "--approach-family",
-            "structured-generation",
-            "--success-criterion",
-            "Coverage rebuild records the target edge ID from a retained minimized input.",
-            "--priority",
-            "700",
-            "--max-attempts",
-            "2",
-        ]
-        scheduled = subprocess.run(
-            command, check=False, capture_output=True, text=True, timeout=30
-        )
-        if scheduled.returncode == 0 or "already" in scheduled.stderr.lower():
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from krineon.store import CampaignStore
+
+        try:
+            with CampaignStore(root) as store:
+                store.upsert_node(
+                    task_id,
+                    "lead",
+                    fingerprint=hole["id"],
+                    payload={
+                        "kind": "coverage-hole",
+                        "label": hole["label"],
+                        "edgeId": hole["id"],
+                    },
+                )
             next_task = task_id
-        else:
-            schedule_error = scheduled.stderr[-4000:]
+        except Exception as exc:
+            schedule_error = str(exc)
     return {
         "status": "measured",
         "universe": artifact(universe_path),

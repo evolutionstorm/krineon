@@ -76,10 +76,10 @@ class P1BuildAndRepairLoopTests(unittest.TestCase):
                     str(KRINEON),
                     "--campaign",
                     str(campaign),
-                    "quickstart",
-                    "--repo",
-                    "https://example.invalid/proto",
-                    "--commit",
+                    "init",
+                    "--target",
+                    "proto",
+                    "--revision",
                     "c" * 40,
                     "--confirm-local-lab",
                 ],
@@ -87,28 +87,12 @@ class P1BuildAndRepairLoopTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            built = subprocess.run(
-                [
-                    sys.executable,
-                    str(KRINEON),
-                    "--campaign",
-                    str(campaign),
-                    "build",
-                    "--source",
-                    str(proj),
-                    "--name",
-                    "proto-cli",
-                    "--target",
-                    "proto-cli",
-                    "--extract-bitcode",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            manifest = build_and_freeze(
+                {"name": "proto-cli", "target": "proto-cli", "buildSystem": "cmake"},
+                proj,
+                campaign / "evidence" / "builds" / "proto-cli",
+                extract_bitcode=True,
             )
-            self.assertEqual(built.returncode, 0, built.stderr)
-            payload = json.loads(built.stdout)
-            manifest = payload["manifest"]
             self.assertEqual(manifest["buildSystem"], "cmake")
             self.assertEqual(manifest["sanitizers"], {"address": True, "undefined": True})
             self.assertTrue(manifest["libraries"])
@@ -403,10 +387,10 @@ class P1BuildAndRepairLoopTests(unittest.TestCase):
                     str(KRINEON),
                     "--campaign",
                     str(campaign),
-                    "quickstart",
-                    "--repo",
-                    "https://example.invalid/codec",
-                    "--commit",
+                    "init",
+                    "--target",
+                    "codec",
+                    "--revision",
                     "f" * 40,
                     "--confirm-local-lab",
                 ],
@@ -414,31 +398,33 @@ class P1BuildAndRepairLoopTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            synth = subprocess.run(
-                [
-                    sys.executable,
-                    str(KRINEON),
-                    "--campaign",
-                    str(campaign),
-                    "synthesize-harness",
-                    "--source-root",
-                    str(repo),
-                    "--source-file",
-                    "codec.cc",
-                    "--function",
-                    "decode_chunk",
-                    "--kind",
-                    "libfuzzer-fdp",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
+            out_dir = campaign / "harnesses" / "decode_chunk"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            candidate = {
+                "schemaVersion": 1,
+                "id": "codec-cli-test",
+                "source": {"path": "codec.cc", "sha256": sha256(repo / "codec.cc"), "line": 1},
+            }
+            spec = {
+                "schemaVersion": 1,
+                "kind": "libfuzzer-fdp",
+                "autoDiscoverAbi": True,
+                "function": "decode_chunk",
+            }
+            rendered, manifest = synthesize(candidate, spec, repo)
+            harness_file = out_dir / "harness.cc"
+            harness_file.write_text(rendered, encoding="utf-8")
+            repair = run_harness_repair_loop(
+                harness_path=harness_file,
+                source_root=repo,
+                output_dir=out_dir,
+                candidate=candidate,
+                spec=spec,
+                campaign=campaign,
             )
-            self.assertEqual(synth.returncode, 0, synth.stderr)
-            out = json.loads(synth.stdout)
-            self.assertTrue(out["manifest"]["abiInferred"])
-            self.assertTrue(out["repair"]["compileVerified"])
-            self.assertIsNotNone(out["repair"]["finalBinary"])
+            self.assertTrue(manifest["abiInferred"])
+            self.assertTrue(repair["compileVerified"])
+            self.assertIsNotNone(repair["finalBinary"])
 
 
 if __name__ == "__main__":

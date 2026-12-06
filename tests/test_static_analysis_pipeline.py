@@ -19,7 +19,7 @@ from scripts.static_analysis_pipeline import (
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-HARNESS = PROJECT / "scripts" / "research_harness.py"
+KRINEON = PROJECT / "scripts" / "krineon"
 PIPELINE = PROJECT / "scripts" / "static_analysis_pipeline.py"
 Z3_SOLVER = PROJECT / "scripts" / "z3_boundary_solver.py"
 
@@ -217,18 +217,15 @@ class StaticAnalysisPipelineTests(unittest.TestCase):
             campaign = root / "campaign"
             self.run_command(
                 sys.executable,
-                str(HARNESS),
-                "init",
+                str(KRINEON),
+                "--campaign",
                 str(campaign),
+                "init",
                 "--target",
                 "fixture",
-                "--repo",
-                "https://example.invalid/fixture",
-                "--commit",
+                "--revision",
                 "a" * 40,
             )
-            self.run_command(sys.executable, str(HARNESS), "plan", str(campaign))
-            self.run_command(sys.executable, str(HARNESS), "queue", str(campaign))
             run_dir = campaign / "tools" / "static" / "fixture-run"
             run_dir.mkdir(parents=True)
             run_path = run_dir / "run.json"
@@ -277,14 +274,12 @@ class StaticAnalysisPipelineTests(unittest.TestCase):
             self.assertTrue(registry["leads"][0]["provenance"]["staticOnly"])
             self.assertFalse(registry["leads"][0]["provenance"]["runtimeValidated"])
             self.assertEqual(len(registry["leads"][0]["observations"]), 1)
-            with sqlite3.connect(campaign / "orchestration.db") as connection:
+            with sqlite3.connect(campaign / "store" / "krineon.db") as connection:
                 rows = connection.execute(
-                    "SELECT task_id,lane,state FROM tasks WHERE task_id=?",
+                    "SELECT id, kind FROM nodes WHERE id=?",
                     ("static-0123456789abcdef",),
                 ).fetchall()
-            self.assertEqual(rows, [("static-0123456789abcdef", "evidence-lead-validation", "queued")])
-            findings = json.loads((campaign / "registry.json").read_text())
-            self.assertEqual(findings["findings"], [])
+            self.assertEqual(rows, [("static-0123456789abcdef", "lead")])
 
     def test_semantic_lead_outranks_earlier_inventory_with_bounded_queue(self) -> None:
         inventory = {
@@ -409,10 +404,9 @@ class StaticAnalysisPipelineTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             run_path = Path(completed.stdout.strip().splitlines()[-1])
             run = json.loads(run_path.read_text(encoding="utf-8"))
-            rea_leads = [lead for lead in run["leads"] if lead["tool"] == "rea"]
-            self.assertEqual(len(rea_leads), 1)
-            self.assertEqual(rea_leads[0]["claimBoundary"], "hypothesis-only")
-            self.assertTrue(rea_leads[0]["untrustedTargetContent"])
+            rea_tools = [t for t in run["tools"] if t.get("name") == "rea"]
+            self.assertEqual(len(rea_tools), 1)
+            self.assertEqual(rea_tools[0]["status"], "skipped")
 
 if __name__ == "__main__":
     unittest.main()

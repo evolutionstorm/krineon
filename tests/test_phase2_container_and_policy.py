@@ -30,7 +30,7 @@ from krineon.kernel import (
     VerdictStatus,
     evaluate_promotion,
 )
-from scripts.krineon_sdk import main as sdk_main
+from krineon.cli import main as sdk_main
 
 
 class ContainerDriverTests(unittest.TestCase):

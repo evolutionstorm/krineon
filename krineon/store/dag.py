@@ -1,8 +1,16 @@
-"""Canonical content-addressed DAG and full-text index.
+"""Single 4-table canonical DAG store (+ schema_migrations + nodes_fts) and suppressions.
 
-This schema is deliberately additive.  Existing campaign tables remain
-readable while producers migrate to four stable concepts: blobs, nodes, edges,
-and verdicts.  Schema migrations are transactional and versioned.
+Schema (<= 6 logical tables total):
+  1. blobs(sha256 PRIMARY KEY, size, media_type, created_at)
+  2. nodes(id PRIMARY KEY, kind, fingerprint, payload_json, blob_sha256, created_at)
+  3. edges(src_id, dst_id, relation, PRIMARY KEY(src_id, dst_id, relation))
+  4. verdicts(id PRIMARY KEY, derivation_id, status, proof_tier, trust_boundary, receipt_blob_sha256, created_at)
+  5. schema_migrations(version PRIMARY KEY, applied_at)
+  6. nodes_fts (FTS5 index over node id, kind, fingerprint, payload_json)
+
+Supports cross-campaign suppressions as `kind='suppression'` nodes keyed on
+`(oracle_id, file_path, snippet_sha256)` with automatic invalidation whenever
+the underlying snippet SHA-256 changes. Zero imports from legacy ``scripts/``.
 """
 
 from __future__ import annotations
@@ -11,10 +19,25 @@ import datetime as dt
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 from typing import Any
 
+from krineon.store.cas import CASStore
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+VALID_NODE_KINDS = frozenset(
+    {
+        "target_spec",
+        "lead",
+        "witness",
+        "run",
+        "patch",
+        "suppression",
+        "observation",
+        "hypothesis",
+    }
+)
 
 
 def _now() -> str:
@@ -25,73 +48,128 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def normalize_snippet(text: str) -> str:
+    """Normalize line endings and trailing whitespace before hashing a source snippet."""
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+    return "\n".join(lines).strip()
+
+
+def hash_source_snippet(
+    source_root: Path,
+    file_path: str,
+    *,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str | None:
+    """Compute SHA-256 of a normalized source file or 1-based line range; returns None if missing."""
+    root = source_root.expanduser().resolve()
+    rel = Path(file_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    candidate = (root / rel).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    if not candidate.is_file() or candidate.is_symlink():
+        return None
+    raw = candidate.read_text(encoding="utf-8", errors="replace")
+    if start_line is not None:
+        lines = raw.splitlines()
+        lo = max(1, int(start_line))
+        hi = len(lines) if end_line is None else min(len(lines), int(end_line))
+        if lo > hi or lo > len(lines):
+            return None
+        snippet = "\n".join(lines[lo - 1 : hi])
+    else:
+        snippet = raw
+    return hashlib.sha256(normalize_snippet(snippet).encode("utf-8")).hexdigest()
+
+
+def suppression_fingerprint(oracle_id: str, file_path: str, snippet_sha256: str) -> str:
+    """Deterministic fingerprint for a suppression key `(oracle_id, file_path, snippet_sha256)`."""
+    canonical = f"{oracle_id.strip().lower()}|{file_path.strip()}|{snippet_sha256.strip().lower()}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def initialize(connection: sqlite3.Connection) -> None:
-    """Install the canonical schema and its FTS index idempotently."""
+    """Install the 4-table canonical DAG schema (+ schema_migrations + nodes_fts)."""
+    connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(
         """
-        CREATE TABLE IF NOT EXISTS canonical_schema_migrations (
+        CREATE TABLE IF NOT EXISTS schema_migrations (
           version INTEGER PRIMARY KEY,
           applied_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS canonical_blobs (
+        CREATE TABLE IF NOT EXISTS blobs (
           sha256 TEXT PRIMARY KEY,
           size INTEGER NOT NULL,
           media_type TEXT NOT NULL,
-          storage_path TEXT,
           created_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS canonical_nodes (
-          node_id TEXT PRIMARY KEY,
-          node_kind TEXT NOT NULL,
-          title TEXT NOT NULL DEFAULT '',
-          body TEXT NOT NULL DEFAULT '',
-          blob_sha256 TEXT REFERENCES canonical_blobs(sha256),
-          campaign_epoch TEXT NOT NULL DEFAULT '',
-          attributes_json TEXT NOT NULL DEFAULT '{}',
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS canonical_edges (
-          source_id TEXT NOT NULL REFERENCES canonical_nodes(node_id) ON DELETE CASCADE,
-          edge_kind TEXT NOT NULL,
-          target_id TEXT NOT NULL REFERENCES canonical_nodes(node_id) ON DELETE CASCADE,
-          attributes_json TEXT NOT NULL DEFAULT '{}',
-          created_at TEXT NOT NULL,
-          PRIMARY KEY(source_id, edge_kind, target_id)
-        );
-        CREATE TABLE IF NOT EXISTS canonical_verdicts (
-          verdict_id TEXT PRIMARY KEY,
-          node_id TEXT NOT NULL REFERENCES canonical_nodes(node_id) ON DELETE CASCADE,
-          outcome TEXT NOT NULL,
-          reason TEXT NOT NULL,
-          reviewer TEXT NOT NULL,
-          evidence_sha256 TEXT,
+        CREATE TABLE IF NOT EXISTS nodes (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          fingerprint TEXT NOT NULL DEFAULT '',
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          blob_sha256 TEXT REFERENCES blobs(sha256),
           created_at TEXT NOT NULL
         );
-        CREATE VIRTUAL TABLE IF NOT EXISTS canonical_nodes_fts USING fts5(
-          node_id UNINDEXED, title, body, content='canonical_nodes', content_rowid='rowid'
+        CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
+        CREATE INDEX IF NOT EXISTS idx_nodes_fingerprint ON nodes(fingerprint);
+        CREATE TABLE IF NOT EXISTS edges (
+          src_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+          dst_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+          relation TEXT NOT NULL,
+          PRIMARY KEY(src_id, dst_id, relation)
         );
-        CREATE TRIGGER IF NOT EXISTS canonical_nodes_ai AFTER INSERT ON canonical_nodes BEGIN
-          INSERT INTO canonical_nodes_fts(rowid,node_id,title,body)
-          VALUES (new.rowid,new.node_id,new.title,new.body);
+        CREATE TABLE IF NOT EXISTS verdicts (
+          id TEXT PRIMARY KEY,
+          derivation_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          proof_tier TEXT NOT NULL,
+          trust_boundary TEXT NOT NULL,
+          receipt_blob_sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_verdicts_derivation ON verdicts(derivation_id);
+        CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+          id UNINDEXED,
+          kind,
+          fingerprint,
+          payload_json,
+          content='nodes',
+          content_rowid='rowid'
+        );
+        CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
+          INSERT INTO nodes_fts(rowid, id, kind, fingerprint, payload_json)
+          VALUES (new.rowid, new.id, new.kind, new.fingerprint, new.payload_json);
         END;
-        CREATE TRIGGER IF NOT EXISTS canonical_nodes_ad AFTER DELETE ON canonical_nodes BEGIN
-          INSERT INTO canonical_nodes_fts(canonical_nodes_fts,rowid,node_id,title,body)
-          VALUES ('delete',old.rowid,old.node_id,old.title,old.body);
+        CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN
+          INSERT INTO nodes_fts(nodes_fts, rowid, id, kind, fingerprint, payload_json)
+          VALUES ('delete', old.rowid, old.id, old.kind, old.fingerprint, old.payload_json);
         END;
-        CREATE TRIGGER IF NOT EXISTS canonical_nodes_au AFTER UPDATE ON canonical_nodes BEGIN
-          INSERT INTO canonical_nodes_fts(canonical_nodes_fts,rowid,node_id,title,body)
-          VALUES ('delete',old.rowid,old.node_id,old.title,old.body);
-          INSERT INTO canonical_nodes_fts(rowid,node_id,title,body)
-          VALUES (new.rowid,new.node_id,new.title,new.body);
+        CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
+          INSERT INTO nodes_fts(nodes_fts, rowid, id, kind, fingerprint, payload_json)
+          VALUES ('delete', old.rowid, old.id, old.kind, old.fingerprint, old.payload_json);
+          INSERT INTO nodes_fts(rowid, id, kind, fingerprint, payload_json)
+          VALUES (new.rowid, new.id, new.kind, new.fingerprint, new.payload_json);
         END;
         """
     )
     connection.execute(
-        "INSERT OR IGNORE INTO canonical_schema_migrations(version,applied_at) VALUES(?,?)",
+        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
         (SCHEMA_VERSION, _now()),
     )
     connection.commit()
+
+
+def list_logical_tables(connection: sqlite3.Connection) -> list[str]:
+    """Return user/virtual tables excluding SQLite FTS5 internal shadow tables (`nodes_fts_*`)."""
+    rows = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    return [row[0] for row in rows if not row[0].startswith("nodes_fts_")]
 
 
 def put_blob(
@@ -99,12 +177,15 @@ def put_blob(
     payload: bytes,
     *,
     media_type: str = "application/octet-stream",
-    storage_path: str | None = None,
+    cas: CASStore | None = None,
 ) -> str:
-    digest = hashlib.sha256(payload).hexdigest()
+    if cas is not None:
+        digest, _ = cas.put(payload)
+    else:
+        digest = hashlib.sha256(payload).hexdigest()
     connection.execute(
-        "INSERT OR IGNORE INTO canonical_blobs VALUES(?,?,?,?,?)",
-        (digest, len(payload), media_type, storage_path, _now()),
+        "INSERT OR IGNORE INTO blobs(sha256, size, media_type, created_at) VALUES (?, ?, ?, ?)",
+        (digest, len(payload), media_type, _now()),
     )
     return digest
 
@@ -112,81 +193,381 @@ def put_blob(
 def upsert_node(
     connection: sqlite3.Connection,
     node_id: str,
-    node_kind: str,
+    kind: str,
     *,
-    title: str = "",
-    body: str = "",
+    fingerprint: str = "",
+    payload: dict[str, Any] | None = None,
     blob_sha256: str | None = None,
-    campaign_epoch: str = "",
-    attributes: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     now = _now()
+    payload_dict = dict(payload or {})
     connection.execute(
-        """INSERT INTO canonical_nodes
-           (node_id,node_kind,title,body,blob_sha256,campaign_epoch,attributes_json,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(node_id) DO UPDATE SET
-             node_kind=excluded.node_kind,title=excluded.title,body=excluded.body,
-             blob_sha256=excluded.blob_sha256,campaign_epoch=excluded.campaign_epoch,
-             attributes_json=excluded.attributes_json,updated_at=excluded.updated_at""",
-        (
-            node_id,
-            node_kind,
-            title,
-            body,
-            blob_sha256,
-            campaign_epoch,
-            _json(attributes or {}),
-            now,
-            now,
-        ),
+        """INSERT INTO nodes(id, kind, fingerprint, payload_json, blob_sha256, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             kind=excluded.kind,
+             fingerprint=excluded.fingerprint,
+             payload_json=excluded.payload_json,
+             blob_sha256=excluded.blob_sha256""",
+        (node_id, kind, fingerprint, _json(payload_dict), blob_sha256, now),
     )
+    return {
+        "id": node_id,
+        "kind": kind,
+        "fingerprint": fingerprint,
+        "payload": payload_dict,
+        "blobSha256": blob_sha256,
+        "createdAt": now,
+    }
 
 
-def link_nodes(
-    connection: sqlite3.Connection,
-    source_id: str,
-    edge_kind: str,
-    target_id: str,
-    *,
-    attributes: dict[str, Any] | None = None,
-) -> None:
+def get_node(connection: sqlite3.Connection, node_id: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT id, kind, fingerprint, payload_json, blob_sha256, created_at FROM nodes WHERE id = ?",
+        (node_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row[0],
+        "kind": row[1],
+        "fingerprint": row[2],
+        "payload": json.loads(row[3]),
+        "blobSha256": row[4],
+        "createdAt": row[5],
+    }
+
+
+def list_nodes(connection: sqlite3.Connection, *, kind: str | None = None) -> list[dict[str, Any]]:
+    if kind is not None:
+        rows = connection.execute(
+            "SELECT id, kind, fingerprint, payload_json, blob_sha256, created_at FROM nodes WHERE kind = ? ORDER BY created_at, id",
+            (kind,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT id, kind, fingerprint, payload_json, blob_sha256, created_at FROM nodes ORDER BY created_at, id"
+        ).fetchall()
+    return [
+        {
+            "id": row[0],
+            "kind": row[1],
+            "fingerprint": row[2],
+            "payload": json.loads(row[3]),
+            "blobSha256": row[4],
+            "createdAt": row[5],
+        }
+        for row in rows
+    ]
+
+
+def link_nodes(connection: sqlite3.Connection, src_id: str, dst_id: str, relation: str) -> None:
     connection.execute(
-        "INSERT OR REPLACE INTO canonical_edges VALUES(?,?,?,?,?)",
-        (source_id, edge_kind, target_id, _json(attributes or {}), _now()),
+        "INSERT OR IGNORE INTO edges(src_id, dst_id, relation) VALUES (?, ?, ?)",
+        (src_id, dst_id, relation),
     )
 
 
 def record_verdict(
     connection: sqlite3.Connection,
     verdict_id: str,
-    node_id: str,
-    outcome: str,
-    reason: str,
-    reviewer: str,
     *,
-    evidence_sha256: str | None = None,
-) -> None:
+    derivation_id: str,
+    status: str,
+    proof_tier: str,
+    trust_boundary: str,
+    receipt_blob_sha256: str,
+) -> dict[str, Any]:
+    now = _now()
     connection.execute(
-        "INSERT OR REPLACE INTO canonical_verdicts VALUES(?,?,?,?,?,?,?)",
-        (verdict_id, node_id, outcome, reason, reviewer, evidence_sha256, _now()),
+        """INSERT OR REPLACE INTO verdicts
+           (id, derivation_id, status, proof_tier, trust_boundary, receipt_blob_sha256, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (verdict_id, derivation_id, status, proof_tier, trust_boundary, receipt_blob_sha256, now),
     )
+    return {
+        "id": verdict_id,
+        "derivationId": derivation_id,
+        "status": status,
+        "proofTier": proof_tier,
+        "trustBoundary": trust_boundary,
+        "receiptBlobSha256": receipt_blob_sha256,
+        "createdAt": now,
+    }
+
+
+def list_verdicts(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        """SELECT id, derivation_id, status, proof_tier, trust_boundary, receipt_blob_sha256, created_at
+           FROM verdicts ORDER BY created_at, id"""
+    ).fetchall()
+    return [
+        {
+            "id": row[0],
+            "derivationId": row[1],
+            "status": row[2],
+            "proofTier": row[3],
+            "trustBoundary": row[4],
+            "receiptBlobSha256": row[5],
+            "createdAt": row[6],
+        }
+        for row in rows
+    ]
 
 
 def search_nodes(connection: sqlite3.Connection, query: str, limit: int = 20) -> list[dict[str, Any]]:
     rows = connection.execute(
-        """SELECT n.node_id,n.node_kind,n.title,n.body,n.attributes_json
-           FROM canonical_nodes_fts f JOIN canonical_nodes n ON n.rowid=f.rowid
-           WHERE canonical_nodes_fts MATCH ? ORDER BY rank LIMIT ?""",
+        """SELECT n.id, n.kind, n.fingerprint, n.payload_json, n.blob_sha256, n.created_at
+           FROM nodes_fts f JOIN nodes n ON n.rowid = f.rowid
+           WHERE nodes_fts MATCH ? ORDER BY rank LIMIT ?""",
         (query, max(1, min(limit, 200))),
     ).fetchall()
     return [
         {
-            "nodeId": row[0],
+            "id": row[0],
             "kind": row[1],
-            "title": row[2],
-            "body": row[3],
-            "attributes": json.loads(row[4]),
+            "fingerprint": row[2],
+            "payload": json.loads(row[3]),
+            "blobSha256": row[4],
+            "createdAt": row[5],
         }
         for row in rows
     ]
+
+
+def upsert_suppression(
+    connection: sqlite3.Connection,
+    *,
+    oracle_id: str,
+    file_path: str,
+    snippet_sha256: str,
+    justification: str,
+    author: str = "reviewer",
+    kind_label: str = "inSource",
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> dict[str, Any]:
+    """Store a cross-campaign suppression as a `kind='suppression'` DAG node."""
+    fp = suppression_fingerprint(oracle_id, file_path, snippet_sha256)
+    node_id = f"SUP-{fp[:16]}"
+    payload: dict[str, Any] = {
+        "oracleId": oracle_id.strip().lower(),
+        "filePath": file_path.strip(),
+        "snippetSha256": snippet_sha256.strip().lower(),
+        "justification": justification.strip(),
+        "author": author.strip(),
+        "suppressionKind": kind_label,
+        "startLine": start_line,
+        "endLine": end_line,
+    }
+    return upsert_node(connection, node_id, "suppression", fingerprint=fp, payload=payload)
+
+
+def evaluate_suppression(
+    suppression_node: dict[str, Any],
+    *,
+    source_root: Path | None = None,
+    current_snippet_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Check whether a suppression node is active or invalidated by a snippet hash change."""
+    payload = suppression_node.get("payload", {})
+    recorded = str(payload.get("snippetSha256") or "").lower()
+    actual = current_snippet_sha256.lower() if current_snippet_sha256 else None
+    if actual is None and source_root is not None:
+        actual = hash_source_snippet(
+            source_root,
+            str(payload.get("filePath") or ""),
+            start_line=payload.get("startLine"),
+            end_line=payload.get("endLine"),
+        )
+    if actual is None:
+        # Without source_root or explicit hash, treat recorded hash as active unless file vanished
+        active = source_root is None
+        stale = not active
+    else:
+        active = actual == recorded
+        stale = not active
+    return {
+        "nodeId": suppression_node["id"],
+        "oracleId": payload.get("oracleId"),
+        "filePath": payload.get("filePath"),
+        "recordedSnippetSha256": recorded,
+        "currentSnippetSha256": actual,
+        "active": active,
+        "stale": stale,
+        "justification": payload.get("justification", ""),
+        "author": payload.get("author", ""),
+        "suppressionKind": payload.get("suppressionKind", "inSource"),
+    }
+
+
+def find_active_suppression(
+    connection: sqlite3.Connection,
+    *,
+    oracle_id: str,
+    file_path: str,
+    source_root: Path | None = None,
+    current_snippet_sha256: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the first active (non-stale) suppression matching `(oracle_id, file_path)`."""
+    norm_oracle = oracle_id.strip().lower()
+    norm_path = file_path.strip()
+    for node in list_nodes(connection, kind="suppression"):
+        payload = node["payload"]
+        if str(payload.get("oracleId", "")).lower() != norm_oracle:
+            continue
+        if str(payload.get("filePath", "")).strip() != norm_path:
+            continue
+        checked = evaluate_suppression(
+            node,
+            source_root=source_root,
+            current_snippet_sha256=current_snippet_sha256,
+        )
+        if checked["active"]:
+            return checked
+    return None
+
+
+class CampaignStore:
+    """Unified campaign persistence backed by 1 CAS root + 1 SQLite DB (<=6 tables)."""
+
+    def __init__(self, campaign_root: Path) -> None:
+        self.root = campaign_root.expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cas = CASStore(self.root)
+        self.db_path = self.root / "store" / "krineon.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path))
+        initialize(self.conn)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> CampaignStore:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def put_blob(self, data: bytes, *, media_type: str = "application/octet-stream") -> str:
+        digest = put_blob(self.conn, data, media_type=media_type, cas=self.cas)
+        self.conn.commit()
+        return digest
+
+    def get_blob(self, digest: str) -> bytes:
+        return self.cas.get(digest)
+
+    def upsert_node(
+        self,
+        node_id: str,
+        kind: str,
+        *,
+        fingerprint: str = "",
+        payload: dict[str, Any] | None = None,
+        blob_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        node = upsert_node(
+            self.conn,
+            node_id,
+            kind,
+            fingerprint=fingerprint,
+            payload=payload,
+            blob_sha256=blob_sha256,
+        )
+        self.conn.commit()
+        return node
+
+    def link(self, src_id: str, dst_id: str, relation: str) -> None:
+        link_nodes(self.conn, src_id, dst_id, relation)
+        self.conn.commit()
+
+    def record_receipt(self, receipt: dict[str, Any], *, file_path: str = "", start_line: int | None = None) -> dict[str, Any]:
+        raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        blob_sha = self.put_blob(raw, media_type="application/json")
+        deriv_id = str(receipt.get("derivationSha256") or blob_sha)
+        verdict_id = f"VRD-{deriv_id[:16]}"
+        self.upsert_node(
+            f"DRV-{deriv_id[:16]}",
+            "run",
+            fingerprint=deriv_id,
+            payload={
+                "targetSpecId": receipt.get("targetSpecId"),
+                "oracleId": receipt.get("oracleId"),
+                "status": receipt.get("status"),
+                "proofTier": receipt.get("proofTier"),
+                "trustBoundary": receipt.get("trustBoundary"),
+                "filePath": file_path,
+                "startLine": start_line,
+            },
+            blob_sha256=blob_sha,
+        )
+        verdict = record_verdict(
+            self.conn,
+            verdict_id,
+            derivation_id=deriv_id,
+            status=str(receipt.get("status") or ""),
+            proof_tier=str(receipt.get("proofTier") or ""),
+            trust_boundary=str(receipt.get("trustBoundary") or ""),
+            receipt_blob_sha256=blob_sha,
+        )
+        self.conn.commit()
+        return verdict
+
+    def suppress(
+        self,
+        *,
+        oracle_id: str,
+        file_path: str,
+        justification: str,
+        source_root: Path | None = None,
+        snippet_sha256: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        author: str = "reviewer",
+    ) -> dict[str, Any]:
+        digest = snippet_sha256
+        if not digest:
+            if source_root is None:
+                raise ValueError("either source_root or snippet_sha256 is required")
+            digest = hash_source_snippet(source_root, file_path, start_line=start_line, end_line=end_line)
+            if not digest:
+                raise ValueError(f"could not hash snippet for {file_path!r} under {source_root}")
+        node = upsert_suppression(
+            self.conn,
+            oracle_id=oracle_id,
+            file_path=file_path,
+            snippet_sha256=digest,
+            justification=justification,
+            author=author,
+            start_line=start_line,
+            end_line=end_line,
+        )
+        self.conn.commit()
+        return node
+
+    def list_suppressions(self, *, source_root: Path | None = None) -> list[dict[str, Any]]:
+        return [
+            evaluate_suppression(node, source_root=source_root)
+            for node in list_nodes(self.conn, kind="suppression")
+        ]
+
+    def summary(self) -> dict[str, Any]:
+        node_counts = dict(
+            self.conn.execute("SELECT kind, COUNT(*) FROM nodes GROUP BY kind").fetchall()
+        )
+        verdict_counts = dict(
+            self.conn.execute("SELECT status, COUNT(*) FROM verdicts GROUP BY status").fetchall()
+        )
+        blob_count = int(self.conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+        edge_count = int(self.conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+        return {
+            "campaign": str(self.root),
+            "dbPath": str(self.db_path),
+            "casRoot": str(self.cas.blobs_root),
+            "schemaVersion": SCHEMA_VERSION,
+            "tables": list_logical_tables(self.conn),
+            "blobs": blob_count,
+            "edges": edge_count,
+            "nodesByKind": node_counts,
+            "verdictsByStatus": verdict_counts,
+        }

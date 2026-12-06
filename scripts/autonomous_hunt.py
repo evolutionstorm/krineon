@@ -376,18 +376,18 @@ def run_autonomous_hunt(
     hunt_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
 
-    # Stage 1: Static Analysis Lead Discovery
+    # Stage 1: Static Analysis Lead Discovery (direct Python import, zero subprocess hop)
+    import contextlib
+    import io
+    from static_analysis_pipeline import main as static_pipeline_main
+
     static_leads: list[dict[str, Any]] = []
     static_run_path: str | None = None
-    static_proc = subprocess.run(
-        [sys.executable, str(STATIC_PIPELINE), "run", str(root), "--source", str(src), "--timeout", "30"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if static_proc.returncode == 0 and static_proc.stdout.strip():
-        candidate_run = Path(static_proc.stdout.strip().splitlines()[-1])
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        static_rc = static_pipeline_main(["run", str(root), "--source", str(src), "--timeout", "30"])
+    if static_rc == 0 and buf_out.getvalue().strip():
+        candidate_run = Path(buf_out.getvalue().strip().splitlines()[-1])
         if candidate_run.is_file():
             static_run_path = candidate_run.relative_to(root).as_posix()
             run_data = json.loads(candidate_run.read_text(encoding="utf-8"))
@@ -485,35 +485,33 @@ def run_autonomous_hunt(
             continue
         binary = Path(binary_str).resolve()
 
-        # Stage 3: Register fuzzer profile + auto-dictionary + initial seed bootstrap
+        # Stage 3: Register fuzzer profile + auto-dictionary + initial seed bootstrap (direct Python import)
+        from fuzzer_orchestrator import main as fuzzer_orchestrator_main
+
         evidence_marker = t_dir / "instrumentation-evidence.json"
         write_json(evidence_marker, {"compiler": "clang++", "flags": "-fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping"})
-        reg_proc = subprocess.run(
-            [
-                sys.executable,
-                str(FUZZER_ORCHESTRATOR),
-                "register",
-                str(root),
-                safe_prof,
-                "--engine",
-                "libfuzzer",
-                "--target",
-                str(binary),
-                "--revision",
-                hunt_id,
-                "--preinstrumented-kind",
-                "libfuzzer-clang",
-                "--instrumentation-evidence",
-                str(evidence_marker),
-                "--replace",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        if reg_proc.returncode != 0:
-            t_report["registerError"] = reg_proc.stderr[-1000:]
+        reg_out, reg_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(reg_out), contextlib.redirect_stderr(reg_err):
+            reg_rc = fuzzer_orchestrator_main(
+                [
+                    "register",
+                    str(root),
+                    safe_prof,
+                    "--engine",
+                    "libfuzzer",
+                    "--target",
+                    str(binary),
+                    "--revision",
+                    hunt_id,
+                    "--preinstrumented-kind",
+                    "libfuzzer-clang",
+                    "--instrumentation-evidence",
+                    str(evidence_marker),
+                    "--replace",
+                ]
+            )
+        if reg_rc != 0:
+            t_report["registerError"] = reg_err.getvalue()[-1000:]
             target_reports.append(t_report)
             continue
 

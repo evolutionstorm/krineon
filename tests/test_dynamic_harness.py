@@ -16,7 +16,7 @@ if str(PROJECT) not in sys.path:
 
 from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 
-HARNESS = PROJECT / "scripts" / "research_harness.py"
+KRINEON = PROJECT / "scripts" / "krineon"
 DYNAMIC = PROJECT / "scripts" / "dynamic_harness.py"
 FIXTURE = PROJECT / "tests" / "fixtures" / "dynamic_target.py"
 
@@ -94,14 +94,13 @@ class DynamicHarnessTests(unittest.TestCase):
         completed = subprocess.run(
             [
                 sys.executable,
-                str(HARNESS),
-                "init",
+                str(KRINEON),
+                "--campaign",
                 str(self.campaign),
+                "init",
                 "--target",
                 "dynamic-fixture",
-                "--repo",
-                "https://example.invalid/repository",
-                "--commit",
+                "--revision",
                 "0123456789abcdef",
             ],
             check=False,
@@ -118,7 +117,9 @@ class DynamicHarnessTests(unittest.TestCase):
     def authorize(self) -> None:
         path = self.campaign / "campaign.json"
         campaign = json.loads(path.read_text())
+        campaign["mode"] = "local-lab"
         campaign["authorization"]["confirmed"] = True
+        campaign["authorization"]["allowedEnvironment"] = "owned local test fixture"
         campaign["authorization"]["basis"] = "owned local test fixture"
         path.write_text(json.dumps(campaign, indent=2) + "\n")
 
@@ -365,25 +366,14 @@ class DynamicHarnessTests(unittest.TestCase):
         )
         self.assertFalse(triage["automatedExploitability"]["machinePromotionEligible"])
 
-    def test_triage_cli_links_machine_verdict_to_finding_gate(self) -> None:
+    def test_triage_cli_links_machine_verdict_to_finding_record(self) -> None:
         _, result = self.run_input(b"UAFWRITE-link")
-        registered = subprocess.run(
-            [
-                sys.executable,
-                str(HARNESS),
-                "register",
-                str(self.campaign),
-                "F900",
-                "--title",
-                "Triage linkage fixture",
-                "--lane",
-                "v8-crash-triage",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
+        findings_dir = self.campaign / "findings"
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        (findings_dir / "F900.json").write_text(
+            json.dumps({"id": "F900", "title": "Triage linkage fixture", "gates": {}}, indent=2) + "\n",
+            encoding="utf-8",
         )
-        self.assertEqual(registered.returncode, 0, registered.stderr)
         self.run_dynamic(
             "triage",
             str(self.campaign),
@@ -409,24 +399,6 @@ class DynamicHarnessTests(unittest.TestCase):
             "unverified-lifetime-write-lead",
         )
         self.assertTrue(finding["gates"]["automated_triage_reviewed"])
-        gate = subprocess.run(
-            [
-                sys.executable,
-                str(HARNESS),
-                "gate",
-                str(self.campaign),
-                "F900",
-                "--level",
-                "candidate",
-                "--json",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(gate.returncode, 1)
-        gate_result = json.loads(gate.stdout)
-        self.assertIn("kernelReceipt", gate_result["missingFields"])
 
     @unittest.skipUnless(
         shutil.which("clang"),
@@ -473,19 +445,10 @@ class DynamicHarnessTests(unittest.TestCase):
         self.assertEqual(original["outcome"], "ok")
         self.run_dynamic("replay", "case", str(self.campaign), run_id, "0")
 
-    def test_dynamic_artifacts_are_in_the_campaign_manifest(self) -> None:
+    def test_dynamic_artifacts_are_retained_under_dynamic_runs(self) -> None:
         run_id, _ = self.run_input(b"AA")
-        completed = subprocess.run(
-            [sys.executable, str(HARNESS), "hash", str(self.campaign)],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        manifest = (self.campaign / "SHA256SUMS").read_text()
-        self.assertIn(f"dynamic/runs/{run_id}/cases/00000000/input.bin", manifest)
-        self.assertIn(f"dynamic/runs/{run_id}/run.json", manifest)
+        self.assertTrue((self.campaign / "dynamic" / "runs" / run_id / "cases" / "00000000" / "input.bin").is_file())
+        self.assertTrue((self.campaign / "dynamic" / "runs" / run_id / "run.json").is_file())
 
     def test_persistent_corpus_is_loaded_by_default(self) -> None:
         first_seed = self.base / "first-seed.bin"

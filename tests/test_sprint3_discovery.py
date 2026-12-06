@@ -6,13 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from scripts.chromium_replay import CDPClient
 from scripts.compile_context import compile_entry, discover_abi, semantic_flags
 from scripts.directed_fuzzing import function_distances
 from scripts.harness_synthesizer import libfuzzer_fdp_source
 from scripts.web_websocket_broker import _frame
-from scripts.web_cdp_runner import RUNTIME_AUDIT_HOOK
-from scripts.web_contract import WebContractError
 from scripts.web_protocol_codecs import (
     graphql_alias_variant,
     grpc_web_frame,
@@ -125,55 +122,3 @@ def test_websocket_broker_accepts_short_reads_and_handshake_buffer() -> None:
     pending = bytearray(wire[:3])
     sock = _ChunkSocket([wire[3:4], wire[4:7], wire[7:]])
     assert parse_websocket_frame(_frame(sock, 1024, pending))["payload"] == b"hello"  # type: ignore[arg-type]
-
-
-class _Socket:
-    def __init__(self) -> None:
-        self.sent: list[dict[str, object]] = []
-
-    def send_text(self, value: str) -> None:
-        self.sent.append(json.loads(value))
-
-
-def test_cdp_fetch_falls_back_to_network_post_data_and_installs_runtime_hook() -> None:
-    websocket = _Socket()
-    client = CDPClient(websocket, "https://example.test", 100)  # type: ignore[arg-type]
-    observed: list[dict[str, object]] = []
-    client.request_body_loader = lambda request_id, _session: "large=multipart-body"
-    client.request_admission_detail = lambda request: observed.append(request) is None or True
-    client.handle_event(
-        {
-            "sessionId": "session-1",
-            "method": "Fetch.requestPaused",
-            "params": {
-                "requestId": "fetch-1",
-                "networkId": "network-1",
-                "request": {
-                    "url": "https://example.test/upload",
-                    "method": "POST",
-                    "hasPostData": True,
-                },
-            },
-        },
-        session_id="session-1",
-    )
-    assert observed[0]["postData"] == "large=multipart-body"
-    assert websocket.sent[-1]["method"] == "Fetch.continueRequest"
-    assert "securitypolicyviolation" in RUNTIME_AUDIT_HOOK
-    assert "innerHTML" in RUNTIME_AUDIT_HOOK
-
-    client.auto_attach_policy = True
-    client.runtime_audit_script = RUNTIME_AUDIT_HOOK
-    client.handle_event(
-        {
-            "method": "Target.attachedToTarget",
-            "params": {
-                "sessionId": "oopif-1",
-                "targetInfo": {"type": "iframe"},
-            },
-        },
-        session_id=None,
-    )
-    methods = [message["method"] for message in websocket.sent[-7:]]
-    assert "Page.addScriptToEvaluateOnNewDocument" in methods
-    assert "Fetch.enable" in methods

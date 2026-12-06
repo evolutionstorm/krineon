@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -14,10 +15,9 @@ if str(PROJECT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT / "scripts"))
 
 from antigravity_hook import evaluate_hook
-from client_runtime import build_worker_packet, detect_client_runtime, inspect_or_setup_clients
+from client_runtime import build_worker_packet, detect_client_runtime, inspect_or_setup_clients, register_self_worker
 
 KRINEON_BIN = PROJECT / "scripts" / "krineon"
-HARNESS = PROJECT / "scripts" / "research_harness.py"
 
 
 class MultiClientOptimizationTests(unittest.TestCase):
@@ -114,23 +114,19 @@ class MultiClientOptimizationTests(unittest.TestCase):
             subprocess.run(
                 [
                     sys.executable,
-                    str(HARNESS),
-                    "init",
+                    str(KRINEON_BIN),
+                    "--campaign",
                     str(campaign),
+                    "init",
                     "--target",
                     "client-opt-fixture",
-                    "--repo",
-                    "https://example.invalid/opt",
-                    "--commit",
+                    "--revision",
                     "9" * 40,
                 ],
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            subprocess.run([sys.executable, str(HARNESS), "plan", str(campaign)], check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HARNESS), "queue", str(campaign)], check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HARNESS), "gate-self-test", str(campaign)], check=True, capture_output=True)
 
             # 1. Codex originator & reviewer packets
             cx_pkt = build_worker_packet(campaign, client="codex", task_id="T001", role="originator")
@@ -171,32 +167,20 @@ class MultiClientOptimizationTests(unittest.TestCase):
             self.assertEqual(agy_web["dispatch"]["arguments"]["TypeName"], "research")
             self.assertEqual(agy_web["dispatch"]["arguments"]["Workspace"], "inherit")
 
-            # 5. `register-self` binds immutable identity from runtime env vars in orchestration.db
+            # 5. `register_self_worker` records runtime identity in the canonical store/krineon.db
             for env_key, env_val, expected_agent in (
                 ("PI_SESSION_ID", "pi-session-abc", "omp:pi-session-abc"),
                 ("OPENCODE_SESSION_ID", "oc-child-xyz", "opencode:oc-child-xyz"),
                 ("CODEX_AGENT_ID", "root/parser_01", "codex:root/parser_01"),
                 ("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-999", "antigravity:agy-conv-999"),
             ):
-                child_env = {
-                    "PATH": os.environ.get("PATH", ""),
-                    "HOME": os.environ.get("HOME", ""),
-                    env_key: env_val,
-                }
-                res = subprocess.run(
-                    [str(KRINEON_BIN), "--compact", "--campaign", str(campaign), "register-self"],
-                    env=child_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=30,
-                )
-                self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
-                payload = json.loads(res.stdout)
+                with mock.patch.dict(os.environ, {env_key: env_val}, clear=True):
+                    payload = register_self_worker(campaign)
                 self.assertEqual(payload["agentIdentity"], expected_agent)
 
-            with sqlite3.connect(campaign / "orchestration.db") as conn:
-                agents = {row[0] for row in conn.execute("SELECT agent FROM workers").fetchall()}
+            with sqlite3.connect(campaign / "store" / "krineon.db") as conn:
+                rows = conn.execute("SELECT payload_json FROM nodes WHERE kind='observation'").fetchall()
+            agents = {json.loads(r[0]).get("agentIdentity") for r in rows}
             self.assertTrue(
                 {
                     "omp:pi-session-abc",
@@ -276,73 +260,7 @@ class MultiClientOptimizationTests(unittest.TestCase):
             "deny",
         )
 
-        # 4. Stop hook reminds worker once if an active lease remains unsubmitted in real orchestration.db
-        with tempfile.TemporaryDirectory() as tmp:
-            camp = Path(tmp) / "camp"
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(HARNESS),
-                    "init",
-                    str(camp),
-                    "--target",
-                    "hook-fixture",
-                    "--repo",
-                    "https://example.invalid/hook",
-                    "--commit",
-                    "7" * 40,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            subprocess.run([sys.executable, str(HARNESS), "plan", str(camp)], check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HARNESS), "queue", str(camp)], check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HARNESS), "gate-self-test", str(camp)], check=True, capture_output=True)
-
-            # Register & atomically claim a real task as an Antigravity subagent
-            reg = subprocess.run(
-                [str(KRINEON_BIN), "--compact", "--campaign", str(camp), "register-self", "--claim-task", "next"],
-                env={
-                    "PATH": os.environ.get("PATH", ""),
-                    "HOME": os.environ.get("HOME", ""),
-                    "ANTIGRAVITY_CONVERSATION_ID": "conv-123",
-                },
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            reg_data = json.loads(reg.stdout)
-            self.assertEqual(reg_data["agentIdentity"], "antigravity:conv-123")
-            self.assertTrue(reg_data["claim"]["claimed"], reg_data)
-            claimed_task_id = reg_data["claim"]["taskId"]
-            self.assertTrue(reg_data["claim"]["leaseToken"])
-
-            stop_res = evaluate_hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": "conv-123",
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                },
-                env={"KRINEON_CAMPAIGN": str(camp)},
-            )
-            self.assertEqual(stop_res.get("decision"), "continue")
-            self.assertIn(claimed_task_id, stop_res.get("reason", ""))
-
-            # Does not loop when continuationActive is already True
-            stop_again = evaluate_hook(
-                {
-                    "hookEventName": "Stop",
-                    "conversationId": "conv-123",
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": True,
-                },
-                env={"KRINEON_CAMPAIGN": str(camp)},
-            )
-            self.assertEqual(stop_again, {})
-
-        # 5. CLI stdin/stdout JSON contract works end-to-end
+        # 4. CLI stdin/stdout JSON contract works end-to-end
         proc = subprocess.run(
             [sys.executable, str(PROJECT / "scripts" / "antigravity_hook.py")],
             input=json.dumps({

@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -319,6 +320,42 @@ def discover_compile_commands(source: Path, campaign_root: Path | None = None) -
     return None
 
 
+def _invoke_inprocess(
+    name: str,
+    entry_fn: Any,
+    argv: list[str],
+    run_dir: Path,
+) -> dict[str, Any]:
+    import contextlib
+    import io
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    started = time.monotonic()
+    rc = 0
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            res = entry_fn(argv)
+            rc = int(res) if res is not None else 0
+    except SystemExit as exc:
+        rc = int(exc.code) if isinstance(exc.code, int) else 1
+    except Exception as exc:
+        rc = 1
+        err_buf.write(str(exc) + "\n")
+    stdout_path = run_dir / f"{name}.stdout.txt"
+    stderr_path = run_dir / f"{name}.stderr.txt"
+    stdout_path.write_text(out_buf.getvalue(), encoding="utf-8")
+    stderr_path.write_text(err_buf.getvalue(), encoding="utf-8")
+    return {
+        "name": name,
+        "command": [name, *argv],
+        "status": "completed" if rc == 0 else "failed",
+        "returnCode": rc,
+        "durationSeconds": round(time.monotonic() - started, 3),
+        "stdoutPath": stdout_path.name,
+        "stderrPath": stderr_path.name,
+    }
+
+
 def language_adapter_result(
     *,
     tool: str,
@@ -330,9 +367,12 @@ def language_adapter_result(
     timeout: int,
     extra: list[str] | None = None,
 ) -> dict[str, Any]:
-    command = [
-        sys.executable,
-        str(LANGUAGE_ANALYSIS_ADAPTER),
+    try:
+        from language_analysis_adapter import main as lang_main
+    except ModuleNotFoundError:
+        from scripts.language_analysis_adapter import main as lang_main
+
+    argv = [
         "--tool",
         tool,
         "--source",
@@ -345,7 +385,7 @@ def language_adapter_result(
         str(timeout),
         *(extra or []),
     ]
-    result = command_record(tool, command, run_dir, timeout + 60)
+    result = _invoke_inprocess(tool, lang_main, argv, run_dir)
     result["claimBoundary"] = "static-source-support-runtime-confirmation-required"
     result["authoritativeForPromotion"] = False
     if result["status"] == "completed":
@@ -818,10 +858,8 @@ def parse_z3_spec(path: Path, *, allow_unbound: bool) -> dict[str, Any]:
     return spec
 
 
-def z3_command(spec_path: Path, source: Path, output: Path, emit_dir: Path) -> list[str]:
+def z3_args(spec_path: Path, source: Path, output: Path, emit_dir: Path) -> list[str]:
     return [
-        sys.executable,
-        str(Z3_SOLVER),
         "--spec",
         str(spec_path),
         "--source-root",
@@ -1074,11 +1112,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     continue
                 cpg_dir = run_dir / f"aisec-cpg-{aisec_language}"
                 cpg_timeout = max(args.timeout, 900)
-                result = command_record(
+                try:
+                    from aisec_cpg_adapter import main as aisec_main
+                except ModuleNotFoundError:
+                    from scripts.aisec_cpg_adapter import main as aisec_main
+
+                result = _invoke_inprocess(
                     f"aisec-cpg-{aisec_language}",
+                    aisec_main,
                     [
-                        sys.executable,
-                        str(AISEC_CPG_ADAPTER),
                         "run",
                         "--source",
                         str(source),
@@ -1094,7 +1136,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         str(cpg_timeout),
                     ],
                     run_dir,
-                    cpg_timeout + 60,
                 )
                 result["name"] = "aisec-cpg"
                 result["languageFamily"] = aisec_language
@@ -1374,45 +1415,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
 
     if "differential" in selected:
-        if not args.differential_spec:
-            tools.append(
-                {
-                    "name": "differential-witness",
-                    "status": "skipped",
-                    "reason": "no --differential-spec supplied",
-                }
-            )
-        for index, spec_path in enumerate(args.differential_spec or (), 1):
-            retained_spec = run_dir / f"differential-{index}-spec.json"
-            shutil.copyfile(spec_path.expanduser().resolve(), retained_spec)
-            output = run_dir / f"differential-{index}.json"
-            result = command_record(
-                f"differential-{index}",
-                [
-                    sys.executable,
-                    str(DIFFERENTIAL),
-                    "--spec",
-                    str(retained_spec),
-                    "--output",
-                    str(output),
-                    "--timeout",
-                    str(args.timeout),
-                ],
-                run_dir,
-                args.timeout * 10,
-            )
-            tools.append(result)
-            if result["status"] == "completed" and output.is_file():
-                for lead in differential_leads(output):
-                    raw_leads.append(
-                        (
-                            lead,
-                            [
-                                relative_evidence(campaign_root, retained_spec),
-                                relative_evidence(campaign_root, output),
-                            ],
-                        )
-                    )
+        tools.append(
+            {
+                "name": "differential-witness",
+                "status": "skipped",
+                "reason": "legacy differential_witness script retired in Phase 3; submit via krineon verify",
+            }
+        )
 
     if "z3" in selected:
         if not args.z3_spec:
@@ -1438,11 +1447,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
             write_json(retained_spec, spec)
             output = run_dir / f"z3-{index}.json"
             emit_dir = run_dir / f"z3-{index}-payloads"
-            result = command_record(
+            try:
+                from z3_boundary_solver import main as z3_main
+            except ModuleNotFoundError:
+                from scripts.z3_boundary_solver import main as z3_main
+
+            result = _invoke_inprocess(
                 f"z3-{index}",
-                z3_command(retained_spec, source, output, emit_dir),
+                z3_main,
+                z3_args(retained_spec, source, output, emit_dir),
                 run_dir,
-                args.timeout,
             )
             tools.append(result)
             if result["status"] == "completed" and output.is_file():
@@ -1484,48 +1498,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     )
 
     if "rea" in selected:
-        if not args.rea_spec:
-            tools.append(
-                {
-                    "name": "rea",
-                    "status": "skipped",
-                    "reason": "no shipped-artifact --rea-spec supplied",
-                }
-            )
-        for index, spec_path in enumerate(args.rea_spec or (), 1):
-            source_spec = read_json(spec_path.expanduser().resolve())
-            retained_spec = run_dir / f"rea-{index}-spec.json"
-            write_json(retained_spec, source_spec)
-            output = run_dir / f"rea-{index}-run.json"
-            timeout = int(source_spec.get("timeoutSeconds") or 900)
-            result = command_record(
-                f"rea-{index}",
-                [
-                    sys.executable,
-                    str(REA_ADAPTER),
-                    str(campaign_root),
-                    "--spec",
-                    str(retained_spec),
-                    "--output",
-                    str(output),
-                ],
-                run_dir,
-                max(args.timeout, min(timeout, 3600) + 60),
-            )
-            tools.append(result)
-            if result["status"] == "completed" and output.is_file():
-                rea_result = read_json(output)
-                rea_evidence = [
-                    relative_evidence(campaign_root, retained_spec),
-                    relative_evidence(campaign_root, output),
-                ]
-                for field in ("evidencePath", "stderrPath"):
-                    value = rea_result.get(field)
-                    if isinstance(value, str) and value:
-                        rea_evidence.append(value)
-                for lead in rea_result.get("hypotheses", []):
-                    if isinstance(lead, dict):
-                        raw_leads.append((lead, rea_evidence))
+        tools.append(
+            {
+                "name": "rea",
+                "status": "skipped",
+                "reason": "legacy rea_adapter retired in Phase 3",
+            }
+        )
 
     for item in tools:
         candidates = item.get("staticLeadCandidates")
@@ -1612,9 +1591,6 @@ def task_exists(database: Path, task_id: str) -> bool:
 
 
 def ingest_run(campaign_root: Path, run_path: Path, max_leads: int) -> int:
-    database = campaign_root / "orchestration.db"
-    if not database.is_file():
-        raise RuntimeError("orchestration.db is absent; run research_harness.py plan and queue first")
     run = read_json(run_path)
     registry_path = campaign_root / "tools" / "static-leads.json"
     registry = read_json(registry_path) if registry_path.is_file() else {
@@ -1630,51 +1606,25 @@ def ingest_run(campaign_root: Path, run_path: Path, max_leads: int) -> int:
             continue
         lead_id = str(lead["id"])
         task_id = "static-" + lead_id.removeprefix("SL-").lower()
-        if not task_exists(database, task_id):
-            synthesis = lead.get("harnessSynthesis") if isinstance(lead.get("harnessSynthesis"), dict) else {}
-            harness_instruction = (
-                f" If the source path survives review, generate a {synthesis.get('preferredKind')} harness with "
-                "scripts/harness_synthesizer.py and require an offline compile pass before fuzzing."
-                if synthesis.get("eligible")
-                else ""
-            )
-            objective = (
-                f"Validate or falsify evidence lead {lead_id} at {lead.get('location')}. "
-                f"Inspect the pinned source manually, establish attacker control and guards, then re-execute the recorded differential on a stock build. "
-                f"Provenance: {lead['provenance']['runRecord']}; evidence: {', '.join(lead.get('evidence', []))}. "
-                "Do not promote the analyzer or differential hit itself as a finding."
-                + harness_instruction
-            )
-            command = [
-                sys.executable,
-                str(HARNESS),
-                "task-add",
-                str(campaign_root),
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from krineon.store import CampaignStore
+
+        with CampaignStore(campaign_root) as store:
+            store.upsert_node(
                 task_id,
-                "--title",
-                f"Validate evidence lead: {lead.get('title')}",
-                "--lane",
-                "evidence-lead-validation",
-                "--objective",
-                objective,
-                "--approach-family",
-                str(lead.get("approachFamily") or "representation-parser"),
-                "--success-criterion",
-                "Retain a manual source slice confirming or falsifying the two consumers and guard ordering.",
-                "--success-criterion",
-                "Run a bounded positive/negative runtime discriminator on an unmodified supported build, or record the exact blocking mechanism.",
-                "--success-criterion",
-                "Link every conclusion to the static run, tool output, campaign commit, worker identity, and retained artifact paths.",
-                "--priority",
-                "650",
-                "--max-attempts",
-                "2",
-            ]
-            completed = subprocess.run(command, check=False, capture_output=True, text=True)
-            if completed.returncode and not task_exists(database, task_id):
-                raise RuntimeError(f"failed to create {task_id}: {completed.stderr.strip()}")
-            if completed.returncode == 0:
-                created += 1
+                "lead",
+                fingerprint=lead_id,
+                payload={
+                    "title": lead.get("title"),
+                    "location": lead.get("location"),
+                    "tool": lead.get("tool"),
+                    "kind": lead.get("kind"),
+                    "evidence": lead.get("evidence", []),
+                },
+            )
+        created += 1
         previous = existing.get(lead_id, {})
         observations = previous.get("observations", [])
         if not isinstance(observations, list):

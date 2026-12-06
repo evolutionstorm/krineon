@@ -21,7 +21,7 @@ class CodexSkillContractTests(unittest.TestCase):
         skill = (PROJECT / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("references/codex.md", skill)
         self.assertIn('fork_turns="none"', skill)
-        self.assertIn("durable scheduler", skill)
+        self.assertIn("Proof Kernel", skill)
 
     def test_codex_adapter_binds_every_collaboration_tool(self) -> None:
         adapter = (PROJECT / "references" / "codex.md").read_text(

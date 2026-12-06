@@ -16,7 +16,7 @@ from scripts.tool_probe import command_probe
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-SDK = PROJECT / "scripts" / "krineon_sdk.py"
+SDK = PROJECT / "scripts" / "krineon"
 
 
 class P0CoordinatorAndQueryTests(unittest.TestCase):
@@ -65,25 +65,45 @@ class P0CoordinatorAndQueryTests(unittest.TestCase):
             paired = graph_query(database, "paired-consumers", "frame.len")
             self.assertEqual(len(paired["consumers"]), 2)
 
-    def test_observe_hashes_source_snippet_and_records_transaction(self) -> None:
+    def test_suppress_hashes_source_snippet_and_records_in_single_dag_db(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "campaign.json").write_text(json.dumps({"schemaVersion": 1}) + "\n")
-            source = root / "target.c"
-            source.write_text("int first;\nint second;\n")
+            src = root / "src"
+            src.mkdir()
+            (src / "target.c").write_text("int first;\nint second;\n", encoding="utf-8")
             completed = subprocess.run(
-                [sys.executable, str(SDK), "--campaign", str(root), "observe",
-                 "--kind", "guard", "--source", f"{source}:2", "--claim", "second is guarded"],
-                check=False, capture_output=True, text=True,
+                [
+                    sys.executable,
+                    str(SDK),
+                    "--compact",
+                    "--campaign",
+                    str(root),
+                    "suppress",
+                    "--oracle",
+                    "asan-fault",
+                    "--file-path",
+                    "target.c",
+                    "--source",
+                    str(src),
+                    "--start-line",
+                    "2",
+                    "--end-line",
+                    "2",
+                    "--justification",
+                    "second is guarded",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
             output = json.loads(completed.stdout)
-            record = json.loads((root / output["record"]).read_text())
-            self.assertEqual(record["source"]["startLine"], 2)
-            self.assertEqual(len(record["source"]["snippetSha256"]), 64)
-            self.assertTrue((root / record["contentAddressedSource"]["path"]).is_file())
-            with sqlite3.connect(root / "tools" / "coordinator.db") as connection:
-                self.assertEqual(connection.execute("SELECT count(*) FROM observations").fetchone()[0], 1)
+            self.assertEqual(len(output["payload"]["snippetSha256"]), 64)
+            with sqlite3.connect(root / "store" / "krineon.db") as connection:
+                self.assertEqual(
+                    connection.execute("SELECT count(*) FROM nodes WHERE kind='suppression'").fetchone()[0],
+                    1,
+                )
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is unavailable")
     def test_hypothesize_run_and_replay_keep_signed_execution_gate(self) -> None:

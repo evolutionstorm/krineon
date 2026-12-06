@@ -1,51 +1,32 @@
 #!/usr/bin/env python3
-"""Command-line entry point for the Krineon coordinator SDK.
-
-Automatically activates Krineon's local .venv (if present) and prepends
-Krineon's helper-tool bin directories to PATH so fresh subshells spawned by
-Codex, OpenCode, and OMP always find installed analyzers and Python modules.
-"""
+"""Thin CLI shim delegating directly to ``krineon.cli:main``."""
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 
-def _bootstrap_runtime() -> None:
-    scripts_dir = Path(__file__).resolve().parent
-    repo_root = scripts_dir.parent
-    venv_bin = repo_root / ".venv" / "bin"
-    venv_python = venv_bin / "python"
-    tools_bin = Path.home() / ".local" / "share" / "krineon" / "tools" / "bin"
-    extra_bins = [
+def _bootstrap() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    extra = [
         p
-        for p in (tools_bin, venv_bin, Path.home() / ".local" / "bin", Path.home() / "go" / "bin")
+        for p in (
+            Path.home() / ".local" / "share" / "krineon" / "tools" / "bin",
+            repo_root / ".venv" / "bin",
+        )
         if p.is_dir()
     ]
-    current_path = os.environ.get("PATH", "")
-    path_parts = [p for p in current_path.split(os.pathsep) if p]
-    for candidate in reversed(extra_bins):
-        cand_str = str(candidate)
-        if cand_str not in path_parts:
-            path_parts.insert(0, cand_str)
-    os.environ["PATH"] = os.pathsep.join(path_parts)
+    if extra:
+        os.environ["PATH"] = os.pathsep.join([*(str(p) for p in extra), os.environ.get("PATH", "")])
     os.environ.setdefault("KRINEON_SKILL_ROOT", str(repo_root))
-
-    # Re-exec into Krineon's own .venv once if present and not already active
-    if (
-        venv_python.is_file()
-        and os.access(venv_python, os.X_OK)
-        and os.environ.get("KRINEON_VENV_REEXEC") != "1"
-        and Path(sys.executable).resolve() != venv_python.resolve()
-    ):
-        os.environ["KRINEON_VENV_REEXEC"] = "1"
-        os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 if __name__ == "__main__":
-    _bootstrap_runtime()
-    from krineon_sdk import main
+    _bootstrap()
+    from krineon.cli import main
 
     raise SystemExit(main())

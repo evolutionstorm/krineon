@@ -26,9 +26,8 @@ from krineon.kernel import (
     VerifyAttestServer,
     verify_receipt_signature,
 )
-from krineon.store.dag import initialize, link_nodes, put_blob, search_nodes, upsert_node
-from scripts.krineon_sdk import main as sdk_main
-from scripts.research_harness import provision_workspace
+from krineon.cli import main as sdk_main
+from krineon.store.dag import SCHEMA_VERSION, initialize, link_nodes, list_logical_tables, put_blob, search_nodes, upsert_node
 
 
 class _DemoKasanDriver(Driver):
@@ -66,18 +65,18 @@ def test_canonical_dag_is_versioned_searchable_and_relational() -> None:
         connection,
         "OBS-1",
         "observation",
-        title="Detached buffer alias",
-        body="remote bytes changed an application-owned chunk",
+        fingerprint="fp-obs-1",
+        payload={"title": "Detached buffer alias", "note": "remote bytes changed an application-owned chunk"},
         blob_sha256=blob,
-        campaign_epoch="deadbeef",
     )
-    upsert_node(connection, "HYP-1", "hypothesis", title="lifetime mismatch")
-    link_nodes(connection, "HYP-1", "supported-by", "OBS-1")
+    upsert_node(connection, "HYP-1", "hypothesis", fingerprint="fp-hyp-1", payload={"title": "lifetime mismatch"})
+    link_nodes(connection, "HYP-1", "OBS-1", "supported-by")
     connection.commit()
 
-    assert connection.execute("SELECT max(version) FROM canonical_schema_migrations").fetchone()[0] == 1
-    assert search_nodes(connection, '"remote bytes"')[0]["nodeId"] == "OBS-1"
-    assert connection.execute("SELECT edge_kind FROM canonical_edges").fetchone()[0] == "supported-by"
+    assert connection.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == SCHEMA_VERSION
+    assert len(list_logical_tables(connection)) <= 6
+    assert search_nodes(connection, '"remote bytes"')[0]["id"] == "OBS-1"
+    assert connection.execute("SELECT relation FROM edges").fetchone()[0] == "supported-by"
 
 
 def test_worker_freeze_command_is_retired(tmp_path: Path) -> None:
@@ -90,50 +89,7 @@ def test_worker_freeze_command_is_retired(tmp_path: Path) -> None:
     assert "frozenTargetArtifacts" not in json.loads((campaign / "campaign.json").read_text(encoding="utf-8"))
 
 
-def test_workspace_gets_only_lane_scoped_context(tmp_path: Path) -> None:
-    campaign = tmp_path / "campaign"
-    (campaign / "tasks").mkdir(parents=True)
-    (campaign / "campaign.json").write_text(
-        json.dumps({"profile": "critical-rce", "commit": "pinned"}) + "\n",
-        encoding="utf-8",
-    )
-    (campaign / "tasks" / "lane.md").write_text("objective\n", encoding="utf-8")
-    (campaign / "lane-activation.json").write_text(
-        json.dumps(
-            {
-                "lanes": [
-                    {
-                        "laneId": "focused-lane",
-                        "contextFiles": ["references/safety.md"],
-                    }
-                ]
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    workspace, _ = provision_workspace(
-        campaign,
-        {"profile": "critical-rce", "commit": "pinned"},
-        "worker",
-        "task",
-        1,
-        "tasks/lane.md",
-        "focused-lane",
-    )
-    assignment = json.loads((workspace / "KRINEON_ASSIGNMENT.json").read_text())
-    assert assignment["contextFiles"] == ["references/safety.md"]
-    assert (workspace / "KRINEON_CONTEXT" / "references" / "safety.md").is_file()
-    compatibility = list((workspace / "KRINEON_REFERENCES").iterdir())
-    assert [item.name for item in compatibility] == ["safety.md"]
-    assert compatibility[0].is_symlink()
-
-
 def test_compact_is_a_global_sdk_output_contract(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (tmp_path / "campaign.json").write_text(
-        json.dumps({"observationEpoch": "test"}) + "\n", encoding="utf-8"
-    )
     assert sdk_main(["--compact", "--campaign", str(tmp_path), "status"]) == 0
     output = capsys.readouterr().out
     assert len(output.strip().splitlines()) == 1

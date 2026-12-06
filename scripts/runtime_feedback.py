@@ -518,31 +518,25 @@ def schedule(campaign: Path, decision: dict[str, Any]) -> str | None:
     action = decision["action"]
     if action["kind"] in {"no-action", "continue-bounded-corpus-growth"}:
         return None
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from krineon.store import CampaignStore
+
     task_id = "runtime-feedback-" + decision["decisionId"].split("-", 1)[-1]
-    command = [
-        sys.executable,
-        str(HARNESS),
-        "task-add",
-        str(campaign),
-        task_id,
-        "--title",
-        f"Runtime feedback: {action['kind']}",
-        "--lane",
-        "runtime-feedback",
-        "--objective",
-        f"Resolve {action['target']}: {action['reason']}",
-        "--approach-family",
-        "chain-composition",
-        "--success-criterion",
-        action["successCriterion"],
-        "--priority",
-        "2400" if action["machineEvidence"] else "900",
-        "--max-attempts",
-        "2",
-    ]
-    completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
-    if completed.returncode != 0 and "already exists" not in completed.stderr.lower():
-        raise RuntimeError(f"failed to schedule runtime feedback: {completed.stderr.strip()}")
+    with CampaignStore(campaign) as store:
+        store.upsert_node(
+            task_id,
+            "lead",
+            fingerprint=decision["decisionId"],
+            payload={
+                "kind": action["kind"],
+                "target": action["target"],
+                "reason": action["reason"],
+                "machineEvidence": bool(action["machineEvidence"]),
+                "successCriterion": action["successCriterion"],
+            },
+        )
     return task_id
 
 

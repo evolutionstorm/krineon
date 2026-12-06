@@ -1,19 +1,48 @@
-"""Canonical, versioned evidence graph storage."""
+"""Canonical single-CAS and 4-table DAG persistence for Krineon."""
 
-from .dag import (
+from krineon.store.cas import CASStore, CASStoreError
+from krineon.store.dag import (
+    SCHEMA_VERSION,
+    VALID_NODE_KINDS,
+    CampaignStore,
+    evaluate_suppression,
+    find_active_suppression,
+    get_node,
+    hash_source_snippet,
     initialize,
     link_nodes,
+    list_logical_tables,
+    list_nodes,
+    list_verdicts,
+    normalize_snippet,
     put_blob,
     record_verdict,
     search_nodes,
+    suppression_fingerprint,
     upsert_node,
+    upsert_suppression,
 )
 
 __all__ = [
+    "CASStore",
+    "CASStoreError",
+    "CampaignStore",
+    "SCHEMA_VERSION",
+    "VALID_NODE_KINDS",
+    "evaluate_suppression",
+    "find_active_suppression",
+    "get_node",
+    "hash_source_snippet",
     "initialize",
     "link_nodes",
+    "list_logical_tables",
+    "list_nodes",
+    "list_verdicts",
+    "normalize_snippet",
     "put_blob",
     "record_verdict",
     "search_nodes",
+    "suppression_fingerprint",
     "upsert_node",
+    "upsert_suppression",
 ]

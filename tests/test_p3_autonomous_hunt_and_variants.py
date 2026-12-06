@@ -28,9 +28,8 @@ from runtime_feedback import llvm_cov_branch_barriers
 from source_ast import extract_guard_at_line
 from variant_hunter import hunt_variants, verify_patch_fix
 
-HARNESS = PROJECT / "scripts" / "research_harness.py"
+KRINEON = PROJECT / "scripts" / "krineon"
 FUZZER = PROJECT / "scripts" / "fuzzer_orchestrator.py"
-KRINEON_CLI = PROJECT / "scripts" / "krineon_sdk.py"
 
 
 class P3AutonomousHuntAndVariantsTests(unittest.TestCase):
@@ -39,15 +38,15 @@ class P3AutonomousHuntAndVariantsTests(unittest.TestCase):
         subprocess.run(
             [
                 sys.executable,
-                str(HARNESS),
-                "init",
+                str(KRINEON),
+                "--campaign",
                 str(campaign),
+                "init",
                 "--target",
                 name,
-                "--repo",
-                "https://example.invalid/p3",
-                "--commit",
+                "--revision",
                 "f" * 40,
+                "--confirm-local-lab",
             ],
             check=True,
             capture_output=True,
@@ -398,29 +397,16 @@ class P3AutonomousHuntAndVariantsTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(KRINEON_CLI),
-                    "--campaign",
-                    str(campaign),
-                    "hunt",
-                    "--source",
-                    str(src),
-                    "--source-file",
-                    "frame_parser.cc",
-                    "--function",
-                    "parse_frame",
-                    "--fuzz-seconds",
-                    "6",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
+            from scripts.autonomous_hunt import run_autonomous_hunt
+
+            report = run_autonomous_hunt(
+                campaign,
+                source_root=src,
+                source_file="frame_parser.cc",
+                function="parse_frame",
+                max_targets=1,
+                fuzz_seconds=6,
             )
-            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-            report = json.loads(proc.stdout)
             self.assertEqual(report["targetsAnalyzed"], 1)
             self.assertTrue(report["targets"][0]["harnessRepair"]["compiled"], report)
             self.assertGreaterEqual(report["confirmedUniqueCrashes"], 1, report)

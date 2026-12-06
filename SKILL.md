@@ -1,62 +1,54 @@
 ---
 name: krineon
-description: Run authorized source, native, browser, sandbox, and High/Critical web security campaigns with falsification controls, machine-backed evidence, and independent replay.
+description: Run authorized source, native, browser, kernel microVM, and web verification campaigns backed by a clean-room Proof Kernel, single CAS + 4-table DAG store, and SARIF 2.1.0 / Markdown export.
 ---
 
-# Krineon router
+# Krineon
 
-Use Krineon only for a pinned source checkout, an owned local lab, or an
-explicitly authorized application. Authorization does not expand implicitly.
-Do not use patch-diff or advisory mining to discover undisclosed variants.
+Use Krineon only on a pinned source checkout, an owned local lab, or an
+explicitly authorized environment. Scope never expands implicitly.
 
-The primary agent owns scope, authorization, the durable scheduler, signing,
-runtime dispatch, and promotion. Workers analyze assigned mechanisms and
-return evidence; they do not promote their own claims. A static lead, crash,
-panic, or model assertion is not a finding. Promotion needs a supported ingress,
-an invariant failure, a concrete primitive or forbidden terminal, matched
-controls, and fresh independent replay.
+## Architecture Contract
 
-## Start
+Krineon separates untrusted discovery from a minimal Trusted Computing Base
+(`krineon/kernel/`). Discovery workers produce pure-data candidate derivations:
 
-Prefer the compact façade:
-
-```sh
-scripts/krineon --compact --campaign "$CAMPAIGN" quickstart --checkout "$TARGET" --confirm-local-lab
-scripts/krineon --compact --campaign "$CAMPAIGN" status
-scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet --client auto --task-id "$TASK_ID"
+```text
+Derivation = (TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)
 ```
 
-Run `plan` before assigning workers. It writes `lane-activation.json`; each
-worker receives only that lane's `contextFiles` in `KRINEON_CONTEXT`. Read those
-files first. Expand to [the full methodology](references/full-methodology.md)
-only when a lane is blocked or a promotion decision requires it.
+The Proof Kernel evaluates every derivation hermetically:
+1. Resolves immutable `TargetSpec` strictly inside the Verifier registry.
+2. Runs benign baseline on stock ingress (must PASS).
+3. Runs `WitnessBlob` across `N` isolated fresh-nonce runs (must trigger `OracleId` identically).
+4. If `PatchBlob` is supplied: applies path-confined diff (rejecting traversal or pinned test edits), rebuilds, verifies `WitnessBlob` now PASSES, and verifies pinned upstream regression tests PASS.
+5. Computes `ProofTier` mechanically (`stock-ingress` | `library-api` | `harness-only` | `non-default-config`) and signs verdicts only inside an isolated verifier boundary (`local-unisolated` stays unsigned).
 
-Use the active client's runtime adapter:
+## Six Core CLI Verbs
 
-- Codex: [references/codex.md](references/codex.md). Spawn independent workers
-  with `fork_turns="none"`; bind their returned identity to the durable
-  scheduler and use a fresh identity for replay.
-- OpenCode: [references/opencode.md](references/opencode.md).
-- OMP: [references/omp.md](references/omp.md).
-- Antigravity: [references/antigravity.md](references/antigravity.md).
+Use `scripts/krineon --compact` for single-line JSON across Codex, OpenCode, OMP, and Antigravity:
 
-## Non-negotiable gates
+```sh
+scripts/krineon --compact --campaign "$C" init --target "$NAME" --confirm-local-lab
+scripts/krineon --compact --campaign "$C" prepass --source "$SRC"
+scripts/krineon --compact --campaign "$C" hunt --source "$SRC"
+scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS" [--patch "$PATCH"]
+scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-path "$REL" --source "$SRC" --justification "$REASON"
+scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
+```
 
-1. Freeze exact target artifacts and record the campaign epoch.
-2. Keep exploration records ineligible for promotion.
-3. For a candidate, define baseline, negative, and positive cases whose only
-   meaningful difference is the proposed mechanism.
-4. Preserve raw output and recompute assertions; tool summaries are hints.
-5. Require a separate observer and fresh-identity replay. Never treat a
-   `refuted`, incomplete, or same-worker replay as confirmation.
-6. Record blockers and negative knowledge with their exact scope. Tool absence,
-   adapter failure, or an empty result is a coverage fact, not proof of safety.
-7. For web work, authenticated traffic and literal secrets remain in the
-   coordinator broker. Workers receive redacted artifacts only.
+Additional helper verbs: `register-target`, `status`, `client-info`, `setup-clients`.
 
-Read [references/safety.md](references/safety.md) and the lane-selected
-promotion contract before runtime work. Use
-[references/critical-rce.md](references/critical-rce.md) for native/source
-campaigns, [references/web-app.md](references/web-app.md) for authorized web
-campaigns, and [references/kernel-sandbox.md](references/kernel-sandbox.md) for
-disposable kernel experiments.
+## Non-Negotiable Rules
+
+1. **Single store:** All blobs live in `store/blobs/sha256/<aa>/<digest>`; all state lives in `store/krineon.db` (`blobs`, `nodes`, `edges`, `verdicts`, `schema_migrations`, `nodes_fts`).
+2. **Fail-closed isolation:** Set `KRINEON_SANDBOX=require` in CI or production; missing Docker/nsjail/KVM returns `not-verified` rather than downgrading.
+3. **No raw stdout/stderr spoofing:** Sanitizer oracles read exclusively from verifier-private log paths or MicroVM serial logs.
+4. **Automatic suppression freshness:** Suppressions hash the normalized source snippet and automatically re-open if the snippet changes.
+5. **Credential custody:** Web credentials and sessions stay inside `WebBrokerDriver`'s `PrincipalVault`; stored blobs are automatically redacted.
+
+## On-Demand Profile Cards & Client Adapters
+
+- Profiles (<100L each): [native](references/profile-native.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md)
+- Safety policy: [references/safety.md](references/safety.md)
+- Client adapters: [Codex](references/codex.md) (`fork_turns="none"` for isolated workers) · [OpenCode](references/opencode.md) · [OMP](references/omp.md) · [Antigravity](references/antigravity.md)

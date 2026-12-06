@@ -15,7 +15,8 @@ if str(PROJECT / "scripts") not in sys.path:
 from binary_layout_analysis import analyze, audit_mitigations
 from benchmark_runner import DEFAULT_SUITE_DIR, run_benchmark_suite
 
-KRINEON_SDK = PROJECT / "scripts" / "krineon_sdk.py"
+BINARY_LAYOUT = PROJECT / "scripts" / "binary_layout_analysis.py"
+BENCHMARK_RUNNER = PROJECT / "scripts" / "benchmark_runner.py"
 
 
 class P4BinaryHardeningAndBenchmarksTests(unittest.TestCase):
@@ -90,14 +91,15 @@ class P4BinaryHardeningAndBenchmarksTests(unittest.TestCase):
             self.assertIn("ubsan", asan_res["mitigations"]["sanitizers"])
             self.assertTrue(asan_res["mitigations"]["debugInfoPresent"])
 
-            # Verify CLI `krineon audit-binary` and full `analyze()` include hardening scorecard
-            cli = subprocess.run(
-                [sys.executable, str(KRINEON_SDK), "audit-binary", str(hardened)],
+            # Verify direct CLI binary_layout_analysis --mitigations-only and full analyze()
+            cli_out = root / "mitigations.json"
+            subprocess.run(
+                [sys.executable, str(BINARY_LAYOUT), str(hardened), str(cli_out), "--mitigations-only"],
                 capture_output=True,
                 text=True,
                 check=True,
             )
-            cli_data = json.loads(cli.stdout)
+            cli_data = json.loads(cli_out.read_text(encoding="utf-8"))
             self.assertEqual(cli_data["mitigations"]["relro"], "full")
 
             full_layout = analyze(hardened)
@@ -124,8 +126,7 @@ class P4BinaryHardeningAndBenchmarksTests(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(KRINEON_SDK),
-                    "benchmark",
+                    str(BENCHMARK_RUNNER),
                     "--output",
                     str(scorecard_path),
                 ],
