@@ -262,54 +262,70 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to exercise the entire Krineon suite—Step 0 tool check,
-fast `quickstart` + LLVM bitcode build, architecture/state-machine mapping,
-CPG/static slicing, autonomous `hunt` fuzzing + harness repair + Z3 SMT solving,
-binary hardening audit, client-native multi-agent parallelism, strict
-baseline/negative/positive promotion gate, independent fresh-identity replay,
-sibling variant hunting, and patch-as-proof verification—in one authorized
-campaign.
+**OpenCode**, or **OMP** to run the full Krineon verification lifecycle—Step 0
+tool check, single-CAS + 4-table DAG `init`, immutable `TargetSpec` registration,
+`<5s` Stage-0 `prepass`, stateless compiler-native budgeted `hunt` (libFuzzer
+`-fsanitize-coverage=trace-cmp`, AFL++/CmpLog, CAS corpus persistence, plateau
+rotation), client-native multi-agent isolation, hermetic `ProofKernel`
+differential `verify` (native `ContainerDriver`, Linux `MicroVMDriver`, or
+`WebBrokerDriver`), snippet-hashed `suppress`, one-command `repair` bundle
+(confined patch counterfactual + pinned tests + sibling sweep), and stateless
+SARIF 2.1.0 / Markdown `export`—in one authorized campaign.
 
 ### Antigravity (`agy` CLI / Antigravity 2.0 / IDE)
 
 ```text
-Use the krineon skill and follow references/antigravity.md + AGENTS.md to run a
-full-methodology zero-day security research campaign on this pinned checkout
-(read PROGRAM_RULES.md if present). Stay strictly first-principles (no git
-history, blame, advisories, or patch-diff mining) and never touch live systems.
+Use the krineon skill and follow SKILL.md + references/antigravity.md +
+references/profile-native.md to run a full security verification campaign on
+this pinned checkout (read PROGRAM_RULES.md if present). Stay strictly
+first-principles (no git history, blame, advisories, or patch-diff mining) and
+test only inside this owned local environment.
 
-Execute the complete Krineon lifecycle:
+Execute the complete Krineon lifecycle inside Standard Sandbox Mode
+(BypassSandbox: false for builds, probes, and tests):
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Fast local lab (<60s): run `scripts/krineon --compact --campaign "$CAMPAIGN"
-   quickstart --checkout . --confirm-local-lab` and `build --source .
-   --extract-bitcode` inside Standard Sandbox Mode (BypassSandbox: false).
-3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
-   attack surfaces, and explicit/implicit state machines; run available static
-   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
-   and guard checks, and `audit-binary` on built artifacts.
-4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
-   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
-   SMT barrier solving, and fast `probe`/`observe` boundary tests.
-5. Multi-agent orchestration: stay root coordinator; emit narrow packets with
-   `worker-packet --client antigravity` and dispatch isolated `invoke_subagent`
-   workers (`TypeName="self"`, `Workspace="share"` for native/source lanes;
-   `TypeName="research"` for read-only work) or `run_workflow` for multi-module
-   fan-outs. Every subagent must bind `antigravity:$ANTIGRAVITY_CONVERSATION_ID`
-   via `register-self --claim-task next` and record results with `submit-task`.
-6. Strict promotion gate & completeness: never promote static leads, SMT models,
-   or single crashes. For any promising Critical/RCE/sandbox-escape candidate,
-   run `freeze`, `hypothesize` (baseline + enforcing negative + positive),
-   `run-experiment`, independent `replay` in a brand-new `invoke_subagent`
-   conversation (never `send_message` to the originator), `hunt-variants` for
-   sibling bugs, and `verify-patch` to prove root cause.
+2. Initialize single store & pin immutable TargetSpec: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
+   --source . --revision "$COMMIT" --confirm-local-lab` and register the
+   unmodified target inside Verifier state via
+   `scripts/krineon --compact --campaign "$CAMPAIGN" register-target
+   --spec-json target-spec.json` (with stock ingress, build command, pinned
+   upstream test command, and benign baseline).
+3. Fast Stage-0 Pre-Pass (<5s): run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` to
+   index manifests/lockfiles and structural leads into `store/krineon.db` while
+   automatically skipping active snippet-hashed suppressions.
+4. Stateless compiler-native discovery: run budgeted multi-round fuzzing via
+   `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
+   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (persists corpus and
+   candidate WitnessBlobs in `store/blobs/sha256/...`, rotates on coverage
+   plateaus, and submits witnesses directly to the Proof Kernel).
+5. Multi-agent isolation: stay root coordinator owning authorization, TargetSpec
+   registration, credentials, and final verification. Dispatch narrow stateless
+   workers via `invoke_subagent` (`TypeName="self"`, `Workspace="share"` for
+   isolated code/harness discovery; `TypeName="research"` for read-only
+   analysis) or `run_workflow` for multi-module fan-outs. Workers return only
+   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+6. Hermetic verification, repair bundle & SARIF export: never promote static
+   leads or unverified crashes. Verify every candidate via
+   `scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID"
+   --oracle "$ORACLE" --witness "$WITNESS"` (set `KRINEON_SANDBOX=require` when
+   an isolated container/KVM sandbox is available). Record reviewed suppressions
+   with `suppress` (auto-invalidates if the source snippet changes). For
+   confirmed defects with a fix diff, run the one-command repair bundle:
+   `scripts/krineon --compact --campaign "$CAMPAIGN" repair --spec-id "$SPEC_ID"
+   --oracle "$ORACLE" --witness "$WITNESS" --patch fix.patch --source .`
+   (verifies confined patch + pinned regression tests + sibling sweep + SARIF
+   2.1.0 & Markdown export), or export reports directly via `export --format
+   sarif --source . --output report.sarif` and `export --format markdown`.
 ```
 
 ### Codex (`$krineon`)
 
 ```text
-$krineon Follow references/codex.md and AGENTS.md to run a full-methodology
-zero-day security research campaign on this pinned checkout (read
+$krineon Follow SKILL.md, references/codex.md, and references/profile-native.md
+to run a full security verification campaign on this pinned checkout (read
 PROGRAM_RULES.md if present). Stay strictly first-principles (no git history,
 blame, advisories, or patch-diff mining) and test only in an owned local
 environment (never live systems).
@@ -317,108 +333,118 @@ environment (never live systems).
 Execute the complete Krineon lifecycle:
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Fast local lab: run `scripts/krineon --compact --campaign "$CAMPAIGN"
-   quickstart --checkout . --confirm-local-lab` and `build --source .
-   --extract-bitcode`.
-3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
-   attack surfaces, and explicit/implicit state machines; run available static
-   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
-   and guard checks, and `audit-binary`.
-4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
-   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
-   SMT barrier solving, and fast `probe`/`observe` checks.
-5. Multi-agent orchestration: remain root coordinator, inspect capacity with
-   `list_agents`, emit narrow packets with `worker-packet --client codex`, and
-   spawn isolated children via `spawn_agent(fork_turns="none")` (steer with
-   `send_message`; interrupt unsafe/superseded work with `interrupt_agent`).
-   Every child must bind `codex:<id>` via `register-self --claim-task next` and
-   submit durably via `submit-task`.
-6. Strict promotion gate & completeness: never promote static leads, SMT models,
-   or single crashes. For any Critical/RCE/sandbox-escape candidate, run
-   `freeze`, `hypothesize` (baseline + enforcing negative + positive),
-   `run-experiment`, independent `replay` in a fresh `spawn_agent(fork_turns="none")`
-   identity (never `followup_task`), `hunt-variants` for sibling bugs, and
-   `verify-patch` to prove root cause.
+2. Initialize single store & pin immutable TargetSpec: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
+   --source . --revision "$COMMIT" --confirm-local-lab` and register the
+   unmodified target inside Verifier state via `register-target --spec-json
+   target-spec.json` (stock ingress, build command, pinned test command, benign
+   baseline).
+3. Fast Stage-0 Pre-Pass (<5s): run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` to
+   write prioritized `lead` nodes into `store/krineon.db` while skipping active
+   snippet-hashed suppressions.
+4. Stateless compiler-native discovery: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
+   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (libFuzzer
+   `-fsanitize-coverage=trace-cmp`, single-CAS corpus persistence, plateau
+   rotation, direct Proof Kernel submission).
+5. Multi-agent isolation: remain root coordinator, inspect capacity with
+   `list_agents`, and spawn isolated stateless workers via
+   `spawn_agent(fork_turns="none")` (steer with `send_message`; cancel
+   superseded work with `interrupt_agent`). Workers return only pure-data
+   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+6. Hermetic verification, repair bundle & SARIF export: never promote static
+   leads or unverified crashes. Verify every candidate with `verify --spec-id
+   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (using
+   `KRINEON_SANDBOX=require` in isolated runs), record reviewed suppressions
+   with `suppress`, run `repair --spec-id "$SPEC_ID" --oracle "$ORACLE"
+   --witness "$WITNESS" --patch fix.patch --source .` for confirmed patch
+   counterfactual + sibling sweep, and export SARIF 2.1.0 + Markdown via
+   `export --format sarif --source . --output report.sarif`.
 ```
 
 ### OpenCode (`@krineon`)
 
 ```text
-@krineon Follow references/opencode.md and AGENTS.md to run a full-methodology
-zero-day security research campaign on this pinned checkout (read
-PROGRAM_RULES.md if present). Stay strictly first-principles (no git history,
-blame, advisories, or patch-diff mining) and test only in an owned local
-environment (never live systems).
+@krineon Follow SKILL.md, references/opencode.md, and
+references/profile-native.md to run a full security verification campaign on
+this pinned checkout (read PROGRAM_RULES.md if present). Stay strictly
+first-principles (no git history, blame, advisories, or patch-diff mining) and
+test only in an owned local environment (never live systems).
 
 Execute the complete Krineon lifecycle:
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Fast local lab: run `scripts/krineon --compact --campaign "$CAMPAIGN"
-   quickstart --checkout . --confirm-local-lab` and `build --source .
-   --extract-bitcode`.
-3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
-   attack surfaces, and explicit/implicit state machines; run available static
-   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
-   and guard checks, and `audit-binary`.
-4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
-   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
-   SMT barrier solving, and fast `probe`/`observe` checks.
-5. Multi-agent orchestration: remain primary coordinator; emit compact packets
-   with `worker-packet --client opencode` and dispatch bounded parallel `task`
-   workers (`krineon-researcher` for local-lab work, `explore` for read-only
-   analysis). Every child must bind its immutable `opencode:<session-id>` via
-   `register-self --claim-task next` and submit durably via `submit-task`.
-6. Strict promotion gate & completeness: never promote static leads, SMT models,
-   or single crashes. For any Critical/RCE/sandbox-escape candidate, run
-   `freeze`, `hypothesize` (baseline + enforcing negative + positive),
-   `run-experiment`, independent `replay` in a fresh `krineon-verifier` child
-   session, `hunt-variants` for sibling bugs, and `verify-patch` to prove root
-   cause.
+2. Initialize single store & pin immutable TargetSpec: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
+   --source . --revision "$COMMIT" --confirm-local-lab` and register the
+   unmodified target inside Verifier state via `register-target --spec-json
+   target-spec.json`.
+3. Fast Stage-0 Pre-Pass (<5s): run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` into
+   the single 4-table DAG store (`store/krineon.db`).
+4. Stateless compiler-native discovery: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
+   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
+   persistence, plateau rotation, direct Proof Kernel submission).
+5. Multi-agent isolation: remain primary coordinator and dispatch bounded
+   parallel `task` workers (`krineon-researcher` for isolated source/fuzzing
+   discovery, `explore` for read-only analysis). Workers return only pure-data
+   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+6. Hermetic verification, repair bundle & SARIF export: verify every candidate
+   via `verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`,
+   manage snippet-hashed suppressions via `suppress`, run `repair` for patch
+   verification + sibling sweep, and export SARIF 2.1.0 + Markdown via `export`.
 ```
 
 ### OMP (`/skill:krineon`)
 
 ```text
-/skill:krineon Read skill://krineon/references/omp.md and AGENTS.md to run a
-full-methodology zero-day security research campaign on this pinned checkout
-(read PROGRAM_RULES.md if present). Stay strictly first-principles (no git
-history, blame, advisories, or patch-diff mining) and test only in an owned
-local environment (never live systems).
+/skill:krineon Read skill://krineon/SKILL.md, skill://krineon/references/omp.md,
+and skill://krineon/references/profile-native.md to run a full security
+verification campaign on this pinned checkout (read PROGRAM_RULES.md if
+present). Stay strictly first-principles (no git history, blame, advisories, or
+patch-diff mining) and test only in an owned local environment (never live
+systems).
 
 Execute the complete Krineon lifecycle:
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Fast local lab: run `scripts/krineon --compact --campaign "$CAMPAIGN"
-   quickstart --checkout . --confirm-local-lab` and `build --source .
-   --extract-bitcode`.
-3. Deep modeling & static/CPG intelligence: map architecture, trust boundaries,
-   attack surfaces, and explicit/implicit state machines; run available static
-   analyzers (Joern/CodeQL/Cppcheck/Infer/SVF/PhASAR/Pysa), `query-code` slices
-   and guard checks, and `audit-binary`.
-4. Autonomous dynamic discovery: run `hunt`, `synthesize-harness` with iterative
-   compile/coverage repair, coverage-guided fuzzing + corpus minimization, Z3
-   SMT barrier solving, and fast `probe`/`observe` checks.
-5. Multi-agent orchestration: remain top-level coordinator; emit deduplicated
-   batches with `worker-packet --client omp` and dispatch parallel `task`
-   batches with shared `context`. Every child must bind `omp:$PI_SESSION_ID` via
-   `register-self --claim-task next` and submit durably via `submit-task`.
-6. Strict promotion gate & completeness: never promote static leads, SMT models,
-   or single crashes. For any Critical/RCE/sandbox-escape candidate, run
-   `freeze`, `hypothesize` (baseline + enforcing negative + positive),
-   `run-experiment`, independent `replay` in a brand-new OMP child session,
-   `hunt-variants` for sibling bugs, and `verify-patch` to prove root cause.
+2. Initialize single store & pin immutable TargetSpec: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
+   --source . --revision "$COMMIT" --confirm-local-lab` and register the
+   unmodified target inside Verifier state via `register-target --spec-json
+   target-spec.json`.
+3. Fast Stage-0 Pre-Pass (<5s): run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` into
+   the single 4-table DAG store (`store/krineon.db`).
+4. Stateless compiler-native discovery: run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
+   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
+   persistence, plateau rotation, direct Proof Kernel submission).
+5. Multi-agent isolation: remain top-level coordinator and dispatch parallel
+   `task` batches with shared `context`. Workers stay stateless and return only
+   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+6. Hermetic verification, repair bundle & SARIF export: verify every candidate
+   via `verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`,
+   manage snippet-hashed suppressions via `suppress`, run `repair` for patch
+   verification + sibling sweep, and export SARIF 2.1.0 + Markdown via `export`.
 ```
 
-> **Tip (authorized web-app campaigns):** For an authorized web application
-> target instead of a local source/native checkout, replace the prompt above
-> with the client's prefix (`Use the krineon skill` / `$krineon` / `@krineon` /
-> `/skill:krineon`) plus: *"Read references/web-app.md and the active runtime
-> adapter, attach the supplied PROGRAM_RULES.md and owned-account manifest,
-> build an offline signed contract first, keep credentials/browser/Burp MCP/
-> cleanup strictly in the root coordinator, map APIs/WebSockets/state-machines
-> and non-auth boundaries, and require baseline + enforcing negative control +
-> authoritative readback + verified cleanup + fresh-identity replay before
-> reporting."*
+> **Tip (other target profiles):** Swap `references/profile-native.md` for the
+> matching on-demand profile card:
+> - **Browser / V8 / JS runtime:** `references/profile-v8.md` (stock flags only
+>   for `stock-ingress`; debug/natives flags automatically downgrade `ProofTier`
+>   to `non-default-config`).
+> - **Linux kernel MicroVM:** `references/profile-kernel.md` (offline QEMU/KVM
+>   `MicroVMDriver` with `-net none`, pinned `bzImage`/rootfs SHA-256 digests,
+>   disposable qcow2 overlays, `kasan-splat` / `kcsan-race` serial telemetry,
+>   and kernel patch rebuild counterfactuals).
+> - **Authorized web applications:** `references/profile-web.md` (owner-approved
+>   `web-contract` `TargetSpec`, out-of-band `PrincipalVault` credential custody
+>   inside `WebBrokerDriver`, isolated per-principal sessions, automatic secret
+>   redaction, `web-cross-tenant-read` / `web-authz-mutation` / `web-ssrf-oob`
+>   oracles, and minimal post-`Confirmed` `PolicySignOff`).
 
 ## Test a web application
 
