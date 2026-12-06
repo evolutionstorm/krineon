@@ -14,7 +14,7 @@ from scripts.web_contract import WebCampaignContract, WebContractError
 from scripts.web_identity import AuthInconclusive, IdentityBroker
 from scripts.web_request_import import import_burp, import_har, import_markdown, import_url
 from scripts.web_secret_store import SecretStore
-from tests.test_web_app_profile import contract_value, write_authorized_test_contract
+from tests.web_contract_fixture import contract_value, write_authorized_test_contract
 
 
 PROJECT = Path(__file__).resolve().parents[1]

@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
 sys.path.insert(0, str(PROJECT / "scripts"))
-from reality_evidence import evaluate_assertion
+from krineon.kernel.oracles import OracleId, RawTelemetry, evaluate_oracle
 from semantic_hypothesis_loop import derive_models
 
 ANALYSIS = PROJECT / "scripts" / "workerd_lifetime_analysis.py"
@@ -199,16 +201,19 @@ class WorkerdLifetimeTests(unittest.TestCase):
         stdout = json.dumps(
             {"targetPid": 1234, "requestedPc": challenge, "observedPc": challenge}
         ).encode()
-        matched, observed = evaluate_assertion(
-            {"id": "pc", "kind": "controlled-pc"},
-            return_code=-11,
-            process_id=1234,
-            challenge_hex=challenge,
-            stdout=stdout,
-            stderr=b"",
+        res = evaluate_oracle(
+            OracleId.CONTROLLED_PC,
+            RawTelemetry(
+                exit_code=-11,
+                signal_name="SIGSEGV",
+                target_pid=1234,
+                timed_out=False,
+                stdout=stdout,
+                nonce_hex=challenge,
+            ),
         )
-        self.assertFalse(matched)
-        self.assertIn("trusted debugger", observed["error"])
+        self.assertFalse(res.violated)
+        self.assertIn("debugger", res.reason.lower())
 
 
 if __name__ == "__main__":

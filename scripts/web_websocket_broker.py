@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 try:
-    from experiment_control import ensure_authority, sign_file
+    from web_contract import ensure_authority, sign_file
     from web_budget import SharedWebBudget
     from web_contract import WebCampaignContract, WebContractError, atomic_json, redact, sha256_bytes
     from web_identity import IdentityBroker
@@ -28,7 +28,7 @@ try:
     from web_secret_store import SecretStore
     from web_workflow import load_object, verify
 except ModuleNotFoundError:
-    from scripts.experiment_control import ensure_authority, sign_file
+    from scripts.web_contract import ensure_authority, sign_file
     from scripts.web_budget import SharedWebBudget
     from scripts.web_contract import WebCampaignContract, WebContractError, atomic_json, redact, sha256_bytes
     from scripts.web_identity import IdentityBroker

@@ -16,20 +16,10 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.campaign_intelligence import IntelligenceStore
-from scripts.debugger_introspection import parse_debugger_stdout, prepare_debugger
 from scripts.fuzzer_orchestrator import instrumentation_environment
 from scripts.harness_synthesizer import compile_recipe, synthesize
-from scripts.runtime_plane import ExecutionRuntime, ProcessObservation, RuntimeStore
 from scripts.tool_probe import command_probe
-from scripts.web_budget import SharedWebBudget
-from scripts.web_contract import ExecutionLease, WebCampaignContract, WebContractError
-from scripts.web_execution_broker import WebExecutionBroker
-from scripts.web_workflow import approve
-from tests.test_web_app_profile import (
-    contract_value,
-    workflow_value,
-    write_authorized_test_contract,
-)
+from scripts.web_contract import ExecutionLease, WebContractError
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -101,101 +91,6 @@ class P0FastLoopAndFixesTests(unittest.TestCase):
                 self.assertIn("tool.clang", facts)
                 self.assertEqual(facts["tool.clang"].get("state") or facts["tool.clang"].get("status"), "present")
 
-    def test_web_500_response_does_not_pause_campaign_budget(self) -> None:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), ServerError500Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            origin = f"http://127.0.0.1:{server.server_port}"
-            with tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                campaign = root / "campaign"
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(HARNESS),
-                        "init",
-                        str(campaign),
-                        "--target",
-                        "owned-500-fixture",
-                        "--repo",
-                        "web-no-source",
-                        "--commit",
-                        "pinned",
-                        "--profile",
-                        "web-app",
-                        "--mode",
-                        "local-lab",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                (campaign / "PROGRAM_RULES.md").write_text("Owned lab.\n", encoding="utf-8")
-                contract_path = campaign / "web-campaign.json"
-                contract = write_authorized_test_contract(
-                    campaign, contract_path, contract_value(origin, confirmed=True)
-                )
-                wf = workflow_value()
-                wf["steps"][3]["path"] = "/crash-500"
-                wf["steps"][3]["extract"] = []
-                wf["oracles"][0]["requiredObservations"] = [
-                    {"step": "baseline-a", "field": "response.status"},
-                    {"step": "negative-b", "field": "response.status"},
-                    {"step": "attack-b", "field": "response.status"},
-                ]
-                wf["oracles"][0]["assertions"] = [
-                    {
-                        "id": "baseline-a-works",
-                        "role": "baseline-control",
-                        "operator": "equals",
-                        "left": {"step": "baseline-a", "field": "response.status"},
-                        "right": {"literal": 200},
-                        "expected": True,
-                    },
-                    {
-                        "id": "anonymous-is-blocked",
-                        "role": "enforcing-negative",
-                        "operator": "equals",
-                        "left": {"step": "negative-b", "field": "response.status"},
-                        "right": {"literal": 403},
-                        "expected": True,
-                    },
-                    {
-                        "id": "attack-triggers-500",
-                        "role": "positive-invariant",
-                        "operator": "equals",
-                        "left": {"step": "attack-b", "field": "response.status"},
-                        "right": {"literal": 500},
-                        "expected": True,
-                    },
-                ]
-                wf_path = campaign / "web" / "tenant-workflow.json"
-                wf_path.parent.mkdir(parents=True, exist_ok=True)
-                wf_path.write_text(json.dumps(wf, indent=2) + "\n")
-                approve(campaign, contract_path, wf_path, wf_path.with_suffix(".json.sig"))
-                budget = SharedWebBudget(
-                    contract, campaign / "evidence" / "web" / "budget-ledger.sqlite3"
-                )
-                os.environ["KRINEON_SECRET_USER_A"] = "token-a"
-                os.environ["KRINEON_SECRET_USER_B"] = "token-b"
-                result = WebExecutionBroker(
-                    campaign,
-                    contract,
-                    json.loads(wf_path.read_text()),
-                    budget,
-                    campaign / "evidence" / "web" / "out-500",
-                ).run()
-                self.assertEqual(budget.read()["state"], "active")
-                step_obs = result["steps"][3]
-                self.assertEqual(step_obs["response"]["status"], 500)
-                self.assertTrue(step_obs["response"]["accessState"]["eligibleForSecurityConclusion"])
-                self.assertTrue(step_obs["response"]["accessState"].get("serverErrorObserved"))
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=3)
-
     def test_execution_lease_waits_for_concurrent_holder_instead_of_crashing(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             lock_path = Path(temporary) / "execution.lock"
@@ -218,38 +113,6 @@ class P0FastLoopAndFixesTests(unittest.TestCase):
             finally:
                 second.release()
                 releaser.join(timeout=2)
-
-    def test_debugger_registers_explore_single_run_and_stdout_parsing(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "campaign.json").write_text("{}\n", encoding="utf-8")
-            ws = root / "worktrees" / "dbg"
-            ws.mkdir(parents=True)
-            target = ws / "bin"
-            target.write_text("elf\n", encoding="utf-8")
-            spec = {
-                "schemaVersion": 1,
-                "debugger": "gdb",
-                "image": "example/dbg@sha256:" + "b" * 64,
-                "workspace": "worktrees/dbg",
-                "target": "worktrees/dbg/bin",
-                "breakpoints": ["main"],
-                "observations": [
-                    {"name": "rax_reg", "kind": "pointer", "expression": "$rax"},
-                    {"name": "stack_slot", "kind": "expression", "expression": "*(uint64_t*)($rsp + 8)"},
-                ],
-                "cases": [{"name": "base", "argv": []}, {"name": "mut", "argv": ["x"]}],
-            }
-            prepared = prepare_debugger(root, spec, ws / "out")
-            rt_recipe = json.loads((root / prepared["record"]["runtimeRecipes"][0]).read_text())
-            self.assertEqual(rt_recipe["tier"], "explore")
-            self.assertIsNone(rt_recipe["alternateObserver"])
-            parsed = parse_debugger_stdout(
-                "KRINEON_BREAK main\nKRINEON_OBSERVE rax_reg $1 = 0xdeadbeef\n"
-            )
-            self.assertEqual(parsed["breakpointsHit"], ["main"])
-            self.assertEqual(parsed["observations"][0]["name"], "rax_reg")
-            self.assertIn("0xdeadbeef", parsed["observations"][0]["value"])
 
     def test_harness_system_headers_and_fuzzer_coverage_flags(self) -> None:
         flags = instrumentation_environment("libfuzzer-clang", {})
@@ -310,67 +173,6 @@ class P0FastLoopAndFixesTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            ws = root / "worktrees" / "exp"
-            ws.mkdir(parents=True)
-            bin_file = ws / "probe"
-            bin_file.write_text("probe\n", encoding="utf-8")
-            calls = []
-
-            def single_runner(recipe, _workspace, _output):
-                calls.append(recipe["command"])
-                return ProcessObservation(0, b"OK\n", b"")
-
-            runtime = ExecutionRuntime(root, runner=single_runner)
-            try:
-                runtime.store.create_session(
-                    session_id="s1",
-                    task_id="t1",
-                    worker_id="w1",
-                    agent_identity="a1",
-                    provider="codex",
-                    model="m1",
-                )
-                runtime.store.create_session(
-                    session_id="s2",
-                    task_id="t1",
-                    worker_id="w2",
-                    agent_identity="a2",
-                    provider="codex",
-                    model="m1",
-                )
-                run_res = runtime.run(
-                    {
-                        "schemaVersion": 1,
-                        "tier": "explore",
-                        "recipeId": "r-explore",
-                        "taskId": "t1",
-                        "workerId": "w1",
-                        "sessionId": "s1",
-                        "workspace": "worktrees/exp",
-                        "command": ["/workspace/probe"],
-                        "environment": {},
-                        "sandbox": {
-                            "mode": "docker-offline",
-                            "image": "example/img@sha256:" + "d" * 64,
-                            "timeoutSeconds": 10,
-                            "memoryMb": 256,
-                            "cpus": 1,
-                            "pids": 32,
-                        },
-                        "network": {"mode": "none"},
-                        "targetHashes": {"probe": hashlib.sha256(bin_file.read_bytes()).hexdigest()},
-                        "assertions": {"exitCode": 0},
-                        "alternateObserver": None,
-                    }
-                )
-                self.assertEqual(len(calls), 1)
-                self.assertEqual(run_res["state"], "passed")
-                self.assertIsNone(run_res["alternateObserver"])
-                replay_res = runtime.replay(run_res["runId"], "s2")
-                self.assertEqual(replay_res["verdict"], "failed")
-            finally:
-                runtime.close()
-
             intel = IntelligenceStore(root)
             try:
                 self.assertEqual(intel.database_path, (root / "orchestration.db").resolve())
@@ -403,7 +205,6 @@ class P0FastLoopAndFixesTests(unittest.TestCase):
             with sqlite3.connect(root / "orchestration.db") as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 self.assertIn("tasks", tables)
-                self.assertIn("runtime_runs", tables)
                 self.assertIn("pipeline_stages", tables)
                 self.assertIn("sdk_probes", tables)
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM sdk_probes").fetchone()[0], 1)

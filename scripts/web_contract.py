@@ -15,6 +15,8 @@ import ipaddress
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -23,31 +25,132 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 try:
-    from .experiment_control import (
-        ExperimentControlError,
-        authority_paths,
-        control_public_key,
-        ensure_authority,
-        sign_file,
-        verify_file,
-    )
     from .web_research_governance import (
         WebResearchGovernanceError,
         validate_diversity_policy,
     )
 except ImportError:
-    from experiment_control import (
-        ExperimentControlError,
-        authority_paths,
-        control_public_key,
-        ensure_authority,
-        sign_file,
-        verify_file,
-    )
     from web_research_governance import (
         WebResearchGovernanceError,
         validate_diversity_policy,
     )
+
+
+class ExperimentControlError(RuntimeError):
+    """Local OpenSSL signing/verification error for legacy Phase-3-bound scripts."""
+
+
+def _openssl(arguments: list[str], *, label: str) -> subprocess.CompletedProcess[bytes]:
+    executable = shutil.which("openssl")
+    if executable is None:
+        raise ExperimentControlError("OpenSSL is required for local record signing")
+    completed = subprocess.run(
+        [executable, *arguments], check=False, capture_output=True, timeout=60
+    )
+    if completed.returncode != 0:
+        diag = completed.stderr.decode("utf-8", "replace")[-1000:]
+        raise ExperimentControlError(f"{label} failed: {diag}")
+    return completed
+
+
+def _local_sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def authority_paths(root: Path) -> tuple[Path, Path]:
+    root = root.resolve()
+    identity = hashlib.sha256(str(root).encode()).hexdigest()[:20]
+    private = root.parent / ".krineon-authority" / f"{root.name}-{identity}.pem"
+    public = root / "evidence" / "control" / "coordinator-public.pem"
+    return private, public
+
+
+def ensure_authority(root: Path) -> dict[str, str]:
+    private, public = authority_paths(root)
+    if not private.exists():
+        private.parent.mkdir(parents=True, exist_ok=True)
+        _openssl(
+            ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(private)],
+            label="local private-key generation",
+        )
+        private.chmod(0o600)
+    public.parent.mkdir(parents=True, exist_ok=True)
+    tmp = public.with_name(f".{public.name}.{os.getpid()}.tmp")
+    _openssl(["pkey", "-in", str(private), "-pubout", "-out", str(tmp)], label="public-key derivation")
+    os.replace(tmp, public)
+    return {
+        "algorithm": "ECDSA-P256-SHA256",
+        "publicKey": public.relative_to(root).as_posix(),
+        "publicKeySha256": _local_sha256_file(public),
+        "privateKey": str(private),
+    }
+
+
+def sign_file(private_key: Path, value: Path, signature: Path) -> None:
+    signature.parent.mkdir(parents=True, exist_ok=True)
+    tmp = signature.with_name(f".{signature.name}.{os.getpid()}.tmp")
+    _openssl(
+        ["dgst", "-sha256", "-sign", str(private_key), "-out", str(tmp), str(value)],
+        label="local record signing",
+    )
+    os.replace(tmp, signature)
+
+
+def verify_file(public_key: Path, value: Path, signature: Path) -> bool:
+    if not public_key.is_file() or not value.is_file() or not signature.is_file():
+        return False
+    try:
+        _openssl(
+            ["dgst", "-sha256", "-verify", str(public_key), "-signature", str(signature), str(value)],
+            label="local signature verification",
+        )
+    except ExperimentControlError:
+        return False
+    return True
+
+
+def control_public_key(root: Path) -> Path:
+    campaign = json.loads((root / "campaign.json").read_text(encoding="utf-8"))
+    authority = campaign.get("experimentAuthority")
+    if not isinstance(authority, dict):
+        raise ExperimentControlError("campaign has no experiment authority")
+    relative = Path(str(authority.get("publicKey") or ""))
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ExperimentControlError("experiment public key path is unsafe")
+    public = (root / relative).resolve()
+    public.relative_to(root.resolve())
+    if _local_sha256_file(public) != authority.get("publicKeySha256"):
+        raise ExperimentControlError("experiment public key hash changed")
+    return public
+
+
+def verify_signed_record(
+    root: Path,
+    record_path: Path,
+    signature_path: Path,
+    *,
+    producer: str,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    errors: list[str] = []
+    try:
+        public = control_public_key(root)
+    except (OSError, ValueError, json.JSONDecodeError, ExperimentControlError) as error:
+        return False, [f"authority:{error}"], {}
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return False, [f"record:{error}"], {}
+    if not isinstance(record, dict):
+        return False, ["record:not-object"], {}
+    if record.get("producer") != producer:
+        errors.append("producer:mismatch")
+    if not verify_file(public, record_path, signature_path):
+        errors.append("signature:invalid")
+    return not errors, errors, record
 
 
 MANDATORY_DENIED_EFFECTS = {

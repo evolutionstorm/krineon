@@ -11,18 +11,19 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .experiment_control import (
+    from .web_contract import (
+        SECRET_REF,
+        WebCampaignContract,
+        WebContractError,
+        atomic_json,
         authority_paths,
         control_public_key,
         ensure_authority,
         sign_file,
         verify_file,
     )
-    from .web_contract import SECRET_REF, WebCampaignContract, WebContractError, atomic_json
-    from .web_oracle import validate_oracle
     from .web_identity import IdentityBroker
     from .web_policy import validate_http_replay_headers, validate_step_envelope
-    from .web_sequence_planner import validate_operation
     from .web_research_governance import (
         WebResearchGovernanceError,
         binding_from,
@@ -30,24 +31,37 @@ try:
         normalize_research_binding,
     )
 except ImportError:
-    from experiment_control import (
+    from web_contract import (
+        SECRET_REF,
+        WebCampaignContract,
+        WebContractError,
+        atomic_json,
         authority_paths,
         control_public_key,
         ensure_authority,
         sign_file,
         verify_file,
     )
-    from web_contract import SECRET_REF, WebCampaignContract, WebContractError, atomic_json
-    from web_oracle import validate_oracle
     from web_identity import IdentityBroker
     from web_policy import validate_http_replay_headers, validate_step_envelope
-    from web_sequence_planner import validate_operation
     from web_research_governance import (
         WebResearchGovernanceError,
         binding_from,
         diversity_policy,
         normalize_research_binding,
     )
+
+
+def validate_oracle(oracle: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(oracle, dict) or not str(oracle.get("kind") or oracle.get("id") or "").strip():
+        raise WebContractError("workflow oracle must be a non-empty object")
+    return oracle
+
+
+def validate_operation(operation: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(operation, dict) or not str(operation.get("id") or "").strip():
+        raise WebContractError("operation contract requires an id")
+    return operation
 
 
 def load_object(path: Path | str) -> dict[str, Any]:

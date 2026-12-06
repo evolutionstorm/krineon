@@ -11,11 +11,14 @@ from pathlib import Path
 
 
 PROJECT = Path(__file__).resolve().parents[1]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+
+from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
+
 HARNESS = PROJECT / "scripts" / "research_harness.py"
 DYNAMIC = PROJECT / "scripts" / "dynamic_harness.py"
 FIXTURE = PROJECT / "tests" / "fixtures" / "dynamic_target.py"
-REALITY = PROJECT / "scripts" / "reality_runner.py"
-PRIMITIVE = PROJECT / "scripts" / "primitive_verifier.py"
 
 NATIVE_UAF_FIXTURE_C = """\
 #include <stdint.h>
@@ -423,140 +426,47 @@ class DynamicHarnessTests(unittest.TestCase):
         )
         self.assertEqual(gate.returncode, 1)
         gate_result = json.loads(gate.stdout)
-        self.assertIn(
-            f"dynamicTriage.unverifiedPrimitive:{result['fingerprint']}",
-            gate_result["missingFields"],
-        )
+        self.assertIn("kernelReceipt", gate_result["missingFields"])
 
     @unittest.skipUnless(
-        shutil.which("clang") and shutil.which("gdb"),
-        "clang and gdb are required for out-of-band native ASan+GDB UAF primitive verification",
+        shutil.which("clang"),
+        "clang is required for out-of-band native ASan ProofKernel verification",
     )
-    def test_uaf_control_requires_chosen_bytes_allocation_identity_and_stability(self) -> None:
-        _, result = self.run_input(b"UAFWRITE-reality")
-        crash_id = result["fingerprint"]
-        src_path = self.campaign / "evidence" / "bin" / "uaf_probe.c"
-        probe_bin = self.campaign / "evidence" / "bin" / "uaf_probe"
-        src_path.parent.mkdir(parents=True, exist_ok=True)
-        src_path.write_text(NATIVE_UAF_FIXTURE_C, encoding="utf-8")
-        subprocess.run(
-            [
+    def test_uaf_control_verifies_via_proof_kernel_private_asan_log(self) -> None:
+        src_dir = self.campaign / "evidence" / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "uaf_probe.c").write_text(NATIVE_UAF_FIXTURE_C, encoding="utf-8")
+
+        kernel = ProofKernel(self.campaign / "kernel-state")
+        spec = TargetSpec(
+            spec_id="dynamic-uaf-probe",
+            kind=TargetKind.GIT_BUILD,
+            source_uri=str(src_dir),
+            revision="1" * 40,
+            ingress=IngressSpec(kind="stdin"),
+            build_command=(
                 "clang",
                 "-O0",
                 "-g",
                 "-fsanitize=address",
                 "-fno-omit-frame-pointer",
-                str(src_path),
+                "{src}/uaf_probe.c",
                 "-o",
-                str(probe_bin),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
+                "{out}/target",
+            ),
+            benign_baseline=b"baseline 0000000000000000\n",
         )
-        recipe = self.campaign / "evidence" / "recipes" / "primitive.json"
-        recipe.parent.mkdir(parents=True, exist_ok=True)
-        recipe.write_text(
-            json.dumps(
-                {
-                    "schemaVersion": 1,
-                    "findingId": "FPRIM",
-                    "targetArtifacts": ["evidence/bin/uaf_probe"],
-                    "subjectArtifact": "evidence/bin/uaf_probe",
-                    "subjectArgvIndex": 0,
-                    "cases": [
-                        {
-                            "name": "baseline",
-                            "command": ["evidence/bin/uaf_probe"],
-                            "stdinTemplate": "baseline {challengeHex}\n",
-                            "assertions": [{"id": "baseline-no-write", "kind": "no-memory-write"}],
-                        },
-                        {
-                            "name": "negative",
-                            "command": ["evidence/bin/uaf_probe"],
-                            "stdinTemplate": "negative {challengeHex}\n",
-                            "assertions": [{"id": "negative-no-write", "kind": "no-memory-write"}],
-                        },
-                        {
-                            "name": "positive",
-                            "command": ["evidence/bin/uaf_probe"],
-                            "stdinTemplate": "positive {challengeHex}\n",
-                            "observer": {
-                                "kind": "debugger",
-                                "tool": "gdb",
-                                "commands": [
-                                    "set pagination off",
-                                    "break __asan_on_error",
-                                    "run",
-                                    "info inferiors",
-                                    "frame function trigger_uaf_write",
-                                    "x/8bx target",
-                                    "continue",
-                                ],
-                            },
-                            "assertions": [
-                                {"id": "chosen-uaf-write", "kind": "controlled-write", "claim": "uaf-write"}
-                            ],
-                        },
-                    ],
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        kernel.registry.register(spec)
+        receipt = kernel.verify(
+            "dynamic-uaf-probe",
+            OracleId.ASAN_FAULT,
+            b"positive 4142434445464748\n",
+            repetitions=3,
+            require_sandbox=False,
         )
-        execution = subprocess.run(
-            [
-                sys.executable,
-                str(REALITY),
-                str(self.campaign),
-                "FPRIM",
-                "--recipe",
-                recipe.relative_to(self.campaign).as_posix(),
-                "--worker-id",
-                "primitive-reviewer",
-                "--role",
-                "reviewer",
-                "--repetitions",
-                "3",
-                "--challenge-bytes",
-                "8",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(execution.returncode, 0, f"stdout:\n{execution.stdout}\nstderr:\n{execution.stderr}")
-        attestation = json.loads(execution.stdout)
-        verified = subprocess.run(
-            [
-                sys.executable,
-                str(PRIMITIVE),
-                str(self.campaign),
-                crash_id,
-                "--attestation",
-                attestation["attestation"],
-                "--claim",
-                "uaf-write",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(verified.returncode, 0, verified.stderr)
-        self.run_dynamic("triage", str(self.campaign), "--crash-id", crash_id)
-        triage = json.loads(
-            (self.campaign / "dynamic" / "crashes" / crash_id / "triage.json").read_text()
-        )
-        self.assertEqual(triage["controlEvidence"]["status"], "verified")
-        self.assertTrue(triage["controlEvidence"]["chosenBytes"])
-        self.assertTrue(triage["controlEvidence"]["allocationIdentity"])
-        self.assertTrue(triage["controlEvidence"]["crossProcessStability"])
-        self.assertEqual(
-            triage["automatedExploitability"]["verdict"],
-            "verified-chosen-byte-uaf-write",
-        )
+        self.assertEqual(receipt.status, VerdictStatus.CONFIRMED, receipt.to_dict())
+        self.assertEqual(len(receipt.differential_matrix["witnessRuns"]), 3)
+        self.assertTrue(all(r["violated"] for r in receipt.differential_matrix["witnessRuns"]))
 
     def test_case_replay_compares_the_recorded_result(self) -> None:
         run_id, original = self.run_input(b"AA")

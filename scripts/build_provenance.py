@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from experiment_control import ensure_authority, sign_file, verify_signed_record
+from web_contract import ensure_authority, sign_file, verify_signed_record
 from platform_support import normalize_architecture
 
 

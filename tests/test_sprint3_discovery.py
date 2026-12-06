@@ -13,7 +13,6 @@ from scripts.harness_synthesizer import libfuzzer_fdp_source
 from scripts.web_websocket_broker import _frame
 from scripts.web_cdp_runner import RUNTIME_AUDIT_HOOK
 from scripts.web_contract import WebContractError
-from scripts.web_execution_broker import WebExecutionBroker
 from scripts.web_protocol_codecs import (
     graphql_alias_variant,
     grpc_web_frame,
@@ -126,32 +125,6 @@ def test_websocket_broker_accepts_short_reads_and_handshake_buffer() -> None:
     pending = bytearray(wire[:3])
     sock = _ChunkSocket([wire[3:4], wire[4:7], wire[7:]])
     assert parse_websocket_frame(_frame(sock, 1024, pending))["payload"] == b"hello"  # type: ignore[arg-type]
-
-
-def test_workflow_variable_chaining_preserves_identity_binding() -> None:
-    broker = object.__new__(WebExecutionBroker)
-    broker.variable_uses = []
-    broker.extracted_values = {
-        ("create", "itemId"): {
-            "value": "resource-42",
-            "sha256": "a" * 64,
-            "binding": {"identityId": "victim", "originId": "app"},
-        }
-    }
-    consumer = {
-        "id": "read",
-        "identityId": "victim",
-        "originId": "app",
-        "body": {"id": "{{steps.create.extract.itemId}}"},
-    }
-    assert broker.resolve_step_values(consumer)["body"]["id"] == "resource-42"
-    with pytest.raises(WebContractError, match="cross-identity"):
-        broker.resolve_step_values({**consumer, "identityId": "attacker"})
-    cross = broker.resolve_step_values(
-        {**consumer, "identityId": "attacker", "allowCrossIdentityVariables": True}
-    )
-    assert cross["body"]["id"] == "resource-42"
-    assert broker.variable_uses[-1]["crossIdentity"] is True
 
 
 class _Socket:

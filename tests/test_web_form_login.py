@@ -16,7 +16,7 @@ from scripts.web_contract import WebCampaignContract, redact
 from scripts.web_identity import IdentityBroker
 from scripts.web_secret_store import SecretStore
 from scripts.web_workflow import validate_browser_actions
-from tests.test_web_app_profile import contract_value
+from tests.web_contract_fixture import contract_value
 
 
 class WebFormLoginTests(unittest.TestCase):

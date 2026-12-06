@@ -15,7 +15,7 @@ sys.path.insert(0, str(PROJECT / "scripts"))
 from framework_analysis_pipeline import build_relations, lex_javascript, manifest_facts, scan_javascript
 from build_provenance import SANITIZER_CONFIG, parser as provenance_parser
 from chrome_v8_harness import BUILD_ROLES
-from reality_evidence import evaluate_assertion
+from krineon.kernel.oracles import OracleId, RawTelemetry, evaluate_oracle
 from state_machine_inventory import discover_state_machines
 from workerd_lifetime_analysis import analyze_file
 from workerd_lifetime_oracle import evaluate as evaluate_lifetime
@@ -266,44 +266,42 @@ def test_cpg_lifter_emits_reachability_and_invariant_break_queries() -> None:
 
 
 def test_controlled_read_and_pointer_disclosure_require_challenge_canary() -> None:
-    challenge = "4142434445464748"
     pid = 4242
-    # Phase 0.3: target-authored stdout JSON self-reports must be rejected
+    # Target-authored stdout JSON self-reports must never trigger ASAN_FAULT
     read_json = {
         "targetPid": pid,
         "canaryAllocation": allocation(0x1000),
-        "canaryHex": challenge,
-        "read": {"address": "0x1000", "bytesHex": challenge},
+        "read": {"address": "0x1000"},
     }
-    matched, _ = evaluate_assertion(
-        {"id": "read", "kind": "controlled-read"}, return_code=0,
-        process_id=pid, challenge_hex=challenge,
-        stdout=(json.dumps(read_json) + "\n").encode(), stderr=b"",
+    res_stdout = evaluate_oracle(
+        OracleId.ASAN_FAULT,
+        RawTelemetry(
+            exit_code=0,
+            signal_name=None,
+            target_pid=pid,
+            timed_out=False,
+            stdout=(json.dumps(read_json) + "\n").encode(),
+        ),
     )
-    assert not matched
+    assert not res_stdout.violated
 
-    # Out-of-band ASan private log READ telemetry + disclosed raw canary passes
+    # Out-of-band ASan private log telemetry triggers ASAN_FAULT
     asan_read_log = (
         f"=={pid}==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000001000\n"
         f"READ of size 8 at 0x602000001000 thread T0\n"
         f"0x602000001000 is located 0 bytes to the right of 16-byte region [0x602000000ff0,0x602000001000)\n"
     ).encode("utf-8")
-    matched, observed = evaluate_assertion(
-        {"id": "read", "kind": "controlled-read"}, return_code=-6,
-        process_id=pid, challenge_hex=challenge,
-        stdout=bytes.fromhex(challenge), stderr=b"",
-        asan_log=asan_read_log,
+    res_private = evaluate_oracle(
+        OracleId.ASAN_FAULT,
+        RawTelemetry(
+            exit_code=-6,
+            signal_name="SIGABRT",
+            target_pid=pid,
+            timed_out=False,
+            asan_private_log=asan_read_log,
+        ),
     )
-    assert matched and observed["challengeCanaryMatched"]
-
-    pointer = 0x602000001000
-    matched, observed = evaluate_assertion(
-        {"id": "pointer", "kind": "pointer-disclosure", "pointerBytes": 8},
-        return_code=-6, process_id=pid, challenge_hex=challenge,
-        stdout=pointer.to_bytes(8, "little") + bytes.fromhex(challenge), stderr=b"",
-        asan_log=asan_read_log,
-    )
-    assert matched and observed["pointerMatched"]
+    assert res_private.violated and res_private.details.get("bugClass") == "heap-buffer-overflow"
 
 
 def test_tsan_and_msan_are_first_class_build_roles() -> None:

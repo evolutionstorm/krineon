@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from experiment_control import (
+from web_contract import (
+    _local_sha256_file as sha256_file,
     atomic_json,
     ensure_authority,
-    sha256_file,
     sign_file,
     verify_signed_record,
 )

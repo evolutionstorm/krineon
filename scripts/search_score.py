@@ -15,14 +15,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .experiment_control import (
-        verify_controlled_observation,
-        verify_signed_record,
-    )
-    from .path_proof import validate_path_proof
+    from .web_contract import verify_signed_record
 except ImportError:  # Direct script execution.
-    from experiment_control import verify_controlled_observation, verify_signed_record
-    from path_proof import validate_path_proof
+    from web_contract import verify_signed_record
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -93,6 +88,7 @@ def rediscovery_hours(root: Path, benchmark: str) -> float | None:
 
 
 def validated_root_cause_metrics(root: Path) -> dict[str, Any]:
+    """Count distinct Proof Kernel Confirmed findings without prose path-proof gates."""
     identities: set[str] = set()
     process_seconds = 0.0
     findings_root = root / "findings"
@@ -101,59 +97,11 @@ def validated_root_cause_metrics(root: Path) -> dict[str, Any]:
             finding = read_json(path)
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError):
             continue
-        root_cause = " ".join(str(finding.get("rootCause") or "").split()).lower()
-        controlled_passed = False
-        for experiment in finding.get("controlledExperiments", []):
-            if not isinstance(experiment, dict):
-                continue
-            observation_value = experiment.get("controlledObservation")
-            signature_value = experiment.get("controlledObservationSignature")
-            if not isinstance(observation_value, str) or not isinstance(
-                signature_value, str
-            ):
-                continue
-            observation_path = root / observation_value
-            signature_path = root / signature_value
-            if not observation_path.is_file() or not signature_path.is_file():
-                continue
-            try:
-                verification = verify_controlled_observation(
-                    root, observation_path, signature_path
-                )
-                if verification.get("passed") is not True:
-                    continue
-                controlled_passed = True
-                observation = verification["record"]
-                attestation_value = observation.get("attestation", {}).get("path")
-                attestation = read_json(root / str(attestation_value))
-            except (OSError, ValueError, RuntimeError, json.JSONDecodeError):
-                continue
-            for runs in attestation.get("cases", {}).values():
-                for run in runs if isinstance(runs, list) else []:
-                    if not isinstance(run, dict):
-                        continue
-                    started = run.get("startedNs")
-                    finished = run.get("finishedNs")
-                    if isinstance(started, int) and isinstance(finished, int) and finished >= started:
-                        process_seconds += (finished - started) / 1_000_000_000
-        proof_reference = finding.get("pathProof")
-        proof_passed = False
-        if isinstance(proof_reference, dict):
-            proof_value = proof_reference.get("path")
-            if isinstance(proof_value, str):
-                proof_path = root / proof_value
-                try:
-                    proof = read_json(proof_path)
-                    proof_passed = validate_path_proof(
-                        proof,
-                        expected_finding_id=str(finding.get("id") or ""),
-                        expected_originator=str(finding.get("originator") or ""),
-                        campaign_root=root,
-                    )["passed"]
-                except (OSError, ValueError, RuntimeError, json.JSONDecodeError, SystemExit):
-                    proof_passed = False
-        if root_cause and controlled_passed and proof_passed:
-            identities.add(hashlib.sha256(root_cause.encode()).hexdigest())
+        receipt = finding.get("kernelReceipt")
+        if isinstance(receipt, dict) and receipt.get("status") == "confirmed":
+            derivation_id = str(receipt.get("derivationSha256") or finding.get("id") or "")
+            if derivation_id:
+                identities.add(derivation_id)
     hours = process_seconds / 3600
     return {
         "validatedRootCauses": len(identities),

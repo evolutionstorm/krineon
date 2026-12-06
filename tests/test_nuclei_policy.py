@@ -23,7 +23,6 @@ from scripts.nuclei_adapter import (
 )
 from scripts.nuclei_template_policy import admit_templates, validate_profile
 from scripts.web_contract import WebContractError
-from scripts.web_nuclei_adapter import main as legacy_nuclei_main
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,9 +70,8 @@ def reviewed_entry(template_id: str, relative: str, digest: str, requests: int =
 
 
 class NucleiAndFfufPolicyTests(unittest.TestCase):
-    def test_legacy_direct_nuclei_adapter_is_fail_closed(self) -> None:
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(legacy_nuclei_main([]), 2)
+    def test_legacy_direct_nuclei_adapter_is_retired(self) -> None:
+        self.assertFalse((ROOT / "scripts" / "web_nuclei_adapter.py").exists())
 
     def test_reviewed_generic_template_is_admitted(self) -> None:
         profile = load_asset("nuclei-profile.template.json")

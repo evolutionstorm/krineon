@@ -1,0 +1,448 @@
+"""Out-of-band WebBrokerDriver consolidating web credential custody, scope/rate
+enforcement, isolated sessions, verifier canaries, OOB callbacks, and redaction.
+
+Replaces the overlapping legacy scripts (`web_execution_broker.py`, `web_oracle.py`,
+`web_oracles.py`, `web_state_oracles.py`, `web_finding_gate.py`, `web_evidence.py`,
+`web_sequence_evidence.py`, `web_artifact_graph.py`) with one pure-data Driver.
+Zero imports from legacy ``scripts/``.
+"""
+
+from __future__ import annotations
+
+import http.cookiejar
+import http.server
+import json
+import re
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+from krineon.kernel.drivers.base import Driver, ExecutionRequest, SandboxUnavailableError
+from krineon.kernel.oracles import RawTelemetry
+from krineon.kernel.spec import KernelError, TargetKind
+
+_GENERIC_SECRET_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)((?:cookie|set-cookie)\s*:\s*)[^\r\n]{8,}"),
+    re.compile(r"(?i)((?:api[_-]?key|client[_-]?secret|access[_-]?token|session[_-]?token)\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{8,}"),
+)
+_ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+
+@dataclass(frozen=True)
+class PrincipalCredentials:
+    """Verifier-held credentials for one web principal (never leaked to witnesses/blobs)."""
+
+    principal_id: str
+    tenant: str
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
+
+    def secret_values(self) -> list[str]:
+        vals: list[str] = []
+        for k, v in self.headers.items():
+            if v and (
+                len(v) >= 8
+                or any(tok in k.lower() for tok in ("auth", "cookie", "token", "secret", "key"))
+            ):
+                vals.append(v)
+        for v in self.cookies.values():
+            if v and len(v) >= 6:
+                vals.append(v)
+        return vals
+
+
+class PrincipalVault:
+    """Out-of-band credential store held exclusively inside the Proof Kernel."""
+
+    def __init__(self, principals: dict[str, PrincipalCredentials] | None = None) -> None:
+        self._principals: dict[str, PrincipalCredentials] = dict(principals or {})
+
+    def register(self, creds: PrincipalCredentials) -> None:
+        self._principals[creds.principal_id] = creds
+
+    def get(self, principal_id: str) -> PrincipalCredentials:
+        creds = self._principals.get(principal_id)
+        if creds is None:
+            raise KernelError(f"unknown principal in PrincipalVault: {principal_id!r}")
+        return creds
+
+    def all_secret_values(self) -> list[str]:
+        secrets_list: list[str] = []
+        for creds in self._principals.values():
+            secrets_list.extend(creds.secret_values())
+        return sorted(set(secrets_list), key=len, reverse=True)
+
+
+def redact_secrets(text: str, secret_values: list[str]) -> str:
+    """Scrub literal vault credentials and common bearer/cookie/token patterns."""
+    redacted = text
+    for literal in secret_values:
+        if literal:
+            redacted = redacted.replace(literal, "[REDACTED]")
+    for pat in _GENERIC_SECRET_PATTERNS:
+        redacted = pat.sub(r"\1[REDACTED]", redacted)
+    return redacted
+
+
+@dataclass(frozen=True)
+class WebScopeContract:
+    """Owner-pinned scope and request-budget contract enforced by WebBrokerDriver."""
+
+    allowed_origins: tuple[str, ...]
+    allowed_methods: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE")
+    allowed_path_prefixes: tuple[str, ...] = ("/",)
+    max_requests_per_run: int = 16
+
+    def __post_init__(self) -> None:
+        if not self.allowed_origins:
+            raise KernelError("WebScopeContract requires at least one allowed origin")
+        for origin in self.allowed_origins:
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise KernelError(f"invalid allowed origin in WebScopeContract: {origin!r}")
+        for method in self.allowed_methods:
+            if method.upper() not in _ALLOWED_HTTP_METHODS:
+                raise KernelError(f"unsupported HTTP method in WebScopeContract: {method!r}")
+        if not 1 <= self.max_requests_per_run <= 100:
+            raise KernelError("max_requests_per_run must be between 1 and 100")
+
+    def validate_request(self, method: str, url: str) -> None:
+        upper = method.upper()
+        if upper not in {m.upper() for m in self.allowed_methods}:
+            raise KernelError(f"HTTP method {upper!r} is disallowed by WebScopeContract")
+        parsed = urllib.parse.urlsplit(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        normalized_allowed = {
+            f"{urllib.parse.urlsplit(o).scheme}://{urllib.parse.urlsplit(o).netloc}"
+            for o in self.allowed_origins
+        }
+        if origin not in normalized_allowed:
+            raise KernelError(f"URL origin {origin!r} is out of scope for WebScopeContract")
+        path = parsed.path or "/"
+        if not any(path.startswith(prefix) for prefix in self.allowed_path_prefixes):
+            raise KernelError(f"URL path {path!r} is outside allowed_path_prefixes")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WebScopeContract:
+        if not isinstance(data, dict):
+            raise KernelError("webContract must be a JSON object")
+        return cls(
+            allowed_origins=tuple(str(x) for x in data.get("allowedOrigins", [])),
+            allowed_methods=tuple(
+                str(x).upper()
+                for x in data.get("allowedMethods", ["GET", "POST", "PUT", "PATCH", "DELETE"])
+            ),
+            allowed_path_prefixes=tuple(str(x) for x in data.get("allowedPathPrefixes", ["/"])),
+            max_requests_per_run=int(data.get("maxRequestsPerRun", 16)),
+        )
+
+
+class _ScopedNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler preventing out-of-scope redirect smuggling."""
+
+    def __init__(self, scope: WebScopeContract) -> None:
+        self._scope = scope
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        self._scope.validate_request("GET", newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _LoopbackOOBListener:
+    """Ephemeral Verifier-owned loopback OOB HTTP callback recorder."""
+
+    def __init__(self) -> None:
+        self.receipts: list[dict[str, str]] = []
+        self._lock = threading.Lock()
+        receipts_ref = self.receipts
+        lock_ref = self._lock
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def _record(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(min(length, 4096)).decode("utf-8", "replace") if length > 0 else ""
+                with lock_ref:
+                    receipts_ref.append(
+                        {
+                            "method": self.command,
+                            "path": self.path,
+                            "token": self.path + " " + body,
+                        }
+                    )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._record()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._record()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> _LoopbackOOBListener:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+
+
+def _substitute(value: Any, replacements: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        out = value
+        for k, v in replacements.items():
+            out = out.replace(k, v)
+        return out
+    if isinstance(value, dict):
+        return {str(k): _substitute(v, replacements) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_substitute(v, replacements) for v in value]
+    return value
+
+
+class WebBrokerDriver(Driver):
+    """Out-of-band isolated-session HTTP broker for Web targets."""
+
+    sandbox_kind: str = "web-broker"
+    is_isolated: bool = True
+
+    def __init__(self, vault: PrincipalVault | None = None) -> None:
+        self.vault = vault if vault is not None else PrincipalVault()
+
+    def _build_session(
+        self,
+        scope: WebScopeContract,
+        creds: PrincipalCredentials | None,
+    ) -> tuple[urllib.request.OpenerDirector, dict[str, str]]:
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar),
+            _ScopedNoRedirectHandler(scope),
+        )
+        base_headers: dict[str, str] = {}
+        if creds is not None:
+            base_headers.update(creds.headers)
+            if creds.cookies:
+                cookie_header = "; ".join(f"{k}={v}" for k, v in creds.cookies.items())
+                existing = base_headers.get("Cookie", "")
+                base_headers["Cookie"] = f"{existing}; {cookie_header}" if existing else cookie_header
+        return opener, base_headers
+
+    def _dispatch_step(
+        self,
+        *,
+        opener: urllib.request.OpenerDirector,
+        base_headers: dict[str, str],
+        base_origin: str,
+        scope: WebScopeContract,
+        step: dict[str, Any],
+        replacements: dict[str, str],
+        timeout: float,
+    ) -> tuple[int, str]:
+        if not isinstance(step, dict):
+            raise KernelError("web witness step must be a JSON object")
+        method = str(step.get("method") or "GET").upper()
+        raw_path = str(_substitute(step.get("path") or "/", replacements))
+        url = urllib.parse.urljoin(base_origin.rstrip("/") + "/", raw_path.lstrip("/"))
+        scope.validate_request(method, url)
+
+        headers = dict(base_headers)
+        step_headers = step.get("headers")
+        if isinstance(step_headers, dict):
+            for k, v in step_headers.items():
+                # Witnesses may never override broker-injected auth/cookie headers
+                if str(k).lower() in {"authorization", "cookie"}:
+                    continue
+                headers[str(k)] = str(_substitute(v, replacements))
+
+        body_bytes: bytes | None = None
+        if "json" in step and step["json"] is not None:
+            payload = _substitute(step["json"], replacements)
+            body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            headers.setdefault("Content-Type", "application/json")
+        elif "body" in step and step["body"] is not None:
+            body_bytes = str(_substitute(step["body"], replacements)).encode("utf-8")
+
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = int(resp.status)
+                raw_body = resp.read(256 * 1024).decode("utf-8", "replace")
+                return status, raw_body
+        except urllib.error.HTTPError as err:
+            raw_body = err.read(256 * 1024).decode("utf-8", "replace") if err.fp else ""
+            return int(err.code), raw_body
+        except urllib.error.URLError as err:
+            raise SandboxUnavailableError(f"web target unreachable: {err.reason}") from err
+
+    def execute(self, request: ExecutionRequest) -> RawTelemetry:
+        spec = request.target_spec
+        if spec.kind != TargetKind.WEB_CONTRACT:
+            raise KernelError(f"WebBrokerDriver requires WEB_CONTRACT target; got {spec.kind.value!r}")
+        if spec.ingress.kind != "http-steps":
+            raise KernelError(f"WebBrokerDriver requires http-steps ingress; got {spec.ingress.kind!r}")
+
+        contract_raw = spec.metadata.get("webContract")
+        if not isinstance(contract_raw, dict):
+            raise KernelError("WEB_CONTRACT TargetSpec requires metadata.webContract")
+        scope = WebScopeContract.from_dict(contract_raw)
+
+        try:
+            plan = json.loads(request.witness_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise KernelError(f"web witness must be UTF-8 JSON declarative steps: {exc}") from exc
+        if not isinstance(plan, dict):
+            raise KernelError("web witness must be a JSON object")
+
+        owner_id = str(plan.get("ownerPrincipal") or spec.metadata.get("ownerPrincipal") or "")
+        actor_id = str(plan.get("actorPrincipal") or spec.metadata.get("actorPrincipal") or "")
+        owner_creds = self.vault.get(owner_id) if owner_id else None
+        actor_creds = self.vault.get(actor_id) if actor_id else None
+
+        verifier_canary = f"KRINEON-CANARY-{request.nonce_hex}"
+        base_origin = spec.source_uri
+        all_secrets = self.vault.all_secret_values()
+
+        # Brand-new completely isolated HTTP sessions & cookie jars per principal per run
+        owner_opener, owner_headers = self._build_session(scope, owner_creds)
+        actor_opener, actor_headers = self._build_session(scope, actor_creds)
+
+        request_count = 0
+
+        def _budget_check() -> None:
+            nonlocal request_count
+            request_count += 1
+            if request_count > scope.max_requests_per_run:
+                raise KernelError(
+                    f"web witness exceeded WebScopeContract maxRequestsPerRun ({scope.max_requests_per_run})"
+                )
+
+        owner_state_before = ""
+        owner_state_after = ""
+        actor_last_status = 0
+        actor_last_body = ""
+        oob_receipts: list[dict[str, str]] = []
+
+        needs_oob = b"{oobUrl}" in request.witness_bytes
+        oob_ctx = _LoopbackOOBListener() if needs_oob else None
+
+        try:
+            oob_url = ""
+            if oob_ctx is not None:
+                oob_ctx.__enter__()
+                oob_url = f"{oob_ctx.base_url}/oob/{request.nonce_hex}"
+
+            replacements = {
+                "{verifierCanary}": verifier_canary,
+                "{nonce}": request.nonce_hex,
+                "{oobUrl}": oob_url,
+            }
+
+            seed_step = plan.get("ownerSeedStep") or spec.metadata.get("ownerSeedStep")
+            if isinstance(seed_step, dict):
+                _budget_check()
+                self._dispatch_step(
+                    opener=owner_opener,
+                    base_headers=owner_headers,
+                    base_origin=base_origin,
+                    scope=scope,
+                    step=seed_step,
+                    replacements=replacements,
+                    timeout=request.timeout_seconds,
+                )
+
+            state_check = plan.get("ownerStateCheckStep") or spec.metadata.get("ownerStateCheckStep")
+            if isinstance(state_check, dict):
+                _budget_check()
+                _, raw_before = self._dispatch_step(
+                    opener=owner_opener,
+                    base_headers=owner_headers,
+                    base_origin=base_origin,
+                    scope=scope,
+                    step=state_check,
+                    replacements=replacements,
+                    timeout=request.timeout_seconds,
+                )
+                owner_state_before = redact_secrets(raw_before, all_secrets)
+
+            actor_steps = plan.get("actorSteps")
+            if not isinstance(actor_steps, list) or not actor_steps:
+                raise KernelError("web witness requires non-empty actorSteps list")
+            for step in actor_steps:
+                _budget_check()
+                status, raw_body = self._dispatch_step(
+                    opener=actor_opener,
+                    base_headers=actor_headers,
+                    base_origin=base_origin,
+                    scope=scope,
+                    step=step,
+                    replacements=replacements,
+                    timeout=request.timeout_seconds,
+                )
+                actor_last_status = status
+                actor_last_body = redact_secrets(raw_body, all_secrets)
+
+            if isinstance(state_check, dict):
+                _budget_check()
+                _, raw_after = self._dispatch_step(
+                    opener=owner_opener,
+                    base_headers=owner_headers,
+                    base_origin=base_origin,
+                    scope=scope,
+                    step=state_check,
+                    replacements=replacements,
+                    timeout=request.timeout_seconds,
+                )
+                owner_state_after = redact_secrets(raw_after, all_secrets)
+
+            if oob_ctx is not None:
+                oob_receipts = [
+                    {k: redact_secrets(v, all_secrets) for k, v in item.items()}
+                    for item in oob_ctx.receipts
+                ]
+        finally:
+            if oob_ctx is not None:
+                oob_ctx.__exit__(None, None, None)
+
+        web_obs: dict[str, Any] = {
+            "brokerOwned": True,
+            "isolatedSessions": True,
+            "ownerPrincipal": owner_id,
+            "actorPrincipal": actor_id,
+            "verifierCanary": verifier_canary,
+            "actorHttpStatus": actor_last_status,
+            "actorResponseBody": actor_last_body,
+            "ownerStateBefore": owner_state_before,
+            "ownerStateAfter": owner_state_after,
+            "oobReceipts": oob_receipts,
+            "requestsDispatched": request_count,
+            "redacted": True,
+        }
+        return RawTelemetry(
+            exit_code=0,
+            signal_name=None,
+            target_pid=0,
+            timed_out=False,
+            stdout=actor_last_body.encode("utf-8"),
+            stderr=b"",
+            web_observations=web_obs,
+            sandbox_kind=self.sandbox_kind,
+            nonce_hex=request.nonce_hex,
+        )

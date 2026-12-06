@@ -208,7 +208,7 @@ def _build_primitive_recipe_draft(
                 "continue",
             ],
         },
-        "note": "Review baseline/negative inputs and wire {challengeHex} before invoking reality_runner.py.",
+        "note": "Review baseline/negative inputs before submitting the derivation to krineon.kernel.ProofKernel.",
     }
 
 

@@ -14,7 +14,7 @@ from scripts.web_contract import WebCampaignContract, WebContractError
 from scripts.web_deserialization_research import evaluate as evaluate_deserialization
 from scripts.web_deserialization_research import generate_variants
 from scripts.web_workflow import validate_workflow
-from tests.test_web_app_profile import contract_value, workflow_value
+from tests.web_contract_fixture import contract_value, workflow_value
 
 
 ROOT = Path(__file__).resolve().parents[1]

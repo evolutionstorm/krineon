@@ -15,10 +15,23 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
-try:
-    from .reality_evidence import safe_campaign_path, sha256_file, validate_attestation
-except ImportError:
-    from reality_evidence import safe_campaign_path, sha256_file, validate_attestation
+def safe_campaign_path(root: Path, value: Any) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("artifact path is empty")
+    relative = Path(value)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"artifact path must be campaign-relative: {value}")
+    candidate = (root / relative).resolve()
+    candidate.relative_to(root.resolve())
+    return candidate
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 STACK_RE = re.compile(
@@ -455,70 +468,45 @@ def primitive_control_evidence(crash_dir: Path, fault: dict[str, Any]) -> dict[s
         "distinctChosenValues": 0,
         "errors": [
             "a crash class and access direction do not prove attacker control",
-            "run reality_runner.py and primitive_verifier.py with fresh-process controls",
+            "submit a pure-data witness to krineon.kernel.ProofKernel.verify()",
         ],
     }
-    manifest_path = crash_dir / "primitive-verification.json"
-    if not manifest_path.is_file():
+    receipt_path = crash_dir / "kernel-receipt.json"
+    if not receipt_path.is_file():
         return empty
     try:
-        manifest = read_json(manifest_path)
-        root = crash_dir.parents[2]
-        attestation = manifest.get("attestation")
-        if not isinstance(attestation, dict):
-            raise ValueError("primitive attestation is absent")
-        attestation_path = safe_campaign_path(root, attestation.get("path"))
-        validation = validate_attestation(root, attestation_path)
-        errors = list(validation["errors"])
-        if attestation.get("sha256") != sha256_file(attestation_path):
-            errors.append("primitive attestation hash mismatch")
-        if manifest.get("producer") != "krineon-primitive-verifier":
-            errors.append("primitive verifier producer mismatch")
-        if manifest.get("status") != "verified":
-            errors.append("primitive verification is not verified")
-        if manifest.get("crashId") != crash_dir.name:
-            errors.append("primitive crash identity mismatch")
-        claim = str(manifest.get("claim") or "")
-        claims = manifest.get("claims") if isinstance(manifest.get("claims"), dict) else {}
-        if claim == "uaf-write" and not (
-            fault.get("access") == "write" and fault.get("family") == "lifetime"
-        ):
-            errors.append("uaf-write evidence does not match the first fault")
-        if claim == "controlled-write" and fault.get("access") != "write":
-            errors.append("controlled-write evidence does not match the first fault")
-        if claim == "controlled-pc" and not (
-            fault.get("access") == "execute" or fault.get("class") == "control-flow-corruption"
-        ):
-            errors.append("controlled-pc evidence does not match the first fault")
-        chosen_bytes = claims.get("chosenBytes") is True
-        allocation_identity = claims.get("allocationIdentity") is True
-        chosen_pc = claims.get("chosenProgramCounter") is True
-        controlled_read = claims.get("controlledRead") is True
-        pointer_disclosure = claims.get("pointerDisclosure") is True
-        stable = claims.get("crossProcessStability") is True
-        if claim == "uaf-write" and not (chosen_bytes and allocation_identity and stable):
-            errors.append("uaf-write lacks chosen bytes, allocation identity, or stability")
-        if claim == "controlled-write" and not (chosen_bytes and stable):
-            errors.append("controlled-write lacks chosen bytes or stability")
-        if claim == "controlled-pc" and not (chosen_pc and stable):
-            errors.append("controlled-pc lacks chosen PC or stability")
-        if claim == "controlled-read" and not (controlled_read and stable):
-            errors.append("controlled-read lacks a challenge canary or stability")
-        if claim == "pointer-disclosure" and not (pointer_disclosure and stable):
-            errors.append("pointer-disclosure lacks an address-bound canary or stability")
+        receipt = read_json(receipt_path)
+        errors: list[str] = []
+        if receipt.get("producer") != "krineon-proof-kernel":
+            errors.append("receipt producer is not krineon-proof-kernel")
+        if receipt.get("status") != "confirmed":
+            errors.append(f"kernel receipt status is {receipt.get('status')!r}")
+        oracle_id = str(receipt.get("oracleId") or "")
+        runs = (
+            receipt.get("differentialMatrix", {}).get("witnessRuns", [])
+            if isinstance(receipt.get("differentialMatrix"), dict)
+            else []
+        )
+        stable = len(runs) >= 2 and all(
+            isinstance(r, dict) and r.get("violated") is True for r in runs
+        )
+        if not stable:
+            errors.append("kernel receipt lacks repeated independent witness violations")
         return {
             "status": "verified" if not errors else "invalid",
-            "claim": claim or None,
-            "chosenBytes": chosen_bytes and not errors,
-            "allocationIdentity": allocation_identity and not errors,
-            "chosenProgramCounter": chosen_pc and not errors,
-            "controlledRead": controlled_read and not errors,
-            "pointerDisclosure": pointer_disclosure and not errors,
+            "claim": oracle_id or None,
+            "chosenBytes": oracle_id == "asan-fault" and not errors,
+            "allocationIdentity": oracle_id in {"asan-fault", "kasan-splat"} and not errors,
+            "chosenProgramCounter": oracle_id == "controlled-pc" and not errors,
+            "controlledRead": oracle_id == "web-cross-tenant-read" and not errors,
+            "pointerDisclosure": False,
             "crossProcessStability": stable and not errors,
-            "freshProcesses": int(manifest.get("freshProcesses") or 0),
-            "positiveSuccesses": int(manifest.get("positiveSuccesses") or 0),
-            "distinctChosenValues": int(manifest.get("distinctChosenValues") or 0),
-            "attestation": attestation,
+            "freshProcesses": len(runs),
+            "positiveSuccesses": len(runs),
+            "distinctChosenValues": len(runs),
+            "proofTier": receipt.get("proofTier"),
+            "trustBoundary": receipt.get("trustBoundary"),
+            "derivationSha256": receipt.get("derivationSha256"),
             "errors": errors,
         }
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:

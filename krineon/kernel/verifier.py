@@ -27,10 +27,13 @@ from typing import Any
 
 from krineon.kernel.crypto import KeyVault
 from krineon.kernel.drivers import (
+    ContainerDriver,
     Driver,
     ExecutionRequest,
     LocalNativeDriver,
+    MicroVMDriver,
     SandboxUnavailableError,
+    WebBrokerDriver,
 )
 from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_oracle
 from krineon.kernel.patch import PatchError, apply_confined_diff
@@ -153,6 +156,9 @@ class ProofKernel:
         self.timeout_seconds = timeout_seconds
         self.drivers: dict[TargetKind, Driver] = {
             TargetKind.GIT_BUILD: LocalNativeDriver(),
+            TargetKind.OCI_IMAGE: ContainerDriver(backend="docker"),
+            TargetKind.KERNEL_IMAGE: MicroVMDriver(),
+            TargetKind.WEB_CONTRACT: WebBrokerDriver(),
         }
         if drivers:
             self.drivers.update(drivers)
@@ -226,10 +232,17 @@ class ProofKernel:
                     f"pinned target artifact digest mismatch for {rel}: expected {expected_digest}, got {actual}"
                 )
 
-    def _run_build(self, spec: TargetSpec, src_dir: Path, out_dir: Path) -> Path:
+    def _run_build(
+        self,
+        spec: TargetSpec,
+        src_dir: Path,
+        out_dir: Path,
+        *,
+        expected_output_name: str = "target",
+    ) -> Path:
         out_dir.mkdir(parents=True, exist_ok=True)
         if not spec.build_command:
-            raise KernelError(f"GIT_BUILD TargetSpec {spec.spec_id!r} requires build_command")
+            raise KernelError(f"TargetSpec {spec.spec_id!r} requires build_command")
         cmd = [
             tok.replace("{src}", str(src_dir)).replace("{out}", str(out_dir))
             for tok in spec.build_command
@@ -245,8 +258,11 @@ class ProofKernel:
         if completed.returncode != 0:
             diag = (completed.stderr or completed.stdout).decode("utf-8", "replace")[-1000:]
             raise KernelError(f"target build failed: {diag.strip()}")
-        target_bin = out_dir / "target"
+        target_bin = out_dir / expected_output_name
         if not target_bin.is_file():
+            fallback = out_dir / "target"
+            if fallback.is_file():
+                return fallback
             raise KernelError(f"build_command did not produce expected executable: {target_bin}")
         return target_bin
 
@@ -415,6 +431,7 @@ class ProofKernel:
                         witness_bytes=spec.benign_baseline,
                         nonce_hex=baseline_nonce,
                         timeout_seconds=self.timeout_seconds,
+                        observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
                     )
                 )
             except SandboxUnavailableError as exc:
@@ -459,6 +476,7 @@ class ProofKernel:
                             witness_bytes=witness_bytes,
                             nonce_hex=run_nonce,
                             timeout_seconds=self.timeout_seconds,
+                            observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
                         )
                     )
                 except SandboxUnavailableError as exc:
@@ -495,11 +513,18 @@ class ProofKernel:
 
             # 3. Optional PatchDiff Counterfactual (confined diff + pinned immutable test suite)
             if patch_diff is not None:
-                if spec.kind != TargetKind.GIT_BUILD:
+                kernel_patch_src = (
+                    str(spec.metadata.get("kernelSourceDir") or "")
+                    if spec.kind == TargetKind.KERNEL_IMAGE
+                    else ""
+                )
+                if spec.kind not in {TargetKind.GIT_BUILD, TargetKind.KERNEL_IMAGE} or (
+                    spec.kind == TargetKind.KERNEL_IMAGE and not kernel_patch_src
+                ):
                     return self._emit_receipt(
                         derivation=derivation,
                         status=VerdictStatus.REFUTED,
-                        reason=f"patch verification is only supported for GIT_BUILD targets, not {spec.kind.value}",
+                        reason=f"patch verification is only supported for GIT_BUILD or source-pinned KERNEL_IMAGE targets, not {spec.kind.value}",
                         differential_matrix=matrix,
                         telemetry_blobs=blobs,
                         trust_boundary_override=trust_boundary_override,
@@ -515,7 +540,19 @@ class ProofKernel:
                     )
                 patched_src = eval_root / "patched_src"
                 patched_out = eval_root / "patched_out"
-                self._materialize_source(spec, patched_src)
+                if spec.kind == TargetKind.KERNEL_IMAGE:
+                    kernel_src_spec = TargetSpec(
+                        spec_id=spec.spec_id,
+                        kind=TargetKind.GIT_BUILD,
+                        source_uri=kernel_patch_src,
+                        revision=spec.revision,
+                        ingress=spec.ingress,
+                        build_command=spec.build_command,
+                        test_command=spec.test_command,
+                    )
+                    self._materialize_source(kernel_src_spec, patched_src)
+                else:
+                    self._materialize_source(spec, patched_src)
                 try:
                     touched = apply_confined_diff(
                         patched_src,
@@ -533,7 +570,10 @@ class ProofKernel:
                         trust_boundary_override=trust_boundary_override,
                     )
                 try:
-                    patched_bin = self._run_build(spec, patched_src, patched_out)
+                    expected_out = "bzImage" if spec.kind == TargetKind.KERNEL_IMAGE else "target"
+                    patched_bin = self._run_build(
+                        spec, patched_src, patched_out, expected_output_name=expected_out
+                    )
                 except KernelError as exc:
                     matrix["patch"] = {"applied": True, "touchedFiles": touched, "built": False, "error": str(exc)}
                     return self._emit_receipt(
@@ -554,6 +594,7 @@ class ProofKernel:
                         witness_bytes=witness_bytes,
                         nonce_hex=patch_nonce,
                         timeout_seconds=self.timeout_seconds,
+                        observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
                     )
                 )
                 patched_eval = evaluate_oracle(oracle_id, patched_tel)

@@ -1,7 +1,8 @@
-"""Unified Kernel Driver interface and clean-room local native driver.
+"""Single Kernel Driver contract and local unisolated native fallback driver.
 
-Phase 2 plugs ContainerDriver, MicroVMDriver, and WebBrokerDriver into this
-exact Driver ABC without changing ProofKernel or VerdictReceipt semantics.
+All three hermetic backends (ContainerDriver, MicroVMDriver, WebBrokerDriver)
+implement ``Driver.execute(ExecutionRequest) -> RawTelemetry``. Zero imports
+from legacy ``scripts/``.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from krineon.kernel.spec import KernelError, TargetSpec
 
 
 class SandboxUnavailableError(KernelError):
-    """Raised fail-closed when required OS/VM isolation is unavailable."""
+    """Raised fail-closed when required OS/VM/container isolation is unavailable."""
 
 
 @dataclass(frozen=True)
@@ -32,10 +33,11 @@ class ExecutionRequest:
     witness_bytes: bytes
     nonce_hex: str
     timeout_seconds: float = 15.0
+    observe_pc: bool = False
 
 
 class Driver(ABC):
-    """Single execution contract across Native, MicroVM, and Web backends."""
+    """Single execution contract across Container, MicroVM, and Web backends."""
 
     sandbox_kind: str = "unisolated"
     is_isolated: bool = False
@@ -45,7 +47,7 @@ class Driver(ABC):
         """Execute one pure-data witness against a pinned TargetSpec."""
 
 
-def _signal_name_from_returncode(rc: int | None) -> str | None:
+def signal_name_from_returncode(rc: int | None) -> str | None:
     if rc is None or rc >= 0:
         return None
     try:
@@ -81,7 +83,6 @@ class LocalNativeDriver(Driver):
 
         with tempfile.TemporaryDirectory(prefix="krineon-kern-run-") as run_tmp:
             run_root = Path(run_tmp)
-            # Ephemeral execution workspace completely isolated per invocation
             exec_cwd = run_root / "cwd"
             exec_tmp = run_root / "tmp"
             exec_home = run_root / "home"
@@ -89,9 +90,6 @@ class LocalNativeDriver(Driver):
             exec_tmp.mkdir(mode=0o700)
             exec_home.mkdir(mode=0o700)
 
-            # Separate Verifier-private sanitizer log directory (outside target TMPDIR/HOME).
-            # LLVM sanitizer_common shares a single global log_path across ASan/UBSan/MSan/TSan,
-            # so use one unified Verifier-private prefix and parse headers by sanitizer type.
             san_dir = run_root / "verifier-san-private"
             san_dir.mkdir(mode=0o700)
             san_prefix = san_dir / "sanitizer.log"
@@ -109,7 +107,6 @@ class LocalNativeDriver(Driver):
                     pass
                 argv.append(str(input_file))
 
-            # Strictly scrubbed environment — never inherit caller LD_PRELOAD, secrets, or ASAN_OPTIONS
             env = {
                 "PATH": os.defpath,
                 "LANG": "C",
@@ -156,7 +153,7 @@ class LocalNativeDriver(Driver):
 
             return RawTelemetry(
                 exit_code=process.returncode,
-                signal_name=_signal_name_from_returncode(process.returncode),
+                signal_name=signal_name_from_returncode(process.returncode),
                 target_pid=target_pid,
                 timed_out=timed_out,
                 stdout=stdout,

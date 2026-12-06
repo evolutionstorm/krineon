@@ -1,0 +1,82 @@
+"""Minimal human policy sign-off strictly for scope & severity after Kernel Confirmed.
+
+Replaces the 32-boolean CANDIDATE_GATES / REPORTABLE_GATES checklists, 9-field
+prose `triggerAnalysis` validator, `path_proof.py` prose gate, and self-attested
+web replay booleans.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass
+from typing import Any
+
+from krineon.kernel.spec import KernelError, ProofTier, SAFE_ID_RE
+from krineon.kernel.verifier import VerdictReceipt, VerdictStatus
+
+VALID_SEVERITIES = frozenset({"Critical", "High", "Medium", "Low"})
+
+
+@dataclass(frozen=True)
+class PolicySignOff:
+    """Minimal post-verification scope & severity decision."""
+
+    derivation_sha256: str
+    reviewer_id: str
+    severity: str
+    program_scope_confirmed: bool
+    notes: str = ""
+    allow_non_stock_tier: bool = False
+    signed_at: str = ""
+
+    def __post_init__(self) -> None:
+        if not SAFE_ID_RE.fullmatch(self.reviewer_id):
+            raise KernelError(f"invalid reviewer_id: {self.reviewer_id!r}")
+        if self.severity not in VALID_SEVERITIES:
+            raise KernelError(f"severity must be one of {sorted(VALID_SEVERITIES)}")
+        if not self.program_scope_confirmed:
+            raise KernelError("program_scope_confirmed must be True to approve filing")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schemaVersion": 1,
+            "derivationSha256": self.derivation_sha256,
+            "reviewerId": self.reviewer_id,
+            "severity": self.severity,
+            "programScopeConfirmed": self.program_scope_confirmed,
+            "allowNonStockTier": self.allow_non_stock_tier,
+            "notes": self.notes,
+            "signedAt": self.signed_at
+            or dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
+        }
+
+
+def evaluate_promotion(
+    receipt: VerdictReceipt | dict[str, Any],
+    policy: PolicySignOff | None = None,
+) -> dict[str, Any]:
+    """Mechanical promotion gate: Kernel Confirmed + optional scope/severity policy sign-off."""
+    data = receipt.to_dict() if isinstance(receipt, VerdictReceipt) else dict(receipt)
+    blockers: list[str] = []
+
+    if data.get("status") != VerdictStatus.CONFIRMED.value:
+        blockers.append(f"kernel-status:{data.get('status')}")
+
+    proof_tier = str(data.get("proofTier") or "")
+    if policy is None:
+        blockers.append("policy-signoff:missing")
+    else:
+        if policy.derivation_sha256 != data.get("derivationSha256"):
+            blockers.append("policy-signoff:derivation-mismatch")
+        if proof_tier != ProofTier.STOCK_INGRESS.value and not policy.allow_non_stock_tier:
+            blockers.append(f"proof-tier:{proof_tier}:requires-stock-ingress-or-waiver")
+
+    return {
+        "schemaVersion": 1,
+        "derivationSha256": data.get("derivationSha256"),
+        "proofTier": proof_tier,
+        "trustBoundary": data.get("trustBoundary"),
+        "reportable": not blockers,
+        "blockers": blockers,
+        "policy": policy.to_dict() if policy is not None else None,
+    }

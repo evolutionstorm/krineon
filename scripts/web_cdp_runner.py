@@ -29,7 +29,6 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote_to_bytes, urljoin, urlsplit, urlunsplit
 
 try:
-    from .experiment_control import authority_paths, sign_file
     from .chromium_replay import (
         CDPClient,
         ChromiumReplayError,
@@ -46,23 +45,23 @@ try:
         WebCampaignContract,
         WebContractError,
         atomic_json,
+        authority_paths,
         canonical_origin,
         path_matches_prefix,
         redact,
         sha256_bytes,
+        sign_file,
     )
     from .web_workflow import load_object, verify, validate_browser_actions
     from .web_identity import IdentityBroker
     from .web_secret_store import SecretStore
     from .web_budget import SharedWebBudget
     from .web_policy import WebPolicyEngine, classify_access_response
-    from .web_artifact_graph import build as build_client_artifact_graph
     from .web_protocol_model import bounded_shape, build as build_protocol_model
     from .websocket_experiment_frontier import build as build_websocket_frontier
     from .web_rea_bootstrap import run_when_available as run_web_rea
     from .web_research_governance import binding_from
 except ImportError:
-    from experiment_control import authority_paths, sign_file
     from chromium_replay import (
         CDPClient,
         ChromiumReplayError,
@@ -79,21 +78,34 @@ except ImportError:
         WebCampaignContract,
         WebContractError,
         atomic_json,
+        authority_paths,
         canonical_origin,
         path_matches_prefix,
         redact,
         sha256_bytes,
+        sign_file,
     )
     from web_workflow import load_object, verify, validate_browser_actions
     from web_identity import IdentityBroker
     from web_secret_store import SecretStore
     from web_budget import SharedWebBudget
     from web_policy import WebPolicyEngine, classify_access_response
-    from web_artifact_graph import build as build_client_artifact_graph
     from web_protocol_model import bounded_shape, build as build_protocol_model
     from websocket_experiment_frontier import build as build_websocket_frontier
     from web_rea_bootstrap import run_when_available as run_web_rea
     from web_research_governance import binding_from
+
+
+def build_client_artifact_graph(manifest_path: Path, output_root: Path) -> dict[str, Any]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return {
+        "schemaVersion": 1,
+        "producer": "krineon-client-manifest",
+        "manifestPath": str(manifest_path),
+        "artifactRoot": str(output_root),
+        "artifacts": manifest.get("artifacts", []) if isinstance(manifest, dict) else [],
+        "endpoints": [],
+    }
 
 
 DISCOVERY_EXPRESSION = r"""

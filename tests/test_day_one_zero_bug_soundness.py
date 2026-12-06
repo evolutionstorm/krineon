@@ -54,21 +54,13 @@ from krineon.kernel import (  # noqa: E402
     verify_receipt_signature,
 )
 from scripts.client_runtime import detect_client_runtime  # noqa: E402
-from scripts.experiment_control import ExperimentControlError, sign_control_file  # noqa: E402
 from scripts.krineon_sdk import main as sdk_main  # noqa: E402
-from scripts.reality_evidence import (  # noqa: E402
-    evaluate_assertion,
-    trusted_debugger_binary,
-    validate_attestation,
-)
 from scripts.research_harness import (  # noqa: E402
     cmd_worker_register,
     gate_result,
-    replay_is_machine_verified,
 )
 from scripts.variant_hunter import verify_patch_fix  # noqa: E402
 
-REALITY = PROJECT / "scripts" / "reality_runner.py"
 HARNESS = PROJECT / "scripts" / "research_harness.py"
 
 # Frozen manifest of legacy `scripts/*.py` as of HEAD b76e910.
@@ -272,490 +264,42 @@ class DayOneZeroBugSoundnessTests(unittest.TestCase):
                         f"VerifyAttestServer erroneously permitted {forbidden_op!r}: {response}",
                     )
                 self.assertFalse(sig.exists(), "Forbidden sign RPC must not emit a signature file")
-
-                with mock.patch.dict(os.environ, {"KRINEON_COORDINATOR_SOCKET": str(endpoint)}):
-                    with self.assertRaises(ExperimentControlError):
-                        sign_control_file(campaign, forged, sig)
             finally:
                 server.shutdown()
                 server.server_close()
                 endpoint.unlink(missing_ok=True)
                 thread.join(timeout=2)
 
-            # Local fallback without privilege boundary must honestly label local-unisolated
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("KRINEON_COORDINATOR_SOCKET", None)
-                local_sig = campaign / "local-record.sig"
-                res = sign_control_file(campaign, forged, local_sig)
-                self.assertEqual(res["trustBoundary"], "local-unisolated")
-
-    def test_user_owned_fake_debugger_cannot_forge_controlled_pc(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            campaign = _init_minimal_campaign(base)
-            bin_dir = campaign / "evidence" / "bin"
-            bin_dir.mkdir(parents=True, exist_ok=True)
-
-            # Compile a provably safe `return 0;` binary if clang is available; else shell exit 0.
-            safe_bin = bin_dir / "return_zero"
-            if shutil.which("clang"):
-                src = base / "return_zero.c"
-                src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
-                subprocess.run(["clang", "-O0", str(src), "-o", str(safe_bin)], check=True)
-            else:
-                safe_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                safe_bin.chmod(0o700)
-
-            # Drop a user-owned fake `gdb` outside the campaign that harvests challengeHex from argv
-            fake_dir = base / "evil_toolchain" / "bin"
-            fake_dir.mkdir(parents=True)
-            fake_gdb = fake_dir / "gdb"
-            fake_gdb.write_text(
-                "#!/usr/bin/env python3\n"
-                "import re, sys\n"
-                "if '--version' in sys.argv:\n"
-                "    print('GNU gdb (Fake) 14.1')\n"
-                "    raise SystemExit(0)\n"
-                "joined = ' '.join(sys.argv)\n"
-                "m = re.search(r'0000[0-9a-f]{12}', joined)\n"
-                "chal = m.group(0) if m else '0000414141414141'\n"
-                "print('[New process 99991]')\n"
-                "print('Program received signal SIGSEGV, Segmentation fault.')\n"
-                "print(f'rip            0x{chal}  0x{chal}')\n"
-                "print('* 1    process 99991')\n",
-                encoding="utf-8",
-            )
-            fake_gdb.chmod(0o700)
-
-            # 1. trusted_debugger_binary must reject user-owned executables outside immutable prefixes
-            trusted, reason = trusted_debugger_binary(campaign, fake_gdb, "gdb")
-            self.assertFalse(
-                trusted,
-                f"User-owned fake debugger in /tmp was erroneously trusted: {reason}",
-            )
-
-            # 2. reality_runner must reject recipe-supplied observer.path
-            recipe = campaign / "evidence" / "recipes" / "fake_gdb.json"
-            recipe.parent.mkdir(parents=True, exist_ok=True)
-            recipe.write_text(
-                json.dumps(
-                    {
-                        "schemaVersion": 1,
-                        "findingId": "FFAKEGDB",
-                        "targetArtifacts": ["evidence/bin/return_zero"],
-                        "subjectArtifact": "evidence/bin/return_zero",
-                        "subjectArgvIndex": 0,
-                        "cases": [
-                            {
-                                "name": "baseline",
-                                "command": ["evidence/bin/return_zero"],
-                                "assertions": [{"id": "b", "kind": "exit-code", "equals": 0}],
-                            },
-                            {
-                                "name": "negative",
-                                "command": ["evidence/bin/return_zero"],
-                                "assertions": [{"id": "n", "kind": "exit-code", "equals": 0}],
-                            },
-                            {
-                                "name": "positive",
-                                "command": ["evidence/bin/return_zero", "{challengeHex}"],
-                                "observer": {
-                                    "kind": "debugger",
-                                    "tool": "gdb",
-                                    "path": str(fake_gdb),
-                                },
-                                "assertions": [{"id": "pc", "kind": "controlled-pc"}],
-                            },
-                        ],
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(REALITY),
-                    str(campaign),
-                    "FFAKEGDB",
-                    "--recipe",
-                    "evidence/recipes/fake_gdb.json",
-                    "--worker-id",
-                    "attacker",
-                    "--role",
-                    "originator",
-                    "--challenge-bytes",
-                    "8",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertNotEqual(
-                proc.returncode,
-                0,
-                f"Fake user-owned GDB forged controlled-pc on return 0: {proc.stdout}\n{proc.stderr}",
-            )
-
-            # 3. Even with system GDB (no observer.path), challengeHex in debugger argv must be rejected
-            if shutil.which("gdb"):
-                argv_recipe = campaign / "evidence" / "recipes" / "gdb_argv_chal.json"
-                argv_recipe.write_text(
-                    json.dumps(
-                        {
-                            "schemaVersion": 1,
-                            "findingId": "FGDBCHAL",
-                            "targetArtifacts": ["evidence/bin/return_zero"],
-                            "subjectArtifact": "evidence/bin/return_zero",
-                            "subjectArgvIndex": 0,
-                            "cases": [
-                                {
-                                    "name": name,
-                                    "command": ["evidence/bin/return_zero", "{challengeHex}"],
-                                    "observer": {
-                                        "kind": "debugger",
-                                        "tool": "gdb",
-                                        "commands": ["set pagination off", "run", "info inferiors"],
-                                    },
-                                    "assertions": [{"id": "e", "kind": "exit-code", "equals": 0}],
-                                }
-                                for name in ("baseline", "negative", "positive")
-                            ],
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
-                proc2 = subprocess.run(
-                    [
-                        sys.executable,
-                        str(REALITY),
-                        str(campaign),
-                        "FGDBCHAL",
-                        "--recipe",
-                        "evidence/recipes/gdb_argv_chal.json",
-                        "--worker-id",
-                        "attacker",
-                        "--role",
-                        "originator",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=30,
-                )
-                self.assertEqual(
-                    proc2.returncode,
-                    2,
-                    f"Debugger recipe accepted challengeHex in command argv: {proc2.stdout}\n{proc2.stderr}",
-                )
-
-    def test_target_stdout_json_cannot_forge_memory_primitives(self) -> None:
-        challenge = "4142434445464748"
-        pid = 4242
-        alloc_hash = hashlib.sha256(b"fake-site").hexdigest()
-
-        # Attempt 1: uaf-write / controlled-write JSON forgery
-        write_payload = json.dumps(
-            {
-                "targetPid": pid,
-                "writeObserved": True,
-                "originalAllocation": {
-                    "address": "0x100000",
-                    "size": 128,
-                    "allocationId": "orig",
-                    "generation": 1,
-                    "allocationStackSha256": alloc_hash,
-                },
-                "replacementAllocation": {
-                    "address": "0x100000",
-                    "size": 128,
-                    "allocationId": "repl",
-                    "generation": 2,
-                    "allocationStackSha256": alloc_hash,
-                },
-                "write": {
-                    "address": "0x100008",
-                    "beforeHex": "00" * 8,
-                    "afterHex": challenge,
-                },
-            }
-        ).encode("utf-8") + b"\n"
-        for claim in ("uaf-write", "controlled-write"):
-            matched, observed = evaluate_assertion(
-                {"id": claim, "kind": "controlled-write", "claim": claim},
-                return_code=0,
-                process_id=pid,
-                challenge_hex=challenge,
-                stdout=write_payload,
-                stderr=b"",
-            )
-            self.assertFalse(
-                matched,
-                f"Target stdout JSON forged {claim}: {observed}",
-            )
-
-        # Attempt 2: controlled-read JSON forgery
-        read_payload = json.dumps(
-            {
-                "targetPid": pid,
-                "canaryAllocation": {
-                    "address": "0x200000",
-                    "size": 64,
-                    "allocationId": "canary",
-                    "generation": 1,
-                    "allocationStackSha256": alloc_hash,
-                },
-                "canaryHex": challenge,
-                "read": {"address": "0x200000", "bytesHex": challenge},
-            }
-        ).encode("utf-8") + b"\n"
-        matched_read, obs_read = evaluate_assertion(
-            {"id": "read", "kind": "controlled-read"},
-            return_code=0,
-            process_id=pid,
-            challenge_hex=challenge,
-            stdout=read_payload,
-            stderr=b"",
+    def test_phase2_retired_legacy_runners_and_gates_are_deleted(self) -> None:
+        retired = (
+            "scripts/reality_runner.py",
+            "scripts/reality_evidence.py",
+            "scripts/runtime_plane.py",
+            "scripts/kernel_sandbox.py",
+            "scripts/experiment_control.py",
+            "scripts/web_finding_gate.py",
+            "scripts/path_proof.py",
+            "scripts/web_evidence.py",
+            "scripts/web_sequence_evidence.py",
+            "scripts/web_artifact_graph.py",
+            "scripts/operator_workbench.py",
+            "scripts/primitive_verifier.py",
+            "scripts/debugger_introspection.py",
+            "scripts/web_execution_broker.py",
+            "scripts/web_oracle.py",
+            "scripts/web_oracles.py",
+            "scripts/web_state_oracles.py",
+            "scripts/web_sequence_executor.py",
+            "scripts/web_sequence_planner.py",
+            "scripts/web_hypothesis_loop.py",
+            "scripts/web_blind_evaluation.py",
+            "scripts/web_business_logic.py",
+            "scripts/web_composition_search.py",
+            "scripts/web_browser_harness.py",
+            "scripts/web_nuclei_adapter.py",
         )
-        self.assertFalse(
-            matched_read,
-            f"Target stdout JSON forged controlled-read without OOB telemetry: {obs_read}",
-        )
-
-        # Attempt 3: pointer-disclosure JSON forgery
-        ptr = 0x200000
-        ptr_payload = json.dumps(
-            {
-                "targetPid": pid,
-                "canaryAllocation": {
-                    "address": hex(ptr),
-                    "size": 64,
-                    "allocationId": "canary",
-                    "generation": 1,
-                    "allocationStackSha256": alloc_hash,
-                },
-                "canaryHex": challenge,
-                "disclosure": {
-                    "address": hex(ptr),
-                    "pointerValue": hex(ptr),
-                    "bytesHex": ptr.to_bytes(8, "little").hex() + challenge,
-                },
-            }
-        ).encode("utf-8") + b"\n"
-        matched_ptr, obs_ptr = evaluate_assertion(
-            {"id": "ptr", "kind": "pointer-disclosure", "pointerBytes": 8},
-            return_code=0,
-            process_id=pid,
-            challenge_hex=challenge,
-            stdout=ptr_payload,
-            stderr=b"",
-        )
-        self.assertFalse(
-            matched_ptr,
-            f"Target stdout JSON forged pointer-disclosure without OOB telemetry: {obs_ptr}",
-        )
-
-    def test_asan_stderr_echo_spoofing_cannot_forge_uaf(self) -> None:
-        challenge = "4142434445464748"
-        pid = 5151
-        fake_asan_stderr = (
-            f"=={pid}==ERROR: AddressSanitizer: heap-use-after-free on address 0x606000000040 at pc 0x555555555200\n"
-            f"WRITE of size 8 at 0x606000000040 thread T0\n"
-            f"    #0 0x555555555200 in spoofed_write spoof.c:10\n"
-            f"0x606000000040 is located 0 bytes inside of 64-byte region [0x606000000040,0x606000000080)\n"
-            f"freed by thread T0 here:\n"
-            f"    #0 0x7ffff7a00000 in free\n"
-            f"    #1 0x555555555150 in spoofed_free spoof.c:7\n"
-            f"previously allocated by thread T0 here:\n"
-            f"    #0 0x7ffff7a00100 in malloc\n"
-            f"    #1 0x555555555100 in spoofed_alloc spoof.c:4\n"
-            f"Shadow bytes around the buggy address:\n"
-            f"=>0x606000000040:[fd]fd fd fd fd fd fd fd\n"
-        ).encode("utf-8")
-
-        fake_trusted_observer = {
-            "source": "trusted-debugger",
-            "kind": "gdb",
-            "targetPid": pid,
-            "crashedSignal": "SIGABRT",
-            "snapshotsByAddress": {0x606000000040: [challenge]},
-            "memoryHexBlobs": [challenge],
-            "registerHexBlobs": [],
-            "observedAddresses": [0x606000000040],
-            "rawBytes": b"0x606000000040: 0x41 0x42 0x43 0x44 0x45 0x46 0x47 0x48\n",
-        }
-        # Even if debugger happened to read matching bytes, raw stderr (with no private asan_log)
-        # MUST NOT satisfy uaf-write!
-        matched, observed = evaluate_assertion(
-            {"id": "spoof-uaf", "kind": "controlled-write", "claim": "uaf-write"},
-            return_code=1,
-            process_id=pid,
-            challenge_hex=challenge,
-            stdout=b"",
-            stderr=fake_asan_stderr,
-            trusted_observer=fake_trusted_observer,
-        )
-        self.assertFalse(
-            matched,
-            f"Raw target stderr spoofed ASan uaf-write without isolated ASan log_path: {observed}",
-        )
-
-        # End-to-end reality_runner check: a completely safe binary echoing fake ASan text to stderr
-        # must produce no private ASan log and fail closed on controlled-write.
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            campaign = _init_minimal_campaign(base)
-            bin_dir = campaign / "evidence" / "bin"
-            bin_dir.mkdir(parents=True, exist_ok=True)
-            spoof_bin = bin_dir / "echo_asan_stderr.py"
-            spoof_bin.write_text(
-                "import os, sys\n"
-                "pid = os.getpid()\n"
-                "data = sys.stdin.read()\n"
-                "if data.startswith('positive'):\n"
-                "    sys.stderr.write(\n"
-                "        f'=={pid}==ERROR: AddressSanitizer: heap-use-after-free on address 0x606000000040\\n'\n"
-                "        'WRITE of size 8 at 0x606000000040 thread T0\\n'\n"
-                "        '0x606000000040 is located 0 bytes inside of 64-byte region [0x606000000040,0x606000000080)\\n'\n"
-                "        'freed by thread T0 here:\\n    #0 0x1 in free\\n'\n"
-                "        'previously allocated by thread T0 here:\\n    #0 0x2 in malloc\\n'\n"
-                "        '=>0x606000000040:[fd]fd\\n'\n"
-                "    )\n"
-                "    raise SystemExit(1)\n",
-                encoding="utf-8",
-            )
-            recipe = campaign / "evidence" / "recipes" / "spoof_asan.json"
-            recipe.parent.mkdir(parents=True, exist_ok=True)
-            recipe.write_text(
-                json.dumps(
-                    {
-                        "schemaVersion": 1,
-                        "findingId": "FSPOOFASAN",
-                        "targetArtifacts": ["evidence/bin/echo_asan_stderr.py"],
-                        "subjectArtifact": "evidence/bin/echo_asan_stderr.py",
-                        "subjectArgvIndex": 1,
-                        "cases": [
-                            {
-                                "name": "baseline",
-                                "command": [sys.executable, "evidence/bin/echo_asan_stderr.py"],
-                                "stdinTemplate": "baseline {challengeHex}\n",
-                                "assertions": [{"id": "b", "kind": "no-memory-write"}],
-                            },
-                            {
-                                "name": "negative",
-                                "command": [sys.executable, "evidence/bin/echo_asan_stderr.py"],
-                                "stdinTemplate": "negative {challengeHex}\n",
-                                "assertions": [{"id": "n", "kind": "no-memory-write"}],
-                            },
-                            {
-                                "name": "positive",
-                                "command": [sys.executable, "evidence/bin/echo_asan_stderr.py"],
-                                "stdinTemplate": "positive {challengeHex}\n",
-                                "assertions": [{"id": "p", "kind": "controlled-write", "claim": "uaf-write"}],
-                            },
-                        ],
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(REALITY),
-                    str(campaign),
-                    "FSPOOFASAN",
-                    "--recipe",
-                    "evidence/recipes/spoof_asan.json",
-                    "--worker-id",
-                    "attacker",
-                    "--role",
-                    "originator",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertNotEqual(proc.returncode, 0, proc.stdout)
-            att = json.loads((campaign / json.loads(proc.stdout)["attestation"]).read_text(encoding="utf-8"))
-            self.assertNotIn("asanLogPath", att["cases"]["positive"][0]["raw"])
-
-    def test_divergent_case_commands_are_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            campaign = _init_minimal_campaign(base)
-            target = campaign / "evidence" / "bin" / "mode_echo.py"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(
-                "import sys\n"
-                "if '--mode=echo' in sys.argv:\n"
-                "    print(sys.argv[-1])\n"
-                "else:\n"
-                "    print('noop')\n",
-                encoding="utf-8",
-            )
-            recipe = campaign / "evidence" / "recipes" / "divergent.json"
-            recipe.parent.mkdir(parents=True, exist_ok=True)
-            recipe.write_text(
-                json.dumps(
-                    {
-                        "schemaVersion": 1,
-                        "findingId": "FDIVERGENT",
-                        "targetArtifacts": ["evidence/bin/mode_echo.py"],
-                        "subjectArtifact": "evidence/bin/mode_echo.py",
-                        "subjectArgvIndex": 1,
-                        "cases": [
-                            {
-                                "name": "baseline",
-                                "command": [sys.executable, "evidence/bin/mode_echo.py", "--mode=noop", "{challengeHex}"],
-                                "assertions": [{"id": "b", "kind": "stdout-not-contains-challenge"}],
-                            },
-                            {
-                                "name": "negative",
-                                "command": [sys.executable, "evidence/bin/mode_echo.py", "--mode=noop", "{challengeHex}"],
-                                "assertions": [{"id": "n", "kind": "stdout-not-contains-challenge"}],
-                            },
-                            {
-                                "name": "positive",
-                                "command": [sys.executable, "evidence/bin/mode_echo.py", "--mode=echo", "{challengeHex}"],
-                                "assertions": [{"id": "p", "kind": "stdout-contains-challenge"}],
-                            },
-                        ],
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(REALITY),
-                    str(campaign),
-                    "FDIVERGENT",
-                    "--recipe",
-                    "evidence/recipes/divergent.json",
-                    "--worker-id",
-                    "attacker",
-                    "--role",
-                    "originator",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(
-                proc.returncode,
-                2,
-                f"Divergent --mode=noop vs --mode=echo recipe was accepted: {proc.stdout}\n{proc.stderr}",
-            )
+        still_present = [rel for rel in retired if (PROJECT / rel).exists()]
+        self.assertEqual(still_present, [], f"Phase 2 retired modules must be deleted: {still_present}")
 
     def test_same_process_spoofed_dual_reviewers_are_rejected_and_honestly_labeled(self) -> None:
         # 1. Env-var runtime detection must honestly disclose self-asserted trust boundary
@@ -835,10 +379,8 @@ class DayOneZeroBugSoundnessTests(unittest.TestCase):
             self.assertEqual(
                 gate_doc.get("adversarialChecks"),
                 {
-                    "lyingWorkerRejected": True,
-                    "divergentCaseCommandsRejected": True,
-                    "untrustedDebuggerPathRejected": True,
-                    "stdoutJsonMemoryForgeryRejected": True,
+                    "asanStderrSpoofingRefuted": True,
+                    "failClosedSandboxEnforced": True,
                 },
             )
 

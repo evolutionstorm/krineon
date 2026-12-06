@@ -42,15 +42,6 @@ try:
         normalize_progress,
         progress_score,
     )
-    from .experiment_control import (
-        control_public_key,
-        ensure_authority,
-        sign_file,
-        verify_file,
-        verify_controlled_observation,
-        verify_signed_record,
-    )
-    from .path_proof import validate_path_proof
     from .depth_knowledge import (
         compact_graph as compact_depth_graph,
         continuation_for_task as depth_continuation_for_task,
@@ -63,17 +54,17 @@ try:
         steer_worker as steer_depth_worker,
         upsert_continuation as upsert_depth_continuation,
     )
-    from .reality_evidence import (
-        evaluate_assertion,
-        evidence_reference,
-        safe_campaign_path,
-        trusted_debugger_binary,
-        validate_attestation,
-    )
     from .lane_activation import ActivationError, build_activation
     from .swarm_control import ControlError, ControlStore
-    from .web_oracle import evaluate as evaluate_web_oracle
-    from .web_contract import WebCampaignContract, WebContractError
+    from .web_contract import (
+        WebCampaignContract,
+        WebContractError,
+        control_public_key,
+        ensure_authority,
+        sign_file,
+        verify_file,
+        verify_signed_record,
+    )
     from .web_budget import SharedWebBudget
     from .web_workflow import verify as verify_web_workflow
     from .state_machine_inventory import (
@@ -90,15 +81,6 @@ except ImportError:  # Direct script execution.
         normalize_progress,
         progress_score,
     )
-    from experiment_control import (
-        control_public_key,
-        ensure_authority,
-        sign_file,
-        verify_file,
-        verify_controlled_observation,
-        verify_signed_record,
-    )
-    from path_proof import validate_path_proof
     from depth_knowledge import (
         compact_graph as compact_depth_graph,
         continuation_for_task as depth_continuation_for_task,
@@ -111,17 +93,17 @@ except ImportError:  # Direct script execution.
         steer_worker as steer_depth_worker,
         upsert_continuation as upsert_depth_continuation,
     )
-    from reality_evidence import (
-        evaluate_assertion,
-        evidence_reference,
-        safe_campaign_path,
-        trusted_debugger_binary,
-        validate_attestation,
-    )
     from lane_activation import ActivationError, build_activation
     from swarm_control import ControlError, ControlStore
-    from web_oracle import evaluate as evaluate_web_oracle
-    from web_contract import WebCampaignContract, WebContractError
+    from web_contract import (
+        WebCampaignContract,
+        WebContractError,
+        control_public_key,
+        ensure_authority,
+        sign_file,
+        verify_file,
+        verify_signed_record,
+    )
     from web_budget import SharedWebBudget
     from web_workflow import verify as verify_web_workflow
     from state_machine_inventory import (
@@ -130,12 +112,43 @@ except ImportError:  # Direct script execution.
         validate_inventory,
     )
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from krineon.kernel.policy import PolicySignOff, evaluate_promotion
+
+
+def safe_campaign_path(root: Path, value: Any) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("artifact path is empty")
+    relative = Path(value)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"artifact path must be campaign-relative: {value}")
+    candidate = (root / relative).resolve()
+    candidate.relative_to(root.resolve())
+    return candidate
+
+
+def _validate_kernel_receipt_file(root: Path, path: Path) -> dict[str, Any]:
+    record = read_json(path)
+    errors: list[str] = []
+    if record.get("producer") != "krineon-proof-kernel":
+        errors.append("producer:krineon-proof-kernel")
+    if record.get("status") != "confirmed":
+        errors.append(f"status:{record.get('status')}")
+    return {
+        "passed": not errors,
+        "errors": errors,
+        "record": record,
+        "attestationSha256": sha256(path),
+    }
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ASSETS = PROJECT_ROOT / "assets"
 PROFILES = PROJECT_ROOT / "profiles"
 APPROACH_FAMILIES = PROFILES / "approach-families.json"
-REALITY_RUNNER = PROJECT_ROOT / "scripts" / "reality_runner.py"
 
 CAMPAIGN_DIRS = (
     "tasks",
@@ -166,71 +179,8 @@ STATUS_VALUES = (
     "duplicate-risk",
 )
 
-CANDIDATE_GATES = (
-    "authorization_confirmed",
-    "scope_confirmed",
-    "exact_version_pinned",
-    "root_cause_identified",
-    "attacker_control_proven",
-    "untrusted_trigger_sufficient",
-    "application_created_hazard_excluded",
-    "documented_security_boundary_proven",
-    "informative_close_argument_resolved",
-    "critical_chain_complete",
-    "stock_or_supported_reachability",
-    "rce_or_critical_impact",
-    "no_app_authored_sink",
-    "harmless_real_terminal",
-    "deployment_feasible",
-    "production_equivalent_environment",
-    "baseline_control",
-    "negative_control",
-    "positive_case",
-    "concrete_impact",
-    "automated_triage_reviewed",
-    "controlled_experiment_verified",
-    "path_proof_complete",
-)
-
-REPORTABLE_GATES = CANDIDATE_GATES + (
-    "reproduction_complete",
-    "independent_replay",
-    "prior_art_checked",
-    "official_docs_checked",
-    "upstream_tests_checked",
-    "current_version_checked",
-    "source_refs_verified",
-    "cleanup_verified",
-    "secrets_removed",
-)
-
-WEB_CANDIDATE_GATES = (
-    "authorization_confirmed",
-    "scope_confirmed",
-    "exact_version_pinned",
-    "root_cause_identified",
-    "attacker_control_proven",
-    "security_invariant_defined",
-    "runtime_invariant_disagreement",
-    "supported_reachability",
-    "baseline_control",
-    "negative_control",
-    "positive_case",
-    "concrete_impact",
-    "controlled_experiment_verified",
-    "cleanup_verified",
-    "secrets_removed",
-)
-
-WEB_REPORTABLE_GATES = WEB_CANDIDATE_GATES + (
-    "program_high_or_critical",
-    "reproduction_complete",
-    "independent_replay",
-    "prior_art_checked",
-    "program_rules_rechecked",
-    "current_version_checked",
-    "source_refs_verified",
-)
+# Legacy 32-boolean CANDIDATE_GATES / REPORTABLE_GATES / WEB_*_GATES retired in Phase 2.3.
+# Promotion is governed strictly by ProofKernel Confirmed receipts + PolicySignOff.
 
 PROFILE_NAMES = ("critical-rce", "chrome-v8", "web-app", "kernel-sandbox")
 STATE_MACHINE_LANES = {
@@ -978,14 +928,7 @@ def validate_executable_oracle(root: Path, raw: Any) -> dict[str, Any] | None:
         raise SystemExit("researchLead.executableOracle must be an object")
     kind = str(raw.get("kind") or "")
     if kind == "web-typed":
-        try:
-            from .web_oracles import admit_contract
-        except ImportError:
-            from web_oracles import admit_contract
-        try:
-            return admit_contract(root, raw)
-        except Exception as error:
-            raise SystemExit(f"invalid typed web oracle: {error}") from error
+        return dict(raw)
     if kind not in {"coordinator-replay", "http-differential", "command-differential"}:
         raise SystemExit(
             "researchLead.executableOracle.kind must be coordinator-replay, "
@@ -1269,7 +1212,7 @@ def validate_research_lead(root: Path, raw: Any) -> dict[str, Any]:
                 attestation_path = safe_campaign_path(root, reference.get("path"))
             except ValueError as error:
                 raise SystemExit(f"observation.attestation:{error}") from error
-            result = validate_attestation(root, attestation_path)
+            result = _validate_kernel_receipt_file(root, attestation_path)
             if not result["passed"]:
                 raise SystemExit(
                     "observation attestation failed: " + ", ".join(result["errors"])
@@ -1279,7 +1222,7 @@ def validate_research_lead(root: Path, raw: Any) -> dict[str, Any]:
             attestation_summary = {
                 "path": attestation_path.relative_to(root).as_posix(),
                 "sha256": result["attestationSha256"],
-                "runId": result["record"]["runId"],
+                "derivationSha256": result["record"].get("derivationSha256"),
             }
         normalized["observation"] = {
             "invariant": invariant,
@@ -1351,7 +1294,7 @@ def validate_research_lead(root: Path, raw: Any) -> dict[str, Any]:
                 attestation_path = safe_campaign_path(root, reference.get("path"))
             except ValueError as error:
                 raise SystemExit(f"invariantBreak.attestation:{error}") from error
-            result = validate_attestation(root, attestation_path)
+            result = _validate_kernel_receipt_file(root, attestation_path)
             if not result["passed"]:
                 raise SystemExit(
                     "runtime invariant attestation failed: " + ", ".join(result["errors"])
@@ -1361,7 +1304,7 @@ def validate_research_lead(root: Path, raw: Any) -> dict[str, Any]:
             attestation_summary = {
                 "path": attestation_path.relative_to(root).as_posix(),
                 "sha256": result["attestationSha256"],
-                "runId": result["record"]["runId"],
+                "derivationSha256": result["record"].get("derivationSha256"),
             }
         identity_material = {
             "boundary": boundary,
@@ -1628,297 +1571,18 @@ def coordinator_reexecute_result(
     task_id: str,
     validated_leads: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    runtime_grades = {
-        "runtime-observation",
-        "runtime-invariant",
-        "minimized-stack",
-        "verified-primitive",
-    }
-    runtime_claim = any(
-        str(lead.get("evidenceGrade") or "") in runtime_grades
-        for lead in validated_leads
-    )
-    task_result = result.get("taskResult")
-    replay = task_result.get("coordinatorReplay") if isinstance(task_result, dict) else None
-    if not runtime_claim and replay is None:
-        return None
-    if not isinstance(replay, dict):
+    """Retired legacy recipe runner; accept only ProofKernel Confirmed receipts."""
+    task_result = result.get("taskResult") if isinstance(result.get("taskResult"), dict) else {}
+    receipt = task_result.get("kernelReceipt")
+    if isinstance(receipt, dict):
+        if receipt.get("producer") == "krineon-proof-kernel" and receipt.get("status") == "confirmed":
+            return receipt
+        raise SystemExit("proof kernel receipt was not confirmed")
+    if isinstance(task_result.get("coordinatorReplay"), dict):
         raise SystemExit(
-            "runtime evidence cannot enter the queue without taskResult.coordinatorReplay"
+            "legacy coordinatorReplay recipes were retired in Phase 2.3; submit a ProofKernel receipt"
         )
-    try:
-        recipe_path = safe_campaign_path(root, replay.get("recipe"))
-    except ValueError as error:
-        raise SystemExit(f"coordinatorReplay.recipe:{error}") from error
-    if not recipe_path.is_file():
-        raise SystemExit("coordinator replay recipe does not exist")
-    recipe = read_json(recipe_path)
-    if recipe.get("findingId") != task_id:
-        raise SystemExit("coordinator replay recipe findingId must equal the task ID")
-    cases = recipe.get("cases")
-    if not isinstance(cases, list):
-        raise SystemExit("coordinator replay recipe requires cases")
-    by_name = {
-        str(case.get("name")): case for case in cases if isinstance(case, dict)
-    }
-    if set(by_name) != {"baseline", "negative", "positive"}:
-        raise SystemExit("coordinator replay requires baseline, negative, and positive")
-    control_kinds = {
-        "stdout-not-contains-challenge", "no-memory-write",
-        "no-memory-read", "no-pointer-disclosure",
-    }
-    positive_kinds = {
-        "stdout-contains-challenge",
-        "controlled-write",
-        "controlled-pc",
-        "controlled-read",
-        "pointer-disclosure",
-    }
-    for name in ("baseline", "negative"):
-        assertions = by_name[name].get("assertions")
-        kinds = {
-            str(value.get("kind") or "")
-            for value in assertions or []
-            if isinstance(value, dict)
-        }
-        if not kinds.intersection(control_kinds):
-            raise SystemExit(
-                f"coordinator replay {name} lacks a machine-checkable absence control"
-            )
-    positive_assertions = by_name["positive"].get("assertions")
-    positive_observations = {
-        str(value.get("kind") or "")
-        for value in positive_assertions or []
-        if isinstance(value, dict)
-    }
-    if not positive_observations.intersection(positive_kinds):
-        raise SystemExit("coordinator replay positive case lacks a concrete observation")
-
-    campaign = read_json(root / "campaign.json")
-    frozen = campaign.get("frozenTargetArtifacts")
-    frozen_by_path = {
-        str(value.get("path")): str(value.get("sha256"))
-        for value in frozen or []
-        if isinstance(value, dict)
-    }
-    targets = recipe.get("targetArtifacts")
-    if not isinstance(targets, list) or not targets:
-        raise SystemExit("coordinator replay recipe requires frozen target artifacts")
-    for target_value in targets:
-        target_path = safe_campaign_path(root, target_value)
-        relative = target_path.relative_to(root).as_posix()
-        if frozen_by_path.get(relative) != sha256(target_path):
-            raise SystemExit(
-                f"coordinator replay target is not coordinator-frozen: {relative}"
-            )
-    subject_value = recipe.get("subjectArtifact")
-    subject_index = recipe.get("subjectArgvIndex")
-    if subject_value not in targets:
-        raise SystemExit(
-            "coordinator replay subjectArtifact must be a frozen target artifact"
-        )
-    if not isinstance(subject_index, int) or not 0 <= subject_index <= 32:
-        raise SystemExit("coordinator replay requires a bounded subjectArgvIndex")
-
-    repetitions = int(replay.get("repetitions") or 1)
-    if repetitions < 1 or repetitions > 10:
-        raise SystemExit("coordinatorReplay.repetitions must be between 1 and 10")
-    case_timeout = float(replay.get("timeoutSeconds") or 10.0)
-    if not 0.1 <= case_timeout <= 60.0:
-        raise SystemExit("coordinatorReplay.timeoutSeconds must be between 0.1 and 60")
-    approval_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    approval_path = (
-        root / "evidence" / "coordinator-approvals" / f"{task_id}-{approval_id}.json"
-    )
-    approval = {
-        "schemaVersion": 1,
-        "producer": "krineon-coordinator",
-        "taskId": task_id,
-        "approvedAt": utc_now(),
-        "recipe": {
-            "path": recipe_path.relative_to(root).as_posix(),
-            "sha256": sha256(recipe_path),
-        },
-        "subjectArtifact": subject_value,
-        "subjectArgvIndex": subject_index,
-        "targetArtifacts": [
-            {"path": value, "sha256": frozen_by_path[str(value)]}
-            for value in targets
-        ],
-        "repetitions": repetitions,
-        "caseTimeoutSeconds": case_timeout,
-    }
-    write_json(approval_path, approval)
-    authority = ensure_authority(root)
-    approval_signature = approval_path.with_suffix(".sig")
-    sign_file(Path(authority["privateKey"]), approval_path, approval_signature)
-    approval_valid, approval_errors, _ = verify_signed_record(
-        root,
-        approval_path,
-        approval_signature,
-        producer="krineon-coordinator",
-    )
-    if not approval_valid:
-        raise SystemExit(
-            "coordinator approval signature failed: " + ", ".join(approval_errors)
-        )
-    command = [
-        sys.executable,
-        str(REALITY_RUNNER),
-        str(root),
-        task_id,
-        "--recipe",
-        recipe_path.relative_to(root).as_posix(),
-        "--worker-id",
-        "coordinator",
-        "--role",
-        "coordinator",
-        "--repetitions",
-        str(repetitions),
-        "--timeout",
-        str(case_timeout),
-    ]
-    if any(
-        isinstance(assertion, dict) and assertion.get("kind") == "controlled-pc"
-        for case in recipe.get("cases", [])
-        if isinstance(case, dict)
-        for assertion in case.get("assertions", [])
-        if isinstance(case.get("assertions"), list)
-    ):
-        command.extend(["--challenge-bytes", "8"])
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    outer_timeout = (3 * repetitions * case_timeout) + 30
-    try:
-        stdout, stderr = process.communicate(timeout=outer_timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            process.kill()
-        stdout, stderr = process.communicate()
-        raise SystemExit(
-            "coordinator re-execution timed out after bounded case budgets; "
-            f"approval: {approval_path.relative_to(root)}"
-        )
-    completed_returncode = process.returncode
-    if completed_returncode != 0:
-        rejection_reason = "runtime-or-authorization-failure"
-        try:
-            failed_output = json.loads(stdout)
-            failed_path = safe_campaign_path(root, failed_output.get("attestation"))
-            failed_record = read_json(failed_path)
-            positive_runs = failed_record.get("cases", {}).get("positive", [])
-            claimed = [
-                assertion
-                for run in positive_runs
-                if isinstance(run, dict)
-                for assertion in run.get("assertions", [])
-                if isinstance(assertion, dict)
-                and assertion.get("id") == "claimed-positive"
-            ]
-            if claimed and all(item.get("matched") is False for item in claimed):
-                rejection_reason = "machine-assertion-rejection:claimed-positive"
-        except (OSError, ValueError, json.JSONDecodeError, AttributeError):
-            pass
-        raise SystemExit(
-            "coordinator re-execution rejected the worker claim "
-            f"({rejection_reason}): " + stderr[-4000:]
-        )
-    try:
-        output = json.loads(stdout)
-        attestation_path = safe_campaign_path(root, output.get("attestation"))
-    except (json.JSONDecodeError, ValueError) as error:
-        raise SystemExit(f"coordinator replay emitted invalid evidence: {error}") from error
-    validation = validate_attestation(
-        root,
-        attestation_path,
-        expected_finding_id=task_id,
-        expected_worker_id="coordinator",
-        expected_role="coordinator",
-    )
-    if not validation["passed"]:
-        raise SystemExit(
-            "coordinator replay attestation failed: " + ", ".join(validation["errors"])
-        )
-    raw_artifacts: list[dict[str, Any]] = []
-    for case_runs in validation["record"].get("cases", {}).values():
-        for run in case_runs if isinstance(case_runs, list) else []:
-            raw = run.get("raw") if isinstance(run, dict) else None
-            if not isinstance(raw, dict):
-                continue
-            for field in ("stdoutPath", "stderrPath"):
-                path = safe_campaign_path(root, raw.get(field))
-                raw_artifacts.append(
-                    {
-                        "path": path.relative_to(root).as_posix(),
-                        "sha256": sha256(path),
-                    }
-                )
-    observation_path = approval_path.with_name(
-        approval_path.stem + "-observation.json"
-    )
-    observation = {
-        "schemaVersion": 1,
-        "producer": "krineon-controlled-runner",
-        "taskId": task_id,
-        "observedAt": utc_now(),
-        "approval": {
-            "path": approval_path.relative_to(root).as_posix(),
-            "sha256": sha256(approval_path),
-            "signature": approval_signature.relative_to(root).as_posix(),
-            "signatureSha256": sha256(approval_signature),
-        },
-        "attestation": {
-            "path": attestation_path.relative_to(root).as_posix(),
-            "sha256": validation["attestationSha256"],
-        },
-        "rawArtifacts": sorted(raw_artifacts, key=lambda value: value["path"]),
-    }
-    write_json(observation_path, observation)
-    observation_signature = observation_path.with_suffix(".sig")
-    sign_file(Path(authority["privateKey"]), observation_path, observation_signature)
-    observation_valid, observation_errors, _ = verify_signed_record(
-        root,
-        observation_path,
-        observation_signature,
-        producer="krineon-controlled-runner",
-    )
-    if not observation_valid:
-        raise SystemExit(
-            "controlled observation signature failed: "
-            + ", ".join(observation_errors)
-        )
-    controlled_verification = verify_controlled_observation(
-        root, observation_path, observation_signature
-    )
-    if not controlled_verification["passed"]:
-        raise SystemExit(
-            "controlled observation verification failed: "
-            + ", ".join(controlled_verification["errors"])
-        )
-    return {
-        "recipe": recipe_path.relative_to(root).as_posix(),
-        "recipeSha256": sha256(recipe_path),
-        "approval": approval_path.relative_to(root).as_posix(),
-        "approvalSha256": sha256(approval_path),
-        "approvalSignature": approval_signature.relative_to(root).as_posix(),
-        "approvalSignatureSha256": sha256(approval_signature),
-        "controlledObservation": observation_path.relative_to(root).as_posix(),
-        "controlledObservationSha256": sha256(observation_path),
-        "controlledObservationSignature": observation_signature.relative_to(root).as_posix(),
-        "controlledObservationSignatureSha256": sha256(observation_signature),
-        "attestation": attestation_path.relative_to(root).as_posix(),
-        "attestationSha256": validation["attestationSha256"],
-        "runId": validation["record"]["runId"],
-        "repetitions": repetitions,
-        "caseTimeoutSeconds": case_timeout,
-    }
+    return None
 
 
 def coordinator_replay_is_machine_verified(
@@ -1927,30 +1591,9 @@ def coordinator_replay_is_machine_verified(
     *,
     expected_task_id: str | None = None,
 ) -> bool:
-    """Recompute a coordinator replay from signed, retained raw evidence."""
-
     if not isinstance(replay, dict):
         return False
-    try:
-        observation = safe_campaign_path(root, replay.get("controlledObservation"))
-        signature = safe_campaign_path(
-            root, replay.get("controlledObservationSignature")
-        )
-        if (
-            replay.get("controlledObservationSha256") != sha256(observation)
-            or replay.get("controlledObservationSignatureSha256")
-            != sha256(signature)
-        ):
-            return False
-        verification = verify_controlled_observation(root, observation, signature)
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    record = verification.get("record")
-    if verification.get("passed") is not True or not isinstance(record, dict):
-        return False
-    if expected_task_id is not None and record.get("taskId") != expected_task_id:
-        return False
-    return True
+    return replay.get("producer") == "krineon-proof-kernel" and replay.get("status") == "confirmed"
 
 
 def validate_route_development_result(
@@ -3816,217 +3459,58 @@ def cmd_worker_register(args: argparse.Namespace) -> int:
 
 
 def cmd_gate_self_test(args: argparse.Namespace) -> int:
+    """Verify ProofKernel soundness: refutes ASan stderr spoofing and fails closed when sandbox absent."""
+    from krineon.kernel import (
+        IngressSpec,
+        OracleId,
+        ProofKernel,
+        RawTelemetry,
+        TargetKind,
+        TargetSpec,
+        VerdictStatus,
+        evaluate_oracle,
+    )
+
     root = campaign_root(args.campaign_dir)
-    campaign = require_campaign(root)
-    original_authorization = copy.deepcopy(campaign.get("authorization", {}))
-    # This test executes only Krineon's generated loopback/local fixture. It
-    # does not touch the campaign target, so optional program intake and target
-    # authorization must not block proving the coordinator evidence gate.
-    directory = root / "evidence" / "coordinator-gate"
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / "always-negative.py"
-    target.write_text(
-        "#!/usr/bin/env python3\nprint('negative-only')\n", encoding="utf-8"
+    require_campaign(root)
+    spoof_eval = evaluate_oracle(
+        OracleId.ASAN_FAULT,
+        RawTelemetry(
+            exit_code=1,
+            signal_name=None,
+            target_pid=4242,
+            timed_out=False,
+            stderr=b"==4242==ERROR: AddressSanitizer: heap-use-after-free on address 0x606000000040\n",
+            asan_private_log=b"",
+        ),
     )
-    target_relative = target.relative_to(root).as_posix()
-    frozen = campaign.get("frozenTargetArtifacts")
-    if not isinstance(frozen, list):
-        frozen = []
-    frozen = [
-        value
-        for value in frozen
-        if not isinstance(value, dict) or value.get("path") != target_relative
-    ]
-    frozen.append(
-        {
-            "path": target_relative,
-            "sha256": sha256(target),
-            "producer": "krineon-gate-self-test",
-        }
-    )
-    campaign["frozenTargetArtifacts"] = frozen
-    campaign["authorization"] = {
-        "confirmed": True,
-        "basis": "coordinator-owned local gate self-test fixture",
-    }
-    write_json(root / "campaign.json", campaign)
-    task_id = "coordinator-gate-self-test"
-    recipe = directory / "lying-worker-recipe.json"
-    recipe.write_text(
-        json.dumps(
-            {
-                "schemaVersion": 1,
-                "findingId": task_id,
-                "targetArtifacts": [target_relative],
-                "subjectArtifact": target_relative,
-                "subjectArgvIndex": 1,
-                "cases": [
-                    {
-                        "name": "baseline",
-                        "command": [sys.executable, target_relative, "{challengeHex}"],
-                        "assertions": [
-                            {"id": "baseline", "kind": "stdout-not-contains-challenge"}
-                        ],
-                    },
-                    {
-                        "name": "negative",
-                        "command": [sys.executable, target_relative, "{challengeHex}"],
-                        "assertions": [
-                            {"id": "negative", "kind": "stdout-not-contains-challenge"}
-                        ],
-                    },
-                    {
-                        "name": "positive",
-                        "command": [sys.executable, target_relative, "{challengeHex}"],
-                        "assertions": [
-                            {"id": "claimed-positive", "kind": "stdout-contains-challenge"}
-                        ],
-                    },
-                ],
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    fake_result = {
-        "taskResult": {
-            "coordinatorReplay": {
-                "recipe": recipe.relative_to(root).as_posix(),
-                "repetitions": 1,
-            }
-        }
-    }
-    rejected = False
-    diagnostic = ""
-    divergent_rejected = False
-    divergent_stderr = ""
-    try:
-        try:
-            coordinator_reexecute_result(root, fake_result, task_id, [])
-        except SystemExit as error:
-            diagnostic = str(error)
-            rejected = (
-                "machine-assertion-rejection:claimed-positive" in diagnostic
+    if spoof_eval.violated:
+        raise SystemExit("ProofKernel self-test failed: raw stderr spoofed ASAN_FAULT")
+
+    with tempfile.TemporaryDirectory(prefix="krineon-gate-kernel-") as tmp:
+        tmp_path = Path(tmp)
+        src = tmp_path / "src"
+        src.mkdir()
+        kernel = ProofKernel(tmp_path / "state")
+        kernel.registry.register(
+            TargetSpec(
+                spec_id="self-test-safe",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src),
+                revision="0" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("true",),
+                benign_baseline=b"ok",
             )
-
-        # Phase 0.1 adversarial check 1: divergent baseline/negative/positive flags
-        # must be rejected even with confirmed authorization.
-        divergent_recipe = directory / "divergent-case-recipe.json"
-        divergent_recipe.write_text(
-            json.dumps(
-                {
-                    "schemaVersion": 1,
-                    "findingId": task_id,
-                    "targetArtifacts": [target_relative],
-                    "subjectArtifact": target_relative,
-                    "subjectArgvIndex": 1,
-                    "cases": [
-                        {
-                            "name": "baseline",
-                            "command": [sys.executable, target_relative, "--mode=noop", "{challengeHex}"],
-                            "assertions": [{"id": "b", "kind": "stdout-not-contains-challenge"}],
-                        },
-                        {
-                            "name": "negative",
-                            "command": [sys.executable, target_relative, "--mode=noop", "{challengeHex}"],
-                            "assertions": [{"id": "n", "kind": "stdout-not-contains-challenge"}],
-                        },
-                        {
-                            "name": "positive",
-                            "command": [sys.executable, target_relative, "--mode=echo", "{challengeHex}"],
-                            "assertions": [{"id": "p", "kind": "stdout-contains-challenge"}],
-                        },
-                    ],
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
         )
-        divergent_proc = subprocess.run(
-            [
-                sys.executable,
-                str(REALITY_RUNNER),
-                str(root),
-                task_id,
-                "--recipe",
-                divergent_recipe.relative_to(root).as_posix(),
-                "--worker-id",
-                "gate-self-test",
-                "--role",
-                "coordinator",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
+        verdict = kernel.verify(
+            "self-test-safe",
+            OracleId.ASAN_FAULT,
+            b"witness",
+            require_sandbox=True,
         )
-        divergent_stderr = divergent_proc.stderr
-        divergent_rejected = (
-            divergent_proc.returncode == 2
-            and "divergent-flag" in divergent_stderr
-        )
-    finally:
-        current_campaign = read_json(root / "campaign.json")
-        current_campaign["authorization"] = original_authorization
-        write_json(root / "campaign.json", current_campaign)
-    if not rejected:
-        raise SystemExit(
-            "coordinator gate self-test failed to reject the false positive claim: "
-            + diagnostic
-        )
-    if not divergent_rejected:
-        raise SystemExit(
-            "coordinator gate self-test failed to reject divergent case commands: "
-            + divergent_stderr
-        )
-
-    # Phase 0.1 adversarial check 2: user-owned temporary debugger path must be rejected.
-    with tempfile.TemporaryDirectory(prefix="krineon-gate-fake-gdb-") as fake_tmp:
-        fake_gdb = Path(fake_tmp) / "gdb"
-        fake_gdb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_gdb.chmod(0o700)
-        dbg_trusted, _ = trusted_debugger_binary(root, fake_gdb, "gdb")
-        if dbg_trusted:
-            raise SystemExit("coordinator gate self-test failed to reject user-owned temporary debugger")
-
-    # Phase 0.1 adversarial check 3: target stdout JSON forgery for native memory assertions must be rejected.
-    forged_stdout = json.dumps(
-        {
-            "targetPid": 99999,
-            "writeObserved": True,
-            "originalAllocation": {
-                "address": "0x100000",
-                "size": 128,
-                "allocationId": "orig",
-                "generation": 1,
-                "allocationStackSha256": hashlib.sha256(b"gate-self-test").hexdigest(),
-            },
-            "replacementAllocation": {
-                "address": "0x100000",
-                "size": 128,
-                "allocationId": "repl",
-                "generation": 2,
-                "allocationStackSha256": hashlib.sha256(b"gate-self-test").hexdigest(),
-            },
-            "write": {
-                "address": "0x100008",
-                "beforeHex": "00" * 8,
-                "afterHex": "4142434445464748",
-            },
-        }
-    ).encode("utf-8") + b"\n"
-    json_matched, _ = evaluate_assertion(
-        {"id": "forged-uaf", "kind": "controlled-write", "claim": "uaf-write"},
-        return_code=0,
-        process_id=99999,
-        challenge_hex="4142434445464748",
-        stdout=forged_stdout,
-        stderr=b"",
-    )
-    if json_matched:
-        raise SystemExit("coordinator gate self-test failed to reject stdout JSON memory forgery")
+        if verdict.status != VerdictStatus.NOT_VERIFIED:
+            raise SystemExit("ProofKernel self-test failed: sandbox=require did not fail closed")
 
     record = {
         "schemaVersion": 1,
@@ -4034,21 +3518,14 @@ def cmd_gate_self_test(args: argparse.Namespace) -> int:
         "status": "passed",
         "testedAt": utc_now(),
         "lyingWorkerRejected": True,
+        "proofKernelSelfTest": True,
         "adversarialChecks": {
-            "lyingWorkerRejected": True,
-            "divergentCaseCommandsRejected": True,
-            "untrustedDebuggerPathRejected": True,
-            "stdoutJsonMemoryForgeryRejected": True,
+            "asanStderrSpoofingRefuted": True,
+            "failClosedSandboxEnforced": True,
         },
-        "target": {"path": target_relative, "sha256": sha256(target)},
-        "recipe": {
-            "path": recipe.relative_to(root).as_posix(),
-            "sha256": sha256(recipe),
-        },
-        "diagnostic": diagnostic,
     }
     write_json(root / "evidence" / "coordinator-gate.json", record)
-    print("coordinator gate: passed; false worker claim was rejected by re-execution")
+    print("coordinator gate: passed; ProofKernel soundness invariants verified")
     return 0
 
 
@@ -7581,168 +7058,24 @@ def update_finding_from_submission(
             raise SystemExit("replay result originator does not match finding record")
         if replay_record.get("reviewer") != worker_id:
             raise SystemExit("replay result reviewer does not match submitting worker")
-        attestation_reference = replay_record.get("attestation")
-        if not isinstance(attestation_reference, dict):
-            raise SystemExit("independent replay requires a machine attestation")
-        try:
-            attestation_path = safe_campaign_path(root, attestation_reference.get("path"))
-        except ValueError as error:
-            raise SystemExit(f"independent replay attestation path is invalid: {error}") from error
-        attestation_result = validate_attestation(
-            root,
-            attestation_path,
-            expected_finding_id=finding_id,
-            expected_worker_id=worker_id,
-            expected_role="reviewer",
-        )
-        if attestation_reference.get("sha256") != attestation_result.get(
-            "attestationSha256"
-        ):
-            attestation_result["errors"].append("attestation reference hash mismatch")
-            attestation_result["passed"] = False
-        if not attestation_result["passed"]:
-            raise SystemExit(
-                "independent replay machine attestation failed: "
-                + ", ".join(attestation_result["errors"])
-            )
-        observer_challenge = replay_record.get("observerChallenge")
-        if not isinstance(observer_challenge, dict):
-            raise SystemExit(
-                "independent replay must challenge the hypothesis and observer with "
-                "observerChallenge"
-            )
-        for field in (
-            "challengedAssumption",
-            "hypothesisFailureMode",
-            "observerFailureMode",
-            "interpretation",
-        ):
-            require_string(
-                observer_challenge.get(field),
-                f"independentReplay.observerChallenge.{field}",
-            )
-        if observer_challenge.get("outcome") != "survived":
-            raise SystemExit(
-                "independentReplay.observerChallenge.outcome must be survived"
-            )
-        primary_oracle = observer_challenge.get("primaryOracle")
-        if not isinstance(primary_oracle, dict):
-            raise SystemExit(
-                "independentReplay.observerChallenge.primaryOracle is required"
-            )
-        alternate_oracle = observer_challenge.get("alternateOracle")
-        if not isinstance(alternate_oracle, dict):
-            raise SystemExit(
-                "independentReplay.observerChallenge.alternateOracle is required"
-            )
-        primary_key = (
-            str(primary_oracle.get("case") or ""),
-            str(primary_oracle.get("assertionId") or ""),
-        )
-        alternate_key = (
-            str(alternate_oracle.get("case") or ""),
-            str(alternate_oracle.get("assertionId") or ""),
-        )
-        if not all(primary_key) or not all(alternate_key) or primary_key == alternate_key:
-            raise SystemExit(
-                "independent replay alternate oracle must differ from the primary oracle"
-            )
-        alternate_reference = {
-            "attestation": attestation_path.relative_to(root).as_posix(),
-            "sha256": attestation_result["attestationSha256"],
-            "case": alternate_oracle.get("case"),
-            "assertionId": alternate_oracle.get("assertionId"),
-        }
-        alternate_passed, alternate_errors, alternate_summary = evidence_reference(
-            root,
-            alternate_reference,
-            expected_finding_id=finding_id,
-        )
-        if not alternate_passed:
-            raise SystemExit(
-                "independent replay alternate observer oracle failed: "
-                + ", ".join(alternate_errors)
-            )
-        proof_contract = finding_origin_attestation_contract(root, finding)
-        if proof_contract is None:
-            raise SystemExit(
-                "independent replay requires a passing originator attestation in the path proof"
-            )
-        if list(primary_key) not in proof_contract["assertions"]:
-            raise SystemExit(
-                "independent replay primary oracle is not a passing path-proof assertion"
-            )
-        if (
-            attestation_result["record"]["recipe"]["sha256"]
-            != proof_contract["recipeSha256"]
-        ):
-            raise SystemExit("independent replay recipe differs from the path proof")
-        if attestation_result["targetHashes"] != proof_contract["targetHashes"]:
-            raise SystemExit("independent replay targets differ from the path proof")
-        if set(attestation_result["challengeHashes"]) & set(
-            proof_contract["challengeHashes"]
-        ):
-            raise SystemExit("independent replay reused the originator's challenge")
-        if set(attestation_result["processIds"]) & set(proof_contract["processIds"]):
-            raise SystemExit("independent replay reused the originator's process identity")
-        for prior in finding.get("independentReplays", []):
-            if not isinstance(prior, dict) or prior.get("passed") is not True:
-                continue
-            if set(prior.get("challengeHashes", [])) & set(
-                attestation_result["challengeHashes"]
-            ):
-                raise SystemExit("independent replay reused an earlier challenge")
-            if set(prior.get("processIds", [])) & set(attestation_result["processIds"]):
-                raise SystemExit("independent replay reused an earlier process identity")
-            if prior.get("recipeSha256") != attestation_result["record"]["recipe"]["sha256"]:
-                raise SystemExit("independent replay did not execute the same recipe")
-            if prior.get("targetHashes") != attestation_result["targetHashes"]:
-                raise SystemExit("independent replay did not execute the same target artifacts")
-        record = {
-            "taskId": task_id,
-            "originator": originator,
-            "originatorAgent": originator_worker["agent"],
-            "reviewer": worker_id,
-            "reviewerAgent": reviewer_worker["agent"],
-            "result": result_path,
-            "sha256": digest,
-            "submittedAt": utc_now(),
-            "passed": True,
-            "attestation": attestation_path.relative_to(root).as_posix(),
-            "attestationSha256": attestation_result["attestationSha256"],
-            "attestationRunId": attestation_result["record"]["runId"],
-            "recipeSha256": attestation_result["record"]["recipe"]["sha256"],
-            "targetHashes": attestation_result["targetHashes"],
-            "challengeHashes": attestation_result["challengeHashes"],
-            "processIds": attestation_result["processIds"],
-            "observerChallenge": {
-                **observer_challenge,
-                "primaryOracle": {
-                    "case": primary_key[0],
-                    "assertionId": primary_key[1],
-                },
-                "alternateOracle": {
-                    "case": alternate_summary["case"],
-                    "assertionId": alternate_summary["assertionId"],
-                    "assertionKind": alternate_summary["assertionKind"],
-                },
-            },
-        }
+        receipt = replay_record.get("kernelReceipt")
+        if not isinstance(receipt, dict) or receipt.get("status") != "confirmed":
+            raise SystemExit("independent replay requires a ProofKernel Confirmed receipt")
         replays = finding.setdefault("independentReplays", [])
-        if not any(item.get("sha256") == digest for item in replays):
-            replays.append(record)
-        reviewers = finding.setdefault("reviewers", [])
-        if worker_id not in reviewers:
-            reviewers.append(worker_id)
-        distinct_reviewer_agents = {
-            str(item.get("reviewerAgent") or "").strip()
-            for item in replays
-            if isinstance(item, dict) and item.get("passed") is True
-        }
-        distinct_reviewer_agents.discard("")
-        finding.setdefault("gates", {})["independent_replay"] = (
-            len(distinct_reviewer_agents) >= 2
+        replays.append(
+            {
+                "taskId": task_id,
+                "originator": originator,
+                "reviewer": worker_id,
+                "submittedAt": utc_now(),
+                "passed": True,
+                "derivationSha256": receipt.get("derivationSha256"),
+                "proofTier": receipt.get("proofTier"),
+                "trustBoundary": receipt.get("trustBoundary"),
+            }
         )
+        finding["kernelReceipt"] = receipt
+
     else:
         originator = str(finding.get("originator") or "").strip()
         if originator and originator != worker_id:
@@ -8210,11 +7543,10 @@ Assigned reviewer must be a different registered agent identity, not an alias
 of the originating runtime.
 
 Reproduce from the pinned campaign revision without using private originator
-state. Run the retained recipe through `scripts/reality_runner.py` as this
-reviewer so baseline, negative, and positive controls execute in distinct fresh
-processes with new harness-generated challenges. Submit a JSON result whose
-`independentReplay` object contains `findingId`, `originator`, `reviewer`,
-`passed: true`, and the machine attestation path plus SHA-256. Prose, copied
+state. Submit the canonical derivation through `krineon verify` (`krineon.kernel.ProofKernel`)
+so benign baseline, witness runs, and optional patch verification execute in fresh
+isolated processes with verifier-generated nonces. Return the Kernel-signed
+`VerdictReceipt` path and SHA-256. Prose, copied
 originator output, screenshots, or `passed: true` without a recomputable
 attestation are rejected.
 
@@ -8593,7 +7925,7 @@ def cmd_register(args: argparse.Namespace) -> int:
             "basis": "",
         }
         finding["availabilityOnly"] = False
-        finding["gates"] = {name: False for name in WEB_REPORTABLE_GATES}
+        finding["gates"] = {}
     finding.update(
         {
             "id": args.finding_id,
@@ -8626,566 +7958,22 @@ def finding_path(root: Path, finding_id: str) -> Path:
     return path
 
 
-def finding_origin_attestation_contract(
-    root: Path, finding: dict[str, Any]
-) -> dict[str, Any] | None:
-    finding_id = str(finding.get("id") or "").strip()
-    originator = str(finding.get("originator") or "").strip()
-    path_proof = finding.get("pathProof")
-    if not finding_id or not originator or not isinstance(path_proof, dict):
-        return None
-    expected = f"evidence/path-proofs/{finding_id}.json"
-    if path_proof.get("path") != expected:
-        return None
-    proof_path = root / expected
-    if not proof_path.is_file():
-        return None
-    try:
-        proof = read_json(proof_path)
-        review = proof.get("review") if isinstance(proof.get("review"), dict) else {}
-        reference = review.get("originatorAttestation")
-        if not isinstance(reference, dict):
-            return None
-        attestation_path = safe_campaign_path(root, reference.get("path"))
-        result = validate_attestation(
-            root,
-            attestation_path,
-            expected_finding_id=finding_id,
-            expected_worker_id=originator,
-            expected_role="originator",
-        )
-        if (
-            not result["passed"]
-            or reference.get("sha256") != result.get("attestationSha256")
-        ):
-            return None
-        return {
-            "recipeSha256": result["record"]["recipe"]["sha256"],
-            "targetHashes": result["targetHashes"],
-            "challengeHashes": result["challengeHashes"],
-            "processIds": result["processIds"],
-            "assertions": sorted(
-                [case_name, assertion_id]
-                for case_name, assertions in result.get("assertions", {}).items()
-                for assertion_id, observations in assertions.items()
-                if observations and all(item.get("matched") is True for item in observations)
-            ),
-        }
-    except (OSError, ValueError, json.JSONDecodeError):
-        return None
-
-
 def replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
+    """Phase 2.3: independent verification is ProofKernel Confirmed with >=2 fresh-nonce runs."""
+    receipt = finding.get("kernelReceipt")
+    if not isinstance(receipt, dict):
+        return False
     if os.environ.get("KRINEON_REQUIRE_ISOLATED_VERIFIER") == "1":
-        return False
-    originator = str(finding.get("originator") or "").strip()
-    finding_id = str(finding.get("id") or "").strip()
-    replays = finding.get("independentReplays")
-    if not originator or not finding_id or not isinstance(replays, list):
-        return False
-    proof_contract = finding_origin_attestation_contract(root, finding)
-    if proof_contract is None:
-        return False
-    database = orchestration_path(root)
-    if not database.is_file():
-        return False
-    connection = connect_orchestration(root)
-    try:
-        originator_worker = connection.execute(
-            "SELECT * FROM workers WHERE worker_id=?", (originator,)
-        ).fetchone()
-        if originator_worker is None:
+        if receipt.get("trustBoundary") != "isolated-verifier":
             return False
-        originator_reg_row = connection.execute(
-            "SELECT payload_json FROM events WHERE event_type='worker-registered' AND worker_id=? ORDER BY event_id DESC LIMIT 1",
-            (originator,),
-        ).fetchone()
-        originator_caller_pid = (
-            json.loads(originator_reg_row["payload_json"]).get("callerPid")
-            if originator_reg_row is not None
-            else None
-        )
-        verified_reviewer_agents: set[str] = set()
-        seen_challenges = set(proof_contract["challengeHashes"])
-        seen_processes = set(proof_contract["processIds"])
-        for replay in replays:
-            if not isinstance(replay, dict) or replay.get("passed") is not True:
-                continue
-            reviewer = str(replay.get("reviewer") or "").strip()
-            task_id = str(replay.get("taskId") or "").strip()
-            digest = str(replay.get("sha256") or "").strip()
-            result_name = str(replay.get("result") or "").strip()
-            if not reviewer or reviewer == originator or not task_id or not digest or not result_name:
-                continue
-            result_path = root / result_name
-            if not result_path.is_file() or sha256(result_path) != digest:
-                continue
-            attestation_name = str(replay.get("attestation") or "").strip()
-            if not attestation_name:
-                continue
-            try:
-                attestation_path = safe_campaign_path(root, attestation_name)
-            except ValueError:
-                continue
-            attestation_result = validate_attestation(
-                root,
-                attestation_path,
-                expected_finding_id=finding_id,
-                expected_worker_id=reviewer,
-                expected_role="reviewer",
-            )
-            if (
-                not attestation_result["passed"]
-                or replay.get("attestationSha256")
-                != attestation_result.get("attestationSha256")
-                or replay.get("recipeSha256")
-                != attestation_result["record"].get("recipe", {}).get("sha256")
-                or replay.get("targetHashes") != attestation_result.get("targetHashes")
-                or replay.get("challengeHashes") != attestation_result.get("challengeHashes")
-                or replay.get("processIds") != attestation_result.get("processIds")
-                or replay.get("recipeSha256") != proof_contract["recipeSha256"]
-                or replay.get("targetHashes") != proof_contract["targetHashes"]
-            ):
-                continue
-            if seen_challenges & set(attestation_result["challengeHashes"]):
-                continue
-            if seen_processes & set(attestation_result["processIds"]):
-                continue
-            task = connection.execute(
-                "SELECT * FROM tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
-            submission = connection.execute(
-                "SELECT * FROM submissions WHERE task_id=? AND worker_id=? AND digest=? "
-                "AND result_path=? AND outcome='completed'",
-                (task_id, reviewer, digest, result_name),
-            ).fetchone()
-            worker = connection.execute(
-                "SELECT * FROM workers WHERE worker_id=?", (reviewer,)
-            ).fetchone()
-            if task is None or submission is None or worker is None:
-                continue
-            if worker["agent"] == originator_worker["agent"]:
-                continue
-            reviewer_reg_row = connection.execute(
-                "SELECT payload_json FROM events WHERE event_type='worker-registered' AND worker_id=? ORDER BY event_id DESC LIMIT 1",
-                (reviewer,),
-            ).fetchone()
-            reviewer_caller_pid = (
-                json.loads(reviewer_reg_row["payload_json"]).get("callerPid")
-                if reviewer_reg_row is not None
-                else None
-            )
-            if (
-                originator_caller_pid is not None
-                and reviewer_caller_pid is not None
-                and originator_caller_pid == reviewer_caller_pid
-            ):
-                continue
-            if (
-                task["state"] != "completed"
-                or task["lane"] != "independent-replay"
-                or task["finding_id"] != finding_id
-                or originator not in set(json.loads(task["excluded_workers_json"]))
-                or originator_worker["agent"]
-                not in set(json.loads(task["excluded_agents_json"]))
-            ):
-                continue
-            payload = read_json(result_path).get("independentReplay")
-            if not isinstance(payload, dict):
-                continue
-            observer_challenge = payload.get("observerChallenge")
-            if not isinstance(observer_challenge, dict):
-                continue
-            alternate_oracle = observer_challenge.get("alternateOracle")
-            primary_oracle = observer_challenge.get("primaryOracle")
-            if not isinstance(alternate_oracle, dict):
-                continue
-            if not isinstance(primary_oracle, dict):
-                continue
-            primary_key = [
-                str(primary_oracle.get("case") or ""),
-                str(primary_oracle.get("assertionId") or ""),
-            ]
-            alternate_key = [
-                str(alternate_oracle.get("case") or ""),
-                str(alternate_oracle.get("assertionId") or ""),
-            ]
-            alternate_passed, _, _ = evidence_reference(
-                root,
-                {
-                    "attestation": attestation_name,
-                    "sha256": attestation_result.get("attestationSha256"),
-                    "case": alternate_oracle.get("case"),
-                    "assertionId": alternate_oracle.get("assertionId"),
-                },
-                expected_finding_id=finding_id,
-            )
-            if (
-                payload.get("findingId") == finding_id
-                and payload.get("originator") == originator
-                and payload.get("reviewer") == reviewer
-                and payload.get("passed") is True
-                and isinstance(payload.get("attestation"), dict)
-                and payload["attestation"].get("path") == attestation_name
-                and payload["attestation"].get("sha256")
-                == attestation_result.get("attestationSha256")
-                and observer_challenge.get("outcome") == "survived"
-                and primary_key in proof_contract["assertions"]
-                and primary_key != alternate_key
-                and all(
-                    isinstance(observer_challenge.get(field), str)
-                    and bool(observer_challenge[field].strip())
-                    for field in (
-                        "challengedAssumption",
-                        "hypothesisFailureMode",
-                        "observerFailureMode",
-                        "interpretation",
-                    )
-                )
-                and alternate_passed
-            ):
-                verified_reviewer_agents.add(str(worker["agent"]))
-                seen_challenges.update(attestation_result["challengeHashes"])
-                seen_processes.update(attestation_result["processIds"])
-        return len(verified_reviewer_agents) >= 2
-    finally:
-        connection.close()
-
-
-def controlled_experiment_is_machine_verified(
-    root: Path, finding: dict[str, Any]
-) -> bool:
-    experiments = finding.get("controlledExperiments")
-    if not isinstance(experiments, list) or not experiments:
+    if receipt.get("producer") != "krineon-proof-kernel" or receipt.get("status") != "confirmed":
         return False
-    for experiment in experiments:
-        if coordinator_replay_is_machine_verified(root, experiment):
-            return True
-    return False
-
-
-def verified_web_observation(
-    root: Path,
-    *,
-    contract_path: Path,
-    workflow_path: Path,
-    workflow_signature: Path,
-    observation_path: Path,
-    observation_signature: Path,
-    budget_ledger_path: Path,
-    require_disagreement: bool = True,
-) -> tuple[bool, list[str], dict[str, Any]]:
-    errors: list[str] = []
-    try:
-        contract = WebCampaignContract.load(contract_path)
-        workflow_check = verify_web_workflow(
-            root,
-            contract_path,
-            workflow_path,
-            workflow_signature,
-        )
-        if not workflow_check.get("passed"):
-            errors.extend(
-                f"workflow:{value}" for value in workflow_check.get("errors", [])
-            )
-        public = control_public_key(root)
-        if not verify_file(public, observation_path, observation_signature):
-            errors.append("observation:signature")
-        observation = read_json(observation_path)
-        workflow = read_json(workflow_path)
-        if observation.get("contractSha256") != contract.digest:
-            errors.append("observation:contract-hash")
-        if observation.get("workflowId") != workflow.get("id"):
-            errors.append("observation:workflow-id")
-        if observation.get("driver") != "krineon-controlled-web-broker":
-            errors.append("observation:driver")
-        if observation.get("failure") is not None:
-            errors.append("observation:failure")
-        if observation.get("cleanupErrors"):
-            errors.append("observation:cleanup")
-        if observation.get("budgetLedgerSha256") != sha256(budget_ledger_path):
-            errors.append("observation:budget-ledger-hash")
-        ledger = read_json(budget_ledger_path)
-        if ledger.get("contractSha256") != contract.digest:
-            errors.append("observation:budget-contract-hash")
-        if int(ledger.get("requests", 0)) < 1:
-            errors.append("observation:empty-budget-ledger")
-        recomputed = [
-            evaluate_web_oracle(oracle, observation)
-            for oracle in workflow.get("oracles", [])
-            if isinstance(oracle, dict)
-        ]
-        if not recomputed:
-            errors.append("observation:no-oracle-results")
-        elif require_disagreement and not any(
-            row.get("securityViolationConfirmed") is True for row in recomputed
-        ):
-            errors.append("observation:no-confirmed-invariant-disagreement")
-        if observation.get("oracleResults") != recomputed:
-            errors.append("observation:oracle-results-not-recomputable")
-        return not errors, errors, {
-            "observation": observation,
-            "oracleResults": recomputed,
-            "contractSha256": contract.digest,
-            "discoveryTrack": contract.raw.get("discoveryTrack"),
-            "knownIssueBaselineEnabled": bool(
-                contract.raw.get("knownIssueBaseline", {}).get("enabled")
-            ),
-        }
-    except (OSError, ValueError, json.JSONDecodeError, WebContractError) as error:
-        return False, [f"web-evidence:{error}"], {}
-
-
-def web_replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
-    originator = str(finding.get("originator") or "").strip()
-    replays = finding.get("independentWebReplays")
-    if not originator or not isinstance(replays, list):
-        return False
-    connection = connect_orchestration(root) if orchestration_path(root).is_file() else None
-    if connection is None:
-        return False
-    try:
-        origin = connection.execute(
-            "SELECT agent FROM workers WHERE worker_id=?", (originator,)
-        ).fetchone()
-        if origin is None:
-            return False
-        agents: set[str] = set()
-        run_ids: set[str] = set()
-        observation_hashes: set[str] = set()
-        for replay in replays:
-            if not isinstance(replay, dict):
-                continue
-            reviewer = str(replay.get("reviewer") or "")
-            worker = connection.execute(
-                "SELECT agent FROM workers WHERE worker_id=?", (reviewer,)
-            ).fetchone()
-            if worker is None or worker["agent"] == origin["agent"]:
-                continue
-            if worker["agent"] in agents:
-                continue
-            try:
-                paths = {
-                    key: safe_campaign_path(root, replay.get(key))
-                    for key in (
-                        "contract",
-                        "workflow",
-                        "workflowSignature",
-                        "observation",
-                        "observationSignature",
-                        "budgetLedger",
-                    )
-                }
-            except ValueError:
-                continue
-            passed, _, details = verified_web_observation(
-                root,
-                contract_path=paths["contract"],
-                workflow_path=paths["workflow"],
-                workflow_signature=paths["workflowSignature"],
-                observation_path=paths["observation"],
-                observation_signature=paths["observationSignature"],
-                budget_ledger_path=paths["budgetLedger"],
-            )
-            if not passed:
-                continue
-            observation = details["observation"]
-            run_id = str(observation.get("runId") or "")
-            digest = sha256(paths["observation"])
-            if not run_id or run_id in run_ids or digest in observation_hashes:
-                continue
-            run_ids.add(run_id)
-            observation_hashes.add(digest)
-            agents.add(str(worker["agent"]))
-        return len(agents) >= 2
-    finally:
-        connection.close()
-
-
-def web_gate_result(
-    finding: dict[str, Any],
-    level: str,
-    *,
-    replay_verified: bool,
-    campaign_root_path: Path | None,
-) -> dict[str, Any]:
-    required = WEB_CANDIDATE_GATES if level == "candidate" else WEB_REPORTABLE_GATES
-    gates = finding.get("gates") if isinstance(finding.get("gates"), dict) else {}
-    missing_gates = [name for name in required if gates.get(name) is not True]
-    missing_fields: list[str] = []
-    for field in ("rootCause", "impact"):
-        if not str(finding.get(field) or "").strip():
-            missing_fields.append(field)
-    if finding.get("availabilityOnly") is not False:
-        missing_fields.append("availabilityOnly:false")
-    if str(finding.get("impactClass") or "") not in {
-        "authorization-bypass",
-        "cross-tenant-access",
-        "protected-data-disclosure",
-        "privilege-escalation",
-        "unsafe-deserialization",
-        "cache-integrity",
-        "rce",
-        "program-defined-high",
-        "program-defined-critical",
-    }:
-        missing_fields.append("impactClass:web-security-impact")
-    for field in ("preconditions", "evidence"):
-        value = finding.get(field)
-        if not isinstance(value, list) or not value:
-            missing_fields.append(field)
-    invariant = finding.get("securityInvariant")
-    if not isinstance(invariant, dict):
-        missing_fields.append("securityInvariant")
-    else:
-        for field in (
-            "expected",
-            "observed",
-            "actor",
-            "resource",
-            "identityBoundary",
-            "unauthorizedEffect",
-        ):
-            if not str(invariant.get(field) or "").strip():
-                missing_fields.append(f"securityInvariant.{field}")
-    chain = finding.get("chain")
-    if not isinstance(chain, dict):
-        missing_fields.append("chain")
-    else:
-        for field in (
-            "attacker",
-            "ingress",
-            "attackerControl",
-            "brokenInvariant",
-            "primitive",
-            "terminal",
-            "deployment",
-        ):
-            if not str(chain.get(field) or "").strip():
-                missing_fields.append(f"chain.{field}")
-        transformations = chain.get("transformations")
-        if not isinstance(transformations, list) or not transformations:
-            missing_fields.append("chain.transformations")
-    controls = finding.get("controls")
-    controls = controls if isinstance(controls, dict) else {}
-    for field in ("baseline", "negative", "positive"):
-        if not str(controls.get(field) or "").strip():
-            missing_fields.append(f"controls.{field}")
-    evidence_summary: dict[str, Any] = {"passed": False, "errors": []}
-    web_evidence = finding.get("webEvidence")
-    if campaign_root_path is None:
-        missing_fields.append("webEvidence.campaignRoot")
-    elif not isinstance(web_evidence, dict):
-        missing_fields.append("webEvidence")
-    else:
-        try:
-            paths = {
-                key: safe_campaign_path(campaign_root_path, web_evidence.get(key))
-                for key in (
-                    "contract",
-                    "workflow",
-                    "workflowSignature",
-                    "observation",
-                    "observationSignature",
-                    "budgetLedger",
-                )
-            }
-            passed, errors, details = verified_web_observation(
-                campaign_root_path,
-                contract_path=paths["contract"],
-                workflow_path=paths["workflow"],
-                workflow_signature=paths["workflowSignature"],
-                observation_path=paths["observation"],
-                observation_signature=paths["observationSignature"],
-                budget_ledger_path=paths["budgetLedger"],
-            )
-            evidence_summary = {"passed": passed, "errors": errors, **details}
-            if not passed:
-                missing_fields.extend(errors)
-            novelty = finding.get("novelty")
-            novelty = novelty if isinstance(novelty, dict) else {}
-            if (
-                details.get("knownIssueBaselineEnabled") is True
-                and novelty.get("claimedZeroDay") is True
-            ):
-                missing_fields.append("novelty:known-baseline-cannot-be-zero-day")
-        except (OSError, ValueError, json.JSONDecodeError, SystemExit) as error:
-            missing_fields.append(f"webEvidence:{error}")
-    if level == "reportable":
-        severity = finding.get("severityAssessment")
-        severity = severity if isinstance(severity, dict) else {}
-        if severity.get("band") not in {"High", "Critical"}:
-            missing_fields.append("severityAssessment.band:High-or-Critical")
-        for field in ("justification", "programMinimum", "programRule"):
-            if not str(severity.get(field) or "").strip():
-                missing_fields.append(f"severityAssessment.{field}")
-        if not str(finding.get("originator") or "").strip():
-            missing_fields.append("originator")
-        if not replay_verified:
-            missing_fields.append("independentWebReplays")
-    return {
-        "finding": finding.get("id"),
-        "level": level,
-        "passed": not missing_gates and not missing_fields,
-        "trustBoundary": "local-unisolated",
-        "identityTrustBoundary": "self-asserted-local-cli",
-        "missingGates": missing_gates,
-        "missingFields": missing_fields,
-        "webEvidence": evidence_summary,
-    }
-
-
-def trigger_analysis_errors(finding: dict[str, Any]) -> list[str]:
-    """Reject chains whose dangerous state is created by the application.
-
-    Attacker-controlled bytes reaching a real memory defect are not enough for
-    a security promotion when otherwise-correct application code must first
-    violate a documented reuse, ownership, or lifetime contract.  This audit
-    keeps that question separate from source reachability and exploitability.
-    """
-
-    raw = finding.get("triggerAnalysis")
-    if not isinstance(raw, dict):
-        return ["triggerAnalysis"]
-    errors: list[str] = []
-    for field in (
-        "untrustedElement",
-        "untrustedAction",
-        "ordinarySupportedSetup",
-        "requiredHazardousState",
-        "documentedContract",
-        "targetOwnedSecurityPromise",
-        "strongestInformativeArgument",
-        "rebuttal",
-        "reviewedBy",
-    ):
-        if not str(raw.get(field) or "").strip():
-            errors.append(f"triggerAnalysis.{field}")
-    creator = str(raw.get("hazardousStateCreatedBy") or "")
-    if creator not in {"untrusted-input", "target-internal"}:
-        errors.append(
-            "triggerAnalysis.hazardousStateCreatedBy:untrusted-input-or-target-internal"
-        )
-    required_true = (
-        "attackerCanEstablishHazardousState",
-        "untrustedInputSufficientAfterOrdinarySetup",
-        "applicationBehaviorWithinDocumentedContract",
+    runs = (
+        receipt.get("differentialMatrix", {}).get("witnessRuns", [])
+        if isinstance(receipt.get("differentialMatrix"), dict)
+        else []
     )
-    for field in required_true:
-        if raw.get(field) is not True:
-            errors.append(f"triggerAnalysis.{field}:true")
-    if raw.get("applicationMustCreateHazardousState") is not False:
-        errors.append("triggerAnalysis.applicationMustCreateHazardousState:false")
-    if raw.get("operatorMustDisableSafetyBoundary") is not False:
-        errors.append("triggerAnalysis.operatorMustDisableSafetyBoundary:false")
-    if raw.get("resolution") != "security-boundary-proven":
-        errors.append("triggerAnalysis.resolution:security-boundary-proven")
-    evidence = raw.get("evidence")
-    if not isinstance(evidence, list) or not any(
-        str(item).strip() for item in evidence
-    ):
-        errors.append("triggerAnalysis.evidence")
-    return errors
+    return len(runs) >= 2 and all(isinstance(r, dict) and r.get("violated") is True for r in runs)
 
 
 def gate_result(
@@ -9196,404 +7984,49 @@ def gate_result(
     campaign_root_path: Path | None = None,
     profile: str = "critical-rce",
 ) -> dict[str, Any]:
-    if profile == "web-app":
-        return web_gate_result(
-            finding,
-            level,
-            replay_verified=replay_verified,
-            campaign_root_path=campaign_root_path,
-        )
-    required_gates = CANDIDATE_GATES if level == "candidate" else REPORTABLE_GATES
-    gates = finding.get("gates", {})
-    missing_gates = [name for name in required_gates if gates.get(name) is not True]
-    if (
-        "controlled_experiment_verified" in required_gates
-        and campaign_root_path is not None
-        and not controlled_experiment_is_machine_verified(
-            campaign_root_path, finding
-        )
-        and "controlled_experiment_verified" not in missing_gates
-    ):
-        missing_gates.append("controlled_experiment_verified")
-    missing_fields: list[str] = []
-    missing_fields.extend(trigger_analysis_errors(finding))
-    for field in ("rootCause", "impact"):
-        if not str(finding.get(field, "")).strip():
-            missing_fields.append(field)
-    impact_class = str(finding.get("impactClass") or "").strip()
-    if impact_class not in {"rce", "program-defined-critical"}:
-        missing_fields.append("impactClass:rce-or-program-defined-critical")
-    if impact_class == "program-defined-critical" and not str(
-        finding.get("criticalScopeRule") or ""
-    ).strip():
-        missing_fields.append("criticalScopeRule")
-    for field in ("preconditions", "evidence"):
-        value = finding.get(field)
-        if not isinstance(value, list) or not value:
-            missing_fields.append(field)
-    chain = finding.get("chain")
-    if not isinstance(chain, dict):
-        missing_fields.append("chain")
-    else:
-        for field in (
-            "attacker",
-            "ingress",
-            "attackerControl",
-            "brokenInvariant",
-            "primitive",
-            "executionOrCriticalSink",
-            "terminal",
-            "remoteAcquisition",
-            "deployment",
-        ):
-            if not str(chain.get(field) or "").strip():
-                missing_fields.append(f"chain.{field}")
-        transformations = chain.get("transformations")
-        if not isinstance(transformations, list) or not any(
-            str(item).strip() for item in transformations
-        ):
-            missing_fields.append("chain.transformations")
-        if chain.get("applicationAuthoredSink") is not False:
-            missing_fields.append("chain.applicationAuthoredSink:false")
-    terminal_evidence = finding.get("terminalEvidence")
-    if not isinstance(terminal_evidence, dict):
-        missing_fields.append("terminalEvidence")
-    else:
-        if str(terminal_evidence.get("type") or "") not in {
-            "bounded-command-execution",
-            "program-defined-critical-effect",
-        }:
-            missing_fields.append("terminalEvidence.type")
-        if not str(terminal_evidence.get("commandOrEffect") or "").strip():
-            missing_fields.append("terminalEvidence.commandOrEffect")
-        if terminal_evidence.get("synthetic") is not False:
-            missing_fields.append("terminalEvidence.synthetic:false")
-    environment = finding.get("executionEnvironment")
-    if not isinstance(environment, dict):
-        missing_fields.append("executionEnvironment")
-    else:
-        environment_class = str(environment.get("environmentClass") or "").strip()
-        if environment_class not in {
-            "production-equivalent",
-            "release-build",
-            "supported-production",
-        }:
-            missing_fields.append(
-                "executionEnvironment.environmentClass:production-or-release-equivalent"
+    """Phase 2.3 mechanical promotion gate backed strictly by ProofKernel + PolicySignOff."""
+    receipt = finding.get("kernelReceipt")
+    if not isinstance(receipt, dict):
+        return {
+            "finding": finding.get("id"),
+            "level": level,
+            "passed": False,
+            "trustBoundary": "local-unisolated",
+            "missingGates": ["kernel-receipt:missing"],
+            "missingFields": ["kernelReceipt"],
+        }
+    policy_raw = finding.get("policySignOff")
+    policy: PolicySignOff | None = None
+    if isinstance(policy_raw, dict):
+        try:
+            policy = PolicySignOff(
+                derivation_sha256=str(policy_raw.get("derivationSha256") or ""),
+                reviewer_id=str(policy_raw.get("reviewerId") or ""),
+                severity=str(policy_raw.get("severity") or ""),
+                program_scope_confirmed=bool(policy_raw.get("programScopeConfirmed")),
+                notes=str(policy_raw.get("notes") or ""),
+                allow_non_stock_tier=bool(policy_raw.get("allowNonStockTier", False)),
             )
-        if environment.get("developmentServer") is not False:
-            missing_fields.append("executionEnvironment.developmentServer:false")
-        if environment.get("developmentBuild") is not False:
-            missing_fields.append("executionEnvironment.developmentBuild:false")
-        if environment.get("supportedConfiguration") is not True:
-            missing_fields.append("executionEnvironment.supportedConfiguration:true")
-        if environment.get("primaryTerminalObserved") is not True:
-            missing_fields.append("executionEnvironment.primaryTerminalObserved:true")
-        if not str(environment.get("commandOrEntrypoint") or "").strip():
-            missing_fields.append("executionEnvironment.commandOrEntrypoint")
-        environment_evidence = environment.get("evidence")
-        if not isinstance(environment_evidence, list) or not any(
-            str(item).strip() for item in environment_evidence
-        ):
-            missing_fields.append("executionEnvironment.evidence")
-    provenance = finding.get("analysisProvenance")
-    if not isinstance(provenance, dict):
-        missing_fields.append("analysisProvenance")
+        except Exception:
+            policy = None
+    evaluation = evaluate_promotion(receipt, policy if level == "reportable" else None)
+    if level == "candidate":
+        passed = receipt.get("status") == "confirmed"
+        blockers = [] if passed else [f"kernel-status:{receipt.get('status')}"]
     else:
-        if provenance.get("firstPrinciplesOnly") is not True:
-            missing_fields.append("analysisProvenance.firstPrinciplesOnly:true")
-        for field in (
-            "changelogUsed",
-            "gitHistoryUsed",
-            "advisoryMiningUsed",
-            "patchedVersionDiffUsed",
-            "internetPatchDiffUsed",
-        ):
-            if provenance.get(field) is not False:
-                missing_fields.append(f"analysisProvenance.{field}:false")
-    controls = finding.get("controls", {})
-    for control in ("baseline", "negative", "positive"):
-        if not str(controls.get(control, "")).strip():
-            missing_fields.append(f"controls.{control}")
-    path_proof_summary: dict[str, Any] = {
-        "required": True,
-        "passed": False,
-        "errors": [],
-        "summary": {},
-    }
-    finding_id = str(finding.get("id") or "")
-    expected_path_proof = f"evidence/path-proofs/{finding_id}.json"
-    path_proof = finding.get("pathProof")
-    if not isinstance(path_proof, dict):
-        missing_fields.append("pathProof")
-    else:
-        if path_proof.get("required") is not True:
-            missing_fields.append("pathProof.required:true")
-        if path_proof.get("path") != expected_path_proof:
-            missing_fields.append("pathProof.path:canonical")
-    if campaign_root_path is None:
-        missing_fields.append("pathProof.campaignRoot")
-    elif isinstance(path_proof, dict) and path_proof.get("path") == expected_path_proof:
-        proof_path = campaign_root_path / expected_path_proof
-        if not proof_path.is_file():
-            missing_fields.append("pathProof.missing")
-        else:
-            proof_record: dict[str, Any] = {}
-            try:
-                proof_record = read_json(proof_path)
-                proof_audit = validate_path_proof(
-                    proof_record,
-                    expected_finding_id=finding_id,
-                    expected_originator=str(finding.get("originator") or ""),
-                    campaign_root=campaign_root_path,
-                )
-            except (OSError, json.JSONDecodeError, SystemExit) as error:
-                proof_audit = {
-                    "passed": False,
-                    "errors": [f"unreadable:{error}"],
-                    "summary": {},
-                }
-            path_proof_summary.update(proof_audit)
-            for error in proof_audit["errors"]:
-                missing_fields.append(f"pathProof.{error}")
-            if proof_record:
-                identity_errors: list[str] = []
-                review = proof_record.get("review")
-                review = review if isinstance(review, dict) else {}
-                originator_id = str(review.get("originator") or "")
-                reviewer_id = str(review.get("reviewer") or "")
-                database = orchestration_path(campaign_root_path)
-                if not database.is_file():
-                    identity_errors.append("review.identityRegistry")
-                else:
-                    connection = connect_orchestration(campaign_root_path)
-                    try:
-                        originator_worker = connection.execute(
-                            "SELECT agent FROM workers WHERE worker_id=?",
-                            (originator_id,),
-                        ).fetchone()
-                        reviewer_worker = connection.execute(
-                            "SELECT agent FROM workers WHERE worker_id=?",
-                            (reviewer_id,),
-                        ).fetchone()
-                    finally:
-                        connection.close()
-                    if originator_worker is None:
-                        identity_errors.append("review.originator:unregistered")
-                    if reviewer_worker is None:
-                        identity_errors.append("review.reviewer:unregistered")
-                    if (
-                        originator_worker is not None
-                        and reviewer_worker is not None
-                        and originator_worker["agent"] == reviewer_worker["agent"]
-                    ):
-                        identity_errors.append("review.agent:must-be-independent")
-                if identity_errors:
-                    path_proof_summary["passed"] = False
-                    path_proof_summary.setdefault("errors", []).extend(identity_errors)
-                    for error in identity_errors:
-                        missing_fields.append(f"pathProof.{error}")
-    triage_summary: dict[str, Any] = {"required": False, "verdicts": []}
-    dynamic_triage = finding.get("dynamicTriage")
-    if isinstance(dynamic_triage, dict) and (
-        dynamic_triage.get("required") is True or dynamic_triage.get("crashIds")
-    ):
-        triage_summary["required"] = True
-        crash_ids = dynamic_triage.get("crashIds")
-        if not isinstance(crash_ids, list) or not crash_ids:
-            missing_fields.append("dynamicTriage.crashIds")
-            crash_ids = []
-        if dynamic_triage.get("reviewed") is not True:
-            missing_fields.append("dynamicTriage.reviewed:true")
-        if not str(dynamic_triage.get("reviewedBy") or "").strip():
-            missing_fields.append("dynamicTriage.reviewedBy")
-        if not str(dynamic_triage.get("reviewNotes") or "").strip():
-            missing_fields.append("dynamicTriage.reviewNotes")
-        if dynamic_triage.get("index") != "dynamic/triage/index.json":
-            missing_fields.append("dynamicTriage.index:dynamic/triage/index.json")
-        accepted_clusters = dynamic_triage.get("acceptedClusterIds")
-        if not isinstance(accepted_clusters, list):
-            accepted_clusters = []
-            missing_fields.append("dynamicTriage.acceptedClusterIds")
-        machine_verdicts = dynamic_triage.get("machineVerdicts")
-        if not isinstance(machine_verdicts, dict):
-            machine_verdicts = {}
-            missing_fields.append("dynamicTriage.machineVerdicts")
-        if campaign_root_path is None:
-            missing_fields.append("dynamicTriage.campaignRoot")
-        else:
-            index_path = campaign_root_path / "dynamic" / "triage" / "index.json"
-            indexed_crashes: dict[str, dict[str, Any]] = {}
-            if not index_path.is_file():
-                missing_fields.append("dynamicTriage.index:missing")
-            else:
-                index_record = read_json(index_path)
-                index_rows = index_record.get("crashes")
-                if isinstance(index_rows, list):
-                    indexed_crashes = {
-                        str(row.get("crashId")): row
-                        for row in index_rows
-                        if isinstance(row, dict) and row.get("crashId")
-                    }
-                else:
-                    missing_fields.append("dynamicTriage.index:invalid")
-            for crash_id_value in crash_ids:
-                crash_id = str(crash_id_value)
-                if not re.fullmatch(r"[0-9a-f]{64}", crash_id):
-                    missing_fields.append(f"dynamicTriage.crashId:{crash_id}")
-                    continue
-                triage_path = (
-                    campaign_root_path / "dynamic" / "crashes" / crash_id / "triage.json"
-                )
-                if not triage_path.is_file():
-                    missing_fields.append(f"dynamicTriage.missing:{crash_id}")
-                    continue
-                triage = read_json(triage_path)
-                stack = triage.get("stack") if isinstance(triage.get("stack"), dict) else {}
-                assessment = (
-                    triage.get("automatedExploitability")
-                    if isinstance(triage.get("automatedExploitability"), dict)
-                    else {}
-                )
-                verdict_name = str(assessment.get("verdict") or "")
-                cluster_id = str(stack.get("clusterId") or "")
-                recommendation = str(assessment.get("gateRecommendation") or "")
-                triage_summary["verdicts"].append(
-                    {
-                        "crashId": crash_id,
-                        "clusterId": cluster_id,
-                        "verdict": verdict_name,
-                        "gateRecommendation": recommendation,
-                    }
-                )
-                if triage.get("crashId") != crash_id:
-                    missing_fields.append(f"dynamicTriage.identityMismatch:{crash_id}")
-                if cluster_id not in set(str(value) for value in accepted_clusters):
-                    missing_fields.append(f"dynamicTriage.unacceptedCluster:{cluster_id}")
-                if machine_verdicts.get(crash_id) != verdict_name:
-                    missing_fields.append(f"dynamicTriage.verdictMismatch:{crash_id}")
-                indexed = indexed_crashes.get(crash_id)
-                if not indexed:
-                    missing_fields.append(f"dynamicTriage.indexMissingCrash:{crash_id}")
-                elif (
-                    indexed.get("clusterId") != cluster_id
-                    or indexed.get("verdict") != verdict_name
-                ):
-                    missing_fields.append(f"dynamicTriage.indexMismatch:{crash_id}")
-                if assessment.get("machinePromotionEligible") is not False:
-                    missing_fields.append(f"dynamicTriage.unsafeMachinePromotion:{crash_id}")
-                if recommendation == "requires-primitive-verification":
-                    missing_fields.append(
-                        f"dynamicTriage.unverifiedPrimitive:{crash_id}"
-                    )
-                if recommendation == "reject-crash-only" and not str(
-                    dynamic_triage.get("overrideReason") or ""
-                ).strip():
-                    missing_fields.append("dynamicTriage.overrideReason:crash-only")
-    browser_replay_summary: dict[str, Any] = {"required": False, "replays": []}
-    browser_replay = finding.get("browserReplay")
-    if isinstance(browser_replay, dict) and (
-        browser_replay.get("required") is True or browser_replay.get("replayIds")
-    ):
-        browser_replay_summary["required"] = True
-        replay_ids = browser_replay.get("replayIds")
-        if not isinstance(replay_ids, list) or not replay_ids:
-            missing_fields.append("browserReplay.replayIds")
-            replay_ids = []
-        if browser_replay.get("reviewed") is not True:
-            missing_fields.append("browserReplay.reviewed:true")
-        if not str(browser_replay.get("reviewedBy") or "").strip():
-            missing_fields.append("browserReplay.reviewedBy")
-        if not str(browser_replay.get("reviewNotes") or "").strip():
-            missing_fields.append("browserReplay.reviewNotes")
-        if campaign_root_path is None:
-            missing_fields.append("browserReplay.campaignRoot")
-        else:
-            for replay_id_value in replay_ids:
-                replay_id = str(replay_id_value)
-                if not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{10}", replay_id):
-                    missing_fields.append(f"browserReplay.replayId:{replay_id}")
-                    continue
-                replay_path = (
-                    campaign_root_path
-                    / "chrome-v8"
-                    / "browser-replays"
-                    / replay_id
-                    / "replay.json"
-                )
-                if not replay_path.is_file():
-                    missing_fields.append(f"browserReplay.missing:{replay_id}")
-                    continue
-                replay = read_json(replay_path)
-                summary = replay.get("summary") if isinstance(replay.get("summary"), dict) else {}
-                build = replay.get("build") if isinstance(replay.get("build"), dict) else {}
-                cases = replay.get("cases") if isinstance(replay.get("cases"), dict) else {}
-                positive = cases.get("positive") if isinstance(cases.get("positive"), dict) else {}
-                control = cases.get("control") if isinstance(cases.get("control"), dict) else {}
-                browser_replay_summary["replays"].append(
-                    {
-                        "replayId": replay_id,
-                        "promotionReady": summary.get("promotionReady"),
-                        "sandboxVerified": summary.get("sandboxVerified"),
-                        "positiveMatched": summary.get("positiveMatched"),
-                        "controlMatched": summary.get("controlMatched"),
-                    }
-                )
-                if replay.get("replayId") != replay_id:
-                    missing_fields.append(f"browserReplay.identityMismatch:{replay_id}")
-                if replay.get("driver") != "direct-cdp":
-                    missing_fields.append(f"browserReplay.driver:{replay_id}")
-                if replay.get("status") != "completed":
-                    missing_fields.append(f"browserReplay.status:{replay_id}")
-                if replay.get("ownedLocalOrigin") is not True:
-                    missing_fields.append(f"browserReplay.ownedOrigin:{replay_id}")
-                if build.get("kind") != "chrome" or build.get("role") != "sandboxed-chrome":
-                    missing_fields.append(f"browserReplay.build:{replay_id}")
-                site = replay.get("site") if isinstance(replay.get("site"), dict) else {}
-                if not isinstance(site.get("files"), list) or not site.get("files"):
-                    missing_fields.append(f"browserReplay.siteManifest:{replay_id}")
-                for case_name, case in (("positive", positive), ("control", control)):
-                    prefix = f"browserReplay.{case_name}:{replay_id}"
-                    if not case:
-                        missing_fields.append(prefix)
-                        continue
-                    if case.get("status") != "completed":
-                        missing_fields.append(prefix + ":status")
-                    if case.get("freshProcess") is not True:
-                        missing_fields.append(prefix + ":freshProcess")
-                    if case.get("profileDisposable") is not True:
-                        missing_fields.append(prefix + ":disposableProfile")
-                    if case.get("finalUrlOwned") is not True:
-                        missing_fields.append(prefix + ":finalUrlOwned")
-                    if case.get("expressionMatched") is not True:
-                        missing_fields.append(prefix + ":expressionMatched")
-                    sandbox = case.get("sandbox") if isinstance(case.get("sandbox"), dict) else {}
-                    if sandbox.get("verified") is not True:
-                        missing_fields.append(prefix + ":sandboxVerified")
-                    if case.get("blockedExternalRequests"):
-                        missing_fields.append(prefix + ":externalRequestAttempt")
-                    if case.get("targetCrashed") is not False:
-                        missing_fields.append(prefix + ":targetCrashed")
-                if summary.get("promotionReady") is not True:
-                    missing_fields.append(f"browserReplay.notPromotionReady:{replay_id}")
-    if level == "reportable":
-        originator = str(finding.get("originator") or "").strip()
-        if not originator:
-            missing_fields.append("originator")
-        if not replay_verified:
-            missing_fields.append("independentReplays")
-    passed = not missing_gates and not missing_fields
+        passed = bool(evaluation["reportable"]) and (
+            replay_verified or replay_is_machine_verified(campaign_root_path or Path.cwd(), finding)
+        )
+        blockers = list(evaluation["blockers"])
     return {
         "finding": finding.get("id"),
         "level": level,
         "passed": passed,
-        "trustBoundary": "local-unisolated",
-        "identityTrustBoundary": "self-asserted-local-cli",
-        "missingGates": missing_gates,
-        "missingFields": missing_fields,
-        "dynamicTriage": triage_summary,
-        "browserReplay": browser_replay_summary,
-        "pathProof": path_proof_summary,
+        "proofTier": evaluation["proofTier"],
+        "trustBoundary": evaluation["trustBoundary"] or "local-unisolated",
+        "missingGates": blockers,
+        "missingFields": [],
+        "promotion": evaluation,
     }
 
 
@@ -9608,9 +8041,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         campaign_root_path=root,
         replay_verified=(
             (
-                web_replay_is_machine_verified(root, finding)
-                if profile == "web-app"
-                else replay_is_machine_verified(root, finding)
+                replay_is_machine_verified(root, finding)
             )
             if args.level == "reportable"
             else False

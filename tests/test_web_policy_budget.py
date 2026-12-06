@@ -15,12 +15,11 @@ import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from scripts.web_browser_harness import validate_scenario
 from scripts.web_budget import SharedWebBudget
 from scripts.web_contract import BudgetLedger, WebCampaignContract, WebContractError
 from scripts.web_policy import WebPolicyEngine, normalize_scope_path, validate_step_envelope
 from scripts.http_protocol_harness import BrokeredProtocolTransport
-from tests.test_web_app_profile import (
+from tests.web_contract_fixture import (
     OwnedFixtureHandler,
     contract_value,
     workflow_value,
@@ -722,34 +721,12 @@ class WebPolicyBudgetTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=3)
 
-    def test_browser_scenario_requires_explicit_supported_capabilities(self) -> None:
-        workflow = workflow_value()
-        workflow["steps"][0]["type"] = "browser"
-        scenario = {
-            "schemaVersion": 1,
-            "id": "local-browser",
-            "requiredCapabilities": ["fresh-process-per-run", "sandbox-enabled"],
-            "runs": [
-                {
-                    "id": "victim",
-                    "role": "victim",
-                    "mode": "headless",
-                    "workflowStep": workflow["steps"][0]["id"],
-                    "timeoutSeconds": 10,
-                }
-            ],
-        }
-        self.assertEqual(validate_scenario(scenario, workflow)["runs"], 1)
-        scenario["requiredCapabilities"].append("fake-unsupported-capability")
-        with self.assertRaisesRegex(WebContractError, "unsupported"):
-            validate_scenario(scenario, workflow)
-
     @unittest.skipUnless(chromium_binary() and can_bind(), "real Chromium or loopback sockets unavailable")
     def test_real_chromium_owned_fixture_exercises_browser_surfaces(self) -> None:
         from scripts.web_cdp_runner import discover
         from scripts.web_endpoint_catalog import build_catalog
         from scripts.web_js_api_extract import extract
-        from scripts.experiment_control import ensure_authority
+        from scripts.web_contract import ensure_authority
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

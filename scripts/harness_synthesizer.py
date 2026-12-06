@@ -1111,50 +1111,47 @@ def main(argv: list[str] | None = None) -> int:
         compile_verified = False
         if args.run_compile:
             assert args.campaign is not None and recipe_path is not None
-            runtime = Path(__file__).with_name("runtime_plane.py")
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(runtime),
-                    "session-create",
-                    str(args.campaign.resolve()),
-                    "--session",
-                    str(compiled_recipe["sessionId"]),
-                    "--task",
-                    str(compiled_recipe["taskId"]),
-                    "--worker",
-                    str(compiled_recipe["workerId"]),
-                    "--agent",
-                    f"harness-synthesizer:{compiled_recipe['workerId']}",
-                    "--provider",
-                    "local",
-                    "--model",
-                    "harness-synthesizer",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            relative = recipe_path.relative_to(args.campaign.resolve())
+            campaign_root = args.campaign.resolve()
+            workspace_dir = (campaign_root / str(compiled_recipe["workspace"])).resolve()
+            sandbox_cfg = compiled_recipe.get("sandbox") or {}
+            sandbox_mode = str(sandbox_cfg.get("mode") or "local-build")
+            timeout_s = int(sandbox_cfg.get("timeoutSeconds") or 600)
+            raw_cmd = list(compiled_recipe.get("command") or [])
+            if sandbox_mode.startswith("docker"):
+                image = str(sandbox_cfg.get("image") or "")
+                exec_cmd = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network=none",
+                    "-v",
+                    f"{workspace_dir}:/workspace",
+                    "-w",
+                    "/workspace",
+                    image,
+                    *raw_cmd,
+                ]
+            else:
+                exec_cmd = [
+                    item.replace("/workspace/", f"{workspace_dir.as_posix()}/")
+                    for item in raw_cmd
+                ]
             completed = subprocess.run(
-                [sys.executable, str(runtime), "run", str(args.campaign.resolve()), str(relative)],
+                exec_cmd,
+                cwd=str(workspace_dir),
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=7500,
+                timeout=timeout_s,
             )
-            runtime_result = (
-                json.loads(completed.stdout)
-                if completed.stdout.strip()
-                else {
-                    "returnCode": completed.returncode,
-                    "stderr": completed.stderr[-2000:],
-                }
-            )
-            compile_verified = bool(
-                completed.returncode == 0 and runtime_result.get("state") == "passed"
-            )
+            compile_verified = completed.returncode == 0
+            runtime_result = {
+                "state": "passed" if compile_verified else "failed",
+                "sandboxMode": sandbox_mode,
+                "returnCode": completed.returncode,
+                "stdout": completed.stdout[-2000:],
+                "stderr": completed.stderr[-2000:],
+            }
             compile_record = {
                 "schemaVersion": 1,
                 "producer": "krineon-harness-synthesizer",

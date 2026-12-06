@@ -21,9 +21,15 @@ from urllib.parse import urlsplit
 
 try:
     from .web_budget import SharedWebBudget
-    from .web_contract import WebCampaignContract, WebContractError, atomic_json, redact, sha256_bytes
-    from .experiment_control import ensure_authority, sign_file
-    from .web_execution_broker import body_bytes
+    from .web_contract import (
+        WebCampaignContract,
+        WebContractError,
+        atomic_json,
+        ensure_authority,
+        redact,
+        sha256_bytes,
+        sign_file,
+    )
     from .web_identity import IdentityBroker
     from .web_policy import WebPolicyEngine, validate_step_envelope
     from .web_secret_store import SecretStore
@@ -31,14 +37,32 @@ try:
     from .web_research_governance import binding_from
 except ImportError:
     from web_budget import SharedWebBudget
-    from web_contract import WebCampaignContract, WebContractError, atomic_json, redact, sha256_bytes
-    from experiment_control import ensure_authority, sign_file
-    from web_execution_broker import body_bytes
+    from web_contract import (
+        WebCampaignContract,
+        WebContractError,
+        atomic_json,
+        ensure_authority,
+        redact,
+        sha256_bytes,
+        sign_file,
+    )
     from web_identity import IdentityBroker
     from web_policy import WebPolicyEngine, validate_step_envelope
     from web_secret_store import SecretStore
     from web_workflow import load_object, verify
     from web_research_governance import binding_from
+
+
+def body_bytes(raw: Any) -> tuple[bytes, str | None]:
+    if raw is None:
+        return b"", None
+    if isinstance(raw, bytes):
+        return raw, "application/octet-stream"
+    if isinstance(raw, str):
+        return raw.encode("utf-8"), "text/plain; charset=utf-8"
+    if isinstance(raw, (dict, list)):
+        return json.dumps(raw, separators=(",", ":")).encode("utf-8"), "application/json"
+    return str(raw).encode("utf-8"), "text/plain; charset=utf-8"
 
 
 def execute_step(

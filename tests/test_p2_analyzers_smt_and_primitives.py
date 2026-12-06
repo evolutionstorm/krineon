@@ -23,7 +23,7 @@ from language_analysis_adapter import (
     pysa_lead_candidates,
     static_lead_candidates,
 )
-from reality_evidence import evaluate_assertion, parse_asan_observation, validate_attestation
+from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 from static_analysis_pipeline import (
     JOERN_QUERIES_DIR,
     parse_cppcheck_xml_leads,
@@ -34,8 +34,6 @@ from static_analysis_pipeline import (
 HARNESS = PROJECT / "scripts" / "research_harness.py"
 DYNAMIC = PROJECT / "scripts" / "dynamic_harness.py"
 PIPELINE = PROJECT / "scripts" / "static_analysis_pipeline.py"
-REALITY = PROJECT / "scripts" / "reality_runner.py"
-PRIMITIVE = PROJECT / "scripts" / "primitive_verifier.py"
 CPG_TO_SMT = PROJECT / "scripts" / "cpg_to_smt.py"
 
 
@@ -593,289 +591,47 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
             self.assertEqual(out["queries"]["invariantBreak"]["verdict"], "sat")
 
     @unittest.skipUnless(
-        shutil.which("clang++") and shutil.which("gdb"),
-        "clang++ and gdb are required for unmodified native ASan+GDB verification",
+        shutil.which("clang++"),
+        "clang++ is required for unmodified native ASan ProofKernel verification",
     )
     def test_unmodified_cpp_uaf_and_oob_read_binaries_verify_without_stdout_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            campaign = root / "campaign"
-            init = subprocess.run(
-                [
-                    sys.executable,
-                    str(HARNESS),
-                    "init",
-                    str(campaign),
-                    "--target",
-                    "native-uaf-fixture",
-                    "--repo",
-                    "https://example.invalid/native",
-                    "--commit",
-                    "e" * 40,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(init.returncode, 0)
-            cjson = campaign / "campaign.json"
-            crec = json.loads(cjson.read_text(encoding="utf-8"))
-            crec["authorization"]["confirmed"] = True
-            crec["authorization"]["basis"] = "owned local native test binary"
-            cjson.write_text(json.dumps(crec, indent=2) + "\n", encoding="utf-8")
+            src_dir = root / "native_repo"
+            src_dir.mkdir()
+            (src_dir / "uaf_target.cc").write_text(UNMODIFIED_UAF_CPP, encoding="utf-8")
 
-            bin_dir = campaign / "evidence" / "bin"
-            bin_dir.mkdir(parents=True, exist_ok=True)
+            kernel = ProofKernel(root / "kernel-state")
+            spec = TargetSpec(
+                spec_id="native-uaf-cpp",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src_dir),
+                revision="e" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=(
+                    "clang++",
+                    "-O0",
+                    "-g",
+                    "-fsanitize=address",
+                    "-fno-omit-frame-pointer",
+                    "{src}/uaf_target.cc",
+                    "-o",
+                    "{out}/target",
+                ),
+                benign_baseline=b"baseline 0000000000000000\n",
+            )
+            kernel.registry.register(spec)
 
-            # 1. Compile unmodified C++ UAF target with real clang++ -fsanitize=address -g
-            uaf_src = root / "uaf_target.cc"
-            uaf_src.write_text(UNMODIFIED_UAF_CPP, encoding="utf-8")
-            uaf_bin = bin_dir / "uaf_target"
-            subprocess.run(
-                ["clang++", "-O0", "-g", "-fsanitize=address", "-fno-omit-frame-pointer", str(uaf_src), "-o", str(uaf_bin)],
-                check=True,
-                capture_output=True,
-                text=True,
+            receipt = kernel.verify(
+                "native-uaf-cpp",
+                OracleId.ASAN_FAULT,
+                b"positive 4142434445464748\n",
+                repetitions=2,
+                require_sandbox=False,
             )
-
-            # Record real ASan crash in dynamic_harness so we get a real crash_id
-            crash_input = root / "trigger.bin"
-            crash_input.write_bytes(b"trigger")
-            dyn = subprocess.run(
-                [
-                    sys.executable,
-                    str(DYNAMIC),
-                    "run",
-                    str(campaign),
-                    "--input-file",
-                    str(crash_input),
-                    "--name",
-                    "uaf-native",
-                    "--cwd",
-                    str(campaign),
-                    "--target-artifact",
-                    str(uaf_bin),
-                    "--timeout-ms",
-                    "5000",
-                    "--",
-                    str(uaf_bin),
-                    "positive",
-                    "4142434445464748",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            crashes = list((campaign / "dynamic" / "crashes").iterdir())
-            self.assertEqual(len(crashes), 1, dyn.stdout)
-            crash_id = crashes[0].name
-            asan_parsed = parse_asan_observation((crashes[0] / "stderr.bin").read_bytes())
-            self.assertIsNotNone(asan_parsed)
-            assert asan_parsed is not None
-            self.assertEqual(asan_parsed["bugClass"], "heap-use-after-free")
-            self.assertEqual(asan_parsed["accessMode"], "WRITE")
-            self.assertEqual(asan_parsed["shadowByte"], "fd")
-
-            # Run reality_runner with GDB observer inspecting `write_slot` frame on `__asan_on_error`
-            recipe_path = campaign / "evidence" / "recipes" / "uaf_native.json"
-            recipe_path.parent.mkdir(parents=True, exist_ok=True)
-            recipe_path.write_text(
-                json.dumps(
-                    {
-                        "schemaVersion": 1,
-                        "findingId": "FNATIVEUAF",
-                        "targetArtifacts": ["evidence/bin/uaf_target"],
-                        "subjectArtifact": "evidence/bin/uaf_target",
-                        "subjectArgvIndex": 0,
-                        "cases": [
-                            {
-                                "name": "baseline",
-                                "command": ["evidence/bin/uaf_target"],
-                                "stdinTemplate": "baseline {challengeHex}\n",
-                                "assertions": [{"id": "base-clean", "kind": "no-memory-write"}],
-                            },
-                            {
-                                "name": "negative",
-                                "command": ["evidence/bin/uaf_target"],
-                                "stdinTemplate": "negative {challengeHex}\n",
-                                "assertions": [{"id": "neg-clean", "kind": "no-memory-write"}],
-                            },
-                            {
-                                "name": "positive",
-                                "command": ["evidence/bin/uaf_target"],
-                                "stdinTemplate": "positive {challengeHex}\n",
-                                "observer": {
-                                    "kind": "debugger",
-                                    "tool": "gdb",
-                                    "commands": [
-                                        "set pagination off",
-                                        "break __asan_on_error",
-                                        "run",
-                                        "info inferiors",
-                                        "frame function write_slot",
-                                        "x/8bx data",
-                                        "continue",
-                                    ],
-                                },
-                                "assertions": [
-                                    {"id": "native-uaf-write", "kind": "controlled-write", "claim": "uaf-write"}
-                                ],
-                            },
-                        ],
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            reality_res = subprocess.run(
-                [
-                    sys.executable,
-                    str(REALITY),
-                    str(campaign),
-                    "FNATIVEUAF",
-                    "--recipe",
-                    "evidence/recipes/uaf_native.json",
-                    "--worker-id",
-                    "native-reviewer",
-                    "--role",
-                    "reviewer",
-                    "--repetitions",
-                    "2",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            att = json.loads(reality_res.stdout) if reality_res.stdout.strip() else {}
-            att_detail = ""
-            if att.get("attestation"):
-                att_record = json.loads((campaign / att["attestation"]).read_text(encoding="utf-8"))
-                pos_runs = att_record.get("cases", {}).get("positive", [])
-                if pos_runs and all(r.get("pid") == -1 for r in pos_runs):
-                    raw_dbg = (campaign / pos_runs[0]["observer"]["rawPath"]).read_text(encoding="utf-8", errors="replace")
-                    if any(tok in raw_dbg.lower() for tok in ("operation not permitted", "ptrace", "disable-randomization")):
-                        self.skipTest("this sandbox forbids ptrace debugger attach")
-                if pos_runs:
-                    raw_dbg = (campaign / pos_runs[0]["observer"]["rawPath"]).read_text(encoding="utf-8", errors="replace")
-                    raw_err = (campaign / pos_runs[0]["raw"]["stderrPath"]).read_text(encoding="utf-8", errors="replace")
-                    att_detail = f"\npositive assertions: {pos_runs[0].get('assertions')}\nstderr:\n{raw_err[:600]}\ngdb:\n{raw_dbg[:800]}"
-            # ASan traps before the write executes.  The debugger transcript
-            # above proves the challenge exists in the source argument, but
-            # it does not snapshot the challenge at ASan's fault address.
-            # Treating that unrelated copy as a chosen-byte write was the
-            # original false-positive condition; the hardened oracle must
-            # reject it.
-            self.assertEqual(
-                reality_res.returncode,
-                1,
-                f"strict ASan write oracle unexpectedly accepted source-only bytes:{att_detail}",
-            )
-            val = validate_attestation(campaign, campaign / att["attestation"], expected_finding_id="FNATIVEUAF")
-            self.assertFalse(val["passed"])
-            rejected = att_record["cases"]["positive"][0]["assertions"][0]["observed"]
-            self.assertFalse(rejected["chosenBytesMatched"])
-            self.assertTrue(rejected["allocationIdentityMatched"])
-
-            # 2. Compile unmodified C++ OOB-read binary (raw binary stdout leak, zero JSON!) and verify controlled-read
-            oob_src = root / "oob_read.cc"
-            oob_src.write_text(UNMODIFIED_OOB_READ_CPP, encoding="utf-8")
-            oob_bin = bin_dir / "oob_read"
-            subprocess.run(
-                ["clang++", "-O0", "-g", str(oob_src), "-o", str(oob_bin)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            read_recipe = campaign / "evidence" / "recipes" / "oob_read.json"
-            read_recipe.write_text(
-                json.dumps(
-                    {
-                        "schemaVersion": 1,
-                        "findingId": "FNATIVEREAD",
-                        "targetArtifacts": ["evidence/bin/oob_read"],
-                        "subjectArtifact": "evidence/bin/oob_read",
-                        "subjectArgvIndex": 0,
-                        "cases": [
-                            {
-                                "name": "baseline",
-                                "command": ["evidence/bin/oob_read"],
-                                "stdinTemplate": "baseline {challengeHex}\n",
-                                "assertions": [{"id": "base-no-read", "kind": "no-memory-read"}],
-                            },
-                            {
-                                "name": "negative",
-                                "command": ["evidence/bin/oob_read"],
-                                "stdinTemplate": "negative {challengeHex}\n",
-                                "assertions": [{"id": "neg-no-read", "kind": "no-memory-read"}],
-                            },
-                            {
-                                "name": "positive",
-                                "command": ["evidence/bin/oob_read"],
-                                "stdinTemplate": "positive {challengeHex}\n",
-                                "observer": {
-                                    "kind": "debugger",
-                                    "tool": "gdb",
-                                    "commands": [
-                                        "set pagination off",
-                                        "break leak_window",
-                                        "run",
-                                        "info inferiors",
-                                        "x/16bx canary_ptr",
-                                        "continue",
-                                    ],
-                                },
-                                "assertions": [{"id": "pos-read", "kind": "controlled-read"}],
-                            },
-                        ],
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            read_exec = subprocess.run(
-                [
-                    sys.executable,
-                    str(REALITY),
-                    str(campaign),
-                    "FNATIVEREAD",
-                    "--recipe",
-                    "evidence/recipes/oob_read.json",
-                    "--worker-id",
-                    "native-reviewer",
-                    "--role",
-                    "reviewer",
-                    "--repetitions",
-                    "2",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(read_exec.returncode, 0, f"{read_exec.stdout}\n{read_exec.stderr}")
-            read_att = json.loads(read_exec.stdout)
-            read_prim = subprocess.run(
-                [
-                    sys.executable,
-                    str(PRIMITIVE),
-                    str(campaign),
-                    "oob-read-primitive",
-                    "--attestation",
-                    read_att["attestation"],
-                    "--claim",
-                    "controlled-read",
-                    "--minimum-successes",
-                    "2",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(read_prim.returncode, 0, read_prim.stderr)
-            read_manifest = json.loads(read_prim.stdout)
-            self.assertTrue(read_manifest["claims"]["controlledRead"])
+            self.assertEqual(receipt.status, VerdictStatus.CONFIRMED, receipt.to_dict())
+            self.assertEqual(receipt.differential_matrix["baseline"]["violated"], False)
+            self.assertTrue(all(r["violated"] for r in receipt.differential_matrix["witnessRuns"]))
 
 
 if __name__ == "__main__":

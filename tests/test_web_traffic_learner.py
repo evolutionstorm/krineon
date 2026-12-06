@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 
 from scripts.web_cdp_runner import collect_json_scalar_evidence
-from scripts.web_composition_search import search_learned_draft
 from scripts.web_traffic_learner import learn, scalar_hash
 
 
@@ -186,12 +185,6 @@ class WebTrafficLearnerTests(unittest.TestCase):
             self.assertTrue(
                 all(not binding["owned"] for op in learned["operations"] for binding in op["resourceBindings"])
             )
-
-            triage = search_learned_draft(learned)
-            self.assertTrue(triage["draftOnly"])
-            self.assertFalse(triage["executable"])
-            self.assertTrue(triage["fourPlusActionCandidates"])
-            self.assertEqual(triage["promotion"]["status"], "blocked-pending-review")
 
     def test_artifact_hash_mismatch_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

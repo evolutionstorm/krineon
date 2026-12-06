@@ -20,11 +20,9 @@ from typing import Any, Iterable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 try:
-    from .experiment_control import verify_file
-    from .web_contract import WebContractError, atomic_json
+    from .web_contract import WebContractError, atomic_json, verify_file
 except ImportError:
-    from experiment_control import verify_file
-    from web_contract import WebContractError, atomic_json
+    from web_contract import WebContractError, atomic_json, verify_file
 
 
 MAX_EVENTS = 250_000

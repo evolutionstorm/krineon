@@ -100,25 +100,14 @@ class P0CoordinatorAndQueryTests(unittest.TestCase):
                 "authorization": {"confirmed": True},
                 "frozenTargetArtifacts": [{"path": "evidence/targets/probe.py", "sha256": digest}],
             }) + "\n")
-            baseline = json.dumps({"command": ["evidence/targets/probe.py", "baseline"], "assertions": [{"id": "b", "kind": "stdout-not-contains-challenge"}]})
-            negative = json.dumps({"command": ["evidence/targets/probe.py", "negative"], "assertions": [{"id": "n", "kind": "stdout-not-contains-challenge"}]})
-            positive = json.dumps({"command": ["evidence/targets/probe.py", "{challengeHex}"], "assertions": [{"id": "p", "kind": "stdout-contains-challenge"}]})
-            created = subprocess.run(
-                [sys.executable, str(SDK), "--campaign", str(root), "hypothesize",
-                 "--mechanism", "fixture", "--baseline", baseline, "--negative", negative,
-                 "--positive", positive, "--target-artifact", "evidence/targets/probe.py",
-                 "--subject-artifact", "evidence/targets/probe.py", "--finding-id", "fixture-run"],
-                check=False, capture_output=True, text=True,
-            )
-            self.assertEqual(created.returncode, 0, created.stderr)
-            hypothesis_id = json.loads(created.stdout)["id"]
-            for command in ("run-experiment", "replay"):
-                completed = subprocess.run(
-                    [sys.executable, str(SDK), "--campaign", str(root), command, hypothesis_id],
-                    check=False, capture_output=True, text=True, timeout=60,
+            for retired_cmd in ("hypothesize", "run-experiment", "replay"):
+                retired = subprocess.run(
+                    [sys.executable, str(SDK), "--campaign", str(root), retired_cmd],
+                    check=False,
+                    capture_output=True,
+                    text=True,
                 )
-                self.assertEqual(completed.returncode, 0, completed.stderr)
-                self.assertTrue(json.loads(completed.stdout)["passed"])
+                self.assertEqual(retired.returncode, 2, f"Retired command {retired_cmd} should be removed")
 
 
 if __name__ == "__main__":
