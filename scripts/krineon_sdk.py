@@ -892,29 +892,11 @@ def register_self_cmd(args: argparse.Namespace) -> int:
 
 
 def freeze(args: argparse.Namespace) -> int:
-    """Freeze campaign-relative target binaries in 1 command before promotion."""
-    root = campaign_root(args.campaign)
-    campaign_path = root / "campaign.json"
-    campaign = json.loads(campaign_path.read_text(encoding="utf-8"))
-    frozen_list = [
-        item
-        for item in campaign.get("frozenTargetArtifacts", [])
-        if isinstance(item, dict)
-    ]
-    by_path = {str(item.get("path")): item for item in frozen_list}
-    frozen_out: list[dict[str, str]] = []
-    for raw in args.artifacts:
-        target = safe_path(root, raw)
-        if not target.is_file():
-            raise RuntimeError(f"artifact does not exist: {raw}")
-        rel = target.relative_to(root).as_posix()
-        entry = {"path": rel, "sha256": sha256_file(target), "producer": "krineon-sdk-freeze"}
-        by_path[rel] = entry
-        frozen_out.append(entry)
-    campaign["frozenTargetArtifacts"] = [by_path[k] for k in sorted(by_path)]
-    json_write(campaign_path, campaign)
-    print(json.dumps({"frozen": frozen_out}, indent=2))
-    return 0
+    """Retired in Phase 1.4: workers cannot mutate campaign frozenTargetArtifacts."""
+    raise RuntimeError(
+        "worker-callable 'krineon freeze' has been retired (Phase 1.4); "
+        "pin immutable upstream TargetSpecs inside the Verifier via krineon.kernel.TargetSpecRegistry"
+    )
 
 
 def submit_task(args: argparse.Namespace) -> int:

@@ -1,25 +1,60 @@
+"""Regression tests for the Phase 1 architectural unification and Verify-and-Attest boundary."""
+
 from __future__ import annotations
 
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import threading
 from pathlib import Path
 
 import pytest
 
-from krineon.coordinator.broker import SigningBroker
-from krineon.store.dag import initialize, link_nodes, put_blob, search_nodes, upsert_node
-from krineon.worker_cli import ALLOWED, _command
-from scripts.experiment_control import (
-    ExperimentControlError,
-    public_authority,
-    sign_control_file,
-    verify_file,
+from krineon.kernel import (
+    Driver,
+    ExecutionRequest,
+    IngressSpec,
+    KernelError,
+    OracleId,
+    ProofKernel,
+    RawTelemetry,
+    TargetKind,
+    TargetSpec,
+    VerifyAttestClient,
+    VerifyAttestServer,
+    verify_receipt_signature,
 )
+from krineon.store.dag import initialize, link_nodes, put_blob, search_nodes, upsert_node
 from scripts.krineon_sdk import main as sdk_main
 from scripts.research_harness import provision_workspace
+
+
+class _DemoKasanDriver(Driver):
+    sandbox_kind = "microvm-demo"
+    is_isolated = True
+
+    def execute(self, request: ExecutionRequest) -> RawTelemetry:
+        if request.witness_bytes == b"trigger-kasan":
+            return RawTelemetry(
+                exit_code=1,
+                signal_name=None,
+                target_pid=101,
+                timed_out=False,
+                vm_serial_log=b"[   1.234] BUG: KASAN: slab-use-after-free in demo_recv+0x40/0x80\n",
+                sandbox_kind=self.sandbox_kind,
+                nonce_hex=request.nonce_hex,
+            )
+        return RawTelemetry(
+            exit_code=0,
+            signal_name=None,
+            target_pid=100,
+            timed_out=False,
+            vm_serial_log=b"[   0.500] clean guest boot\n",
+            sandbox_kind=self.sandbox_kind,
+            nonce_hex=request.nonce_hex,
+        )
 
 
 def test_canonical_dag_is_versioned_searchable_and_relational() -> None:
@@ -45,9 +80,14 @@ def test_canonical_dag_is_versioned_searchable_and_relational() -> None:
     assert connection.execute("SELECT edge_kind FROM canonical_edges").fetchone()[0] == "supported-by"
 
 
-def test_worker_surface_excludes_coordinator_signing_and_execution() -> None:
-    assert _command(["--compact", "--campaign", "/tmp/c", "observe"]) == "observe"
-    assert {"freeze", "hypothesize", "run-experiment", "replay"}.isdisjoint(ALLOWED)
+def test_worker_freeze_command_is_retired(tmp_path: Path) -> None:
+    campaign = tmp_path / "campaign"
+    campaign.mkdir()
+    (campaign / "campaign.json").write_text("{}\n", encoding="utf-8")
+    target = campaign / "bin"
+    target.write_bytes(b"fake")
+    assert sdk_main(["--campaign", str(campaign), "freeze", "bin"]) != 0
+    assert "frozenTargetArtifacts" not in json.loads((campaign / "campaign.json").read_text(encoding="utf-8"))
 
 
 def test_workspace_gets_only_lane_scoped_context(tmp_path: Path) -> None:
@@ -101,35 +141,61 @@ def test_compact_is_a_global_sdk_output_contract(tmp_path: Path, capsys: pytest.
 
 
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL is unavailable")
-def test_signing_broker_keeps_private_key_out_of_client_response(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_verify_attest_daemon_never_blind_signs_and_signs_only_executed_verdicts(
+    tmp_path: Path,
 ) -> None:
-    campaign = tmp_path / "campaign"
-    campaign.mkdir()
-    (campaign / "campaign.json").write_text("{}\n", encoding="utf-8")
-    value = campaign / "record.json"
-    value.write_text('{"producer":"test"}\n', encoding="utf-8")
-    endpoint = tmp_path / "coordinator.sock"
-    server = SigningBroker(endpoint, campaign, {os.getuid()})
+    kernel = ProofKernel(
+        tmp_path / "verifier-state",
+        drivers={TargetKind.KERNEL_IMAGE: _DemoKasanDriver()},
+    )
+    spec = TargetSpec(
+        spec_id="kernel-demo",
+        kind=TargetKind.KERNEL_IMAGE,
+        source_uri="/images/bzImage",
+        revision="a" * 64,
+        ingress=IngressSpec(kind="syz-prog"),
+        benign_baseline=b"benign-prog",
+    )
+    spec_sha = kernel.registry.register(spec)
+    endpoint = tmp_path / "verifier.sock"
+    server = VerifyAttestServer(
+        endpoint,
+        kernel,
+        allowed_uids={os.getuid()},
+        isolated_boundary=True,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setenv("KRINEON_COORDINATOR_SOCKET", str(endpoint))
     try:
-        authority = public_authority(campaign)
-        signature = campaign / "record.sig"
+        client = VerifyAttestClient(endpoint)
+        authority = client.public_key()
         assert "privateKey" not in authority
-        # Phase 0.2: blind caller-file signing over the socket is disabled
-        with pytest.raises(ExperimentControlError):
-            sign_control_file(campaign, value, signature)
-        assert not signature.exists()
+        assert "publicKeyPem" in authority
+
+        # Raw blind-sign and target-mutation operations are strictly forbidden
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_sock:
+            raw_sock.connect(str(endpoint))
+            raw_sock.sendall(b'{"operation":"sign","value":"forged.json"}\n')
+            resp = json.loads(raw_sock.recv(65536).decode("utf-8"))
+        assert resp["ok"] is False
+
+        with pytest.raises(KernelError):
+            client._request({"operation": "register_target", "spec": spec.to_dict()})
+
+        # Executing a real pure-data derivation produces an ECDSA-P256-signed receipt
+        receipt = client.verify(
+            "kernel-demo",
+            OracleId.KASAN_SPLAT,
+            b"trigger-kasan",
+            expected_spec_sha256=spec_sha,
+            repetitions=2,
+        )
+        assert receipt["status"] == "confirmed"
+        assert receipt["proofTier"] == "stock-ingress"
+        assert receipt["trustBoundary"] == "isolated-verifier"
+        assert verify_receipt_signature(receipt, authority["publicKeyPem"])
     finally:
         server.shutdown()
         server.server_close()
         endpoint.unlink(missing_ok=True)
         thread.join(timeout=2)
-
-    monkeypatch.delenv("KRINEON_COORDINATOR_SOCKET", raising=False)
-    local_signature = campaign / "record-local.sig"
-    local_result = sign_control_file(campaign, value, local_signature)
-    assert local_result["trustBoundary"] == "local-unisolated"
-    assert verify_file(campaign / authority["publicKey"], value, local_signature)

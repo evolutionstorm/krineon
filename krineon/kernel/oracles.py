@@ -1,0 +1,377 @@
+"""Fixed Verifier-owned out-of-band oracle predicates.
+
+Every oracle evaluates strictly out-of-band telemetry captured by a Kernel Driver.
+Target-controlled stdout and stderr are NEVER trusted for sanitizer or memory
+violation claims, closing stdout-JSON and ASan stderr-echo spoofing by design.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from krineon.kernel.spec import OracleId
+
+_ASAN_HEADER_RE = re.compile(
+    r"==(\d+)==ERROR:\s*(AddressSanitizer|MemorySanitizer|ThreadSanitizer):\s*"
+    r"([A-Za-z0-9_-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?"
+)
+_ASAN_ACCESS_RE = re.compile(
+    r"^(READ|WRITE)\s+of\s+size\s+(\d+)\s+at\s+(0x[0-9a-fA-F]+)",
+    re.MULTILINE,
+)
+_UBSAN_ERROR_RE = re.compile(r"runtime error:\s*([^\n]+)")
+_GDB_SIGNAL_RE = re.compile(
+    r"(?:Program received signal\s+(SIG[A-Z0-9]+)|stop reason = signal\s+(SIG[A-Z0-9]+))"
+)
+_GDB_PC_RE = re.compile(r"^\s*(?:pc|rip|eip)\s+0x([0-9a-fA-F]+)\b", re.MULTILINE)
+_KASAN_RE = re.compile(
+    r"(BUG:\s*(?:KASAN|KMSAN|UBSAN):[^\n]+|BUG:\s*kernel NULL pointer dereference[^\n]*|Kernel panic - not syncing:[^\n]+)"
+)
+_KCSAN_RE = re.compile(r"(BUG:\s*KCSAN:\s*data-race[^\n]*)")
+_FAULT_SIGNALS = frozenset({"SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGTRAP"})
+
+
+@dataclass(frozen=True)
+class RawTelemetry:
+    """Out-of-band execution observations captured by a Kernel Driver."""
+
+    exit_code: int | None
+    signal_name: str | None
+    target_pid: int
+    timed_out: bool
+    stdout: bytes = b""
+    stderr: bytes = b""
+    asan_private_log: bytes = b""
+    ubsan_private_log: bytes = b""
+    debugger_transcript: bytes = b""
+    vm_serial_log: bytes = b""
+    web_observations: dict[str, Any] = field(default_factory=dict)
+    sandbox_kind: str = "local-process"
+    nonce_hex: str = ""
+
+
+@dataclass(frozen=True)
+class OracleEvaluation:
+    """Deterministic verdict of one oracle predicate over one telemetry capture."""
+
+    violated: bool
+    reason: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+def _abnormal_termination(telemetry: RawTelemetry) -> bool:
+    if telemetry.signal_name in _FAULT_SIGNALS:
+        return True
+    if telemetry.exit_code is not None and telemetry.exit_code != 0:
+        return True
+    return False
+
+
+def _eval_asan_fault(telemetry: RawTelemetry) -> OracleEvaluation:
+    # Strictly read Verifier-private `ASAN_OPTIONS=log_path` file; NEVER stderr.
+    if not telemetry.asan_private_log:
+        return OracleEvaluation(
+            violated=False,
+            reason="no out-of-band ASan private log captured",
+        )
+    text = telemetry.asan_private_log.decode("utf-8", "replace")
+    header = _ASAN_HEADER_RE.search(text)
+    if header is None:
+        return OracleEvaluation(
+            violated=False,
+            reason="ASan private log contains no sanitizer error header",
+        )
+    asan_pid = int(header.group(1))
+    sanitizer = header.group(2)
+    bug_class = header.group(3)
+    fault_addr = header.group(4)
+    if telemetry.target_pid > 0 and asan_pid != telemetry.target_pid:
+        return OracleEvaluation(
+            violated=False,
+            reason=f"ASan log PID {asan_pid} does not match target PID {telemetry.target_pid}",
+        )
+    if not _abnormal_termination(telemetry):
+        return OracleEvaluation(
+            violated=False,
+            reason="ASan private log conflicts with clean exit code 0",
+        )
+    access = _ASAN_ACCESS_RE.search(text)
+    return OracleEvaluation(
+        violated=True,
+        reason=f"{sanitizer}:{bug_class}",
+        details={
+            "source": "asan-private-log",
+            "sanitizer": sanitizer,
+            "bugClass": bug_class,
+            "asanPid": asan_pid,
+            "faultAddress": fault_addr,
+            "accessMode": access.group(1) if access else None,
+            "accessSize": int(access.group(2)) if access else None,
+            "exitCode": telemetry.exit_code,
+            "signal": telemetry.signal_name,
+        },
+    )
+
+
+def _eval_ubsan_fault(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not telemetry.ubsan_private_log:
+        return OracleEvaluation(
+            violated=False,
+            reason="no out-of-band UBSan private log captured",
+        )
+    text = telemetry.ubsan_private_log.decode("utf-8", "replace")
+    match = _UBSAN_ERROR_RE.search(text)
+    if match is None:
+        return OracleEvaluation(
+            violated=False,
+            reason="UBSan private log contains no runtime error",
+        )
+    if not _abnormal_termination(telemetry):
+        return OracleEvaluation(
+            violated=False,
+            reason="UBSan private log conflicts with clean exit code 0",
+        )
+    return OracleEvaluation(
+        violated=True,
+        reason="UndefinedBehaviorSanitizer",
+        details={
+            "source": "ubsan-private-log",
+            "diagnostic": match.group(1).strip()[:240],
+            "exitCode": telemetry.exit_code,
+            "signal": telemetry.signal_name,
+        },
+    )
+
+
+def _eval_controlled_pc(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not telemetry.debugger_transcript:
+        return OracleEvaluation(
+            violated=False,
+            reason="controlled-pc requires pinned system debugger transcript",
+        )
+    if not telemetry.nonce_hex:
+        return OracleEvaluation(
+            violated=False,
+            reason="controlled-pc requires verifier-generated nonce",
+        )
+    text = telemetry.debugger_transcript.decode("utf-8", "replace")
+    sig_match = _GDB_SIGNAL_RE.search(text)
+    signal_name = next((g for g in sig_match.groups() if g), None) if sig_match else None
+    if signal_name not in {"SIGSEGV", "SIGILL", "SIGBUS"}:
+        return OracleEvaluation(
+            violated=False,
+            reason="debugger transcript did not observe a control-flow fault signal",
+        )
+    pcs = _GDB_PC_RE.findall(text)
+    if not pcs:
+        return OracleEvaluation(
+            violated=False,
+            reason="debugger transcript contains no PC register",
+        )
+    observed = pcs[-1].lower().lstrip("0") or "0"
+    expected = telemetry.nonce_hex.lower().lstrip("0") or "0"
+    if observed != expected:
+        return OracleEvaluation(
+            violated=False,
+            reason=f"observed PC 0x{observed} did not match verifier nonce 0x{expected}",
+        )
+    return OracleEvaluation(
+        violated=True,
+        reason=f"controlled-pc:{signal_name}",
+        details={
+            "source": "pinned-debugger",
+            "signal": signal_name,
+            "observedPcHex": observed,
+            "nonceHex": expected,
+        },
+    )
+
+
+def _eval_kasan_splat(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not telemetry.vm_serial_log:
+        return OracleEvaluation(
+            violated=False,
+            reason="kasan-splat requires disposable microVM serial log",
+        )
+    text = telemetry.vm_serial_log.decode("utf-8", "replace")
+    match = _KASAN_RE.search(text)
+    if match is None:
+        return OracleEvaluation(
+            violated=False,
+            reason="no KASAN/KMSAN/UBSAN/kernel-panic splat in microVM serial log",
+        )
+    return OracleEvaluation(
+        violated=True,
+        reason="kasan-splat",
+        details={
+            "source": "microvm-serial",
+            "splat": match.group(1).strip()[:240],
+        },
+    )
+
+
+def _eval_kcsan_race(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not telemetry.vm_serial_log:
+        return OracleEvaluation(
+            violated=False,
+            reason="kcsan-race requires disposable microVM serial log",
+        )
+    text = telemetry.vm_serial_log.decode("utf-8", "replace")
+    match = _KCSAN_RE.search(text)
+    if match is None:
+        return OracleEvaluation(
+            violated=False,
+            reason="no KCSAN data-race splat in microVM serial log",
+        )
+    return OracleEvaluation(
+        violated=True,
+        reason="kcsan-race",
+        details={
+            "source": "microvm-serial",
+            "splat": match.group(1).strip()[:240],
+        },
+    )
+
+
+def _eval_web_cross_tenant_read(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.web_observations
+    if not isinstance(obs, dict) or not obs:
+        return OracleEvaluation(
+            violated=False,
+            reason="web-cross-tenant-read requires out-of-band WebBroker observations",
+        )
+    if obs.get("brokerOwned") is not True or obs.get("isolatedSessions") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="web observations must come from isolated broker-owned sessions",
+        )
+    canary = str(obs.get("verifierCanary") or "")
+    expected_nonce = telemetry.nonce_hex
+    if not canary or (expected_nonce and expected_nonce not in canary):
+        return OracleEvaluation(
+            violated=False,
+            reason="verifier canary is missing or not bound to the run nonce",
+        )
+    principal_a = str(obs.get("ownerPrincipal") or "")
+    principal_b = str(obs.get("actorPrincipal") or "")
+    if not principal_a or not principal_b or principal_a == principal_b:
+        return OracleEvaluation(
+            violated=False,
+            reason="cross-tenant read requires distinct owner and actor principals",
+        )
+    actor_body = str(obs.get("actorResponseBody") or "")
+    actor_status = obs.get("actorHttpStatus")
+    if canary in actor_body and isinstance(actor_status, int) and 200 <= actor_status < 300:
+        return OracleEvaluation(
+            violated=True,
+            reason="web-cross-tenant-read",
+            details={
+                "source": "web-broker",
+                "ownerPrincipal": principal_a,
+                "actorPrincipal": principal_b,
+                "actorHttpStatus": actor_status,
+                "canaryDisclosed": True,
+            },
+        )
+    return OracleEvaluation(
+        violated=False,
+        reason="actor principal did not receive owner canary in authorized response",
+    )
+
+
+def _eval_web_authz_mutation(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.web_observations
+    if not isinstance(obs, dict) or not obs:
+        return OracleEvaluation(
+            violated=False,
+            reason="web-authz-mutation requires out-of-band WebBroker observations",
+        )
+    if obs.get("brokerOwned") is not True or obs.get("isolatedSessions") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="web observations must come from isolated broker-owned sessions",
+        )
+    principal_a = str(obs.get("ownerPrincipal") or "")
+    principal_b = str(obs.get("actorPrincipal") or "")
+    if not principal_a or not principal_b or principal_a == principal_b:
+        return OracleEvaluation(
+            violated=False,
+            reason="authz mutation requires distinct owner and actor principals",
+        )
+    before = str(obs.get("ownerStateBefore") or "")
+    after = str(obs.get("ownerStateAfter") or "")
+    expected_nonce = telemetry.nonce_hex
+    if after != before and expected_nonce and expected_nonce in after and expected_nonce not in before:
+        return OracleEvaluation(
+            violated=True,
+            reason="web-authz-mutation",
+            details={
+                "source": "web-broker",
+                "ownerPrincipal": principal_a,
+                "actorPrincipal": principal_b,
+                "stateMutatedWithNonce": True,
+            },
+        )
+    return OracleEvaluation(
+        violated=False,
+        reason="owner state did not transition to include actor verifier nonce",
+    )
+
+
+def _eval_web_ssrf_oob(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.web_observations
+    if not isinstance(obs, dict) or not obs:
+        return OracleEvaluation(
+            violated=False,
+            reason="web-ssrf-oob requires out-of-band WebBroker listener observations",
+        )
+    if obs.get("brokerOwned") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="OOB receipts must come from the verifier-owned broker listener",
+        )
+    expected_nonce = telemetry.nonce_hex
+    receipts = obs.get("oobReceipts")
+    if not expected_nonce or not isinstance(receipts, list):
+        return OracleEvaluation(
+            violated=False,
+            reason="no OOB receipts captured",
+        )
+    matched = [r for r in receipts if isinstance(r, dict) and expected_nonce in str(r.get("token") or "")]
+    if not matched:
+        return OracleEvaluation(
+            violated=False,
+            reason="no OOB callback matched the run nonce",
+        )
+    return OracleEvaluation(
+        violated=True,
+        reason="web-ssrf-oob",
+        details={
+            "source": "web-broker-oob",
+            "matchedReceipts": len(matched),
+        },
+    )
+
+
+_DISPATCH = {
+    OracleId.ASAN_FAULT: _eval_asan_fault,
+    OracleId.UBSAN_FAULT: _eval_ubsan_fault,
+    OracleId.CONTROLLED_PC: _eval_controlled_pc,
+    OracleId.KASAN_SPLAT: _eval_kasan_splat,
+    OracleId.KCSAN_RACE: _eval_kcsan_race,
+    OracleId.WEB_CROSS_TENANT_READ: _eval_web_cross_tenant_read,
+    OracleId.WEB_AUTHZ_MUTATION: _eval_web_authz_mutation,
+    OracleId.WEB_SSRF_OOB: _eval_web_ssrf_oob,
+}
+
+
+def evaluate_oracle(oracle_id: OracleId, telemetry: RawTelemetry) -> OracleEvaluation:
+    """Evaluate a fixed Verifier-owned oracle against Driver telemetry."""
+    if telemetry.timed_out:
+        return OracleEvaluation(violated=False, reason="execution timed out")
+    evaluator = _DISPATCH.get(oracle_id)
+    if evaluator is None:
+        return OracleEvaluation(violated=False, reason=f"unsupported oracle: {oracle_id}")
+    return evaluator(telemetry)

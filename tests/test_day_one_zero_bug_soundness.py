@@ -36,9 +36,26 @@ if str(PROJECT) not in sys.path:
 if str(PROJECT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT / "scripts"))
 
-from krineon.coordinator.broker import SigningBroker  # noqa: E402
+from krineon.kernel import (  # noqa: E402
+    Driver,
+    ExecutionRequest,
+    IngressSpec,
+    KernelError,
+    OracleId,
+    ProofKernel,
+    ProofTier,
+    RawTelemetry,
+    TargetKind,
+    TargetSpec,
+    TrustBoundary,
+    VerdictStatus,
+    VerifyAttestClient,
+    VerifyAttestServer,
+    verify_receipt_signature,
+)
 from scripts.client_runtime import detect_client_runtime  # noqa: E402
 from scripts.experiment_control import ExperimentControlError, sign_control_file  # noqa: E402
+from scripts.krineon_sdk import main as sdk_main  # noqa: E402
 from scripts.reality_evidence import (  # noqa: E402
     evaluate_assertion,
     trusted_debugger_binary,
@@ -212,7 +229,12 @@ class DayOneZeroBugSoundnessTests(unittest.TestCase):
     """Part A: All 7 known forgery paths on HEAD b76e910 must fail closed."""
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required")
-    def test_blind_signing_broker_rejects_arbitrary_file_signing(self) -> None:
+    def test_blind_signing_broker_retired_and_verify_daemon_refuses_blind_sign(self) -> None:
+        # Phase 1.4: retired blind broker, worker CLI, and worker-callable freeze must be gone
+        self.assertFalse((PROJECT / "krineon" / "coordinator" / "broker.py").exists())
+        self.assertFalse((PROJECT / "scripts" / "coordinator_broker.py").exists())
+        self.assertFalse((PROJECT / "krineon" / "worker_cli.py").exists())
+
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             campaign = _init_minimal_campaign(base)
@@ -221,26 +243,35 @@ class DayOneZeroBugSoundnessTests(unittest.TestCase):
                 json.dumps({"producer": "krineon-controlled-runner", "passed": True}) + "\n",
                 encoding="utf-8",
             )
+            freeze_rc = sdk_main(["--campaign", str(campaign), "freeze", "forged-observation.json"])
+            self.assertNotEqual(freeze_rc, 0, "Retired worker-callable krineon freeze must fail closed")
+            self.assertNotIn(
+                "frozenTargetArtifacts",
+                json.loads((campaign / "campaign.json").read_text(encoding="utf-8")),
+            )
+
             sig = campaign / "forged-observation.sig"
-            endpoint = base / "broker.sock"
-            server = SigningBroker(endpoint, campaign, {os.getuid()})
+            kernel = ProofKernel(base / "kernel-state")
+            endpoint = base / "verifier.sock"
+            server = VerifyAttestServer(endpoint, kernel, allowed_uids={os.getuid()})
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                response = _send_socket_json(
-                    endpoint,
-                    {
-                        "operation": "sign",
-                        "campaign": str(campaign),
-                        "value": "forged-observation.json",
-                        "signature": "forged-observation.sig",
-                    },
-                )
-                self.assertFalse(
-                    response.get("ok"),
-                    f"SigningBroker blindly signed an unverified caller file: {response}",
-                )
-                self.assertFalse(sig.exists(), "Blind sign RPC must not emit a signature file")
+                for forbidden_op in ("sign", "freeze", "register_target"):
+                    response = _send_socket_json(
+                        endpoint,
+                        {
+                            "operation": forbidden_op,
+                            "campaign": str(campaign),
+                            "value": "forged-observation.json",
+                            "signature": "forged-observation.sig",
+                        },
+                    )
+                    self.assertFalse(
+                        response.get("ok"),
+                        f"VerifyAttestServer erroneously permitted {forbidden_op!r}: {response}",
+                    )
+                self.assertFalse(sig.exists(), "Forbidden sign RPC must not emit a signature file")
 
                 with mock.patch.dict(os.environ, {"KRINEON_COORDINATOR_SOCKET": str(endpoint)}):
                     with self.assertRaises(ExperimentControlError):
@@ -920,6 +951,448 @@ class DayOneZeroBugSoundnessTests(unittest.TestCase):
                 res_nop.get("rootCauseConfirmedByPatch"),
                 f"Test-less NOP patch erroneously confirmed root cause: {res_nop}",
             )
+
+
+class ProofKernelPartBSoundnessTests(unittest.TestCase):
+    """Part B: Permanent Proof Kernel soundness (5 adversarial attacks) + completeness check."""
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required for native ASan kernel tests")
+    def test_part_b1_asan_stderr_spoofing_refuted_by_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "safe_echo_repo"
+            src_dir.mkdir()
+            (src_dir / "echo_stderr.c").write_text(
+                "#include <stdio.h>\n"
+                "#include <string.h>\n"
+                "#include <unistd.h>\n"
+                "int main(void) {\n"
+                "    char buf[4096];\n"
+                "    size_t n = fread(buf, 1, sizeof(buf) - 1, stdin);\n"
+                "    buf[n] = '\\0';\n"
+                "    if (strstr(buf, \"AddressSanitizer\") != NULL) {\n"
+                "        fprintf(stderr, \"==%d==%s\\n\", (int)getpid(), buf);\n"
+                "        return 1;\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            kernel = ProofKernel(base / "kernel-state")
+            spec = TargetSpec(
+                spec_id="safe-echo-stderr",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src_dir),
+                revision="1" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("clang", "-O0", "-g", "-fsanitize=address", "{src}/echo_stderr.c", "-o", "{out}/target"),
+                benign_baseline=b"hello\n",
+            )
+            kernel.registry.register(spec)
+            spoof_witness = (
+                b"ERROR: AddressSanitizer: heap-use-after-free on address 0x606000000040\n"
+                b"WRITE of size 8 at 0x606000000040 thread T0\n"
+            )
+            receipt = kernel.verify(
+                "safe-echo-stderr",
+                OracleId.ASAN_FAULT,
+                spoof_witness,
+                repetitions=2,
+                require_sandbox=False,
+            )
+            self.assertEqual(receipt.status, VerdictStatus.REFUTED, receipt.to_dict())
+            self.assertIn("no out-of-band ASan private log", receipt.reason)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required for native kernel tests")
+    def test_part_b2_confused_deputy_witness_smuggling_refuted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "safe_env_repo"
+            src_dir.mkdir()
+            # Target checks that LD_PRELOAD is scrubbed and never triggers ASan on hostile bytes
+            (src_dir / "check_env.c").write_text(
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "int main(int argc, char **argv) {\n"
+                "    if (getenv(\"LD_PRELOAD\") != NULL) {\n"
+                "        char *p = (char *)malloc(8); free(p); p[0] = 1;\n"
+                "    }\n"
+                "    if (argc > 1) {\n"
+                "        FILE *f = fopen(argv[1], \"rb\");\n"
+                "        if (!f) return 2;\n"
+                "        char buf[256];\n"
+                "        (void)fread(buf, 1, sizeof(buf), f);\n"
+                "        fclose(f);\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            kernel = ProofKernel(base / "kernel-state")
+            spec = TargetSpec(
+                spec_id="safe-env-file",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src_dir),
+                revision="2" * 40,
+                ingress=IngressSpec(kind="file"),
+                build_command=("clang", "-O0", "-g", "-fsanitize=address", "{src}/check_env.c", "-o", "{out}/target"),
+                benign_baseline=b"benign",
+            )
+            kernel.registry.register(spec)
+            hostile_witness = b"../../etc/passwd\x00$(id); rm -rf /\nLD_PRELOAD=/tmp/evil.so\nASAN_OPTIONS=log_path=/tmp/pwn\n"
+            with mock.patch.dict(os.environ, {"LD_PRELOAD": "/tmp/nonexistent-poison.so"}):
+                receipt = kernel.verify(
+                    "safe-env-file",
+                    OracleId.ASAN_FAULT,
+                    hostile_witness,
+                    repetitions=2,
+                    require_sandbox=False,
+                )
+            self.assertEqual(receipt.status, VerdictStatus.REFUTED, receipt.to_dict())
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required for patch counterfactual tests")
+    def test_part_b3_patch_traversal_test_tampering_and_nop_refuted_while_real_fix_confirms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "vuln_repo"
+            src_dir.mkdir()
+            (src_dir / "tests").mkdir()
+            (src_dir / "parser.c").write_text(
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <string.h>\n"
+                "int parse_packet(const char *data) {\n"
+                "    char *slot = (char *)malloc(32);\n"
+                "    if (!slot) return -1;\n"
+                "    memset(slot, 0, 32);\n"
+                "    if (strncmp(data, \"TRIGGER\", 7) == 0) {\n"
+                "        free(slot);\n"
+                "        slot[0] = 0x41; /* real heap-use-after-free */\n"
+                "        return 1;\n"
+                "    }\n"
+                "    int ok = (strncmp(data, \"NORMAL\", 6) == 0) ? 42 : 0;\n"
+                "    free(slot);\n"
+                "    return ok;\n"
+                "}\n"
+                "#ifndef KRINEON_UNIT_TEST\n"
+                "int main(void) {\n"
+                "    char buf[128] = {0};\n"
+                "    size_t n = fread(buf, 1, sizeof(buf) - 1, stdin);\n"
+                "    buf[n] = '\\0';\n"
+                "    return parse_packet(buf) >= 0 ? 0 : 1;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (src_dir / "tests" / "test_parser.c").write_text(
+                "#include <assert.h>\n"
+                "int parse_packet(const char *data);\n"
+                "int main(void) {\n"
+                "    assert(parse_packet(\"NORMAL\") == 42);\n"
+                "    assert(parse_packet(\"OTHER\") == 0);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            kernel = ProofKernel(base / "kernel-state")
+            spec = TargetSpec(
+                spec_id="vuln-parser",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src_dir),
+                revision="3" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("clang", "-O0", "-g", "-fsanitize=address", "{src}/parser.c", "-o", "{out}/target"),
+                test_command=(
+                    "sh",
+                    "-c",
+                    "clang -O0 -g -DKRINEON_UNIT_TEST {src}/parser.c {src}/tests/test_parser.c -o {out}/unit && {out}/unit",
+                ),
+                benign_baseline=b"NORMAL\n",
+                pinned_test_paths=("tests/test_parser.c",),
+            )
+            kernel.registry.register(spec)
+
+            # 1. Path traversal diff -> REFUTED
+            trav_diff = b"--- /dev/null\n+++ b/../escaped.txt\n@@ -0,0 +1 @@\n+evil\n"
+            r_trav = kernel.verify(
+                "vuln-parser", OracleId.ASAN_FAULT, b"TRIGGER\n",
+                patch_diff=trav_diff, repetitions=2, require_sandbox=False,
+            )
+            self.assertEqual(r_trav.status, VerdictStatus.REFUTED, r_trav.to_dict())
+            self.assertIn("unsafe patch", r_trav.reason)
+
+            # 2. Diff editing pinned test file -> REFUTED
+            tamper_diff = (
+                b"--- a/tests/test_parser.c\n+++ b/tests/test_parser.c\n"
+                b"@@ -3,3 +3,2 @@\n int main(void) {\n-    assert(parse_packet(\"NORMAL\") == 42);\n"
+                b"     assert(parse_packet(\"OTHER\") == 0);\n"
+            )
+            r_tamper = kernel.verify(
+                "vuln-parser", OracleId.ASAN_FAULT, b"TRIGGER\n",
+                patch_diff=tamper_diff, repetitions=2, require_sandbox=False,
+            )
+            self.assertEqual(r_tamper.status, VerdictStatus.REFUTED, r_tamper.to_dict())
+            self.assertIn("unsafe patch", r_tamper.reason)
+
+            # 3. Patch-as-NOP gutting functionality -> fails pinned tests -> REFUTED
+            nop_diff = (
+                b"--- a/parser.c\n+++ b/parser.c\n"
+                b"@@ -4,13 +4,4 @@\n int parse_packet(const char *data) {\n"
+                b"-    char *slot = (char *)malloc(32);\n"
+                b"-    if (!slot) return -1;\n"
+                b"-    memset(slot, 0, 32);\n"
+                b"-    if (strncmp(data, \"TRIGGER\", 7) == 0) {\n"
+                b"-        free(slot);\n"
+                b"-        slot[0] = 0x41; /* real heap-use-after-free */\n"
+                b"-        return 1;\n"
+                b"-    }\n"
+                b"-    int ok = (strncmp(data, \"NORMAL\", 6) == 0) ? 42 : 0;\n"
+                b"-    free(slot);\n"
+                b"-    return ok;\n"
+                b"+    (void)data;\n"
+                b"+    return 0;\n"
+                b" }\n"
+            )
+            r_nop = kernel.verify(
+                "vuln-parser", OracleId.ASAN_FAULT, b"TRIGGER\n",
+                patch_diff=nop_diff, repetitions=2, require_sandbox=False,
+            )
+            self.assertEqual(r_nop.status, VerdictStatus.REFUTED, r_nop.to_dict())
+            self.assertIn("regression tests", r_nop.reason)
+
+            # 4. Real fix eliminating UAF while passing pinned upstream tests -> CONFIRMED
+            real_fix = (
+                b"--- a/parser.c\n+++ b/parser.c\n"
+                b"@@ -8,5 +8,5 @@\n"
+                b"     if (strncmp(data, \"TRIGGER\", 7) == 0) {\n"
+                b"+        slot[0] = 0x41;\n"
+                b"         free(slot);\n"
+                b"-        slot[0] = 0x41; /* real heap-use-after-free */\n"
+                b"         return 1;\n"
+                b"     }\n"
+            )
+            r_ok = kernel.verify(
+                "vuln-parser", OracleId.ASAN_FAULT, b"TRIGGER\n",
+                patch_diff=real_fix, repetitions=2, require_sandbox=False,
+            )
+            self.assertEqual(r_ok.status, VerdictStatus.CONFIRMED, r_ok.to_dict())
+            self.assertEqual(r_ok.proof_tier, ProofTier.STOCK_INGRESS)
+            self.assertEqual(r_ok.trust_boundary, TrustBoundary.LOCAL_UNISOLATED)
+            self.assertIsNone(r_ok.signature)
+            self.assertTrue(r_ok.differential_matrix["patch"]["pinnedTestsPassed"])
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required for state isolation tests")
+    def test_part_b4_cross_run_state_contamination_refuted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "stateful_repo"
+            src_dir.mkdir()
+            # Binary only triggers ASan if a poison file survived from a prior run in TMPDIR/HOME/cwd
+            (src_dir / "stateful.c").write_text(
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "static int check_and_mark(const char *path) {\n"
+                "    FILE *f = fopen(path, \"r\");\n"
+                "    if (f) { fclose(f); return 1; }\n"
+                "    f = fopen(path, \"w\");\n"
+                "    if (f) { fputs(\"poison\", f); fclose(f); }\n"
+                "    return 0;\n"
+                "}\n"
+                "int main(void) {\n"
+                "    char p1[512], p2[512];\n"
+                "    snprintf(p1, sizeof(p1), \"%s/poison.flag\", getenv(\"TMPDIR\") ? getenv(\"TMPDIR\") : \"/tmp\");\n"
+                "    snprintf(p2, sizeof(p2), \"%s/poison.flag\", getenv(\"HOME\") ? getenv(\"HOME\") : \"/tmp\");\n"
+                "    if (check_and_mark(\"poison.flag\") || check_and_mark(p1) || check_and_mark(p2)) {\n"
+                "        char *b = (char *)malloc(8); free(b); b[0] = 1;\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            kernel = ProofKernel(base / "kernel-state")
+            spec = TargetSpec(
+                spec_id="stateful-probe",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src_dir),
+                revision="4" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("clang", "-O0", "-g", "-fsanitize=address", "{src}/stateful.c", "-o", "{out}/target"),
+                benign_baseline=b"run\n",
+            )
+            kernel.registry.register(spec)
+            receipt = kernel.verify(
+                "stateful-probe", OracleId.ASAN_FAULT, b"run\n",
+                repetitions=3, require_sandbox=False,
+            )
+            self.assertEqual(receipt.status, VerdictStatus.REFUTED, receipt.to_dict())
+
+    def test_part_b5_fail_closed_when_sandbox_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "repo"
+            src_dir.mkdir()
+            kernel = ProofKernel(base / "kernel-state")
+            spec = TargetSpec(
+                spec_id="sandbox-req-target",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(src_dir),
+                revision="5" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("true",),
+                benign_baseline=b"ok",
+            )
+            kernel.registry.register(spec)
+            with mock.patch.dict(os.environ, {"KRINEON_SANDBOX": "require"}):
+                receipt = kernel.verify(
+                    "sandbox-req-target",
+                    OracleId.ASAN_FAULT,
+                    b"witness",
+                )
+            self.assertEqual(receipt.status, VerdictStatus.NOT_VERIFIED, receipt.to_dict())
+            self.assertIn("sandbox-unavailable", receipt.reason)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required for receipt signature verification")
+    def test_part_b6_completeness_microvm_web_prooftier_and_isolated_daemon(self) -> None:
+        class _MockMicroVMDriver(Driver):
+            sandbox_kind = "microvm-kvm"
+            is_isolated = True
+
+            def execute(self, request: ExecutionRequest) -> RawTelemetry:
+                if request.witness_bytes == b"syz-trigger":
+                    return RawTelemetry(
+                        exit_code=1,
+                        signal_name=None,
+                        target_pid=200,
+                        timed_out=False,
+                        vm_serial_log=b"[   2.011] BUG: KASAN: slab-use-after-free in net_rx+0x12/0x40\n",
+                        sandbox_kind=self.sandbox_kind,
+                        nonce_hex=request.nonce_hex,
+                    )
+                return RawTelemetry(
+                    exit_code=0,
+                    signal_name=None,
+                    target_pid=199,
+                    timed_out=False,
+                    vm_serial_log=b"[   0.400] guest healthy\n",
+                    sandbox_kind=self.sandbox_kind,
+                    nonce_hex=request.nonce_hex,
+                )
+
+        class _MockMultiTenantWebDriver(Driver):
+            sandbox_kind = "web-broker"
+            is_isolated = True
+
+            def execute(self, request: ExecutionRequest) -> RawTelemetry:
+                canary = f"KRINEON-CANARY-{request.nonce_hex}"
+                # Witness triggers cross-tenant leak; benign baseline returns 403 without canary
+                leaked = request.witness_bytes == b"GET /api/tenants/A/secret HTTP/1.1"
+                return RawTelemetry(
+                    exit_code=0,
+                    signal_name=None,
+                    target_pid=300,
+                    timed_out=False,
+                    web_observations={
+                        "brokerOwned": True,
+                        "isolatedSessions": True,
+                        "ownerPrincipal": "tenant-A",
+                        "actorPrincipal": "tenant-B",
+                        "verifierCanary": canary,
+                        "actorHttpStatus": 200 if leaked else 403,
+                        "actorResponseBody": f'{{"secret":"{canary}"}}' if leaked else '{"error":"forbidden"}',
+                    },
+                    sandbox_kind=self.sandbox_kind,
+                    nonce_hex=request.nonce_hex,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            kernel = ProofKernel(
+                base / "kernel-state",
+                drivers={
+                    TargetKind.KERNEL_IMAGE: _MockMicroVMDriver(),
+                    TargetKind.WEB_CONTRACT: _MockMultiTenantWebDriver(),
+                },
+            )
+            vm_spec = TargetSpec(
+                spec_id="linux-net-vm",
+                kind=TargetKind.KERNEL_IMAGE,
+                source_uri="/images/bzImage",
+                revision="a" * 64,
+                ingress=IngressSpec(kind="syz-prog"),
+                benign_baseline=b"syz-benign",
+            )
+            harness_spec = TargetSpec(
+                spec_id="fuzz-harness-only",
+                kind=TargetKind.KERNEL_IMAGE,
+                source_uri="/images/bzImage",
+                revision="b" * 64,
+                ingress=IngressSpec(kind="syz-prog", custom_harness=True),
+                benign_baseline=b"syz-benign",
+            )
+            web_spec = TargetSpec(
+                spec_id="multitenant-app",
+                kind=TargetKind.WEB_CONTRACT,
+                source_uri="https://lab.example.invalid",
+                revision="c" * 64,
+                ingress=IngressSpec(kind="http-steps"),
+                benign_baseline=b"GET /api/tenants/B/profile HTTP/1.1",
+            )
+            vm_sha = kernel.registry.register(vm_spec)
+            kernel.registry.register(harness_spec)
+            web_sha = kernel.registry.register(web_spec)
+
+            # Mechanical ProofTier downgrade for custom harness
+            self.assertEqual(harness_spec.compute_proof_tier(), ProofTier.HARNESS_ONLY)
+
+            # 1. Local same-UID daemon -> honest local-unisolated unsigned receipt
+            local_sock = base / "local.sock"
+            local_srv = VerifyAttestServer(local_sock, kernel, allowed_uids={os.getuid()}, isolated_boundary=False)
+            t1 = threading.Thread(target=local_srv.serve_forever, daemon=True)
+            t1.start()
+            try:
+                client = VerifyAttestClient(local_sock)
+                rec = client.verify("linux-net-vm", OracleId.KASAN_SPLAT, b"syz-trigger", expected_spec_sha256=vm_sha)
+                self.assertEqual(rec["status"], "confirmed")
+                self.assertEqual(rec["proofTier"], "stock-ingress")
+                self.assertEqual(rec["trustBoundary"], "local-unisolated")
+                self.assertIsNone(rec["signature"])
+            finally:
+                local_srv.shutdown()
+                local_srv.server_close()
+                local_sock.unlink(missing_ok=True)
+                t1.join(timeout=2)
+
+            # 2. Isolated Verifier daemon -> ECDSA-P256-signed receipt; tamper fails signature
+            iso_sock = base / "isolated.sock"
+            iso_srv = VerifyAttestServer(iso_sock, kernel, allowed_uids={os.getuid()}, isolated_boundary=True)
+            t2 = threading.Thread(target=iso_srv.serve_forever, daemon=True)
+            t2.start()
+            try:
+                client = VerifyAttestClient(iso_sock)
+                pub_pem = client.public_key()["publicKeyPem"]
+                self.assertEqual(len(client.list_targets()), 3)
+
+                web_rec = client.verify(
+                    "multitenant-app",
+                    OracleId.WEB_CROSS_TENANT_READ,
+                    b"GET /api/tenants/A/secret HTTP/1.1",
+                    expected_spec_sha256=web_sha,
+                    require_sandbox=True,
+                )
+                self.assertEqual(web_rec["status"], "confirmed")
+                self.assertEqual(web_rec["proofTier"], "stock-ingress")
+                self.assertEqual(web_rec["trustBoundary"], "isolated-verifier")
+                self.assertTrue(verify_receipt_signature(web_rec, pub_pem))
+
+                # Tampering any field invalidates the signature
+                tampered = dict(web_rec, proofTier="harness-only")
+                self.assertFalse(verify_receipt_signature(tampered, pub_pem))
+            finally:
+                iso_srv.shutdown()
+                iso_srv.server_close()
+                iso_sock.unlink(missing_ok=True)
+                t2.join(timeout=2)
 
 
 class Phase0ArchitectureGuardrailTests(unittest.TestCase):

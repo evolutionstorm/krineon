@@ -12,7 +12,7 @@ license = {text = "Apache-2.0"}
 [project.scripts]
 krineon = "krineon.cli:main"
 krineon-coordinator = "krineon.cli:main"
-krineon-worker = "krineon.worker_cli:main"
+krineon-verifier = "krineon.kernel.daemon:main"
 
 [tool.setuptools.packages.find]
 include = ["krineon*", "scripts*"]

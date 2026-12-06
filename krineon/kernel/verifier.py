@@ -1,0 +1,596 @@
+"""Clean-room Proof Kernel: Check(TargetSpec, OracleId, WitnessBlob, PatchBlob?).
+
+Zero imports from legacy ``scripts/``. Implements the Proof-Carrying Hermetic
+Derivation contract:
+  - Resolves TargetSpecs exclusively from the Verifier-owned TargetSpecRegistry
+  - Enforces fail-closed sandbox policy (KRINEON_SANDBOX=require)
+  - Runs identical stock ingress across benign baseline and N fresh-nonce witness runs
+  - Verifies optional path-confined PatchDiff against pinned immutable upstream tests
+  - Persists raw telemetry in a single CAS blob store
+  - Signs verdicts ONLY inside an isolated trust boundary; honestly leaves
+    local-unisolated receipts unsigned with explicit trustBoundary labeling.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from krineon.kernel.crypto import KeyVault
+from krineon.kernel.drivers import (
+    Driver,
+    ExecutionRequest,
+    LocalNativeDriver,
+    SandboxUnavailableError,
+)
+from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_oracle
+from krineon.kernel.patch import PatchError, apply_confined_diff
+from krineon.kernel.spec import (
+    Derivation,
+    KernelError,
+    OracleId,
+    ProofTier,
+    TargetKind,
+    TargetSpec,
+    TargetSpecRegistry,
+    sha256_bytes,
+    sha256_file,
+)
+
+
+class VerdictStatus(str, Enum):
+    CONFIRMED = "confirmed"
+    REFUTED = "refuted"
+    NOT_VERIFIED = "not-verified"
+
+
+class TrustBoundary(str, Enum):
+    ISOLATED_VERIFIER = "isolated-verifier"
+    LOCAL_UNISOLATED = "local-unisolated"
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+class KernelBlobStore:
+    """Single content-addressed raw telemetry store inside Verifier state."""
+
+    def __init__(self, blobs_root: Path) -> None:
+        self.blobs_root = blobs_root.expanduser().resolve()
+        self.blobs_root.mkdir(parents=True, exist_ok=True)
+        try:
+            self.blobs_root.chmod(0o700)
+        except OSError:
+            pass
+
+    def put(self, data: bytes) -> str:
+        digest = sha256_bytes(data)
+        dest = self.blobs_root / "sha256" / digest[:2] / digest
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f".{digest}.{os.getpid()}.tmp")
+            tmp.write_bytes(data)
+            try:
+                tmp.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(tmp, dest)
+        return digest
+
+    def get(self, digest: str) -> bytes:
+        path = self.blobs_root / "sha256" / digest[:2] / digest
+        return path.read_bytes()
+
+
+@dataclass(frozen=True)
+class VerdictReceipt:
+    """Immutable receipt emitted by ProofKernel.verify()."""
+
+    status: VerdictStatus
+    reason: str
+    derivation_sha256: str
+    target_spec_id: str
+    target_spec_sha256: str
+    oracle_id: OracleId
+    proof_tier: ProofTier
+    trust_boundary: TrustBoundary
+    differential_matrix: dict[str, Any]
+    telemetry_blobs: dict[str, Any]
+    created_at: str
+    signature: dict[str, str] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schemaVersion": 1,
+            "producer": "krineon-proof-kernel",
+            "status": self.status.value,
+            "reason": self.reason,
+            "derivationSha256": self.derivation_sha256,
+            "targetSpecId": self.target_spec_id,
+            "targetSpecSha256": self.target_spec_sha256,
+            "oracleId": self.oracle_id.value,
+            "proofTier": self.proof_tier.value,
+            "trustBoundary": self.trust_boundary.value,
+            "differentialMatrix": self.differential_matrix,
+            "telemetryBlobs": self.telemetry_blobs,
+            "createdAt": self.created_at,
+            "signature": self.signature,
+        }
+        return payload
+
+
+class ProofKernel:
+    """Minimal Trusted Computing Base for hermetic security proof checking."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        drivers: dict[TargetKind, Driver] | None = None,
+        trust_boundary: TrustBoundary = TrustBoundary.LOCAL_UNISOLATED,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self.state_dir = state_dir.expanduser().resolve()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.state_dir.chmod(0o700)
+        except OSError:
+            pass
+        self.registry = TargetSpecRegistry(self.state_dir / "targets")
+        self.vault = KeyVault(self.state_dir / "vault")
+        self.blobs = KernelBlobStore(self.state_dir / "blobs")
+        self.trust_boundary = trust_boundary
+        self.timeout_seconds = timeout_seconds
+        self.drivers: dict[TargetKind, Driver] = {
+            TargetKind.GIT_BUILD: LocalNativeDriver(),
+        }
+        if drivers:
+            self.drivers.update(drivers)
+
+    def _retain_telemetry(self, telemetry: RawTelemetry) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "exitCode": telemetry.exit_code,
+            "signal": telemetry.signal_name,
+            "targetPid": telemetry.target_pid,
+            "timedOut": telemetry.timed_out,
+            "sandboxKind": telemetry.sandbox_kind,
+            "stdoutSha256": self.blobs.put(telemetry.stdout),
+            "stderrSha256": self.blobs.put(telemetry.stderr),
+        }
+        if telemetry.asan_private_log:
+            record["asanPrivateLogSha256"] = self.blobs.put(telemetry.asan_private_log)
+        if telemetry.ubsan_private_log:
+            record["ubsanPrivateLogSha256"] = self.blobs.put(telemetry.ubsan_private_log)
+        if telemetry.debugger_transcript:
+            record["debuggerTranscriptSha256"] = self.blobs.put(telemetry.debugger_transcript)
+        if telemetry.vm_serial_log:
+            record["vmSerialLogSha256"] = self.blobs.put(telemetry.vm_serial_log)
+        if telemetry.web_observations:
+            record["webObservationsSha256"] = self.blobs.put(
+                json.dumps(telemetry.web_observations, sort_keys=True).encode("utf-8")
+            )
+        return record
+
+    def _materialize_source(self, spec: TargetSpec, dest_src: Path) -> None:
+        source_path = Path(spec.source_uri).expanduser().resolve()
+        if not source_path.is_dir():
+            raise KernelError(f"pinned GIT_BUILD source directory is absent: {spec.source_uri}")
+
+        if (source_path / ".git").exists() and shutil.which("git"):
+            # Materialize the exact pinned commit SHA cleanly via git archive
+            archive = subprocess.run(
+                ["git", "-C", str(source_path), "archive", "--format=tar", spec.revision],
+                capture_output=True,
+                check=False,
+                timeout=60,
+            )
+            if archive.returncode != 0:
+                diag = archive.stderr.decode("utf-8", "replace")[-500:]
+                raise KernelError(f"failed to materialize pinned git revision {spec.revision}: {diag}")
+            dest_src.mkdir(parents=True, exist_ok=True)
+            untar = subprocess.run(
+                ["tar", "-xf", "-", "-C", str(dest_src)],
+                input=archive.stdout,
+                capture_output=True,
+                check=False,
+                timeout=60,
+            )
+            if untar.returncode != 0:
+                raise KernelError("failed to extract pinned git archive")
+        else:
+            shutil.copytree(
+                source_path,
+                dest_src,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "node_modules"),
+            )
+
+        # Verify all pinned artifact digests inside the materialized tree
+        for rel, expected_digest in spec.artifact_digests:
+            candidate = (dest_src / rel).resolve()
+            candidate.relative_to(dest_src.resolve())
+            if not candidate.is_file() or candidate.is_symlink():
+                raise KernelError(f"pinned target artifact missing: {rel}")
+            actual = sha256_file(candidate)
+            if actual != expected_digest:
+                raise KernelError(
+                    f"pinned target artifact digest mismatch for {rel}: expected {expected_digest}, got {actual}"
+                )
+
+    def _run_build(self, spec: TargetSpec, src_dir: Path, out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if not spec.build_command:
+            raise KernelError(f"GIT_BUILD TargetSpec {spec.spec_id!r} requires build_command")
+        cmd = [
+            tok.replace("{src}", str(src_dir)).replace("{out}", str(out_dir))
+            for tok in spec.build_command
+        ]
+        completed = subprocess.run(
+            cmd,
+            cwd=str(src_dir),
+            capture_output=True,
+            check=False,
+            shell=False,
+            timeout=120,
+        )
+        if completed.returncode != 0:
+            diag = (completed.stderr or completed.stdout).decode("utf-8", "replace")[-1000:]
+            raise KernelError(f"target build failed: {diag.strip()}")
+        target_bin = out_dir / "target"
+        if not target_bin.is_file():
+            raise KernelError(f"build_command did not produce expected executable: {target_bin}")
+        return target_bin
+
+    def _run_pinned_tests(self, spec: TargetSpec, src_dir: Path, out_dir: Path) -> tuple[bool, str]:
+        if not spec.test_command:
+            return False, "pinned test_command is required for patch verification"
+        cmd = [
+            tok.replace("{src}", str(src_dir)).replace("{out}", str(out_dir))
+            for tok in spec.test_command
+        ]
+        completed = subprocess.run(
+            cmd,
+            cwd=str(src_dir),
+            capture_output=True,
+            check=False,
+            shell=False,
+            timeout=120,
+        )
+        if completed.returncode != 0:
+            diag = (completed.stderr or completed.stdout).decode("utf-8", "replace")[-500:]
+            return False, f"pinned upstream tests failed (rc={completed.returncode}): {diag.strip()}"
+        return True, "passed"
+
+    def _generate_nonce(self, oracle_id: OracleId) -> str:
+        if oracle_id == OracleId.CONTROLLED_PC:
+            return "0000" + secrets.token_hex(6)
+        return secrets.token_hex(16)
+
+    def _emit_receipt(
+        self,
+        *,
+        derivation: Derivation,
+        status: VerdictStatus,
+        reason: str,
+        differential_matrix: dict[str, Any],
+        telemetry_blobs: dict[str, Any],
+        trust_boundary_override: TrustBoundary | None = None,
+    ) -> VerdictReceipt:
+        effective_boundary = trust_boundary_override or self.trust_boundary
+        base = VerdictReceipt(
+            status=status,
+            reason=reason,
+            derivation_sha256=derivation.derivation_sha256(),
+            target_spec_id=derivation.target_spec.spec_id,
+            target_spec_sha256=derivation.target_spec.canonical_sha256(),
+            oracle_id=derivation.oracle_id,
+            proof_tier=derivation.target_spec.compute_proof_tier(),
+            trust_boundary=effective_boundary,
+            differential_matrix=differential_matrix,
+            telemetry_blobs=telemetry_blobs,
+            created_at=_utc_now(),
+            signature=None,
+        )
+        signature: dict[str, str] | None = None
+        if effective_boundary == TrustBoundary.ISOLATED_VERIFIER:
+            signature = self.vault.sign_receipt_payload(base.to_dict())
+        return VerdictReceipt(
+            status=base.status,
+            reason=base.reason,
+            derivation_sha256=base.derivation_sha256,
+            target_spec_id=base.target_spec_id,
+            target_spec_sha256=base.target_spec_sha256,
+            oracle_id=base.oracle_id,
+            proof_tier=base.proof_tier,
+            trust_boundary=base.trust_boundary,
+            differential_matrix=base.differential_matrix,
+            telemetry_blobs=base.telemetry_blobs,
+            created_at=base.created_at,
+            signature=signature,
+        )
+
+    def verify(
+        self,
+        spec_id: str,
+        oracle_id: OracleId,
+        witness_bytes: bytes,
+        *,
+        patch_diff: bytes | None = None,
+        repetitions: int = 2,
+        expected_spec_sha256: str | None = None,
+        require_sandbox: bool | None = None,
+        trust_boundary_override: TrustBoundary | None = None,
+    ) -> VerdictReceipt:
+        """Execute a pure-data Derivation and return an authoritative VerdictReceipt."""
+        spec = self.registry.get(spec_id, expected_sha256=expected_spec_sha256)
+        derivation = Derivation(
+            target_spec=spec,
+            oracle_id=oracle_id,
+            witness_bytes=witness_bytes,
+            patch_diff=patch_diff,
+            repetitions=repetitions,
+        )
+
+        driver = self.drivers.get(spec.kind)
+        sandbox_required = (
+            require_sandbox
+            if require_sandbox is not None
+            else os.environ.get("KRINEON_SANDBOX", "").strip().lower() == "require"
+        )
+        if driver is None:
+            return self._emit_receipt(
+                derivation=derivation,
+                status=VerdictStatus.NOT_VERIFIED,
+                reason=f"sandbox-unavailable: no driver registered for {spec.kind.value}",
+                differential_matrix={"sandboxRequired": sandbox_required},
+                telemetry_blobs={},
+                trust_boundary_override=trust_boundary_override,
+            )
+        if sandbox_required and not driver.is_isolated:
+            return self._emit_receipt(
+                derivation=derivation,
+                status=VerdictStatus.NOT_VERIFIED,
+                reason=f"sandbox-unavailable: driver {driver.sandbox_kind!r} is not sandbox-isolated",
+                differential_matrix={
+                    "sandboxRequired": True,
+                    "driverSandboxKind": driver.sandbox_kind,
+                },
+                telemetry_blobs={},
+                trust_boundary_override=trust_boundary_override,
+            )
+
+        matrix: dict[str, Any] = {
+            "baseline": None,
+            "witnessRuns": [],
+            "patch": None,
+        }
+        blobs: dict[str, Any] = {
+            "witnessSha256": self.blobs.put(witness_bytes),
+            "baseline": None,
+            "witnessRuns": [],
+            "patch": None,
+        }
+        if patch_diff is not None:
+            blobs["patchDiffSha256"] = self.blobs.put(patch_diff)
+
+        with tempfile.TemporaryDirectory(prefix="krineon-kernel-eval-") as eval_tmp:
+            eval_root = Path(eval_tmp)
+            src_dir = eval_root / "src"
+            out_dir = eval_root / "out"
+            binary_path: Path | None = None
+
+            if spec.kind == TargetKind.GIT_BUILD:
+                try:
+                    self._materialize_source(spec, src_dir)
+                    binary_path = self._run_build(spec, src_dir, out_dir)
+                except KernelError as exc:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.NOT_VERIFIED,
+                        reason=f"target-materialization-failed: {exc}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+            else:
+                src_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Counterfactual Baseline: benign baseline MUST NOT violate oracle
+            baseline_nonce = self._generate_nonce(oracle_id)
+            try:
+                base_tel = driver.execute(
+                    ExecutionRequest(
+                        target_spec=spec,
+                        work_dir=src_dir,
+                        binary_path=binary_path,
+                        witness_bytes=spec.benign_baseline,
+                        nonce_hex=baseline_nonce,
+                        timeout_seconds=self.timeout_seconds,
+                    )
+                )
+            except SandboxUnavailableError as exc:
+                return self._emit_receipt(
+                    derivation=derivation,
+                    status=VerdictStatus.NOT_VERIFIED,
+                    reason=f"sandbox-unavailable: {exc}",
+                    differential_matrix=matrix,
+                    telemetry_blobs=blobs,
+                    trust_boundary_override=trust_boundary_override,
+                )
+
+            base_eval: OracleEvaluation = evaluate_oracle(oracle_id, base_tel)
+            matrix["baseline"] = {
+                "violated": base_eval.violated,
+                "reason": base_eval.reason,
+                "details": base_eval.details,
+            }
+            blobs["baseline"] = self._retain_telemetry(base_tel)
+            if base_eval.violated:
+                return self._emit_receipt(
+                    derivation=derivation,
+                    status=VerdictStatus.REFUTED,
+                    reason=f"benign baseline already violated oracle: {base_eval.reason}",
+                    differential_matrix=matrix,
+                    telemetry_blobs=blobs,
+                    trust_boundary_override=trust_boundary_override,
+                )
+
+            # 2. Witness Runs × N with fresh independent nonces & fresh sandboxes
+            seen_pids: set[int] = set()
+            if base_tel.target_pid > 0:
+                seen_pids.add(base_tel.target_pid)
+            for idx in range(derivation.repetitions):
+                run_nonce = self._generate_nonce(oracle_id)
+                try:
+                    run_tel = driver.execute(
+                        ExecutionRequest(
+                            target_spec=spec,
+                            work_dir=src_dir,
+                            binary_path=binary_path,
+                            witness_bytes=witness_bytes,
+                            nonce_hex=run_nonce,
+                            timeout_seconds=self.timeout_seconds,
+                        )
+                    )
+                except SandboxUnavailableError as exc:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.NOT_VERIFIED,
+                        reason=f"sandbox-unavailable: {exc}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+
+                run_eval = evaluate_oracle(oracle_id, run_tel)
+                matrix["witnessRuns"].append(
+                    {
+                        "runIndex": idx,
+                        "violated": run_eval.violated,
+                        "reason": run_eval.reason,
+                        "details": run_eval.details,
+                    }
+                )
+                blobs["witnessRuns"].append(self._retain_telemetry(run_tel))
+                if run_tel.target_pid > 0:
+                    seen_pids.add(run_tel.target_pid)
+                if not run_eval.violated:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason=f"witness did not trigger oracle on run {idx}: {run_eval.reason}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+
+            # 3. Optional PatchDiff Counterfactual (confined diff + pinned immutable test suite)
+            if patch_diff is not None:
+                if spec.kind != TargetKind.GIT_BUILD:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason=f"patch verification is only supported for GIT_BUILD targets, not {spec.kind.value}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+                if not spec.test_command:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason="patch verification requires a pinned upstream test_command",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+                patched_src = eval_root / "patched_src"
+                patched_out = eval_root / "patched_out"
+                self._materialize_source(spec, patched_src)
+                try:
+                    touched = apply_confined_diff(
+                        patched_src,
+                        patch_diff,
+                        pinned_test_paths=spec.pinned_test_paths,
+                    )
+                except PatchError as exc:
+                    matrix["patch"] = {"applied": False, "error": str(exc)}
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason=f"patch rejected: {exc}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+                try:
+                    patched_bin = self._run_build(spec, patched_src, patched_out)
+                except KernelError as exc:
+                    matrix["patch"] = {"applied": True, "touchedFiles": touched, "built": False, "error": str(exc)}
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason=f"patched build failed: {exc}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+
+                patch_nonce = self._generate_nonce(oracle_id)
+                patched_tel = driver.execute(
+                    ExecutionRequest(
+                        target_spec=spec,
+                        work_dir=patched_src,
+                        binary_path=patched_bin,
+                        witness_bytes=witness_bytes,
+                        nonce_hex=patch_nonce,
+                        timeout_seconds=self.timeout_seconds,
+                    )
+                )
+                patched_eval = evaluate_oracle(oracle_id, patched_tel)
+                tests_ok, tests_reason = self._run_pinned_tests(spec, patched_src, patched_out)
+                blobs["patch"] = self._retain_telemetry(patched_tel)
+                matrix["patch"] = {
+                    "applied": True,
+                    "touchedFiles": touched,
+                    "built": True,
+                    "witnessViolatedAfterPatch": patched_eval.violated,
+                    "pinnedTestsPassed": tests_ok,
+                    "pinnedTestsReason": tests_reason,
+                }
+                if patched_eval.violated:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason=f"patch did not eliminate vulnerability: {patched_eval.reason}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+                if not tests_ok:
+                    return self._emit_receipt(
+                        derivation=derivation,
+                        status=VerdictStatus.REFUTED,
+                        reason=f"patch broke pinned upstream regression tests: {tests_reason}",
+                        differential_matrix=matrix,
+                        telemetry_blobs=blobs,
+                        trust_boundary_override=trust_boundary_override,
+                    )
+
+        return self._emit_receipt(
+            derivation=derivation,
+            status=VerdictStatus.CONFIRMED,
+            reason="differential verification passed",
+            differential_matrix=matrix,
+            telemetry_blobs=blobs,
+            trust_boundary_override=trust_boundary_override,
+        )
