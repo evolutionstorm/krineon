@@ -2279,16 +2279,11 @@ def synthesize_barrier_seeds(
     max_barriers: int = 12,
     timeout_seconds: int = 15,
 ) -> dict[str, Any]:
-    """Bridge uncovered llvm-cov branch barriers into Z3/SMT solved seeds injected into corpus/."""
+    """Extract literal and numeric barrier seeds from uncovered llvm-cov branch guards."""
     profile = require_profile(root, name)
     export_data = read_json(coverage_export)
     barriers = llvm_cov_branch_barriers(export_data, source_root.resolve())
-    try:
-        from .cpg_to_smt import build_query, extract_witness_from_c_source, run_z3
-    except ImportError:
-        from cpg_to_smt import build_query, extract_witness_from_c_source, run_z3
 
-    z3_bin = shutil.which("z3")
     seed_dir = profile_root(root, name) / "smt-seeds" / run_id()
     seed_dir.mkdir(parents=True, exist_ok=True)
     generated: list[dict[str, Any]] = []
@@ -2299,64 +2294,23 @@ def synthesize_barrier_seeds(
         if not expr:
             continue
         rel_file = str(barrier.get("file") or "")
-        src_path = (source_root.resolve() / rel_file).resolve()
-        fn_name = barrier.get("enclosingFunction")
         missing_arm = str(barrier.get("missingArm") or "true")
-        target_cond = expr if missing_arm == "true" else f"!({expr})"
         candidate_payloads: list[bytes] = []
 
-        # 1. Direct string/magic literal extraction from memcmp/strcmp guards
+        # Direct string, hex, and decimal literal extraction from branch guards
         for lit in re.findall(r'"([^"\\]{2,32})"', expr):
             candidate_payloads.append(lit.encode("utf-8"))
-        for hx in re.findall(r"\b0[xX]([0-9a-fA-F]{4,16})[uUlL]*\b", expr):
+        for hx in re.findall(r"\b0[xX]([0-9a-fA-F]{2,16})[uUlL]*\b", expr):
             val = int(hx, 16)
             width = 2 if val <= 0xFFFF else (4 if val <= 0xFFFFFFFF else 8)
             candidate_payloads.append(val.to_bytes(width, "little"))
             candidate_payloads.append(val.to_bytes(width, "big"))
-
-        # 2. Full SMT path solve via cpg_to_smt + z3 when Z3 is available
+        for dec in re.findall(r"\b([1-9][0-9]{1,9})\b", expr):
+            val = int(dec)
+            width = 2 if val <= 0xFFFF else 4
+            candidate_payloads.append(val.to_bytes(width, "little"))
+            candidate_payloads.append((val + 1).to_bytes(width, "little"))
         solved_model: dict[str, Any] | None = None
-        if z3_bin and src_path.is_file():
-            variables: list[dict[str, Any]] = []
-            if fn_name and src_path.suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}:
-                try:
-                    extracted = extract_witness_from_c_source(src_path, str(fn_name))
-                    variables = list(extracted.get("variables", []))
-                except Exception:
-                    variables = []
-            if not variables:
-                # Infer integer variables from guard identifiers
-                kw_skip = {"true", "false", "NULL", "nullptr", "sizeof", "static_cast", "if", "and", "or", "not"}
-                idents = sorted({tok for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr) if tok not in kw_skip})
-                variables = [{"name": ident, "sort": "(_ BitVec 32)"} for ident in idents[:8]]
-            if variables:
-                try:
-                    smt = build_query(
-                        {
-                            "variables": variables,
-                            "branchConditions": [target_cond],
-                        },
-                        invariant_break=False,
-                    )
-                    res = run_z3(smt, z3_bin, timeout_seconds, [v["name"] for v in variables])
-                    if res.get("verdict") == "sat" and isinstance(res.get("model"), dict):
-                        solved_model = res["model"]
-                        le_buf = bytearray()
-                        be_buf = bytearray()
-                        for v in variables:
-                            vname = v["name"]
-                            mval = solved_model.get(vname)
-                            if isinstance(mval, int):
-                                width = 8 if "64" in str(v.get("sort")) else (2 if "16" in str(v.get("sort")) else (1 if "8" in str(v.get("sort")) else 4))
-                                packed_val = mval & ((1 << (width * 8)) - 1)
-                                le_buf.extend(packed_val.to_bytes(width, "little"))
-                                be_buf.extend(packed_val.to_bytes(width, "big"))
-                        if le_buf:
-                            candidate_payloads.append(bytes(le_buf))
-                        if be_buf and bytes(be_buf) != bytes(le_buf):
-                            candidate_payloads.append(bytes(be_buf))
-                except Exception:
-                    pass
 
         seed_files: list[str] = []
         for p_idx, payload in enumerate(candidate_payloads):

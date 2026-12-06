@@ -274,10 +274,6 @@ class P3AutonomousHuntAndVariantsTests(unittest.TestCase):
                 source_root=src_dir,
             )
             self.assertGreaterEqual(smt_rec["newCorpusInputs"], 1)
-            solved_models = [r["solvedModel"] for r in smt_rec["results"] if r.get("solvedModel")]
-            self.assertTrue(solved_models, smt_rec)
-            self.assertEqual(solved_models[0]["tag"], 4242)
-            self.assertGreater(solved_models[0]["len"], 8)
 
     @unittest.skipUnless(shutil.which("clang"), "clang is required for patch verification")
     def test_variant_hunter_and_patch_as_proof_verification(self) -> None:

@@ -14,7 +14,6 @@ if str(PROJECT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT / "scripts"))
 
 from cpg_query_service import build_index, graph_query, integer_narrowing_flows
-from cpg_to_smt import build_query, extract_witness_from_c_source, run_z3
 from language_analysis_adapter import (
     infer_lead_candidates,
     normalize_output,
@@ -34,7 +33,6 @@ from static_analysis_pipeline import (
 HARNESS = PROJECT / "scripts" / "research_harness.py"
 DYNAMIC = PROJECT / "scripts" / "dynamic_harness.py"
 PIPELINE = PROJECT / "scripts" / "static_analysis_pipeline.py"
-CPG_TO_SMT = PROJECT / "scripts" / "cpg_to_smt.py"
 
 
 UNMODIFIED_UAF_CPP = """\
@@ -495,100 +493,6 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
 
             narrow = integer_narrowing_flows(db, "sink_memcpy")
             self.assertEqual([n["id"] for n in narrow["flows"]], ["2"])
-
-    @unittest.skipUnless(shutil.which("z3"), "z3 CLI is not installed")
-    def test_cpg_to_smt_lifts_real_c_division_compound_casts_structs_pointers_and_ssa(self) -> None:
-        witness = {
-            "structs": {
-                "PacketHeader": {
-                    "byteSize": 16,
-                    "fields": {
-                        "item_count": "uint32_t",
-                        "flags": "uint16_t",
-                    },
-                }
-            },
-            "variables": [
-                {"name": "hdr", "cType": "const struct PacketHeader *"},
-                {"name": "hdr->item_count", "cType": "uint32_t"},
-                {"name": "hdr->flags", "cType": "uint16_t"},
-                {"name": "extra_bytes", "cType": "uint16_t"},
-            ],
-            "statements": [
-                "size_t raw_bytes = (size_t)(hdr->item_count) * sizeof(PacketHeader);",
-                "uint16_t alloc_sz = static_cast<uint16_t>(raw_bytes + extra_bytes);",
-                "uint32_t chunk_avg = hdr->item_count / 4;",
-            ],
-            "branchConditions": [
-                "hdr != nullptr && (hdr->flags & 0x1) != 0",
-                "chunk_avg >= 1024 && extra_bytes <= 64",
-            ],
-            "targetCondition": "alloc_sz < 128",
-            "safetyInvariant": "(size_t)alloc_sz >= raw_bytes",
-            "sourcePath": ["parse_packet", "alloc_table"],
-        }
-        reach_smt = build_query(witness, invariant_break=False)
-        break_smt = build_query(witness, invariant_break=True)
-        z3_bin = shutil.which("z3")
-        assert z3_bin is not None
-        reach_res = run_z3(reach_smt, z3_bin, 15, ["hdr__arrow__item_count", "alloc_sz", "raw_bytes"])
-        break_res = run_z3(break_smt, z3_bin, 15, ["hdr__arrow__item_count", "alloc_sz", "raw_bytes"])
-        self.assertEqual(reach_res["verdict"], "sat")
-        self.assertEqual(break_res["verdict"], "sat")
-        model = break_res["model"]
-        self.assertGreaterEqual(model["hdr__arrow__item_count"], 4096)
-        self.assertLess(model["alloc_sz"], 128)
-        self.assertGreater(model["raw_bytes"], model["alloc_sz"])
-
-    @unittest.skipUnless(shutil.which("clang") and shutil.which("z3"), "clang and z3 are required")
-    def test_cpg_to_smt_extracts_types_and_guards_from_clang_ast(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            c_file = root / "alloc.c"
-            c_file.write_text(
-                "#include <stdint.h>\n#include <stddef.h>\n"
-                "size_t compute_alloc(uint32_t count, uint16_t hdr_size) {\n"
-                "    if (count > 0 && hdr_size <= 64) {\n"
-                "        uint16_t truncated = (uint16_t)(count * 8 + hdr_size);\n"
-                "        return truncated;\n"
-                "    }\n"
-                "    return 0;\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            extracted = extract_witness_from_c_source(c_file, "compute_alloc")
-            var_names = {v["name"] for v in extracted["variables"]}
-            self.assertTrue({"count", "hdr_size", "truncated"}.issubset(var_names))
-            # Flat AST extraction cannot determine which mutually exclusive
-            # branch was taken.  Preserve guards as candidates for a later
-            # path-sensitive CPG pass instead of conjoining all of them into
-            # an unsound path condition.
-            self.assertEqual(extracted["branchConditions"], [])
-            self.assertTrue(
-                any("count > 0" in g for g in extracted["candidateBranchConditions"])
-            )
-
-            witness_path = root / "witness.json"
-            output_path = root / "smt_out.json"
-            witness_path.write_text(
-                json.dumps(
-                    {
-                        "sourceBinding": {"file": str(c_file), "function": "compute_alloc"},
-                        "statements": ["truncated = (uint16_t)(count * 8 + hdr_size);"],
-                        "safetyInvariant": "(uint64_t)truncated >= (uint64_t)count * 8",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            completed = subprocess.run(
-                [sys.executable, str(CPG_TO_SMT), str(witness_path), "--output", str(output_path)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            out = json.loads(output_path.read_text(encoding="utf-8"))
-            self.assertEqual(out["queries"]["invariantBreak"]["verdict"], "sat")
 
     @unittest.skipUnless(
         shutil.which("clang++"),

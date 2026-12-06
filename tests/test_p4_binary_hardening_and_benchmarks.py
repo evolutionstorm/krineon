@@ -13,10 +13,9 @@ if str(PROJECT / "scripts") not in sys.path:
     sys.path.insert(0, str(PROJECT / "scripts"))
 
 from binary_layout_analysis import analyze, audit_mitigations
-from benchmark_runner import DEFAULT_SUITE_DIR, run_benchmark_suite
 
 BINARY_LAYOUT = PROJECT / "scripts" / "binary_layout_analysis.py"
-BENCHMARK_RUNNER = PROJECT / "scripts" / "benchmark_runner.py"
+KRINEON_CLI = PROJECT / "scripts" / "krineon"
 
 
 class P4BinaryHardeningAndBenchmarksTests(unittest.TestCase):
@@ -115,39 +114,36 @@ class P4BinaryHardeningAndBenchmarksTests(unittest.TestCase):
                 self.assertTrue(s_res["mitigations"]["pie"])
                 self.assertEqual(s_res["mitigations"]["relro"], "full")
 
-    @unittest.skipUnless(
-        shutil.which("clang") and shutil.which("clang++") and shutil.which("z3") and shutil.which("cppcheck"),
-        "clang, clang++, z3, and cppcheck are required for full 5-case benchmark suite",
-    )
-    def test_builtin_five_case_rediscovery_benchmark_suite_achieves_full_pass_scorecard(self) -> None:
-        self.assertTrue(DEFAULT_SUITE_DIR.is_dir())
+    @unittest.skipUnless(shutil.which("clang"), "clang is required for blind benchmark suite")
+    def test_blind_multifile_benchmark_cli_achieves_zero_false_promotions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            scorecard_path = Path(tmp) / "scorecard.json"
+            scorecard_path = Path(tmp) / "blind-scorecard.json"
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(BENCHMARK_RUNNER),
+                    str(KRINEON_CLI),
+                    "--compact",
+                    "benchmark",
+                    "--budget-seconds",
+                    "6",
                     "--output",
                     str(scorecard_path),
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=180,
+                timeout=120,
             )
             self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             self.assertTrue(scorecard_path.is_file())
             scorecard = json.loads(scorecard_path.read_text(encoding="utf-8"))
             summary = scorecard["summary"]
-            self.assertEqual(summary["casesTotal"], 5, scorecard)
+            self.assertEqual(summary["casesTotal"], 3, scorecard)
             self.assertEqual(summary["casesFailed"], 0, scorecard)
-            self.assertEqual(summary["casesPassed"], 5, scorecard)
-            self.assertEqual(summary["passRate"], 1.0)
-            self.assertEqual(summary["harnessCompileRate"], 1.0)
-            self.assertEqual(summary["smtSolveRate"], 1.0)
-            self.assertEqual(summary["variantRecall"], 1.0)
-            self.assertEqual(summary["patchVerificationRate"], 1.0)
-            self.assertEqual(summary["hardeningAuditAccuracy"], 1.0)
+            self.assertEqual(summary["casesPassed"], 3, scorecard)
+            self.assertEqual(summary["confirmedStockIngress"], 3, scorecard)
+            self.assertEqual(summary["falsePromotions"], 0, scorecard)
+            self.assertEqual(summary["falsePromotionRate"], 0.0, scorecard)
 
 
 if __name__ == "__main__":

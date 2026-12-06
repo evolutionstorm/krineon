@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from krineon.benchmarks import run_blind_benchmark
+from krineon.discovery import run_budgeted_hunt, run_prepass, run_repair_bundle
 from krineon.export import export_markdown, export_sarif
 from krineon.kernel import (
     IngressSpec,
@@ -149,120 +151,78 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
 def _cmd_prepass(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     source_root = Path(args.source).expanduser().resolve()
-    if not source_root.is_dir():
-        raise ValueError(f"prepass source directory does not exist: {source_root}")
-
-    manifests: list[str] = []
-    source_files: list[str] = []
-    skipped_suppressed = 0
-    leads_written = 0
-
     with CampaignStore(campaign) as store:
-        for path in sorted(source_root.rglob("*")):
-            if not path.is_file() or path.is_symlink():
-                continue
-            rel = path.relative_to(source_root).as_posix()
-            if any(part.startswith(".") or part in {"node_modules", "__pycache__", "build", "dist"} for part in path.relative_to(source_root).parts):
-                continue
-            if path.name in _MANIFEST_FILENAMES:
-                manifests.append(rel)
-                digest = hash_source_snippet(source_root, rel) or hashlib.sha256(path.read_bytes()).hexdigest()
-                active_sup = find_active_suppression(
-                    store.conn,
-                    oracle_id="manifest-review",
-                    file_path=rel,
-                    source_root=source_root,
-                )
-                if active_sup is not None:
-                    skipped_suppressed += 1
-                    continue
-                node_id = f"LEAD-{hashlib.sha256(f'manifest:{rel}:{digest}'.encode()).hexdigest()[:16]}"
-                store.upsert_node(
-                    node_id,
-                    "lead",
-                    fingerprint=digest,
-                    payload={
-                        "stage": "prepass",
-                        "oracleId": "manifest-review",
-                        "filePath": rel,
-                        "kind": "manifest",
-                    },
-                )
-                leads_written += 1
-            elif path.suffix.lower() in {".c", ".cc", ".cpp", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts"}:
-                source_files.append(rel)
-
-    _emit(
-        {
-            "stage": "prepass",
-            "source": str(source_root),
-            "manifestsFound": len(manifests),
-            "sourceFilesIndexed": len(source_files),
-            "leadsWritten": leads_written,
-            "skippedSuppressed": skipped_suppressed,
-            "manifests": manifests[:50],
-        },
-        compact=args.compact,
-    )
+        summary = run_prepass(
+            store,
+            source_root,
+            enable_external_scanners=not bool(args.offline_only),
+        )
+    _emit(summary, compact=args.compact)
     return 0
 
 
 def _cmd_hunt(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
-    source_root = Path(args.source).expanduser().resolve()
-    if not source_root.is_dir():
-        raise ValueError(f"hunt source directory does not exist: {source_root}")
+    state_dir = _kernel_state_dir(args, campaign)
+    kernel = ProofKernel(state_dir)
 
-    # Direct Python import (zero sys.executable subprocess hops)
-    import contextlib
-    import io
-
-    repo_root = Path(__file__).resolve().parents[1]
-    if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
-    from scripts.static_analysis_pipeline import main as static_pipeline_main
-
-    out_buf, err_buf = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-        rc = static_pipeline_main(["run", str(campaign), "--source", str(source_root), "--timeout", str(int(args.timeout))])
-    result: dict[str, Any] = {}
-    if rc == 0 and out_buf.getvalue().strip():
-        run_record_path = Path(out_buf.getvalue().strip().splitlines()[-1])
-        if run_record_path.is_file():
-            result = json.loads(run_record_path.read_text(encoding="utf-8"))
-    leads_recorded = 0
-    skipped_suppressed = 0
-    with CampaignStore(campaign) as store:
-        for item in result.get("leads", []) if isinstance(result, dict) else []:
-            file_path = str(item.get("file") or item.get("filePath") or "")
-            oracle_hint = str(item.get("oracleId") or item.get("ruleId") or "static-lead")
-            if file_path and find_active_suppression(
-                store.conn,
-                oracle_id=oracle_hint,
-                file_path=file_path,
-                source_root=source_root,
-            ):
-                skipped_suppressed += 1
-                continue
-            fp = hashlib.sha256(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
-            store.upsert_node(
-                f"LEAD-{fp[:16]}",
-                "lead",
-                fingerprint=fp,
-                payload={"stage": "hunt", "oracleId": oracle_hint, "filePath": file_path, "detail": item},
+    spec_ids = list(args.spec_id or [])
+    if spec_ids:
+        with CampaignStore(campaign) as store:
+            result = run_budgeted_hunt(
+                store,
+                kernel,
+                spec_ids,
+                oracle_id=OracleId(args.oracle),
+                budget_minutes=float(args.budget_minutes),
+                max_rounds=int(args.max_rounds),
+                require_sandbox=False,
             )
-            leads_recorded += 1
+        _emit(result, compact=args.compact)
+        return 0
 
-    _emit(
-        {
-            "stage": "hunt",
-            "source": str(source_root),
-            "leadsRecorded": leads_recorded,
-            "skippedSuppressed": skipped_suppressed,
-        },
-        compact=args.compact,
-    )
+    if not args.source:
+        raise ValueError("hunt requires --spec-id (compiler-native budgeted hunt) or --source")
+    source_root = Path(args.source).expanduser().resolve()
+    with CampaignStore(campaign) as store:
+        summary = run_prepass(store, source_root)
+    summary["stage"] = "hunt"
+    _emit(summary, compact=args.compact)
     return 0
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    state_dir = _kernel_state_dir(args, campaign)
+    kernel = ProofKernel(state_dir, timeout_seconds=float(args.timeout))
+    with CampaignStore(campaign) as store:
+        result = run_repair_bundle(
+            store,
+            kernel,
+            spec_id=args.spec_id,
+            oracle_id=OracleId(args.oracle),
+            witness_bytes=Path(args.witness).read_bytes(),
+            patch_bytes=Path(args.patch).read_bytes(),
+            source_root=Path(args.source).expanduser().resolve() if args.source else None,
+            output_dir=Path(args.output_dir).expanduser().resolve() if args.output_dir else None,
+            file_path=str(args.file_path or ""),
+            start_line=int(args.start_line) if args.start_line is not None else None,
+            repetitions=int(args.repetitions),
+            require_sandbox=False,
+        )
+    _emit(result, compact=args.compact)
+    return 0 if result.get("patchVerified") else 1
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    scorecard = run_blind_benchmark(budget_seconds=float(args.budget_seconds))
+    if args.output:
+        dest = Path(args.output).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(scorecard, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _emit(scorecard, compact=args.compact)
+    summary = scorecard["summary"]
+    return 0 if (summary["casesFailed"] == 0 and summary["falsePromotions"] == 0) else 1
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -483,14 +443,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--state-dir", type=Path)
     p_reg.set_defaults(func=_cmd_register_target)
 
-    p_pre = sub.add_parser("prepass", help="run fast Stage-0 manifest/source pre-pass into the DAG")
+    p_pre = sub.add_parser("prepass", help="run fast Stage-0 (<5s) manifest + structural pre-pass into the DAG")
     p_pre.add_argument("--source", required=True, type=Path)
+    p_pre.add_argument("--offline-only", action="store_true")
     p_pre.set_defaults(func=_cmd_prepass)
 
-    p_hunt = sub.add_parser("hunt", help="run stateless discovery and record non-suppressed leads")
-    p_hunt.add_argument("--source", required=True, type=Path)
+    p_hunt = sub.add_parser("hunt", help="run stateless compiler-native budgeted discovery")
+    p_hunt.add_argument("--spec-id", action="append", default=[])
+    p_hunt.add_argument("--oracle", default="asan-fault", choices=[o.value for o in OracleId])
+    p_hunt.add_argument("--budget-minutes", type=float, default=0.25)
+    p_hunt.add_argument("--max-rounds", type=int, default=3)
+    p_hunt.add_argument("--state-dir", type=Path)
+    p_hunt.add_argument("--source", type=Path)
     p_hunt.add_argument("--timeout", type=int, default=60)
     p_hunt.set_defaults(func=_cmd_hunt)
+
+    p_rep = sub.add_parser("repair", help="verify patch via ProofKernel, sweep sibling sites, and export SARIF/Markdown")
+    p_rep.add_argument("--spec-id", required=True)
+    p_rep.add_argument("--oracle", required=True, choices=[o.value for o in OracleId])
+    p_rep.add_argument("--witness", required=True, type=Path)
+    p_rep.add_argument("--patch", required=True, type=Path)
+    p_rep.add_argument("--source", type=Path)
+    p_rep.add_argument("--output-dir", type=Path)
+    p_rep.add_argument("--state-dir", type=Path)
+    p_rep.add_argument("--file-path", default="")
+    p_rep.add_argument("--start-line", type=int)
+    p_rep.add_argument("--repetitions", type=int, default=2)
+    p_rep.add_argument("--timeout", type=float, default=15.0)
+    p_rep.set_defaults(func=_cmd_repair)
+
+    p_bench = sub.add_parser("benchmark", help="run blind multi-file ground-truth benchmark suite")
+    p_bench.add_argument("--budget-seconds", type=float, default=8.0)
+    p_bench.add_argument("--output", type=Path)
+    p_bench.set_defaults(func=_cmd_benchmark)
 
     p_ver = sub.add_parser("verify", help="verify (TargetSpec, OracleId, Witness, Patch?) via ProofKernel")
     p_ver.add_argument("--spec-id", required=True)
