@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,71 @@ PROJECT = Path(__file__).resolve().parents[1]
 HARNESS = PROJECT / "scripts" / "research_harness.py"
 DYNAMIC = PROJECT / "scripts" / "dynamic_harness.py"
 FIXTURE = PROJECT / "tests" / "fixtures" / "dynamic_target.py"
-PRIMITIVE_FIXTURE = PROJECT / "tests" / "fixtures" / "primitive_probe.py"
 REALITY = PROJECT / "scripts" / "reality_runner.py"
 PRIMITIVE = PROJECT / "scripts" / "primitive_verifier.py"
+
+NATIVE_UAF_FIXTURE_C = """\
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint8_t hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+    if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (uint8_t)(c - 'A' + 10);
+    return 0;
+}
+
+__attribute__((noinline, no_sanitize("address")))
+static void alias_reclaim_write(uint8_t *slot, const uint8_t *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        slot[i] = src[i];
+    }
+}
+
+__attribute__((noinline))
+static uint8_t *alloc_slot(void) {
+    uint8_t *p = (uint8_t *)malloc(64);
+    if (p) memset(p, 0, 64);
+    return p;
+}
+
+__attribute__((noinline))
+static void free_slot(uint8_t *p) {
+    free(p);
+}
+
+__attribute__((noinline))
+static void trigger_uaf_write(uint8_t *slot, const uint8_t *chosen) {
+    uint8_t *target = slot + 16;
+    alias_reclaim_write(target, chosen, 8);
+    uint64_t val = 0;
+    memcpy(&val, chosen, sizeof(val));
+    *((volatile uint64_t *)target) = val;
+}
+
+int main(void) {
+    char mode[32] = {0};
+    char hex[128] = {0};
+    if (scanf("%31s %127s", mode, hex) != 2) return 0;
+    uint8_t chosen[8] = {0};
+    if (strlen(hex) >= 16) {
+        for (int i = 0; i < 8; ++i) {
+            chosen[i] = (uint8_t)((hex_nibble(hex[2 * i]) << 4) | hex_nibble(hex[2 * i + 1]));
+        }
+    }
+    uint8_t *slot = alloc_slot();
+    if (!slot) return 1;
+    if (strcmp(mode, "positive") != 0) {
+        free_slot(slot);
+        return 0;
+    }
+    free_slot(slot);
+    trigger_uaf_write(slot, chosen);
+    return 0;
+}
+"""
 
 
 class DynamicHarnessTests(unittest.TestCase):
@@ -365,12 +428,32 @@ class DynamicHarnessTests(unittest.TestCase):
             gate_result["missingFields"],
         )
 
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("gdb"),
+        "clang and gdb are required for out-of-band native ASan+GDB UAF primitive verification",
+    )
     def test_uaf_control_requires_chosen_bytes_allocation_identity_and_stability(self) -> None:
         _, result = self.run_input(b"UAFWRITE-reality")
         crash_id = result["fingerprint"]
-        probe = self.campaign / "evidence" / "bin" / "primitive_probe.py"
-        probe.parent.mkdir(parents=True, exist_ok=True)
-        probe.write_bytes(PRIMITIVE_FIXTURE.read_bytes())
+        src_path = self.campaign / "evidence" / "bin" / "uaf_probe.c"
+        probe_bin = self.campaign / "evidence" / "bin" / "uaf_probe"
+        src_path.parent.mkdir(parents=True, exist_ok=True)
+        src_path.write_text(NATIVE_UAF_FIXTURE_C, encoding="utf-8")
+        subprocess.run(
+            [
+                "clang",
+                "-O0",
+                "-g",
+                "-fsanitize=address",
+                "-fno-omit-frame-pointer",
+                str(src_path),
+                "-o",
+                str(probe_bin),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
         recipe = self.campaign / "evidence" / "recipes" / "primitive.json"
         recipe.parent.mkdir(parents=True, exist_ok=True)
         recipe.write_text(
@@ -378,28 +461,49 @@ class DynamicHarnessTests(unittest.TestCase):
                 {
                     "schemaVersion": 1,
                     "findingId": "FPRIM",
-                    "targetArtifacts": ["evidence/bin/primitive_probe.py"],
-                    "subjectArtifact": "evidence/bin/primitive_probe.py",
-                    "subjectArgvIndex": 1,
+                    "targetArtifacts": ["evidence/bin/uaf_probe"],
+                    "subjectArtifact": "evidence/bin/uaf_probe",
+                    "subjectArgvIndex": 0,
                     "cases": [
                         {
-                            "name": name,
-                            "command": [sys.executable, "evidence/bin/primitive_probe.py", "{challengeHex}"],
-                            "assertions": assertions,
-                        }
-                        for name, assertions in (
-                            ("baseline", [{"id": "baseline-no-write", "kind": "no-memory-write"}]),
-                            ("negative", [{"id": "negative-no-write", "kind": "no-memory-write"}]),
-                            (
-                                "positive",
-                                [{"id": "chosen-uaf-write", "kind": "controlled-write", "claim": "uaf-write"}],
-                            ),
-                        )
+                            "name": "baseline",
+                            "command": ["evidence/bin/uaf_probe"],
+                            "stdinTemplate": "baseline {challengeHex}\n",
+                            "assertions": [{"id": "baseline-no-write", "kind": "no-memory-write"}],
+                        },
+                        {
+                            "name": "negative",
+                            "command": ["evidence/bin/uaf_probe"],
+                            "stdinTemplate": "negative {challengeHex}\n",
+                            "assertions": [{"id": "negative-no-write", "kind": "no-memory-write"}],
+                        },
+                        {
+                            "name": "positive",
+                            "command": ["evidence/bin/uaf_probe"],
+                            "stdinTemplate": "positive {challengeHex}\n",
+                            "observer": {
+                                "kind": "debugger",
+                                "tool": "gdb",
+                                "commands": [
+                                    "set pagination off",
+                                    "break __asan_on_error",
+                                    "run",
+                                    "info inferiors",
+                                    "frame function trigger_uaf_write",
+                                    "x/8bx target",
+                                    "continue",
+                                ],
+                            },
+                            "assertions": [
+                                {"id": "chosen-uaf-write", "kind": "controlled-write", "claim": "uaf-write"}
+                            ],
+                        },
                     ],
                 },
                 indent=2,
             )
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )
         execution = subprocess.run(
             [
@@ -415,12 +519,15 @@ class DynamicHarnessTests(unittest.TestCase):
                 "reviewer",
                 "--repetitions",
                 "3",
+                "--challenge-bytes",
+                "8",
             ],
             check=False,
             capture_output=True,
             text=True,
+            timeout=60,
         )
-        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(execution.returncode, 0, f"stdout:\n{execution.stdout}\nstderr:\n{execution.stderr}")
         attestation = json.loads(execution.stdout)
         verified = subprocess.run(
             [

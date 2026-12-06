@@ -129,7 +129,13 @@ def public_authority(root: Path) -> dict[str, str]:
 
 
 def sign_control_file(root: Path, value: Path, signature: Path) -> dict[str, str]:
-    """Sign through the coordinator boundary, or label the local compatibility fallback."""
+    """Sign local records with explicit local-unisolated trust labeling.
+
+    Blind file-signing over KRINEON_COORDINATOR_SOCKET is disabled (Phase 0.2):
+    signing arbitrary caller-chosen campaign files does not establish a real
+    verification boundary and will be replaced by the Phase 1 Verify-and-Attest
+    daemon.
+    """
     root = root.resolve()
     value = value.resolve()
     signature_parent = signature.parent.resolve()
@@ -138,22 +144,14 @@ def sign_control_file(root: Path, value: Path, signature: Path) -> dict[str, str
     if value.is_symlink() or not value.is_file():
         raise ExperimentControlError("signing input must be a regular campaign file")
     if os.environ.get("KRINEON_COORDINATOR_SOCKET"):
-        response = _broker_request(
-            {
-                "operation": "sign",
-                "campaign": str(root),
-                "value": value.relative_to(root).as_posix(),
-                "signature": signature_parent.joinpath(signature.name).relative_to(root).as_posix(),
-            }
+        raise ExperimentControlError(
+            "blind file signing via KRINEON_COORDINATOR_SOCKET is disabled; "
+            "use local-unisolated mode or the Phase 1 Verify-and-Attest kernel"
         )
-        return {
-            "trustBoundary": "coordinator-unix-peer",
-            "signatureSha256": str(response.get("signatureSha256") or ""),
-        }
     control = ensure_authority(root)
     sign_file(Path(control["privateKey"]), value, signature)
     return {
-        "trustBoundary": "local-unisolated-compatibility",
+        "trustBoundary": "local-unisolated",
         "signatureSha256": sha256_file(signature),
     }
 

@@ -20,11 +20,14 @@ from pathlib import Path
 from typing import Any
 
 from reality_evidence import (
+    TRUSTED_SYSTEM_DEBUGGER_PREFIXES,
+    _host_pinned_debugger_allowlist,
     evaluate_assertion,
     parse_debugger_observation,
     sha256_bytes,
     sha256_file,
     trusted_debugger_binary,
+    validate_counterfactual_case_equivalence,
 )
 
 
@@ -238,17 +241,26 @@ def execute_with_debugger(
     if not isinstance(observer, dict) or observer.get("kind") != "debugger":
         raise RuntimeError("debugger assertions require observer.kind=debugger")
     kind = str(observer.get("tool") or "")
-    explicit_path = observer.get("path")
-    if explicit_path is not None:
-        debugger_candidate = Path(str(explicit_path)).expanduser()
-        if not debugger_candidate.is_absolute():
-            raise RuntimeError("observer.path must be an absolute debugger path")
-        debugger = debugger_candidate.resolve()
+    if observer.get("path") is not None:
+        raise RuntimeError(
+            "untrusted recipe may not specify observer.path; debugger discovery is host-controlled"
+        )
+    pinned = _host_pinned_debugger_allowlist(root).get(kind)
+    debugger: Path | None = None
+    if pinned is not None:
+        debugger = Path(pinned["path"])
     else:
-        located = shutil.which(kind)
-        if located is None:
-            raise RuntimeError(f"required installed debugger is unavailable: {kind}")
-        debugger = Path(located).resolve()
+        for prefix in TRUSTED_SYSTEM_DEBUGGER_PREFIXES:
+            candidate = prefix / kind
+            if candidate.is_file():
+                debugger = candidate.resolve()
+                break
+        if debugger is None:
+            located = shutil.which(kind)
+            if located is not None:
+                debugger = Path(located).resolve()
+    if debugger is None:
+        raise RuntimeError(f"required installed debugger is unavailable: {kind}")
     trusted, reason = trusted_debugger_binary(root, debugger, kind)
     if not trusted:
         raise RuntimeError(f"untrusted debugger observer {debugger}: {reason}")
@@ -457,24 +469,38 @@ def execute_case(
         raise RuntimeError(
             f"case {name} may place subjectArtifact only at argv[0] or argv[1]"
         )
+    has_controlled_pc = controlled_pc_assertion(case)
+    has_debugger_assertion = debugger_output_assertion(case)
+    has_debugger_observer = debugger_observer(case)
+    if has_debugger_observer and any("{challengeHex}" in item for item in command_value):
+        raise RuntimeError(
+            f"case {name} debugger-observed command may not interpolate {{challengeHex}} in argv; "
+            "deliver challenge payloads via stdinTemplate"
+        )
     stdin_template = str(case.get("stdinTemplate") or "")
     stdin = replace_tokens(stdin_template, challenge, name, repetition).encode()
+    run_dir = output_dir / name / f"{repetition:04d}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    asan_private_dir = run_dir / ".asan-private"
+    asan_private_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        asan_private_dir.chmod(0o700)
+    except OSError:
+        pass
+    asan_log_prefix = asan_private_dir / "asan.log"
     environment = {
         "PATH": os.environ.get("PATH", os.defpath),
         "LANG": "C",
         "LC_ALL": "C",
-        "ASAN_OPTIONS": "detect_leaks=0:symbolize=1",
+        "ASAN_OPTIONS": (
+            f"detect_leaks=0:symbolize=1:abort_on_error=1:log_path={asan_log_prefix}"
+        ),
         "KRINEON_CASE": name,
         "KRINEON_REPETITION": str(repetition),
     }
-    run_dir = output_dir / name / f"{repetition:04d}"
-    run_dir.mkdir(parents=True, exist_ok=True)
     started = time.time_ns()
     observer_record: dict[str, Any] | None = None
     trusted_observer: dict[str, Any] | None = None
-    has_controlled_pc = controlled_pc_assertion(case)
-    has_debugger_assertion = debugger_output_assertion(case)
-    has_debugger_observer = debugger_observer(case)
     if (has_controlled_pc or has_debugger_assertion) and not has_debugger_observer:
         raise RuntimeError(
             f"case {name} debugger assertions require observer.kind=debugger"
@@ -530,10 +556,27 @@ def execute_case(
         target_pid = process.pid
         observer_pid = process.pid
     finished = time.time_ns()
+    asan_log = b""
+    if target_pid > 0:
+        exact_asan_file = asan_private_dir / f"asan.log.{target_pid}"
+        if exact_asan_file.is_file() and not exact_asan_file.is_symlink():
+            asan_log = exact_asan_file.read_bytes()
+    shutil.rmtree(asan_private_dir, ignore_errors=True)
     stdout_path = run_dir / "stdout.bin"
     stderr_path = run_dir / "stderr.bin"
     stdout_path.write_bytes(stdout)
     stderr_path.write_bytes(stderr)
+    raw_block: dict[str, Any] = {
+        "stdoutPath": stdout_path.relative_to(root).as_posix(),
+        "stdoutSha256": sha256_bytes(stdout),
+        "stderrPath": stderr_path.relative_to(root).as_posix(),
+        "stderrSha256": sha256_bytes(stderr),
+    }
+    if asan_log:
+        asan_path = run_dir / "asan.bin"
+        asan_path.write_bytes(asan_log)
+        raw_block["asanLogPath"] = asan_path.relative_to(root).as_posix()
+        raw_block["asanLogSha256"] = sha256_bytes(asan_log)
     retained_observer: dict[str, Any] | None = None
     if observer_record is not None:
         observer_path = run_dir / "debugger.bin"
@@ -562,6 +605,7 @@ def execute_case(
             stdout=stdout,
             stderr=stderr,
             trusted_observer=trusted_observer,
+            asan_log=asan_log,
         )
         retained_assertions.append({
             "id": str(assertion["id"]),
@@ -587,12 +631,7 @@ def execute_case(
         "stdinSha256": sha256_bytes(stdin),
         "returnCode": return_code,
         "timedOut": timed_out,
-        "raw": {
-            "stdoutPath": stdout_path.relative_to(root).as_posix(),
-            "stdoutSha256": sha256_bytes(stdout),
-            "stderrPath": stderr_path.relative_to(root).as_posix(),
-            "stderrSha256": sha256_bytes(stderr),
-        },
+        "raw": raw_block,
         "observer": retained_observer,
         "assertions": retained_assertions,
         "passed": not timed_out and all(item["matched"] for item in retained_assertions),
@@ -616,6 +655,11 @@ def run(args: argparse.Namespace) -> int:
         "baseline", "negative", "positive"
     }:
         raise RuntimeError("recipe requires exactly baseline, negative, and positive cases")
+    equiv_errors = validate_counterfactual_case_equivalence(root, recipe)
+    if equiv_errors:
+        raise RuntimeError(
+            "recipe failed counterfactual invocation equivalence: " + ", ".join(equiv_errors)
+        )
     artifacts = artifact_manifest(root, recipe)
     target_paths = {
         safe_relative(root, str(artifact["path"])).resolve() for artifact in artifacts

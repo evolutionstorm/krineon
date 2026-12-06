@@ -261,9 +261,18 @@ def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None
 
     text = value.decode("utf-8", "replace")
     if kind == "gdb":
-        pid_matches = re.findall(
-            r"(?:process|LWP|KRINEON_TARGET_PID=)\s*(\d+)", text, re.IGNORECASE
+        inferior_matches = re.findall(
+            r"(?:^\*\s+\d+\s+process\s+(\d+)|\[Inferior\s+\d+\s+\(process\s+(\d+)\))",
+            text,
+            re.MULTILINE,
         )
+        pid_matches = [m[0] or m[1] for m in inferior_matches if m[0] or m[1]]
+        if not pid_matches:
+            pid_matches = re.findall(
+                r"(?<!child\s)(?:process|LWP|KRINEON_TARGET_PID=)\s*(\d+)",
+                text,
+                re.IGNORECASE,
+            )
         pc_matches = re.findall(
             r"^\s*(?:pc|rip|eip)\s+0x([0-9a-fA-F]+)\b",
             text,
@@ -304,17 +313,65 @@ def parse_debugger_observation(value: bytes, kind: str) -> dict[str, Any] | None
     return observation
 
 
+TRUSTED_SYSTEM_DEBUGGER_PREFIXES = (
+    Path("/usr/bin"),
+    Path("/bin"),
+    Path("/usr/local/bin"),
+    Path("/opt/homebrew/bin"),
+    Path("/nix/store"),
+    Path("/Library/Developer/CommandLineTools/usr/bin"),
+    Path("/Applications/Xcode.app/Contents/Developer/usr/bin"),
+)
+_KV_SWITCH_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=")
+
+
+def _host_pinned_debugger_allowlist(root: Path) -> dict[str, dict[str, str]]:
+    """Load optional host/verifier-configured pinned debugger allowlist."""
+    cfg_raw = os.environ.get("KRINEON_TRUSTED_DEBUGGER_ALLOWLIST", "").strip()
+    if not cfg_raw:
+        return {}
+    try:
+        cfg_path = Path(cfg_raw).expanduser().resolve(strict=True)
+    except OSError:
+        return {}
+    try:
+        cfg_path.relative_to(root.resolve())
+        return {}
+    except ValueError:
+        pass
+    if os.name == "posix":
+        st = cfg_path.stat()
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    pinned: dict[str, dict[str, str]] = {}
+    for kind, entry in data.items():
+        if (
+            kind in {"gdb", "lldb"}
+            and isinstance(entry, dict)
+            and isinstance(entry.get("path"), str)
+            and isinstance(entry.get("sha256"), str)
+            and SHA256_RE.fullmatch(entry["sha256"])
+        ):
+            pinned[kind] = {
+                "path": str(Path(entry["path"]).expanduser().resolve()),
+                "sha256": entry["sha256"].lower(),
+            }
+    return pinned
+
+
 def trusted_debugger_binary(root: Path, path: Path, kind: str) -> tuple[bool, str]:
-    """Require an installed debugger rather than a campaign-supplied observer.
+    """Require an immutable host/system debugger or host-pinned SHA-256 allowlist entry.
 
-    Package managers on supported developer hosts do not uniformly install
-    toolchains as root.  In particular, Homebrew on Apple Silicon commonly
-    installs LLDB under the developer UID.  Accept either the administrator or
-    the current effective user as owner, while still rejecting campaign-local
-    binaries and group/world-writable executables.  The runner also records the
-    debugger and version hashes, which validation recomputes.
+    User-owned binaries in writable directories (such as `/tmp`, `$HOME`, or the
+    campaign directory) are never trusted as independent observers, even if
+    owned by `os.geteuid()`.
     """
-
     try:
         resolved = path.resolve(strict=True)
         resolved.relative_to(root.resolve())
@@ -325,38 +382,175 @@ def trusted_debugger_binary(root: Path, path: Path, kind: str) -> tuple[bool, st
         return False, f"debugger is unavailable: {error}"
     if kind not in {"gdb", "lldb"} or resolved.name not in {kind, kind + ".exe"}:
         return False, "debugger kind and executable name disagree"
-    metadata = resolved.stat()
-    trust_reason = "trusted installed debugger"
-    if os.name == "posix":
-        allowed_owners = {0, os.geteuid()}
-        parent_metadata = resolved.parent.stat()
-        # Some sandboxed/user-namespace hosts expose administrator-owned
-        # installation trees through an overflow UID (commonly 65534).  Accept
-        # that mapped owner only when the executable and its non-writable
-        # installation directory have the same owner.  Writable temporary
-        # directories cannot use this exception.
-        mapped_system_owner = bool(
-            metadata.st_uid == parent_metadata.st_uid
-            and not parent_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-            and resolved.parent not in {Path("/tmp"), Path("/var/tmp"), Path("/dev/shm")}
-        )
-        if metadata.st_uid not in allowed_owners:
-            if not mapped_system_owner:
-                return False, (
-                    "debugger owner UID "
-                    f"{metadata.st_uid} is neither root nor effective UID {os.geteuid()} "
-                    "and does not match an immutable installation directory"
-                )
-            trust_reason = "trusted immutable installation with mapped system owner"
-        elif metadata.st_uid == 0:
-            trust_reason = "trusted administrator-owned debugger"
-        else:
-            trust_reason = "trusted current-user-installed debugger"
-        if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            return False, "debugger is group- or world-writable"
     if not resolved.is_file():
         return False, "debugger is not a regular file"
+
+    metadata = resolved.stat()
+    if os.name == "posix" and (metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        return False, "debugger is group- or world-writable"
+
+    # 1. Explicit host-pinned SHA-256 allowlist (must live outside campaign)
+    pinned = _host_pinned_debugger_allowlist(root).get(kind)
+    if pinned is not None:
+        if str(resolved) == pinned["path"] and sha256_file(resolved) == pinned["sha256"]:
+            return True, "trusted host-pinned debugger"
+        return False, "debugger does not match host-pinned allowlist path/sha256"
+
+    # 2. Reject temporary and home directories outright
+    for forbidden_root in (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm")):
+        try:
+            resolved.relative_to(forbidden_root.resolve())
+            return False, f"debugger resides in temporary directory {forbidden_root}"
+        except (ValueError, OSError):
+            pass
+    try:
+        home_dir = Path.home().resolve()
+        resolved.relative_to(home_dir)
+        return False, "debugger resides inside user home directory"
+    except (ValueError, OSError):
+        pass
+
+    # 3. Require an immutable system installation prefix
+    under_system_prefix = False
+    matched_prefix: Path | None = None
+    for prefix in TRUSTED_SYSTEM_DEBUGGER_PREFIXES:
+        try:
+            resolved.relative_to(prefix.resolve())
+            under_system_prefix = True
+            matched_prefix = prefix
+            break
+        except (ValueError, OSError):
+            continue
+    if not under_system_prefix:
+        return False, "debugger is outside immutable system installation prefixes"
+
+    trust_reason = "trusted immutable system debugger"
+    if os.name == "posix":
+        parent_metadata = resolved.parent.stat()
+        if parent_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False, "debugger parent directory is group- or world-writable"
+        # Accept root-owned system binaries, or rootless/user-namespace mapped
+        # immutable system trees (e.g. overflow UID 65534 matching parent dir),
+        # or macOS Homebrew under /opt/homebrew/bin (explicit system prefix).
+        mapped_system_owner = (
+            metadata.st_uid == parent_metadata.st_uid
+            and (metadata.st_uid != os.geteuid() or os.geteuid() == 0)
+        )
+        homebrew_prefix = matched_prefix == Path("/opt/homebrew/bin")
+        if metadata.st_uid == 0:
+            trust_reason = "trusted administrator-owned system debugger"
+        elif mapped_system_owner:
+            trust_reason = "trusted immutable installation with mapped system owner"
+        elif homebrew_prefix and metadata.st_uid == parent_metadata.st_uid:
+            trust_reason = "trusted immutable homebrew system debugger"
+        else:
+            return False, (
+                f"debugger owner UID {metadata.st_uid} is not root or an immutable "
+                "system installation owner"
+            )
     return True, trust_reason
+
+
+def _normalize_case_executable(root: Path, raw_cmd0: str) -> str:
+    candidate = Path(raw_cmd0)
+    if candidate.is_absolute():
+        return str(candidate.resolve())
+    if "/" in raw_cmd0:
+        try:
+            return str(safe_campaign_path(root, raw_cmd0))
+        except ValueError:
+            return raw_cmd0
+    return raw_cmd0
+
+
+def validate_counterfactual_case_equivalence(
+    root: Path,
+    recipe: dict[str, Any],
+) -> list[str]:
+    """Ensure baseline, negative, and positive invoke the exact same command skeleton.
+
+    Prevents recipes from passing different helper scripts, extra arguments, or
+    mode flags (e.g. `--mode=noop` vs `--mode=echo`) across control and positive
+    cases, and forbids `{challengeHex}` in debugger-observed command argv.
+    """
+    errors: list[str] = []
+    cases = recipe.get("cases")
+    if not isinstance(cases, list):
+        return ["cases:invalid"]
+    by_name = {
+        str(case.get("name")): case
+        for case in cases
+        if isinstance(case, dict) and str(case.get("name")) in SAFE_CASES
+    }
+    if set(by_name) != SAFE_CASES:
+        return ["cases:baseline-negative-positive-exact"]
+
+    subject_index = recipe.get("subjectArgvIndex")
+    if not isinstance(subject_index, int) or subject_index < 0:
+        subject_index = 0
+
+    cwds: set[str] = set()
+    executables: set[str] = set()
+    subject_tokens: set[str] = set()
+    lengths: set[int] = set()
+    commands: dict[str, list[str]] = {}
+
+    for name in sorted(SAFE_CASES):
+        case = by_name[name]
+        cwds.add(str(case.get("cwd") or "."))
+        cmd = case.get("command")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(t, str) and t for t in cmd):
+            errors.append(f"cases.{name}:invalid-command")
+            continue
+        commands[name] = cmd
+        lengths.add(len(cmd))
+        executables.add(_normalize_case_executable(root, cmd[0]))
+        if subject_index < len(cmd):
+            subject_tokens.add(cmd[subject_index])
+
+        observer = case.get("observer")
+        if isinstance(observer, dict) and observer.get("kind") == "debugger":
+            if observer.get("path") is not None:
+                errors.append(f"cases.{name}:observer-path-forbidden")
+            if any("{challengeHex}" in token for token in cmd):
+                errors.append(f"cases.{name}:debugger-argv-challenge-forbidden")
+
+    if len(cwds) > 1:
+        errors.append("cases:divergent-cwd")
+    if len(executables) > 1:
+        errors.append("cases:divergent-executable")
+    if len(subject_tokens) > 1:
+        errors.append("cases:divergent-subject-arg")
+    if len(lengths) > 1:
+        errors.append("cases:divergent-argv-length")
+
+    if len(commands) == 3 and len(lengths) == 1:
+        arity = next(iter(lengths))
+        ordered_cmds = [commands["baseline"], commands["negative"], commands["positive"]]
+        varying_positional_slots = 0
+        flag_value_indices: set[int] = set()
+        for idx in range(arity):
+            tokens_at_idx = [cmd[idx] for cmd in ordered_cmds]
+            is_flag = any(tok.startswith("-") for tok in tokens_at_idx)
+            is_kv_switch = any(bool(_KV_SWITCH_RE.match(tok)) for tok in tokens_at_idx)
+            if is_flag:
+                if len(set(tokens_at_idx)) > 1:
+                    errors.append(f"cases:divergent-flag-at-{idx}")
+                # If flag has no inline `=`, its immediate operand must also match
+                if idx + 1 < arity and all("=" not in tok for tok in tokens_at_idx):
+                    flag_value_indices.add(idx + 1)
+            elif is_kv_switch:
+                if len(set(tokens_at_idx)) > 1:
+                    errors.append(f"cases:divergent-mode-switch-at-{idx}")
+            elif idx in flag_value_indices:
+                if len(set(tokens_at_idx)) > 1:
+                    errors.append(f"cases:divergent-flag-value-at-{idx}")
+            elif idx > subject_index and len(set(tokens_at_idx)) > 1:
+                varying_positional_slots += 1
+        if varying_positional_slots > 1:
+            errors.append("cases:divergent-positional-argv")
+
+    return list(dict.fromkeys(errors))
 
 
 def _allocation(value: Any) -> dict[str, Any] | None:
@@ -396,6 +590,7 @@ def evaluate_assertion(
     stdout: bytes,
     stderr: bytes,
     trusted_observer: dict[str, Any] | None = None,
+    asan_log: bytes = b"",
 ) -> tuple[bool, dict[str, Any]]:
     """Recompute one assertion from raw process observations."""
 
@@ -482,112 +677,16 @@ def evaluate_assertion(
             "crashedSignal": trusted_observer.get("crashedSignal"),
         }
 
-    observation = json_observation(stdout)
-    if observation is None:
-        return _evaluate_native_sanitizer_or_debugger_assertion(
-            assertion,
-            return_code=return_code,
-            process_id=process_id,
-            challenge_hex=challenge_hex,
-            stdout=stdout,
-            stderr=stderr,
-            trusted_observer=trusted_observer,
-        )
-    if observation.get("targetPid") != process_id:
-        return False, {
-            "error": "observation targetPid does not identify the launched process",
-            "targetPid": observation.get("targetPid"),
-            "launchedPid": process_id,
-        }
-    if kind == "no-memory-write":
-        observed = observation.get("writeObserved") is True
-        return not observed, {"writeObserved": observed}
-    if kind == "no-memory-read":
-        observed = observation.get("readObserved") is True
-        return not observed, {"readObserved": observed}
-    if kind == "no-pointer-disclosure":
-        observed = observation.get("pointerDisclosed") is True
-        return not observed, {"pointerDisclosed": observed}
-    if kind in {"controlled-read", "pointer-disclosure"}:
-        canary = _allocation(observation.get("canaryAllocation"))
-        disclosure = observation.get("read" if kind == "controlled-read" else "disclosure")
-        if canary is None or not isinstance(disclosure, dict):
-            return False, {"error": "canary allocation or disclosure observation is incomplete"}
-        canary_hex = str(observation.get("canaryHex") or "").lower()
-        bytes_hex = str(disclosure.get("bytesHex") or "").lower()
-        try:
-            leaked = bytes.fromhex(bytes_hex)
-            challenge = bytes.fromhex(challenge_hex)
-        except ValueError:
-            return False, {"error": "canary or disclosed bytes are not hexadecimal"}
-        challenge_ok = canary_hex == challenge_hex.lower() and challenge in leaked
-        address = integer_address(disclosure.get("address"))
-        if address is None:
-            return False, {"error": "disclosure address is invalid"}
-        bounds_ok = canary["address"] <= address and (
-            address + len(challenge) <= canary["address"] + canary["size"]
-        )
-        pointer_ok = True
-        pointer_value = None
-        if kind == "pointer-disclosure":
-            pointer_value = integer_address(disclosure.get("pointerValue"))
-            pointer_ok = pointer_value == canary["address"]
-            pointer_size = int(assertion.get("pointerBytes", 8))
-            if pointer_size not in {4, 8}:
-                return False, {"error": "pointerBytes must be 4 or 8"}
-            if pointer_value is not None:
-                encoded = pointer_value.to_bytes(pointer_size, "little", signed=False)
-                pointer_ok = pointer_ok and (encoded in leaked or encoded[::-1] in leaked)
-        return challenge_ok and bounds_ok and pointer_ok, {
-            "claim": kind,
-            "challengeCanaryMatched": challenge_ok,
-            "boundsMatched": bounds_ok,
-            "pointerMatched": pointer_ok,
-            "pointerValue": pointer_value,
-            "canaryAllocation": canary,
-            "readAddress": address,
-            "disclosedBytesSha256": sha256_bytes(leaked),
-            "challengeHex": challenge_hex.lower(),
-        }
-    if kind == "controlled-write":
-        original = _allocation(observation.get("originalAllocation"))
-        replacement = _allocation(observation.get("replacementAllocation"))
-        write = observation.get("write")
-        claim = str(assertion.get("claim") or "controlled-write")
-        if original is None or not isinstance(write, dict):
-            return False, {"error": "allocation or write observation is incomplete"}
-        address = integer_address(write.get("address"))
-        before_hex = str(write.get("beforeHex") or "").lower()
-        after_hex = str(write.get("afterHex") or "").lower()
-        if address is None:
-            return False, {"error": "write address is invalid"}
-        challenge = challenge_hex.lower()
-        bounds_ok = original["address"] <= address
-        bounds_ok = bounds_ok and address + len(bytes.fromhex(challenge)) <= (
-            original["address"] + original["size"]
-        )
-        bytes_ok = after_hex == challenge and before_hex != after_hex
-        identity_ok = True
-        if claim == "uaf-write":
-            identity_ok = bool(
-                replacement
-                and replacement["address"] == original["address"]
-                and replacement["allocationId"] != original["allocationId"]
-                and replacement["generation"] != original["generation"]
-            )
-        return bounds_ok and bytes_ok and identity_ok, {
-            "claim": claim,
-            "boundsMatched": bounds_ok,
-            "chosenBytesMatched": bytes_ok,
-            "allocationIdentityMatched": identity_ok,
-            "originalAllocation": original,
-            "replacementAllocation": replacement,
-            "writeAddress": address,
-            "beforeHex": before_hex,
-            "afterHex": after_hex,
-            "challengeHex": challenge,
-        }
-    return False, {"error": f"unsupported assertion kind: {kind}"}
+    return _evaluate_native_sanitizer_or_debugger_assertion(
+        assertion,
+        return_code=return_code,
+        process_id=process_id,
+        challenge_hex=challenge_hex,
+        stdout=stdout,
+        stderr=stderr,
+        trusted_observer=trusted_observer,
+        asan_log=asan_log,
+    )
 
 
 def _challenge_in_debugger(
@@ -649,8 +748,9 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
     stdout: bytes,
     stderr: bytes,
     trusted_observer: dict[str, Any] | None,
+    asan_log: bytes = b"",
 ) -> tuple[bool, dict[str, Any]]:
-    """Evaluate memory/disclosure assertions directly from ASan stderr + trusted debugger/output."""
+    """Evaluate memory/disclosure assertions strictly from isolated ASan log + trusted debugger."""
     kind = str(assertion.get("kind") or "")
     challenge_lower = challenge_hex.lower()
     try:
@@ -668,7 +768,11 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
                 "launchedPid": process_id,
             }
 
-    asan = parse_asan_observation(stderr)
+    # Parse ASan strictly from Verifier-private `ASAN_OPTIONS=log_path` file
+    # (never raw target `stderr`) to prevent stderr-echo spoofing.
+    asan = parse_asan_observation(asan_log) if asan_log else None
+    if asan is not None:
+        asan["source"] = "asan-private-log"
     if asan is not None and asan.get("targetPid") != process_id:
         return False, {
             "error": "ASan report PID does not identify the launched process",
@@ -684,6 +788,8 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
         if return_code is not None
         else (trusted_observer.get("targetReturnCode") if isinstance(trusted_observer, dict) else None)
     )
+    if asan is not None and effective_rc == 0 and not debugger_crashed:
+        return False, {"error": "ASan report conflicts with clean exit code 0"}
 
     if kind == "no-memory-write":
         clean_exit = effective_rc == 0 and asan is None and not debugger_crashed
@@ -726,7 +832,9 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
     if kind == "controlled-write":
         claim = str(assertion.get("claim") or "controlled-write")
         if asan is None and trusted_observer is None:
-            return False, {"error": "stdout has no JSON observation"}
+            return False, {
+                "error": "controlled-write requires out-of-band ASan private log or trusted debugger telemetry"
+            }
         dbg_matched = False
         dbg_locus = ""
 
@@ -810,6 +918,10 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
         return False, {"error": "trusted debugger did not observe before!=after challenge write"}
 
     if kind in {"controlled-read", "pointer-disclosure"}:
+        if asan is None and trusted_observer is None:
+            return False, {
+                "error": f"{kind} requires out-of-band ASan private log or trusted debugger telemetry"
+            }
         in_stdout_raw = challenge_bytes in stdout
         in_stdout_hex = challenge_lower.encode("ascii") in stdout.lower()
         dbg_matched, dbg_locus = _challenge_in_debugger(
@@ -818,8 +930,6 @@ def _evaluate_native_sanitizer_or_debugger_assertion(
             access_size=asan.get("accessSize") if isinstance(asan, dict) else None,
         )
         if not (in_stdout_raw or in_stdout_hex or dbg_matched):
-            if asan is None and trusted_observer is None and not stdout:
-                return False, {"error": "stdout has no JSON observation"}
             return False, {"error": "disclosed output/debugger state did not contain challenge canary"}
 
         challenge_ok = True
@@ -968,6 +1078,8 @@ def validate_attestation(
         for case in recipe_cases
         if isinstance(case, dict) and case.get("name")
     } if isinstance(recipe_cases, list) else {}
+    if recipe_record:
+        errors.extend(validate_counterfactual_case_equivalence(root, recipe_record))
     cases = record.get("cases")
     if not isinstance(cases, dict) or set(cases) != SAFE_CASES:
         errors.append("cases:baseline-negative-positive-exact")
@@ -1051,6 +1163,15 @@ def validate_attestation(
                 errors.append(prefix + ":stdout-hash")
             if sha256_bytes(stderr) != raw.get("stderrSha256"):
                 errors.append(prefix + ":stderr-hash")
+            asan_log = b""
+            if raw.get("asanLogPath") is not None:
+                try:
+                    asan_log_path = safe_campaign_path(root, raw.get("asanLogPath"))
+                    asan_log = asan_log_path.read_bytes()
+                    if sha256_bytes(asan_log) != raw.get("asanLogSha256"):
+                        errors.append(prefix + ":asan-log-hash")
+                except (OSError, ValueError):
+                    errors.append(prefix + ":asan-log-missing")
             controlled_pc_required = any(
                 value.get("kind") == "controlled-pc"
                 for value in assertions_by_id.values()
@@ -1141,6 +1262,7 @@ def validate_attestation(
                     stdout=stdout,
                     stderr=stderr,
                     trusted_observer=trusted_observer,
+                    asan_log=asan_log,
                 )
                 retained = recorded_by_id.get(assertion_id, {})
                 if retained.get("matched") is not matched or retained.get("observed") != observed:

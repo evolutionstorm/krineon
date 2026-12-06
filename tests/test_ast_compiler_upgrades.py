@@ -268,33 +268,40 @@ def test_cpg_lifter_emits_reachability_and_invariant_break_queries() -> None:
 def test_controlled_read_and_pointer_disclosure_require_challenge_canary() -> None:
     challenge = "4142434445464748"
     pid = 4242
-    read = {
+    # Phase 0.3: target-authored stdout JSON self-reports must be rejected
+    read_json = {
         "targetPid": pid,
         "canaryAllocation": allocation(0x1000),
         "canaryHex": challenge,
         "read": {"address": "0x1000", "bytesHex": challenge},
     }
-    matched, observed = evaluate_assertion(
+    matched, _ = evaluate_assertion(
         {"id": "read", "kind": "controlled-read"}, return_code=0,
         process_id=pid, challenge_hex=challenge,
-        stdout=(json.dumps(read) + "\n").encode(), stderr=b"",
+        stdout=(json.dumps(read_json) + "\n").encode(), stderr=b"",
+    )
+    assert not matched
+
+    # Out-of-band ASan private log READ telemetry + disclosed raw canary passes
+    asan_read_log = (
+        f"=={pid}==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000001000\n"
+        f"READ of size 8 at 0x602000001000 thread T0\n"
+        f"0x602000001000 is located 0 bytes to the right of 16-byte region [0x602000000ff0,0x602000001000)\n"
+    ).encode("utf-8")
+    matched, observed = evaluate_assertion(
+        {"id": "read", "kind": "controlled-read"}, return_code=-6,
+        process_id=pid, challenge_hex=challenge,
+        stdout=bytes.fromhex(challenge), stderr=b"",
+        asan_log=asan_read_log,
     )
     assert matched and observed["challengeCanaryMatched"]
 
-    pointer = 0x1000
-    disclosure = {
-        "targetPid": pid,
-        "canaryAllocation": allocation(pointer),
-        "canaryHex": challenge,
-        "disclosure": {
-            "address": hex(pointer), "pointerValue": hex(pointer),
-            "bytesHex": pointer.to_bytes(8, "little").hex() + challenge,
-        },
-    }
+    pointer = 0x602000001000
     matched, observed = evaluate_assertion(
         {"id": "pointer", "kind": "pointer-disclosure", "pointerBytes": 8},
-        return_code=0, process_id=pid, challenge_hex=challenge,
-        stdout=(json.dumps(disclosure) + "\n").encode(), stderr=b"",
+        return_code=-6, process_id=pid, challenge_hex=challenge,
+        stdout=pointer.to_bytes(8, "little") + bytes.fromhex(challenge), stderr=b"",
+        asan_log=asan_read_log,
     )
     assert matched and observed["pointerMatched"]
 

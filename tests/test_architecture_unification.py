@@ -12,7 +12,12 @@ import pytest
 from krineon.coordinator.broker import SigningBroker
 from krineon.store.dag import initialize, link_nodes, put_blob, search_nodes, upsert_node
 from krineon.worker_cli import ALLOWED, _command
-from scripts.experiment_control import public_authority, sign_control_file, verify_file
+from scripts.experiment_control import (
+    ExperimentControlError,
+    public_authority,
+    sign_control_file,
+    verify_file,
+)
 from scripts.krineon_sdk import main as sdk_main
 from scripts.research_harness import provision_workspace
 
@@ -112,12 +117,19 @@ def test_signing_broker_keeps_private_key_out_of_client_response(
     try:
         authority = public_authority(campaign)
         signature = campaign / "record.sig"
-        result = sign_control_file(campaign, value, signature)
         assert "privateKey" not in authority
-        assert result["trustBoundary"] == "coordinator-unix-peer"
-        assert verify_file(campaign / authority["publicKey"], value, signature)
+        # Phase 0.2: blind caller-file signing over the socket is disabled
+        with pytest.raises(ExperimentControlError):
+            sign_control_file(campaign, value, signature)
+        assert not signature.exists()
     finally:
         server.shutdown()
         server.server_close()
         endpoint.unlink(missing_ok=True)
         thread.join(timeout=2)
+
+    monkeypatch.delenv("KRINEON_COORDINATOR_SOCKET", raising=False)
+    local_signature = campaign / "record-local.sig"
+    local_result = sign_control_file(campaign, value, local_signature)
+    assert local_result["trustBoundary"] == "local-unisolated"
+    assert verify_file(campaign / authority["publicKey"], value, local_signature)

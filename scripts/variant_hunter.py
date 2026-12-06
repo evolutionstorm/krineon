@@ -483,6 +483,91 @@ def _run_step(cmd: list[str], cwd: Path, timeout: int) -> dict[str, Any]:
     }
 
 
+_FORBIDDEN_PATCH_DIRS = frozenset(
+    {"test", "tests", "spec", "specs", "__tests__", ".github", ".gitlab"}
+)
+_FORBIDDEN_PATCH_FILES = frozenset(
+    {"CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build", "pyproject.toml", "setup.py"}
+)
+
+
+def _is_forbidden_patch_target(rel_path: Path) -> bool:
+    parts = [part.lower() for part in rel_path.parts]
+    if any(part in _FORBIDDEN_PATCH_DIRS for part in parts[:-1]):
+        return True
+    name = rel_path.name
+    lower_name = name.lower()
+    if name in _FORBIDDEN_PATCH_FILES:
+        return True
+    if lower_name.startswith("test_") or ".test." in lower_name or lower_name.endswith("_test" + rel_path.suffix.lower()):
+        return True
+    return False
+
+
+def _validate_confined_patch(
+    work: Path,
+    patch_path: Path,
+    *,
+    allow_test_edits: bool = False,
+) -> tuple[bool, str, list[str]]:
+    """Reject path traversal, symlinks, and test/build edits before applying a unified diff."""
+    work_root = work.resolve()
+    try:
+        raw_text = patch_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"unsafe patch: unreadable diff ({exc})", []
+
+    touched: list[str] = []
+    for line in raw_text.splitlines():
+        if re.match(r"^(?:new|old) file mode 120000\b", line):
+            return False, "unsafe patch: symlink mode (120000) is forbidden", []
+        candidates: list[str] = []
+        if line.startswith(("--- ", "+++ ")):
+            token = line[4:].split("\t", 1)[0].strip()
+            if token and token != "/dev/null":
+                candidates.append(token)
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            token = line.split(" ", 2)[2].strip()
+            if token:
+                candidates.append(token)
+        elif line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4:
+                candidates.extend(parts[2:4])
+
+        for raw_target in candidates:
+            if "\x00" in raw_target:
+                return False, "unsafe patch: NUL byte in diff path", []
+            stripped = raw_target
+            if stripped.startswith(("a/", "b/")):
+                stripped = stripped[2:]
+            if not stripped or stripped.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:[\\/]", stripped):
+                return False, f"unsafe patch: absolute path forbidden ({raw_target})", []
+            rel = Path(stripped)
+            if ".." in rel.parts:
+                return False, f"unsafe patch: path traversal forbidden ({raw_target})", []
+            # Walk components to ensure no existing symlink redirects outside work_root
+            cursor = work_root
+            for part in rel.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    return False, f"unsafe patch: symlink target forbidden ({raw_target})", []
+            resolved = (work_root / rel).resolve()
+            try:
+                resolved.relative_to(work_root)
+            except ValueError:
+                return False, f"unsafe patch: path escapes work directory ({raw_target})", []
+            if not allow_test_edits and _is_forbidden_patch_target(rel):
+                return False, f"unsafe patch: modifying test or build file is forbidden ({rel.as_posix()})", []
+            posix_rel = rel.as_posix()
+            if posix_rel not in touched:
+                touched.append(posix_rel)
+
+    if not touched:
+        return False, "unsafe patch: diff touches no valid paths", []
+    return True, "", touched
+
+
 def verify_patch_fix(
     source_root: Path,
     *,
@@ -491,6 +576,7 @@ def verify_patch_fix(
     repro_command: list[str],
     test_command: list[str] | None = None,
     timeout_seconds: int = 120,
+    allow_test_edits: bool = False,
 ) -> dict[str, Any]:
     """Verify in an isolated copy that a candidate patch fixes the reproducer with zero regressions."""
     src = source_root.expanduser().resolve()
@@ -507,6 +593,21 @@ def verify_patch_fix(
         def _expand(argv: list[str]) -> list[str]:
             return [tok.replace("{work}", str(work)) for tok in argv]
 
+        # 0. Validate unified diff confinement before building or applying
+        patch_safe, patch_err, touched_files = _validate_confined_patch(
+            work, patch_path, allow_test_edits=allow_test_edits
+        )
+        if not patch_safe:
+            return {
+                "schemaVersion": 1,
+                "producer": "krineon-patch-verifier",
+                "verified": False,
+                "patchApplied": False,
+                "rootCauseConfirmedByPatch": False,
+                "error": patch_err,
+                "patchSha256": sha256_file(patch_path),
+            }
+
         # 1. Confirm unpatched build + reproducer actually fails/crashes
         unpatched_build = _run_step(_expand(build_command), work, timeout_seconds)
         if unpatched_build["returnCode"] != 0:
@@ -514,6 +615,8 @@ def verify_patch_fix(
                 "schemaVersion": 1,
                 "producer": "krineon-patch-verifier",
                 "verified": False,
+                "patchApplied": False,
+                "rootCauseConfirmedByPatch": False,
                 "error": "unpatched baseline build failed",
                 "unpatchedBuild": unpatched_build,
             }
@@ -523,14 +626,18 @@ def verify_patch_fix(
             or unpatched_repro["fault"]["memorySafety"] is True
         )
 
-        # 2. Apply patch cleanly
+        # 2. Apply validated path-confined patch cleanly (never --unsafe-paths)
         apply_res: dict[str, Any]
         patch_bin = shutil.which("patch")
         git_bin = shutil.which("git")
         if patch_bin:
-            apply_res = _run_step([patch_bin, "-p1", "--batch", "-i", str(patch_path)], work, 30)
+            apply_res = _run_step(
+                [patch_bin, "-p1", "--batch", "--no-backup-if-mismatch", "-i", str(patch_path)],
+                work,
+                30,
+            )
         elif git_bin:
-            apply_res = _run_step([git_bin, "apply", "--unsafe-paths", str(patch_path)], work, 30)
+            apply_res = _run_step([git_bin, "apply", str(patch_path)], work, 30)
         else:
             raise RuntimeError("neither patch nor git is installed to apply unified diffs")
         if apply_res["returnCode"] != 0:
@@ -538,12 +645,14 @@ def verify_patch_fix(
                 "schemaVersion": 1,
                 "producer": "krineon-patch-verifier",
                 "verified": False,
+                "patchApplied": False,
+                "rootCauseConfirmedByPatch": False,
                 "error": "patch failed to apply cleanly",
                 "patchSha256": sha256_file(patch_path),
                 "applyResult": apply_res,
             }
 
-        # 3. Rebuild patched tree and confirm reproducer is fixed + tests stay green
+        # 3. Rebuild patched tree and confirm reproducer is fixed + pinned regression tests pass
         patched_build = _run_step(_expand(build_command), work, timeout_seconds)
         patched_repro = (
             _run_step(_expand(repro_command), work, timeout_seconds)
@@ -560,18 +669,30 @@ def verify_patch_fix(
             and patched_repro["returnCode"] == 0
             and patched_repro["fault"]["memorySafety"] is False
         )
-        tests_passed = True if patched_tests is None else patched_tests["returnCode"] == 0
-        verified = baseline_reproduced and patched_build["returnCode"] == 0 and repro_eliminated and tests_passed
+        tests_provided = bool(test_command)
+        tests_passed = bool(patched_tests is not None and patched_tests["returnCode"] == 0)
+        verified = (
+            baseline_reproduced
+            and patched_build["returnCode"] == 0
+            and repro_eliminated
+            and tests_provided
+            and tests_passed
+        )
 
-        return {
+        result: dict[str, Any] = {
             "schemaVersion": 1,
             "producer": "krineon-patch-verifier",
             "verifiedAt": utc_now(),
-            "patch": {"path": str(patch_path), "sha256": sha256_file(patch_path)},
+            "patch": {
+                "path": str(patch_path),
+                "sha256": sha256_file(patch_path),
+                "touchedFiles": touched_files,
+            },
             "baselineReproduced": baseline_reproduced,
             "patchApplied": True,
             "patchedBuildPassed": patched_build["returnCode"] == 0,
             "reproducerEliminated": repro_eliminated,
+            "regressionTestsProvided": tests_provided,
             "regressionTestsPassed": tests_passed,
             "rootCauseConfirmedByPatch": verified,
             "verified": verified,
@@ -579,6 +700,9 @@ def verify_patch_fix(
             "patchedRepro": patched_repro,
             "patchedTests": patched_tests,
         }
+        if not tests_provided:
+            result["error"] = "test_command is required to prevent patch-as-NOP bypass"
+        return result
 
 
 def build_parser() -> argparse.ArgumentParser:

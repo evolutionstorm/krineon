@@ -96,7 +96,7 @@ class RealityDebuggerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 debugger_commands({"commands": commands}, **common)
 
-    def test_user_owned_debugger_is_trusted_but_campaign_copy_is_not(self) -> None:
+    def test_user_owned_temp_debugger_is_rejected_and_host_pinned_or_system_is_trusted(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             campaign = base / "campaign"
@@ -105,10 +105,9 @@ class RealityDebuggerTests(unittest.TestCase):
             installed.parent.mkdir(parents=True)
             installed.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             installed.chmod(0o755)
+            # Phase 0.3: unpinned user-owned binaries in /tmp are rejected
             trusted, reason = trusted_debugger_binary(campaign, installed, "gdb")
-            self.assertTrue(trusted, reason)
-            if os.geteuid() != 0:
-                self.assertIn("current-user-installed", reason)
+            self.assertFalse(trusted, reason)
 
             campaign_copy = campaign / "gdb"
             campaign_copy.write_bytes(installed.read_bytes())
@@ -121,6 +120,40 @@ class RealityDebuggerTests(unittest.TestCase):
             trusted, reason = trusted_debugger_binary(campaign, installed, "gdb")
             self.assertFalse(trusted)
             self.assertIn("group- or world-writable", reason)
+
+            # Host-pinned SHA-256 allowlist outside campaign is trusted
+            installed.chmod(0o755)
+            import hashlib
+            allowlist = base / "host-debuggers.json"
+            allowlist.write_text(
+                json.dumps(
+                    {
+                        "gdb": {
+                            "path": str(installed.resolve()),
+                            "sha256": hashlib.sha256(installed.read_bytes()).hexdigest(),
+                        }
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            allowlist.chmod(0o600)
+            old_env = os.environ.get("KRINEON_TRUSTED_DEBUGGER_ALLOWLIST")
+            os.environ["KRINEON_TRUSTED_DEBUGGER_ALLOWLIST"] = str(allowlist)
+            try:
+                trusted, reason = trusted_debugger_binary(campaign, installed, "gdb")
+                self.assertTrue(trusted, reason)
+                self.assertIn("host-pinned", reason)
+            finally:
+                if old_env is None:
+                    os.environ.pop("KRINEON_TRUSTED_DEBUGGER_ALLOWLIST", None)
+                else:
+                    os.environ["KRINEON_TRUSTED_DEBUGGER_ALLOWLIST"] = old_env
+
+            system_gdb = shutil.which("gdb")
+            if system_gdb:
+                trusted, reason = trusted_debugger_binary(campaign, Path(system_gdb), "gdb")
+                self.assertTrue(trusted, reason)
 
     @unittest.skipUnless(shutil.which("gdb"), "GDB is not installed")
     def test_gdb_observer_accepts_stdin_custom_commands_and_mixed_assertions(self) -> None:

@@ -23,6 +23,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
@@ -63,8 +64,10 @@ try:
         upsert_continuation as upsert_depth_continuation,
     )
     from .reality_evidence import (
+        evaluate_assertion,
         evidence_reference,
         safe_campaign_path,
+        trusted_debugger_binary,
         validate_attestation,
     )
     from .lane_activation import ActivationError, build_activation
@@ -108,7 +111,13 @@ except ImportError:  # Direct script execution.
         steer_worker as steer_depth_worker,
         upsert_continuation as upsert_depth_continuation,
     )
-    from reality_evidence import evidence_reference, safe_campaign_path, validate_attestation
+    from reality_evidence import (
+        evaluate_assertion,
+        evidence_reference,
+        safe_campaign_path,
+        trusted_debugger_binary,
+        validate_attestation,
+    )
     from lane_activation import ActivationError, build_activation
     from swarm_control import ControlError, ControlStore
     from web_oracle import evaluate as evaluate_web_oracle
@@ -3734,6 +3743,9 @@ def cmd_worker_register(args: argparse.Namespace) -> int:
     campaign = require_campaign(root)
     connection = connect_orchestration(root)
     now = utc_now()
+    caller_pid = os.getpid()
+    caller_ppid = os.getppid()
+    caller_uid = os.geteuid() if hasattr(os, "geteuid") else None
     try:
         with connection:
             existing = connection.execute(
@@ -3762,6 +3774,22 @@ def cmd_worker_register(args: argparse.Namespace) -> int:
                 raise SystemExit(
                     "worker agent identity is immutable; register a new worker ID instead"
                 )
+            prior_same_pid = connection.execute(
+                "SELECT payload_json FROM events WHERE event_type='worker-registered'"
+            ).fetchall()
+            for row in prior_same_pid:
+                try:
+                    ev_payload = json.loads(row["payload_json"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if (
+                    ev_payload.get("callerPid") == caller_pid
+                    and ev_payload.get("agent")
+                    and ev_payload.get("agent") != args.agent
+                ):
+                    raise SystemExit(
+                        "cannot register multiple distinct agent identities from the same OS process"
+                    )
             connection.execute(
                 "INSERT INTO workers(worker_id,agent,role,status,registered_at,updated_at) "
                 "VALUES(?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET "
@@ -3772,7 +3800,14 @@ def cmd_worker_register(args: argparse.Namespace) -> int:
                 connection,
                 "worker-registered",
                 worker_id=args.worker_id,
-                payload={"agent": args.agent, "role": args.role},
+                payload={
+                    "agent": args.agent,
+                    "role": args.role,
+                    "callerPid": caller_pid,
+                    "callerPpid": caller_ppid,
+                    "callerUid": caller_uid,
+                    "identityTrustBoundary": "self-asserted-local-cli",
+                },
             )
         print(f"registered worker {args.worker_id} ({args.role}; {args.agent})")
         return 0
@@ -3864,12 +3899,73 @@ def cmd_gate_self_test(args: argparse.Namespace) -> int:
     }
     rejected = False
     diagnostic = ""
+    divergent_rejected = False
+    divergent_stderr = ""
     try:
-        coordinator_reexecute_result(root, fake_result, task_id, [])
-    except SystemExit as error:
-        diagnostic = str(error)
-        rejected = (
-            "machine-assertion-rejection:claimed-positive" in diagnostic
+        try:
+            coordinator_reexecute_result(root, fake_result, task_id, [])
+        except SystemExit as error:
+            diagnostic = str(error)
+            rejected = (
+                "machine-assertion-rejection:claimed-positive" in diagnostic
+            )
+
+        # Phase 0.1 adversarial check 1: divergent baseline/negative/positive flags
+        # must be rejected even with confirmed authorization.
+        divergent_recipe = directory / "divergent-case-recipe.json"
+        divergent_recipe.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "findingId": task_id,
+                    "targetArtifacts": [target_relative],
+                    "subjectArtifact": target_relative,
+                    "subjectArgvIndex": 1,
+                    "cases": [
+                        {
+                            "name": "baseline",
+                            "command": [sys.executable, target_relative, "--mode=noop", "{challengeHex}"],
+                            "assertions": [{"id": "b", "kind": "stdout-not-contains-challenge"}],
+                        },
+                        {
+                            "name": "negative",
+                            "command": [sys.executable, target_relative, "--mode=noop", "{challengeHex}"],
+                            "assertions": [{"id": "n", "kind": "stdout-not-contains-challenge"}],
+                        },
+                        {
+                            "name": "positive",
+                            "command": [sys.executable, target_relative, "--mode=echo", "{challengeHex}"],
+                            "assertions": [{"id": "p", "kind": "stdout-contains-challenge"}],
+                        },
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        divergent_proc = subprocess.run(
+            [
+                sys.executable,
+                str(REALITY_RUNNER),
+                str(root),
+                task_id,
+                "--recipe",
+                divergent_recipe.relative_to(root).as_posix(),
+                "--worker-id",
+                "gate-self-test",
+                "--role",
+                "coordinator",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        divergent_stderr = divergent_proc.stderr
+        divergent_rejected = (
+            divergent_proc.returncode == 2
+            and "divergent-flag" in divergent_stderr
         )
     finally:
         current_campaign = read_json(root / "campaign.json")
@@ -3880,12 +3976,70 @@ def cmd_gate_self_test(args: argparse.Namespace) -> int:
             "coordinator gate self-test failed to reject the false positive claim: "
             + diagnostic
         )
+    if not divergent_rejected:
+        raise SystemExit(
+            "coordinator gate self-test failed to reject divergent case commands: "
+            + divergent_stderr
+        )
+
+    # Phase 0.1 adversarial check 2: user-owned temporary debugger path must be rejected.
+    with tempfile.TemporaryDirectory(prefix="krineon-gate-fake-gdb-") as fake_tmp:
+        fake_gdb = Path(fake_tmp) / "gdb"
+        fake_gdb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_gdb.chmod(0o700)
+        dbg_trusted, _ = trusted_debugger_binary(root, fake_gdb, "gdb")
+        if dbg_trusted:
+            raise SystemExit("coordinator gate self-test failed to reject user-owned temporary debugger")
+
+    # Phase 0.1 adversarial check 3: target stdout JSON forgery for native memory assertions must be rejected.
+    forged_stdout = json.dumps(
+        {
+            "targetPid": 99999,
+            "writeObserved": True,
+            "originalAllocation": {
+                "address": "0x100000",
+                "size": 128,
+                "allocationId": "orig",
+                "generation": 1,
+                "allocationStackSha256": hashlib.sha256(b"gate-self-test").hexdigest(),
+            },
+            "replacementAllocation": {
+                "address": "0x100000",
+                "size": 128,
+                "allocationId": "repl",
+                "generation": 2,
+                "allocationStackSha256": hashlib.sha256(b"gate-self-test").hexdigest(),
+            },
+            "write": {
+                "address": "0x100008",
+                "beforeHex": "00" * 8,
+                "afterHex": "4142434445464748",
+            },
+        }
+    ).encode("utf-8") + b"\n"
+    json_matched, _ = evaluate_assertion(
+        {"id": "forged-uaf", "kind": "controlled-write", "claim": "uaf-write"},
+        return_code=0,
+        process_id=99999,
+        challenge_hex="4142434445464748",
+        stdout=forged_stdout,
+        stderr=b"",
+    )
+    if json_matched:
+        raise SystemExit("coordinator gate self-test failed to reject stdout JSON memory forgery")
+
     record = {
         "schemaVersion": 1,
         "producer": "krineon-coordinator-gate",
         "status": "passed",
         "testedAt": utc_now(),
         "lyingWorkerRejected": True,
+        "adversarialChecks": {
+            "lyingWorkerRejected": True,
+            "divergentCaseCommandsRejected": True,
+            "untrustedDebuggerPathRejected": True,
+            "stdoutJsonMemoryForgeryRejected": True,
+        },
         "target": {"path": target_relative, "sha256": sha256(target)},
         "recipe": {
             "path": recipe.relative_to(root).as_posix(),
@@ -8522,6 +8676,8 @@ def finding_origin_attestation_contract(
 
 
 def replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
+    if os.environ.get("KRINEON_REQUIRE_ISOLATED_VERIFIER") == "1":
+        return False
     originator = str(finding.get("originator") or "").strip()
     finding_id = str(finding.get("id") or "").strip()
     replays = finding.get("independentReplays")
@@ -8540,6 +8696,15 @@ def replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
         ).fetchone()
         if originator_worker is None:
             return False
+        originator_reg_row = connection.execute(
+            "SELECT payload_json FROM events WHERE event_type='worker-registered' AND worker_id=? ORDER BY event_id DESC LIMIT 1",
+            (originator,),
+        ).fetchone()
+        originator_caller_pid = (
+            json.loads(originator_reg_row["payload_json"]).get("callerPid")
+            if originator_reg_row is not None
+            else None
+        )
         verified_reviewer_agents: set[str] = set()
         seen_challenges = set(proof_contract["challengeHashes"])
         seen_processes = set(proof_contract["processIds"])
@@ -8600,6 +8765,21 @@ def replay_is_machine_verified(root: Path, finding: dict[str, Any]) -> bool:
             if task is None or submission is None or worker is None:
                 continue
             if worker["agent"] == originator_worker["agent"]:
+                continue
+            reviewer_reg_row = connection.execute(
+                "SELECT payload_json FROM events WHERE event_type='worker-registered' AND worker_id=? ORDER BY event_id DESC LIMIT 1",
+                (reviewer,),
+            ).fetchone()
+            reviewer_caller_pid = (
+                json.loads(reviewer_reg_row["payload_json"]).get("callerPid")
+                if reviewer_reg_row is not None
+                else None
+            )
+            if (
+                originator_caller_pid is not None
+                and reviewer_caller_pid is not None
+                and originator_caller_pid == reviewer_caller_pid
+            ):
                 continue
             if (
                 task["state"] != "completed"
@@ -8947,6 +9127,8 @@ def web_gate_result(
         "finding": finding.get("id"),
         "level": level,
         "passed": not missing_gates and not missing_fields,
+        "trustBoundary": "local-unisolated",
+        "identityTrustBoundary": "self-asserted-local-cli",
         "missingGates": missing_gates,
         "missingFields": missing_fields,
         "webEvidence": evidence_summary,
@@ -9405,6 +9587,8 @@ def gate_result(
         "finding": finding.get("id"),
         "level": level,
         "passed": passed,
+        "trustBoundary": "local-unisolated",
+        "identityTrustBoundary": "self-asserted-local-cli",
         "missingGates": missing_gates,
         "missingFields": missing_fields,
         "dynamicTriage": triage_summary,

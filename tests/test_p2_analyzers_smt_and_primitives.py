@@ -41,6 +41,7 @@ CPG_TO_SMT = PROJECT / "scripts" / "cpg_to_smt.py"
 
 UNMODIFIED_UAF_CPP = """\
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -72,25 +73,31 @@ __attribute__((noinline)) void write_slot(PacketSlot* s, const uint8_t* data) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) return 0;
+    char mode[32] = {0};
+    char hex[128] = {0};
+    if (argc >= 3) {
+        std::snprintf(mode, sizeof(mode), "%s", argv[1]);
+        std::snprintf(hex, sizeof(hex), "%s", argv[2]);
+    } else if (std::scanf("%31s %127s", mode, hex) != 2) {
+        return 0;
+    }
     uint8_t decoded[8] = {0};
-    const char* hex = argv[2];
     if (std::strlen(hex) >= 16) {
         for (int i = 0; i < 8; ++i) {
             decoded[i] = static_cast<uint8_t>((hex_nibble(hex[2 * i]) << 4) | hex_nibble(hex[2 * i + 1]));
         }
     }
     PacketSlot* slot = alloc_slot();
-    if (std::strcmp(argv[1], "baseline") == 0) {
+    if (std::strcmp(mode, "baseline") == 0) {
         release_slot(slot);
         return 0;
     }
-    if (std::strcmp(argv[1], "negative") == 0) {
+    if (std::strcmp(mode, "negative") == 0) {
         write_slot(slot, decoded);
         release_slot(slot);
         return 0;
     }
-    if (std::strcmp(argv[1], "positive") == 0) {
+    if (std::strcmp(mode, "positive") == 0) {
         release_slot(slot);
         write_slot(slot, decoded);
         return 0;
@@ -118,11 +125,18 @@ static uint8_t hex_nibble(char c) {
     return 0;
 }
 
-int main(int argc, char** argv) {
-    if (argc < 3) return 0;
+__attribute__((noinline)) void leak_window(const char* base, const char* canary_ptr, size_t requested_len) {
+    (void)canary_ptr;
+    std::fwrite(base, 1, requested_len, stdout);
+    std::fflush(stdout);
+}
+
+int main() {
+    char mode[32] = {0};
+    char hex[128] = {0};
+    if (std::scanf("%31s %127s", mode, hex) != 2) return 0;
     FrameWindow win{};
     std::memcpy(win.public_msg, "HELLO!!", 7);
-    const char* hex = argv[2];
     size_t canary_bytes = std::strlen(hex) / 2;
     if (canary_bytes > sizeof(win.secret_canary)) {
         canary_bytes = sizeof(win.secret_canary);
@@ -131,11 +145,10 @@ int main(int argc, char** argv) {
         win.secret_canary[i] = static_cast<char>((hex_nibble(hex[2 * i]) << 4) | hex_nibble(hex[2 * i + 1]));
     }
     size_t requested_len = 8;
-    if (std::strcmp(argv[1], "positive") == 0) {
+    if (std::strcmp(mode, "positive") == 0) {
         requested_len = 8 + canary_bytes;  // Over-reads adjacent secret_canary without crashing
     }
-    std::fwrite(&win.public_msg[0], 1, requested_len, stdout);
-    std::fflush(stdout);
+    leak_window(&win.public_msg[0], &win.secret_canary[0], requested_len);
     return 0;
 }
 """
@@ -677,17 +690,20 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
                         "cases": [
                             {
                                 "name": "baseline",
-                                "command": ["evidence/bin/uaf_target", "baseline", "{challengeHex}"],
+                                "command": ["evidence/bin/uaf_target"],
+                                "stdinTemplate": "baseline {challengeHex}\n",
                                 "assertions": [{"id": "base-clean", "kind": "no-memory-write"}],
                             },
                             {
                                 "name": "negative",
-                                "command": ["evidence/bin/uaf_target", "negative", "{challengeHex}"],
+                                "command": ["evidence/bin/uaf_target"],
+                                "stdinTemplate": "negative {challengeHex}\n",
                                 "assertions": [{"id": "neg-clean", "kind": "no-memory-write"}],
                             },
                             {
                                 "name": "positive",
-                                "command": ["evidence/bin/uaf_target", "positive", "{challengeHex}"],
+                                "command": ["evidence/bin/uaf_target"],
+                                "stdinTemplate": "positive {challengeHex}\n",
                                 "observer": {
                                     "kind": "debugger",
                                     "tool": "gdb",
@@ -767,7 +783,7 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
             oob_src.write_text(UNMODIFIED_OOB_READ_CPP, encoding="utf-8")
             oob_bin = bin_dir / "oob_read"
             subprocess.run(
-                ["clang++", "-O1", "-g", str(oob_src), "-o", str(oob_bin)],
+                ["clang++", "-O0", "-g", str(oob_src), "-o", str(oob_bin)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -784,17 +800,32 @@ class P2AnalyzersSmtAndPrimitivesTests(unittest.TestCase):
                         "cases": [
                             {
                                 "name": "baseline",
-                                "command": ["evidence/bin/oob_read", "baseline", "{challengeHex}"],
+                                "command": ["evidence/bin/oob_read"],
+                                "stdinTemplate": "baseline {challengeHex}\n",
                                 "assertions": [{"id": "base-no-read", "kind": "no-memory-read"}],
                             },
                             {
                                 "name": "negative",
-                                "command": ["evidence/bin/oob_read", "negative", "{challengeHex}"],
+                                "command": ["evidence/bin/oob_read"],
+                                "stdinTemplate": "negative {challengeHex}\n",
                                 "assertions": [{"id": "neg-no-read", "kind": "no-memory-read"}],
                             },
                             {
                                 "name": "positive",
-                                "command": ["evidence/bin/oob_read", "positive", "{challengeHex}"],
+                                "command": ["evidence/bin/oob_read"],
+                                "stdinTemplate": "positive {challengeHex}\n",
+                                "observer": {
+                                    "kind": "debugger",
+                                    "tool": "gdb",
+                                    "commands": [
+                                        "set pagination off",
+                                        "break leak_window",
+                                        "run",
+                                        "info inferiors",
+                                        "x/16bx canary_ptr",
+                                        "continue",
+                                    ],
+                                },
                                 "assertions": [{"id": "pos-read", "kind": "controlled-read"}],
                             },
                         ],

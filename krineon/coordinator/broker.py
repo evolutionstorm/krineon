@@ -63,14 +63,9 @@ class SigningHandler(socketserver.StreamRequestHandler):
             if operation == "authority":
                 response = {"ok": True, "authority": public}
             elif operation == "sign":
-                value = _safe_campaign_file(root, request.get("value"))
-                signature = _safe_campaign_file(root, request.get("signature"), output=True)
-                sign_file(Path(authority["privateKey"]), value, signature)
-                response = {
-                    "ok": True,
-                    "authority": public,
-                    "signatureSha256": sha256_file(signature),
-                }
+                raise PermissionError(
+                    "blind file signing is disabled; Phase 1 Verify-and-Attest RPC is required"
+                )
             else:
                 raise ValueError("unsupported operation")
         except Exception as exc:  # Broker returns bounded diagnostics to its authenticated peer.
