@@ -106,6 +106,9 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                 require_sandbox = req.get("requireSandbox")
                 if require_sandbox is not None:
                     require_sandbox = bool(require_sandbox)
+                requires_untrusted_code = bool(req.get("requiresUntrustedCode", False))
+                dev_server_only = bool(req.get("devServerOnly", False))
+                notes = str(req.get("notes") or "")
 
                 receipt = server.kernel.verify(
                     spec_id,
@@ -116,6 +119,9 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                     expected_spec_sha256=expected_sha,
                     require_sandbox=require_sandbox,
                     trust_boundary_override=self._effective_trust_boundary(peer_uid),
+                    requires_untrusted_code=requires_untrusted_code,
+                    dev_server_only=dev_server_only,
+                    notes=notes,
                 )
                 response = {
                     "ok": True,
@@ -181,6 +187,9 @@ class VerifyAttestClient:
         repetitions: int = 2,
         expected_spec_sha256: str | None = None,
         require_sandbox: bool | None = None,
+        requires_untrusted_code: bool = False,
+        dev_server_only: bool = False,
+        notes: str = "",
     ) -> dict[str, Any]:
         req: dict[str, Any] = {
             "operation": "verify",
@@ -195,6 +204,12 @@ class VerifyAttestClient:
             req["patchDiffBase64"] = base64.b64encode(patch_diff).decode("ascii")
         if require_sandbox is not None:
             req["requireSandbox"] = require_sandbox
+        if requires_untrusted_code:
+            req["requiresUntrustedCode"] = True
+        if dev_server_only:
+            req["devServerOnly"] = True
+        if notes:
+            req["notes"] = notes
         return dict(self._request(req)["receipt"])
 
 

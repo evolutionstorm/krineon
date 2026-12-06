@@ -15,6 +15,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from krineon.kernel.exclusions import check_finding_exclusions, format_rejection_summary
+
 MAX_WITNESS_BYTES = 16 * 1024 * 1024  # 16 MiB pure-data upper bound
 MAX_PATCH_BYTES = 4 * 1024 * 1024  # 4 MiB unified diff upper bound
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -86,6 +88,8 @@ class IngressSpec:
     default_config: bool = True
     custom_harness: bool = False
     library_entrypoint: bool = False
+    requires_untrusted_code: bool = False
+    dev_server_only: bool = False
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_INGRESS_KINDS:
@@ -103,6 +107,8 @@ class IngressSpec:
             "defaultConfig": self.default_config,
             "customHarness": self.custom_harness,
             "libraryEntrypoint": self.library_entrypoint,
+            "requiresUntrustedCode": self.requires_untrusted_code,
+            "devServerOnly": self.dev_server_only,
         }
 
     @classmethod
@@ -118,6 +124,12 @@ class IngressSpec:
             default_config=bool(data.get("defaultConfig", True)),
             custom_harness=bool(data.get("customHarness", False)),
             library_entrypoint=bool(data.get("libraryEntrypoint", False)),
+            requires_untrusted_code=bool(
+                data.get("requiresUntrustedCode", data.get("requires_untrusted_code", False))
+            ),
+            dev_server_only=bool(
+                data.get("devServerOnly", data.get("dev_server_only", False))
+            ),
         )
 
 
@@ -285,6 +297,9 @@ class TargetSpecRegistry:
 
     def register(self, spec: TargetSpec, *, overwrite: bool = False) -> str:
         """Pin a TargetSpec inside the Verifier's private registry (operator-only)."""
+        exclusions = check_finding_exclusions(target_spec=spec)
+        if exclusions:
+            raise KernelError(format_rejection_summary(exclusions))
         path = self._path_for(spec.spec_id)
         digest = spec.canonical_sha256()
         if path.exists():

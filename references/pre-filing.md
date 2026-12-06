@@ -9,7 +9,10 @@ Run this review on the day of submission.
   requiring separate disclosure?
 - Is the weakness class eligible at the demonstrated severity?
 - Are denial of service, unsafe configuration, social engineering, physical
-  access, compromised credentials, or test-only code excluded?
+  access, compromised credentials, dev-server-only impact, scenarios requiring
+  the user to clone or download untrusted code/repositories, or test-only code
+  excluded? Krineon unconditionally rejects findings that require a user to
+  clone/download untrusted code or that impact only a development server.
 - Does the proof use only authorized accounts, wallets, data, testnets, and
   infrastructure?
 

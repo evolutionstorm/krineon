@@ -26,4 +26,6 @@ the durable worker protocol. The primary agent owns web authorization, secrets,
 browser state, MCP dispatch, shared budgets, cleanup, and coordinator replay.
 Workers receive only redacted contracts and propose experiments. Task
 completion alone is not evidence of a valid submission. OpenCode tool or MCP
-permission is not campaign authorization.
+permission is not campaign authorization. Unconditionally reject any finding
+that requires a user to clone or download untrusted code/repositories or that
+impacts only a development server.

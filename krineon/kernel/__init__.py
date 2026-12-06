@@ -20,6 +20,16 @@ from krineon.kernel.drivers import (
     WebScopeContract,
     redact_secrets,
 )
+from krineon.kernel.exclusions import (
+    DEV_SERVER_PATH_PREFIXES,
+    RejectionCode,
+    check_command_exclusions,
+    check_finding_exclusions,
+    check_text_exclusions,
+    format_rejection_summary,
+    is_dev_server_http_path,
+    is_dev_server_only_path,
+)
 from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_oracle
 from krineon.kernel.patch import PatchError, apply_confined_diff, validate_confined_diff
 from krineon.kernel.policy import PolicySignOff, VALID_SEVERITIES, evaluate_promotion
@@ -44,6 +54,7 @@ from krineon.kernel.verifier import (
 __all__ = [
     "ContainerDriver",
     "CryptoError",
+    "DEV_SERVER_PATH_PREFIXES",
     "Derivation",
     "Driver",
     "ExecutionRequest",
@@ -62,6 +73,7 @@ __all__ = [
     "ProofKernel",
     "ProofTier",
     "RawTelemetry",
+    "RejectionCode",
     "SandboxUnavailableError",
     "TargetKind",
     "TargetSpec",
@@ -75,8 +87,14 @@ __all__ = [
     "WebBrokerDriver",
     "WebScopeContract",
     "apply_confined_diff",
+    "check_command_exclusions",
+    "check_finding_exclusions",
+    "check_text_exclusions",
     "evaluate_oracle",
     "evaluate_promotion",
+    "format_rejection_summary",
+    "is_dev_server_http_path",
+    "is_dev_server_only_path",
     "redact_secrets",
     "validate_confined_diff",
     "verify_receipt_signature",

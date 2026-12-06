@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from krineon.kernel.exclusions import check_finding_exclusions
 from krineon.store.dag import (
     CampaignStore,
     find_active_suppression,
@@ -60,10 +61,14 @@ def build_sarif(
 
     for verdict in list_verdicts(store.conn):
         status = str(verdict.get("status") or "")
-        if not include_non_confirmed and status != "confirmed":
+        receipt = _load_receipt(store, str(verdict["receiptBlobSha256"]))
+        rejection_reasons = check_finding_exclusions(receipt=receipt)
+        is_rejected = bool((receipt.get("differentialMatrix") or {}).get("rejected")) or bool(
+            rejection_reasons
+        )
+        if not include_non_confirmed and (status != "confirmed" or is_rejected):
             continue
 
-        receipt = _load_receipt(store, str(verdict["receiptBlobSha256"]))
         oracle_id = str(receipt.get("oracleId") or "unknown")
         rule_id = f"krineon/{oracle_id}"
         if rule_id not in rules_seen:
@@ -115,6 +120,8 @@ def build_sarif(
                 "derivationSha256": deriv_id,
                 "receiptBlobSha256": verdict["receiptBlobSha256"],
                 "patchVerified": patch_verified,
+                "rejected": is_rejected,
+                "rejectionReasons": rejection_reasons,
                 "tags": [f"proofTier:{proof_tier}", f"trustBoundary:{trust_boundary}"],
             },
         }

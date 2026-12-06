@@ -46,6 +46,7 @@ Additional helper verbs: `register-target`, `status`, `client-info`, `setup-clie
 3. **No raw stdout/stderr spoofing:** Sanitizer oracles read exclusively from verifier-private log paths or MicroVM serial logs.
 4. **Automatic suppression freshness:** Suppressions hash the normalized source snippet and automatically re-open if the snippet changes.
 5. **Credential custody:** Web credentials and sessions stay inside `WebBrokerDriver`'s `PrincipalVault`; stored blobs are automatically redacted.
+6. **Mandatory rejections (non-waivable):** Reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/__open-in-editor`).
 
 ## On-Demand Profile Cards & Client Adapters
 

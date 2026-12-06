@@ -116,7 +116,13 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             kind=TargetKind(args.kind),
             source_uri=args.source,
             revision=args.revision,
-            ingress=IngressSpec(kind=args.ingress, custom_harness=bool(args.custom_harness)),
+            ingress=IngressSpec(
+                kind=args.ingress,
+                argv=tuple(args.entrypoint_argv or ()),
+                custom_harness=bool(args.custom_harness),
+                requires_untrusted_code=bool(args.requires_untrusted_code),
+                dev_server_only=bool(args.dev_server_only),
+            ),
             build_command=tuple(args.build_cmd or ()),
             test_command=tuple(args.test_cmd or ()),
             benign_baseline=baseline,
@@ -245,6 +251,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             patch_diff=patch_bytes,
             expected_spec_sha256=args.expected_spec_sha256,
             repetitions=int(args.repetitions),
+            requires_untrusted_code=bool(args.requires_untrusted_code),
+            dev_server_only=bool(args.dev_server_only),
+            notes=str(args.policy_notes or ""),
         )
     else:
         state_dir = _kernel_state_dir(args, campaign)
@@ -256,6 +265,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             patch_diff=patch_bytes,
             expected_spec_sha256=args.expected_spec_sha256,
             repetitions=int(args.repetitions),
+            requires_untrusted_code=bool(args.requires_untrusted_code),
+            dev_server_only=bool(args.dev_server_only),
+            notes=str(args.policy_notes or ""),
         ).to_dict()
 
     with CampaignStore(campaign) as store:
@@ -273,7 +285,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             reviewer_id=args.policy_reviewer,
             severity=args.policy_severity,
             program_scope_confirmed=bool(args.confirm_scope),
+            notes=str(args.policy_notes or ""),
             allow_non_stock_tier=bool(args.allow_non_stock_tier),
+            requires_untrusted_code=bool(args.requires_untrusted_code),
+            dev_server_only=bool(args.dev_server_only),
         )
         output["promotion"] = evaluate_promotion(receipt, policy)
 
@@ -435,7 +450,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--source")
     p_reg.add_argument("--revision")
     p_reg.add_argument("--ingress", default="stdin")
+    p_reg.add_argument("--entrypoint-argv", nargs="*")
     p_reg.add_argument("--custom-harness", action="store_true")
+    p_reg.add_argument("--requires-untrusted-code", action="store_true")
+    p_reg.add_argument("--dev-server-only", action="store_true")
     p_reg.add_argument("--build-cmd", nargs="*")
     p_reg.add_argument("--test-cmd", nargs="*")
     p_reg.add_argument("--baseline", type=Path)
@@ -491,8 +509,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--start-line", type=int)
     p_ver.add_argument("--policy-reviewer")
     p_ver.add_argument("--policy-severity")
+    p_ver.add_argument("--policy-notes", default="")
     p_ver.add_argument("--confirm-scope", action="store_true")
     p_ver.add_argument("--allow-non-stock-tier", action="store_true")
+    p_ver.add_argument("--requires-untrusted-code", action="store_true")
+    p_ver.add_argument("--dev-server-only", action="store_true")
     p_ver.set_defaults(func=_cmd_verify)
 
     p_sup = sub.add_parser("suppress", help="record or inspect snippet-hashed cross-campaign suppressions")

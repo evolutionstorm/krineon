@@ -22,6 +22,7 @@ Pin the unmodified runtime checkout commit SHA and exact stock flags (no debug-o
 - **Oracles:** `asan-fault`, `ubsan-fault`, `controlled-pc`.
 - **Flags rule:** Adding `--allow-natives-syntax` or `--expose-gc` sets `nonDefaultConfig: true`, which mechanically downgrades `ProofTier` to `non-default-config`.
 - **Differential check:** Benign JavaScript baseline must exit cleanly before the witness script runs across `N` isolated processes with fresh nonces.
+- **Mandatory rejections:** Reject any finding that requires a user to clone or download untrusted code/repositories or that impacts only a dev server.
 
 ## Workflow
 

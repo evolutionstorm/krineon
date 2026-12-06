@@ -308,7 +308,9 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    analysis) or `run_workflow` for multi-module fan-outs. Workers return only
    pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
 6. Hermetic verification, repair bundle & SARIF export: never promote static
-   leads or unverified crashes. Verify every candidate via
+   leads or unverified crashes, and unconditionally reject any finding that
+   requires a user to clone/download untrusted code or that impacts only a
+   dev server. Verify every candidate via
    `scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID"
    --oracle "$ORACLE" --witness "$WITNESS"` (set `KRINEON_SANDBOX=require` when
    an isolated container/KVM sandbox is available). Record reviewed suppressions
@@ -354,7 +356,9 @@ Execute the complete Krineon lifecycle:
    superseded work with `interrupt_agent`). Workers return only pure-data
    candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
 6. Hermetic verification, repair bundle & SARIF export: never promote static
-   leads or unverified crashes. Verify every candidate with `verify --spec-id
+   leads or unverified crashes, and unconditionally reject any finding that
+   requires a user to clone/download untrusted code or that impacts only a
+   dev server. Verify every candidate with `verify --spec-id
    "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (using
    `KRINEON_SANDBOX=require` in isolated runs), record reviewed suppressions
    with `suppress`, run `repair --spec-id "$SPEC_ID" --oracle "$ORACLE"
@@ -391,10 +395,12 @@ Execute the complete Krineon lifecycle:
    parallel `task` workers (`krineon-researcher` for isolated source/fuzzing
    discovery, `explore` for read-only analysis). Workers return only pure-data
    candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
-6. Hermetic verification, repair bundle & SARIF export: verify every candidate
-   via `verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`,
-   manage snippet-hashed suppressions via `suppress`, run `repair` for patch
-   verification + sibling sweep, and export SARIF 2.1.0 + Markdown via `export`.
+6. Hermetic verification, repair bundle & SARIF export: unconditionally reject
+   any finding that requires a user to clone/download untrusted code or that
+   impacts only a dev server. Verify every candidate via `verify --spec-id
+   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`, manage snippet-hashed
+   suppressions via `suppress`, run `repair` for patch verification + sibling
+   sweep, and export SARIF 2.1.0 + Markdown via `export`.
 ```
 
 ### OMP (`/skill:krineon`)
@@ -425,10 +431,12 @@ Execute the complete Krineon lifecycle:
 5. Multi-agent isolation: remain top-level coordinator and dispatch parallel
    `task` batches with shared `context`. Workers stay stateless and return only
    pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
-6. Hermetic verification, repair bundle & SARIF export: verify every candidate
-   via `verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`,
-   manage snippet-hashed suppressions via `suppress`, run `repair` for patch
-   verification + sibling sweep, and export SARIF 2.1.0 + Markdown via `export`.
+6. Hermetic verification, repair bundle & SARIF export: unconditionally reject
+   any finding that requires a user to clone/download untrusted code or that
+   impacts only a dev server. Verify every candidate via `verify --spec-id
+   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`, manage snippet-hashed
+   suppressions via `suppress`, run `repair` for patch verification + sibling
+   sweep, and export SARIF 2.1.0 + Markdown via `export`.
 ```
 
 > **Tip (other target profiles):** Swap `references/profile-native.md` for the
@@ -745,8 +753,12 @@ conditions:
   failure using a different machine-checked assertion.
 - The report states every deployment and attacker precondition.
 
-Development servers, debug-only behavior, prose-only reasoning, and manually
-asserted success values cannot pass the reportable gate.
+Findings that require a user to clone or download untrusted code/repositories,
+findings that impact only a development server (`vite dev`, `next dev`,
+`webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/__open-in-editor`),
+debug-only behavior, prose-only reasoning, and manually asserted success values
+are unconditionally rejected and cannot pass target registration, verification,
+promotion, or report export.
 
 State-changing web tasks declare durable resource leases for identity/session
 refresh, owned objects, workflow instances, cache namespaces, browser profiles,

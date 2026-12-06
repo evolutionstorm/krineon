@@ -99,7 +99,9 @@ Promote a chain only when evidence establishes all of these:
 7. The terminal is reproduced through a supported production-equivalent or
    release entrypoint. A development server, development build, hot-reload
    path, test server, fixture server, preview-only runtime, or debug-only path
-   cannot support a finding.
+   cannot support a finding, and any finding that impacts only a development
+   server or requires a user to clone or download untrusted code/repositories
+   is unconditionally rejected.
 8. The terminal is bounded real execution such as `id`, `whoami`, `uname`, or a
    timestamp, or another concrete impact the program explicitly rates Critical.
 9. Baseline, enforcing negative, and positive cases isolate the root cause.

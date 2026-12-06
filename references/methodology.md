@@ -103,14 +103,15 @@ tasks as the chain changes rather than waiting for every broad seed lane to
 finish. When a path blocks, classify the blocker and test the smallest
 first-principles experiment that can remove it.
 
-Reject primary chains that require an application-authored command callback,
-an unrelated downstream system the target neither ships nor invokes,
-undocumented insecure configuration, private target artifacts, direct state
-injection, debugger mutation, forced sleeps, or unrealistic resources. Do not
-reject a chain merely because a bug is inside an exact bundled or runtime
-dependency. Instead prove the target-selected revision, supported integration,
-attacker reachability, cross-library transformations, and scope ownership. See
-[dependencies.md](dependencies.md).
+Reject primary chains that require a user to clone or download untrusted code
+or repositories, impact only a development server, require an
+application-authored command callback, an unrelated downstream system the
+target neither ships nor invokes, undocumented insecure configuration, private
+target artifacts, direct state injection, debugger mutation, forced sleeps, or
+unrealistic resources. Do not reject a chain merely because a bug is inside an
+exact bundled or runtime dependency. Instead prove the target-selected
+revision, supported integration, attacker reachability, cross-library
+transformations, and scope ownership. See [dependencies.md](dependencies.md).
 
 ## Phase 4: prove the ladder
 

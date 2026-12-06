@@ -23,6 +23,7 @@ Pin a `git-build` or digest-pinned `oci-image` target inside Verifier state:
 - **Driver:** `ContainerDriver` (offline Docker/nsjail: `--network=none`, `--read-only`, `--cap-drop=ALL`, verifier-private `ASAN_OPTIONS=log_path=/krineon-san/sanitizer.log`) or `LocalNativeDriver` for unisolated local development.
 - **Oracles:** `asan-fault`, `ubsan-fault`, `controlled-pc`.
 - **ProofTier:** Stock CLI/file ingress earns `stock-ingress`; custom libFuzzer harnesses are mechanically labeled `harness-only`.
+- **Mandatory rejections:** Findings requiring a user to clone or download untrusted code/repositories, or impacting only a dev server, are unconditionally rejected by `ProofKernel`, `TargetSpecRegistry`, and `PolicySignOff`.
 
 ## Workflow
 

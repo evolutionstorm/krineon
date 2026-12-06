@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from krineon.kernel.exclusions import check_finding_exclusions
 from krineon.store.dag import (
     CampaignStore,
     find_active_suppression,
@@ -34,11 +35,16 @@ def render_markdown(
 ) -> str:
     """Render a deterministic Markdown verification report from the canonical store."""
     run_meta = _run_metadata_by_derivation(store)
-    verdicts = [
-        v
-        for v in list_verdicts(store.conn)
-        if include_non_confirmed or str(v.get("status")) == "confirmed"
-    ]
+    verdict_entries: list[tuple[dict[str, Any], dict[str, Any], bool, list[dict[str, str]]]] = []
+    for v in list_verdicts(store.conn):
+        receipt = json.loads(store.get_blob(str(v["receiptBlobSha256"])).decode("utf-8"))
+        rejection_reasons = check_finding_exclusions(receipt=receipt)
+        is_rejected = bool((receipt.get("differentialMatrix") or {}).get("rejected")) or bool(
+            rejection_reasons
+        )
+        if not include_non_confirmed and (str(v.get("status")) != "confirmed" or is_rejected):
+            continue
+        verdict_entries.append((v, receipt, is_rejected, rejection_reasons))
     suppressions = store.list_suppressions(source_root=source_root)
     active_sup_count = sum(1 for s in suppressions if s["active"])
     stale_sup_count = sum(1 for s in suppressions if s["stale"])
@@ -47,12 +53,12 @@ def render_markdown(
         "# Krineon Verification Report",
         "",
         f"- **Campaign:** `{store.root}`",
-        f"- **Verdicts included:** {len(verdicts)}",
+        f"- **Verdicts included:** {len(verdict_entries)}",
         f"- **Suppressions:** {active_sup_count} active, {stale_sup_count} stale (re-opened)",
         "",
     ]
 
-    if not verdicts:
+    if not verdict_entries:
         lines.append("No confirmed verdicts recorded.")
         return "\n".join(lines) + "\n"
 
@@ -66,8 +72,7 @@ def render_markdown(
     )
 
     sections: list[str] = []
-    for verdict in verdicts:
-        receipt = json.loads(store.get_blob(str(verdict["receiptBlobSha256"])).decode("utf-8"))
+    for verdict, receipt, is_rejected, rejection_reasons in verdict_entries:
         oracle_id = str(receipt.get("oracleId") or "unknown")
         target_id = str(receipt.get("targetSpecId") or "unknown")
         deriv_id = str(verdict["derivationId"])
@@ -108,6 +113,9 @@ def render_markdown(
             f"- **Receipt Blob SHA-256:** `{verdict['receiptBlobSha256']}`",
             f"- **Patch Verification:** {patch_summary}",
         ]
+        if is_rejected:
+            codes = ", ".join(sorted({r["code"] for r in rejection_reasons})) or "excluded"
+            section.append(f"- **Rejected:** `{codes}`")
         if file_path:
             line_suffix = f":{meta['startLine']}" if meta.get("startLine") else ""
             section.append(f"- **Source Location:** `{file_path}{line_suffix}`")

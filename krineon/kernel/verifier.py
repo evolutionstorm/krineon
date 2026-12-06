@@ -35,6 +35,7 @@ from krineon.kernel.drivers import (
     SandboxUnavailableError,
     WebBrokerDriver,
 )
+from krineon.kernel.exclusions import check_finding_exclusions, format_rejection_summary
 from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_oracle
 from krineon.kernel.patch import PatchError, apply_confined_diff
 from krineon.kernel.spec import (
@@ -345,6 +346,9 @@ class ProofKernel:
         expected_spec_sha256: str | None = None,
         require_sandbox: bool | None = None,
         trust_boundary_override: TrustBoundary | None = None,
+        requires_untrusted_code: bool = False,
+        dev_server_only: bool = False,
+        notes: str = "",
     ) -> VerdictReceipt:
         """Execute a pure-data Derivation and return an authoritative VerdictReceipt."""
         spec = self.registry.get(spec_id, expected_sha256=expected_spec_sha256)
@@ -355,6 +359,32 @@ class ProofKernel:
             patch_diff=patch_diff,
             repetitions=repetitions,
         )
+
+        exclusions = check_finding_exclusions(
+            target_spec=spec,
+            witness_bytes=witness_bytes,
+            requires_untrusted_code=requires_untrusted_code,
+            dev_server_only=dev_server_only,
+            notes=notes,
+        )
+        if exclusions:
+            rejected_blobs: dict[str, Any] = {"witnessSha256": self.blobs.put(witness_bytes)}
+            if patch_diff is not None:
+                rejected_blobs["patchDiffSha256"] = self.blobs.put(patch_diff)
+            return self._emit_receipt(
+                derivation=derivation,
+                status=VerdictStatus.REFUTED,
+                reason=format_rejection_summary(exclusions),
+                differential_matrix={
+                    "rejected": True,
+                    "rejectionReasons": exclusions,
+                    "baseline": None,
+                    "witnessRuns": [],
+                    "patch": None,
+                },
+                telemetry_blobs=rejected_blobs,
+                trust_boundary_override=trust_boundary_override,
+            )
 
         driver = self.drivers.get(spec.kind)
         sandbox_required = (

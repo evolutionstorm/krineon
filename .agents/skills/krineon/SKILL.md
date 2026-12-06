@@ -28,3 +28,4 @@ scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" 
 - Dispatch read-only discovery with `invoke_subagent` (`TypeName="research"`) and isolated code/harness workers with `TypeName="self"`, `Workspace="share"`.
 - Use `run_workflow` for parallel multi-module discovery fan-outs.
 - Keep authorization, credentials, `TargetSpec` registration, and final verification in the coordinator or Verifier daemon.
+- Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories or that impacts only a development server.

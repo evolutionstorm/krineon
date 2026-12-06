@@ -11,6 +11,11 @@ import datetime as dt
 from dataclasses import dataclass
 from typing import Any
 
+from krineon.kernel.exclusions import (
+    RejectionCode,
+    check_finding_exclusions,
+    format_rejection_summary,
+)
 from krineon.kernel.spec import KernelError, ProofTier, SAFE_ID_RE
 from krineon.kernel.verifier import VerdictReceipt, VerdictStatus
 
@@ -27,6 +32,8 @@ class PolicySignOff:
     program_scope_confirmed: bool
     notes: str = ""
     allow_non_stock_tier: bool = False
+    requires_untrusted_code: bool = False
+    dev_server_only: bool = False
     signed_at: str = ""
 
     def __post_init__(self) -> None:
@@ -36,6 +43,13 @@ class PolicySignOff:
             raise KernelError(f"severity must be one of {sorted(VALID_SEVERITIES)}")
         if not self.program_scope_confirmed:
             raise KernelError("program_scope_confirmed must be True to approve filing")
+        exclusions = check_finding_exclusions(
+            requires_untrusted_code=self.requires_untrusted_code,
+            dev_server_only=self.dev_server_only,
+            notes=self.notes,
+        )
+        if exclusions:
+            raise KernelError(format_rejection_summary(exclusions))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +59,8 @@ class PolicySignOff:
             "severity": self.severity,
             "programScopeConfirmed": self.program_scope_confirmed,
             "allowNonStockTier": self.allow_non_stock_tier,
+            "requiresUntrustedCode": self.requires_untrusted_code,
+            "devServerOnly": self.dev_server_only,
             "notes": self.notes,
             "signedAt": self.signed_at
             or dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
@@ -54,10 +70,24 @@ class PolicySignOff:
 def evaluate_promotion(
     receipt: VerdictReceipt | dict[str, Any],
     policy: PolicySignOff | None = None,
+    *,
+    target_spec: Any = None,
 ) -> dict[str, Any]:
-    """Mechanical promotion gate: Kernel Confirmed + optional scope/severity policy sign-off."""
+    """Mechanical promotion gate: Kernel Confirmed + non-waivable exclusions + scope/severity sign-off."""
     data = receipt.to_dict() if isinstance(receipt, VerdictReceipt) else dict(receipt)
     blockers: list[str] = []
+
+    exclusions = check_finding_exclusions(
+        target_spec=target_spec,
+        receipt=data,
+        requires_untrusted_code=bool(policy.requires_untrusted_code) if policy is not None else False,
+        dev_server_only=bool(policy.dev_server_only) if policy is not None else False,
+        notes=policy.notes if policy is not None else "",
+    )
+    for hit in exclusions:
+        tag = f"rejected:{hit['code']}"
+        if tag not in blockers:
+            blockers.append(tag)
 
     if data.get("status") != VerdictStatus.CONFIRMED.value:
         blockers.append(f"kernel-status:{data.get('status')}")
@@ -77,6 +107,8 @@ def evaluate_promotion(
         "proofTier": proof_tier,
         "trustBoundary": data.get("trustBoundary"),
         "reportable": not blockers,
+        "rejected": bool(exclusions),
+        "rejectionReasons": exclusions,
         "blockers": blockers,
         "policy": policy.to_dict() if policy is not None else None,
     }

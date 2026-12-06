@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from krineon.kernel.exclusions import is_dev_server_only_path
 from krineon.store import CampaignStore, find_active_suppression, hash_source_snippet
 
 MANIFEST_FILENAMES = frozenset(
@@ -187,6 +188,7 @@ def run_prepass(
     structural_hits: list[dict[str, Any]] = []
     source_files_indexed = 0
     files_visited = 0
+    skipped_excluded = 0
 
     for path in sorted(root.rglob("*")):
         if files_visited >= max_files:
@@ -198,6 +200,9 @@ def run_prepass(
             continue
         files_visited += 1
         rel = rel_path.as_posix()
+        if is_dev_server_only_path(rel):
+            skipped_excluded += 1
+            continue
 
         if path.name in MANIFEST_FILENAMES:
             pkg_count = _parse_manifest_packages(path)
@@ -248,6 +253,9 @@ def run_prepass(
     skipped_suppressed = 0
     for hit in structural_hits:
         rel = str(hit["filePath"])
+        if is_dev_server_only_path(rel):
+            skipped_excluded += 1
+            continue
         oracle_id = str(hit["oracleId"])
         line_no = int(hit.get("line") or 1)
         if find_active_suppression(
@@ -289,5 +297,6 @@ def run_prepass(
         "sourceFilesIndexed": source_files_indexed,
         "leadsWritten": leads_written,
         "skippedSuppressed": skipped_suppressed,
+        "skippedExcluded": skipped_excluded,
         "manifests": [m["filePath"] for m in manifests[:50]],
     }

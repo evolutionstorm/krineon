@@ -29,6 +29,7 @@ Pin an owner-approved `web-contract` with explicit allowed origins, HTTP methods
 - **Isolated sessions:** Each run creates fresh per-principal `CookieJar` openers and enforces scope on redirects.
 - **Fresh canaries & redaction:** `{verifierCanary}`, `{nonce}`, and `{oobUrl}` are generated per run; vault secrets are automatically scrubbed from all retained blobs.
 - **Oracles:** `web-cross-tenant-read`, `web-authz-mutation`, `web-ssrf-oob`.
+- **Mandatory rejections:** Unconditionally reject findings impacting only a dev server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/@vite/`, `/__open-in-editor`, `/__webpack_hmr`) or requiring a user to clone/download untrusted code.
 
 ## Workflow
 
