@@ -150,6 +150,17 @@ schedules the next fresh-agent breakout automatically when it remains
 self-resolvable. The generic `retry` command rejects blocked tasks, so a worker
 cannot bypass the mechanism-evidence gate by manually requeueing the old path.
 
+## Offline dependency cache blockers (Cargo / Go / npm / pip)
+
+When a sandboxed offline build fails because a lockfile-pinned crate, git dependency, Go module, or npm package is absent from the local cache (`missing-offline-dependency`), **do not bake a failing `--offline` build into `TargetSpec` and stall**:
+
+1. First check whether a narrower workspace member compiles offline (e.g., `cargo build --locked --offline -p <core-crate>`) or whether an OCI image (`TargetKind.OCI_IMAGE`) is already pinned locally.
+2. Otherwise separate **one-time locked dependency hydration** from **offline compilation**:
+   - Dry-run inside the sandbox: `scripts/krineon --compact --campaign "$C" hydrate-deps --source "$SRC"`
+   - Ask/execute the single isolated coordinator fetch (never chained with builds, tests, or fuzzing): `scripts/krineon --compact --campaign "$C" hydrate-deps --source "$SRC" --apply`
+   - Register the target with `--use-hydrated-env` (or explicit allowlisted `metadata.buildEnv` keys such as `CARGO_HOME`, `CARGO_NET_OFFLINE=true`, `CARGO_TARGET_DIR={out}/cargo-target`) so `ProofKernel`'s `git archive` rebuilds compile hermetically offline without mutating the pinned checkout.
+3. If the environment is strictly air-gapped with zero fetch permitted, continue source/prepass discovery and emit a structured blocker naming the exact missing dependency and lockfile revision.
+
 ## Escalation ladder
 
 For each obstacle, prefer the smallest experiment that distinguishes competing

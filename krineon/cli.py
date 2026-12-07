@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from krineon.benchmarks import run_blind_benchmark
-from krineon.discovery import run_budgeted_hunt, run_prepass, run_repair_bundle
+from krineon.discovery import (
+    SUPPORTED_ECOSYSTEMS,
+    hydrate_dependencies,
+    load_hydrated_build_env,
+    run_budgeted_hunt,
+    run_prepass,
+    run_repair_bundle,
+)
 from krineon.export import export_markdown, export_sarif
 from krineon.kernel import (
     IngressSpec,
@@ -99,18 +106,70 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_build_env_pairs(pairs: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in pairs or []:
+        if "=" not in item:
+            raise ValueError(f"--build-env must be KEY=VALUE, got {item!r}")
+        key, val = item.split("=", 1)
+        parsed[key.strip()] = val
+    return parsed
+
+
+def _cmd_hydrate_deps(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve()
+    with CampaignStore(campaign) as store:
+        result = hydrate_dependencies(
+            store,
+            source_root,
+            ecosystems=list(args.ecosystem or []) or None,
+            mode=str(args.mode),
+            cache_dir=Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None,
+            apply=bool(args.apply),
+            timeout_seconds=int(args.timeout),
+        )
+    _emit(result, compact=args.compact)
+    if args.apply and not result.get("ok"):
+        return 1
+    return 0
+
+
 def _cmd_register_target(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     state_dir = _kernel_state_dir(args, campaign)
     kernel = ProofKernel(state_dir)
 
+    hydrated_env: dict[str, str] = {}
+    if getattr(args, "use_hydrated_env", False):
+        with CampaignStore(campaign) as store:
+            hydrated_env = load_hydrated_build_env(store)
+    cli_build_env = _parse_build_env_pairs(getattr(args, "build_env", None))
+
     if args.spec_json:
         raw = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+        if hydrated_env or cli_build_env or getattr(args, "build_timeout", None) is not None:
+            meta = dict(raw.get("metadata") or {})
+            merged_env = dict(hydrated_env)
+            if isinstance(meta.get("buildEnv"), dict):
+                merged_env.update(meta["buildEnv"])
+            merged_env.update(cli_build_env)
+            if merged_env:
+                meta["buildEnv"] = merged_env
+            if getattr(args, "build_timeout", None) is not None:
+                meta["buildTimeoutSeconds"] = int(args.build_timeout)
+            raw["metadata"] = meta
         spec = TargetSpec.from_dict(raw)
     else:
         if not args.spec_id or not args.source or not args.revision:
             raise ValueError("register-target requires --spec-json or (--spec-id, --source, --revision)")
         baseline = Path(args.baseline).read_bytes() if args.baseline else b"ok\n"
+        meta: dict[str, Any] = {}
+        merged_env = {**hydrated_env, **cli_build_env}
+        if merged_env:
+            meta["buildEnv"] = merged_env
+        if getattr(args, "build_timeout", None) is not None:
+            meta["buildTimeoutSeconds"] = int(args.build_timeout)
         spec = TargetSpec(
             spec_id=args.spec_id,
             kind=TargetKind(args.kind),
@@ -127,6 +186,7 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             test_command=tuple(args.test_cmd or ()),
             benign_baseline=baseline,
             pinned_test_paths=tuple(args.pinned_test_path or ()),
+            metadata=meta,
         )
 
     spec_sha = kernel.registry.register(spec)
@@ -147,6 +207,7 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             "specId": spec.spec_id,
             "specSha256": spec_sha,
             "proofTier": spec.compute_proof_tier().value,
+            "buildEnvKeys": sorted((spec.metadata.get("buildEnv") or {}).keys()),
             "stateDir": str(state_dir),
         },
         compact=args.compact,
@@ -456,10 +517,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--dev-server-only", action="store_true")
     p_reg.add_argument("--build-cmd", nargs="*")
     p_reg.add_argument("--test-cmd", nargs="*")
+    p_reg.add_argument("--build-env", action="append", default=[], help="allowlisted build env var KEY=VALUE")
+    p_reg.add_argument("--use-hydrated-env", action="store_true", help="merge buildEnv from hydrated campaign deps")
+    p_reg.add_argument("--build-timeout", type=int, help="build timeout seconds (10-1800)")
     p_reg.add_argument("--baseline", type=Path)
     p_reg.add_argument("--pinned-test-path", action="append", default=[])
     p_reg.add_argument("--state-dir", type=Path)
     p_reg.set_defaults(func=_cmd_register_target)
+
+    p_hyd = sub.add_parser(
+        "hydrate-deps",
+        help="preview or run lockfile-pinned dependency hydration into campaign cache",
+    )
+    p_hyd.add_argument("--source", required=True, type=Path)
+    p_hyd.add_argument("--ecosystem", action="append", choices=SUPPORTED_ECOSYSTEMS)
+    p_hyd.add_argument("--mode", default="fetch", choices=("fetch", "vendor"))
+    p_hyd.add_argument("--cache-dir", type=Path)
+    p_hyd.add_argument("--apply", action="store_true")
+    p_hyd.add_argument("--timeout", type=int, default=300)
+    p_hyd.set_defaults(func=_cmd_hydrate_deps)
 
     p_pre = sub.add_parser("prepass", help="run fast Stage-0 (<5s) manifest + structural pre-pass into the DAG")
     p_pre.add_argument("--source", required=True, type=Path)

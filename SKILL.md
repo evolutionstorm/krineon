@@ -37,7 +37,7 @@ scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-pat
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
 ```
 
-Additional helper verbs: `register-target`, `status`, `client-info`, `setup-clients`.
+Additional helper verbs: `register-target`, `hydrate-deps`, `repair`, `status`, `client-info`, `setup-clients`.
 
 ## Non-Negotiable Rules
 

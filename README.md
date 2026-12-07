@@ -285,13 +285,17 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
 (BypassSandbox: false for builds, probes, and tests):
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store & pin immutable TargetSpec: run
+2. Initialize single store, hydrate locked dependencies if needed, & pin
+   immutable TargetSpec: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab` and register the
-   unmodified target inside Verifier state via
+   --source . --revision "$COMMIT" --confirm-local-lab`. If lockfile deps
+   (`Cargo.lock`, `go.sum`, `package-lock.json`) are missing from local cache,
+   dry-run `scripts/krineon --compact --campaign "$CAMPAIGN" hydrate-deps
+   --source .` and ask permission to run `--apply` as a single isolated step
+   (never chained with builds/fuzzing). Then register the unmodified target via
    `scripts/krineon --compact --campaign "$CAMPAIGN" register-target
-   --spec-json target-spec.json` (with stock ingress, build command, pinned
-   upstream test command, and benign baseline).
+   --spec-json target-spec.json --use-hydrated-env` (stock ingress, build
+   command, pinned upstream test command, benign baseline).
 3. Fast Stage-0 Pre-Pass (<5s): run
    `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` to
    index manifests/lockfiles and structural leads into `store/krineon.db` while

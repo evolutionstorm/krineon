@@ -61,6 +61,58 @@ class OracleId(str, Enum):
 
 VALID_INGRESS_KINDS = frozenset({"stdin", "file", "protocol", "syz-prog", "http-steps"})
 
+# Strict allowlist for TargetSpec.metadata.buildEnv (offline caches & pinned toolchains).
+# Blocks linker/runtime injection or sanitizer-override variables (LD_PRELOAD, ASAN_OPTIONS, etc.).
+ALLOWED_BUILD_ENV_KEYS = frozenset(
+    {
+        "CARGO_HOME",
+        "CARGO_NET_OFFLINE",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTFLAGS",
+        "GOMODCACHE",
+        "GOCACHE",
+        "GOPROXY",
+        "GOSUMDB",
+        "NPM_CONFIG_CACHE",
+        "NPM_CONFIG_OFFLINE",
+        "YARN_CACHE_FOLDER",
+        "PNPM_STORE_DIR",
+        "PIP_FIND_LINKS",
+        "PIP_NO_INDEX",
+        "UV_CACHE_DIR",
+        "UV_OFFLINE",
+        "CC",
+        "CXX",
+        "CFLAGS",
+        "CXXFLAGS",
+        "LDFLAGS",
+        "PKG_CONFIG_PATH",
+        "CMAKE_PREFIX_PATH",
+    }
+)
+
+
+def validate_build_env(raw: Any) -> dict[str, str]:
+    """Validate TargetSpec.metadata.buildEnv against the strict TCB allowlist."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise KernelError("TargetSpec.metadata.buildEnv must be a JSON object")
+    validated: dict[str, str] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or key not in ALLOWED_BUILD_ENV_KEYS:
+            raise KernelError(
+                f"disallowed TargetSpec.metadata.buildEnv key {key!r}; "
+                f"allowed keys: {sorted(ALLOWED_BUILD_ENV_KEYS)}"
+            )
+        if not isinstance(val, str) or "\x00" in val:
+            raise KernelError(f"invalid TargetSpec.metadata.buildEnv value for {key!r}")
+        validated[key] = val
+    return validated
+
 
 def canonical_json_bytes(value: Any) -> bytes:
     """Serialize a JSON-compatible structure deterministically."""
@@ -167,6 +219,12 @@ class TargetSpec:
                 raise KernelError(f"invalid pinned artifact path: {rel!r}")
             if not SHA256_RE.fullmatch(digest):
                 raise KernelError(f"invalid pinned artifact sha256 for {rel!r}: {digest!r}")
+        if "buildEnv" in self.metadata and self.metadata["buildEnv"] is not None:
+            validate_build_env(self.metadata["buildEnv"])
+        if "buildTimeoutSeconds" in self.metadata and self.metadata["buildTimeoutSeconds"] is not None:
+            raw_timeout = self.metadata["buildTimeoutSeconds"]
+            if not isinstance(raw_timeout, (int, float)) or isinstance(raw_timeout, bool) or not 10 <= float(raw_timeout) <= 1800:
+                raise KernelError("TargetSpec.metadata.buildTimeoutSeconds must be between 10 and 1800")
 
     def compute_proof_tier(self) -> ProofTier:
         """Compute objective proof tier strictly from TargetSpec.ingress."""

@@ -34,6 +34,7 @@ from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_orac
 from krineon.kernel.patch import PatchError, apply_confined_diff, validate_confined_diff
 from krineon.kernel.policy import PolicySignOff, VALID_SEVERITIES, evaluate_promotion
 from krineon.kernel.spec import (
+    ALLOWED_BUILD_ENV_KEYS,
     Derivation,
     IngressSpec,
     KernelError,
@@ -42,6 +43,7 @@ from krineon.kernel.spec import (
     TargetKind,
     TargetSpec,
     TargetSpecRegistry,
+    validate_build_env,
 )
 from krineon.kernel.verifier import (
     KernelBlobStore,
@@ -52,6 +54,7 @@ from krineon.kernel.verifier import (
 )
 
 __all__ = [
+    "ALLOWED_BUILD_ENV_KEYS",
     "ContainerDriver",
     "CryptoError",
     "DEV_SERVER_PATH_PREFIXES",
@@ -96,6 +99,7 @@ __all__ = [
     "is_dev_server_http_path",
     "is_dev_server_only_path",
     "redact_secrets",
+    "validate_build_env",
     "validate_confined_diff",
     "verify_receipt_signature",
 ]

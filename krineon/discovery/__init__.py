@@ -16,6 +16,12 @@ from krineon.discovery.compile_ctx import (
     find_compile_entry,
     load_compile_database,
 )
+from krineon.discovery.hydrate import (
+    SUPPORTED_ECOSYSTEMS,
+    hydrate_dependencies,
+    load_hydrated_build_env,
+    plan_dependency_hydration,
+)
 from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.websocket import (
@@ -28,6 +34,7 @@ from krineon.discovery.websocket import (
 
 __all__ = [
     "MANIFEST_FILENAMES",
+    "SUPPORTED_ECOSYSTEMS",
     "WebSocketDiscoveryError",
     "build_source_call_graph",
     "decode_ws_frame",
@@ -39,7 +46,10 @@ __all__ = [
     "find_compile_entry",
     "find_sibling_patterns",
     "function_distances",
+    "hydrate_dependencies",
     "load_compile_database",
+    "load_hydrated_build_env",
+    "plan_dependency_hydration",
     "probe_compiler_backends",
     "read_frame",
     "run_budgeted_hunt",

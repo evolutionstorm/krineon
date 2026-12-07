@@ -39,6 +39,7 @@ from krineon.kernel.exclusions import check_finding_exclusions, format_rejection
 from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_oracle
 from krineon.kernel.patch import PatchError, apply_confined_diff
 from krineon.kernel.spec import (
+    ALLOWED_BUILD_ENV_KEYS,
     Derivation,
     KernelError,
     OracleId,
@@ -48,6 +49,7 @@ from krineon.kernel.spec import (
     TargetSpecRegistry,
     sha256_bytes,
     sha256_file,
+    validate_build_env,
 )
 
 
@@ -233,6 +235,34 @@ class ProofKernel:
                     f"pinned target artifact digest mismatch for {rel}: expected {expected_digest}, got {actual}"
                 )
 
+    def _build_env(self, spec: TargetSpec, src_dir: Path, out_dir: Path) -> dict[str, str]:
+        env = dict(os.environ)
+        raw_build_env = spec.metadata.get("buildEnv")
+        if raw_build_env is None:
+            return env
+        validated = validate_build_env(raw_build_env)
+        expanded = {
+            key: val.replace("{src}", str(src_dir)).replace("{out}", str(out_dir))
+            for key, val in validated.items()
+        }
+        # Enforce offline mode by default whenever an explicit hydrated cache is pinned
+        if "CARGO_HOME" in expanded and "CARGO_NET_OFFLINE" not in expanded:
+            expanded["CARGO_NET_OFFLINE"] = "true"
+        if "GOMODCACHE" in expanded and "GOPROXY" not in expanded:
+            expanded["GOPROXY"] = "off"
+        if "NPM_CONFIG_CACHE" in expanded and "NPM_CONFIG_OFFLINE" not in expanded:
+            expanded["NPM_CONFIG_OFFLINE"] = "true"
+        if "PIP_FIND_LINKS" in expanded and "PIP_NO_INDEX" not in expanded:
+            expanded["PIP_NO_INDEX"] = "1"
+        env.update(expanded)
+        return env
+
+    def _build_timeout(self, spec: TargetSpec) -> float:
+        raw = spec.metadata.get("buildTimeoutSeconds")
+        if raw is None:
+            return 120.0
+        return float(raw)
+
     def _run_build(
         self,
         spec: TargetSpec,
@@ -251,10 +281,11 @@ class ProofKernel:
         completed = subprocess.run(
             cmd,
             cwd=str(src_dir),
+            env=self._build_env(spec, src_dir, out_dir),
             capture_output=True,
             check=False,
             shell=False,
-            timeout=120,
+            timeout=self._build_timeout(spec),
         )
         if completed.returncode != 0:
             diag = (completed.stderr or completed.stdout).decode("utf-8", "replace")[-1000:]
@@ -277,10 +308,11 @@ class ProofKernel:
         completed = subprocess.run(
             cmd,
             cwd=str(src_dir),
+            env=self._build_env(spec, src_dir, out_dir),
             capture_output=True,
             check=False,
             shell=False,
-            timeout=120,
+            timeout=self._build_timeout(spec),
         )
         if completed.returncode != 0:
             diag = (completed.stderr or completed.stdout).decode("utf-8", "replace")[-500:]

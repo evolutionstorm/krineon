@@ -113,6 +113,45 @@ def parse_diagnostics(stderr: str) -> list[dict[str, Any]]:
         diagnostics.append({"kind": "undefined-symbol", "symbol": m.group(1).strip()})
     for m in re.finditer(r"Undefined symbols for architecture[^\n]*:\n\s*\"_?([^\"]+)\"", stderr):
         diagnostics.append({"kind": "undefined-symbol", "symbol": m.group(1).strip()})
+    # Offline lockfile dependency cache misses (Cargo / Go / npm / pip)
+    for m in re.finditer(
+        r"(?:failed to download|no matching package named)\s+[`']([^`'\n]+)[`']",
+        stderr,
+    ):
+        diagnostics.append(
+            {
+                "kind": "missing-offline-dependency",
+                "ecosystem": "cargo",
+                "dependency": m.group(1).strip(),
+                "remediation": (
+                    "Run single isolated 'scripts/krineon --campaign <C> hydrate-deps --source <SRC> --apply' "
+                    "then register with '--use-hydrated-env' (or metadata.buildEnv)."
+                ),
+            }
+        )
+    if (
+        not any(d["kind"] == "missing-offline-dependency" for d in diagnostics)
+        and re.search(
+            r"attempting to make an HTTP request, but --offline was specified|"
+            r"as a (?:sparse|git) dependency[^\n]*--offline|"
+            r"failed to load source for dependency|"
+            r"module lookup disabled by GOPROXY=off|"
+            r"\bENOTCACHED\b|"
+            r"No matching distribution found for",
+            stderr,
+        )
+    ):
+        diagnostics.append(
+            {
+                "kind": "missing-offline-dependency",
+                "ecosystem": "auto",
+                "detail": stderr.strip()[-400:],
+                "remediation": (
+                    "Separate one-time locked dependency hydration ('scripts/krineon --campaign <C> "
+                    "hydrate-deps --source <SRC> --apply') from offline builds using metadata.buildEnv."
+                ),
+            }
+        )
     if not diagnostics and stderr.strip():
         diagnostics.append({"kind": "other-build-error", "detail": stderr.strip()[-800:]})
     return diagnostics
