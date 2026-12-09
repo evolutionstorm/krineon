@@ -7,14 +7,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
-from krineon.kernel.exclusions import check_finding_exclusions
+from krineon.export.common import select_verdicts
 from krineon.store.dag import (
     CampaignStore,
     find_active_suppression,
-    list_nodes,
-    list_verdicts,
 )
 
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -35,43 +33,33 @@ _ORACLE_RULE_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def _load_receipt(store: CampaignStore, blob_sha: str) -> dict[str, Any]:
-    raw = store.get_blob(blob_sha)
-    data = json.loads(raw.decode("utf-8"))
-    return data if isinstance(data, dict) else {}
-
-
-def _run_metadata_by_derivation(store: CampaignStore) -> dict[str, dict[str, Any]]:
-    index: dict[str, dict[str, Any]] = {}
-    for node in list_nodes(store.conn, kind="run"):
-        fp = str(node.get("fingerprint") or "")
-        if fp:
-            index[fp] = node.get("payload") or {}
-    return index
-
-
 def build_sarif(
     store: CampaignStore,
     *,
     source_root: Path | None = None,
     include_non_confirmed: bool = False,
     tool_version: str = "0.4.0",
+    verdict_ids: Iterable[str] | None = None,
+    spec_ids: Iterable[str] | None = None,
+    deduplicate: bool | None = None,
 ) -> dict[str, Any]:
     """Generate a SARIF 2.1.0 document directly from store verdicts, nodes, and CAS blobs."""
-    run_meta = _run_metadata_by_derivation(store)
     rules_seen: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
 
-    for verdict in list_verdicts(store.conn):
-        status = str(verdict.get("status") or "")
-        receipt = _load_receipt(store, str(verdict["receiptBlobSha256"]))
-        rejection_reasons = check_finding_exclusions(receipt=receipt)
-        is_rejected = bool((receipt.get("differentialMatrix") or {}).get("rejected")) or bool(
-            rejection_reasons
-        )
-        if not include_non_confirmed and (status != "confirmed" or is_rejected):
-            continue
+    selected = select_verdicts(
+        store,
+        include_non_confirmed=include_non_confirmed,
+        verdict_ids=verdict_ids,
+        spec_ids=spec_ids,
+        deduplicate=deduplicate,
+    )
 
+    for entry in selected:
+        verdict = entry.verdict
+        receipt = entry.receipt
+        meta = entry.meta
+        status = str(verdict.get("status") or "")
         oracle_id = str(receipt.get("oracleId") or "unknown")
         rule_id = f"krineon/{oracle_id}"
         if rule_id not in rules_seen:
@@ -87,18 +75,33 @@ def build_sarif(
             }
 
         deriv_id = str(verdict["derivationId"])
-        meta = run_meta.get(deriv_id, {})
         file_path = str(meta.get("filePath") or "")
         start_line = meta.get("startLine")
         proof_tier = str(verdict["proofTier"])
         trust_boundary = str(verdict["trustBoundary"])
-        patch_info = (receipt.get("differentialMatrix") or {}).get("patch")
-        patch_verified = bool(
-            isinstance(patch_info, dict)
-            and patch_info.get("applied")
-            and patch_info.get("pinnedTestsPassed")
-            and not patch_info.get("witnessViolatedAfterPatch")
-        )
+        sandbox_kind = entry.sandbox_kind
+
+        props: dict[str, Any] = {
+            "verdictId": verdict["id"],
+            "status": status,
+            "proofTier": proof_tier,
+            "sandboxKind": sandbox_kind,
+            "trustBoundary": trust_boundary,
+            "targetSpecId": receipt.get("targetSpecId"),
+            "targetSpecSha256": receipt.get("targetSpecSha256"),
+            "derivationSha256": deriv_id,
+            "receiptBlobSha256": verdict["receiptBlobSha256"],
+            "patchVerified": entry.patch_verified,
+            "rejected": entry.is_rejected,
+            "rejectionReasons": entry.rejection_reasons,
+            "tags": [
+                f"proofTier:{proof_tier}",
+                f"sandbox:{sandbox_kind}",
+                f"trustBoundary:{trust_boundary}",
+            ],
+        }
+        if entry.superseded_verdict_ids:
+            props["supersededVerdictIds"] = list(entry.superseded_verdict_ids)
 
         result_entry: dict[str, Any] = {
             "ruleId": rule_id,
@@ -107,26 +110,13 @@ def build_sarif(
                 "text": (
                     f"{receipt.get('targetSpecId', 'target')} ({oracle_id}): "
                     f"{receipt.get('reason', status)} "
-                    f"[proofTier={proof_tier}, trustBoundary={trust_boundary}]"
+                    f"[proofTier={proof_tier}, sandbox={sandbox_kind}, trustBoundary={trust_boundary}]"
                 )
             },
             "partialFingerprints": {
                 "derivationSha256": deriv_id,
             },
-            "properties": {
-                "verdictId": verdict["id"],
-                "status": status,
-                "proofTier": proof_tier,
-                "trustBoundary": trust_boundary,
-                "targetSpecId": receipt.get("targetSpecId"),
-                "targetSpecSha256": receipt.get("targetSpecSha256"),
-                "derivationSha256": deriv_id,
-                "receiptBlobSha256": verdict["receiptBlobSha256"],
-                "patchVerified": patch_verified,
-                "rejected": is_rejected,
-                "rejectionReasons": rejection_reasons,
-                "tags": [f"proofTier:{proof_tier}", f"trustBoundary:{trust_boundary}"],
-            },
+            "properties": props,
         }
 
         if file_path:
@@ -186,12 +176,18 @@ def export_sarif(
     *,
     source_root: Path | None = None,
     include_non_confirmed: bool = False,
+    verdict_ids: Iterable[str] | None = None,
+    spec_ids: Iterable[str] | None = None,
+    deduplicate: bool | None = None,
 ) -> dict[str, Any]:
     """Build a SARIF 2.1.0 report and optionally write it to disk."""
     document = build_sarif(
         store,
         source_root=source_root,
         include_non_confirmed=include_non_confirmed,
+        verdict_ids=verdict_ids,
+        spec_ids=spec_ids,
+        deduplicate=deduplicate,
     )
     if output_path is not None:
         dest = output_path.expanduser().resolve()

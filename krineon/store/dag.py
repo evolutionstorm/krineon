@@ -272,6 +272,52 @@ def link_nodes(connection: sqlite3.Connection, src_id: str, dst_id: str, relatio
     )
 
 
+def list_edges(
+    connection: sqlite3.Connection,
+    *,
+    src_id: str | None = None,
+    dst_id: str | None = None,
+    relation: str | None = None,
+) -> list[dict[str, str]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if src_id is not None:
+        clauses.append("src_id = ?")
+        params.append(src_id)
+    if dst_id is not None:
+        clauses.append("dst_id = ?")
+        params.append(dst_id)
+    if relation is not None:
+        clauses.append("relation = ?")
+        params.append(relation)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = connection.execute(
+        f"SELECT src_id, dst_id, relation FROM edges{where} ORDER BY src_id, dst_id, relation",
+        params,
+    ).fetchall()
+    return [{"srcId": r[0], "dstId": r[1], "relation": r[2]} for r in rows]
+
+
+def _sandbox_kind_from_receipt(receipt: dict[str, Any]) -> str:
+    kinds: list[str] = []
+
+    def _add(val: Any) -> None:
+        text = str(val or "").strip()
+        if text and text not in kinds:
+            kinds.append(text)
+
+    _add(receipt.get("sandboxKind"))
+    telemetry = receipt.get("telemetryBlobs")
+    if isinstance(telemetry, dict):
+        for run in telemetry.get("witnessRuns") or []:
+            if isinstance(run, dict):
+                _add(run.get("sandboxKind"))
+        baseline = telemetry.get("baseline")
+        if isinstance(baseline, dict):
+            _add(baseline.get("sandboxKind"))
+    return ",".join(kinds) if kinds else "unknown"
+
+
 def record_verdict(
     connection: sqlite3.Connection,
     verdict_id: str,
@@ -505,21 +551,47 @@ class CampaignStore:
         link_nodes(self.conn, src_id, dst_id, relation)
         self.conn.commit()
 
+    def link_if_exists(self, src_id: str, dst_id: str, relation: str) -> bool:
+        """Create a DAG edge only if both endpoint nodes currently exist."""
+        found = self.conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE id IN (?, ?)",
+            (src_id, dst_id),
+        ).fetchone()[0]
+        if int(found) < (1 if src_id == dst_id else 2):
+            return False
+        link_nodes(self.conn, src_id, dst_id, relation)
+        self.conn.commit()
+        return True
+
+    def list_edges(
+        self,
+        *,
+        src_id: str | None = None,
+        dst_id: str | None = None,
+        relation: str | None = None,
+    ) -> list[dict[str, str]]:
+        return list_edges(self.conn, src_id=src_id, dst_id=dst_id, relation=relation)
+
     def record_receipt(self, receipt: dict[str, Any], *, file_path: str = "", start_line: int | None = None) -> dict[str, Any]:
         raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
         blob_sha = self.put_blob(raw, media_type="application/json")
         deriv_id = str(receipt.get("derivationSha256") or blob_sha)
         verdict_id = f"VRD-{deriv_id[:16]}"
+        run_node_id = f"DRV-{deriv_id[:16]}"
+        target_spec_id = str(receipt.get("targetSpecId") or "")
+        oracle_id = str(receipt.get("oracleId") or "")
+        sandbox_kind = _sandbox_kind_from_receipt(receipt)
         self.upsert_node(
-            f"DRV-{deriv_id[:16]}",
+            run_node_id,
             "run",
             fingerprint=deriv_id,
             payload={
-                "targetSpecId": receipt.get("targetSpecId"),
-                "oracleId": receipt.get("oracleId"),
+                "targetSpecId": target_spec_id or None,
+                "oracleId": oracle_id or None,
                 "status": receipt.get("status"),
                 "proofTier": receipt.get("proofTier"),
                 "trustBoundary": receipt.get("trustBoundary"),
+                "sandboxKind": sandbox_kind,
                 "filePath": file_path,
                 "startLine": start_line,
             },
@@ -535,6 +607,27 @@ class CampaignStore:
             receipt_blob_sha256=blob_sha,
         )
         self.conn.commit()
+        if target_spec_id:
+            self.link_if_exists(run_node_id, f"SPEC-{target_spec_id}", "verifies_target")
+        telemetry = receipt.get("telemetryBlobs")
+        witness_sha = (
+            str(telemetry.get("witnessSha256") or "").strip().lower()
+            if isinstance(telemetry, dict)
+            else ""
+        )
+        if witness_sha:
+            wit_node_id = f"WIT-{witness_sha[:16]}"
+            self.upsert_node(
+                wit_node_id,
+                "witness",
+                fingerprint=witness_sha,
+                payload={
+                    "sha256": witness_sha,
+                    "targetSpecId": target_spec_id or None,
+                    "oracleId": oracle_id or None,
+                },
+            )
+            self.link_if_exists(run_node_id, wit_node_id, "uses_witness")
         return verdict
 
     def suppress(
@@ -567,6 +660,19 @@ class CampaignStore:
             end_line=end_line,
         )
         self.conn.commit()
+        norm_oracle = oracle_id.strip().lower()
+        norm_path = file_path.strip()
+        for run in list_nodes(self.conn, kind="run"):
+            rp = run.get("payload") or {}
+            if (
+                str(rp.get("oracleId") or "").lower() == norm_oracle
+                and str(rp.get("filePath") or "").strip() == norm_path
+                and _line_range_matches(
+                    {"startLine": start_line, "endLine": end_line},
+                    rp.get("startLine") if isinstance(rp.get("startLine"), int) else None,
+                )
+            ):
+                self.link_if_exists(node["id"], run["id"], "suppresses")
         return node
 
     def list_suppressions(self, *, source_root: Path | None = None) -> list[dict[str, Any]]:
@@ -637,12 +743,28 @@ class CampaignStore:
             blob_sha256=blob_sha,
         )
         if spec_id.strip():
-            spec_node_id = f"SPEC-{spec_id.strip()}"
-            exists = self.conn.execute(
-                "SELECT 1 FROM nodes WHERE id = ?", (spec_node_id,)
-            ).fetchone()
-            if exists:
-                self.link(node_id, spec_node_id, "targets")
+            self.link_if_exists(node_id, f"SPEC-{spec_id.strip()}", "targets")
+        if file_path.strip():
+            norm_path = file_path.strip()
+            norm_oracle = oracle_hint.strip().lower()
+            for run in list_nodes(self.conn, kind="run"):
+                rp = run.get("payload") or {}
+                if str(rp.get("filePath") or "").strip() != norm_path:
+                    continue
+                if norm_oracle and str(rp.get("oracleId") or "").lower() != norm_oracle:
+                    continue
+                self.link_if_exists(node_id, run["id"], "related_run")
+        for dig in evidence_digests or []:
+            norm_dig = str(dig or "").strip().lower()
+            if not norm_dig:
+                continue
+            rows = self.conn.execute(
+                "SELECT id FROM nodes WHERE lower(fingerprint) = ? OR lower(blob_sha256) = ?",
+                (norm_dig, norm_dig),
+            ).fetchall()
+            for row in rows:
+                if row[0] != node_id:
+                    self.link_if_exists(node_id, str(row[0]), "cites_artifact")
         return node
 
     def list_worker_leads(self) -> list[dict[str, Any]]:

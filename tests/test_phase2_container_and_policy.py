@@ -91,6 +91,8 @@ class ContainerDriverTests(unittest.TestCase):
             self.assertIn("--read-only", argv)
             self.assertIn("--cap-drop=ALL", argv)
             self.assertIn("--security-opt=no-new-privileges:true", argv)
+            self.assertIn("--user", argv)
+            self.assertIn(f"{os.getuid()}:{os.getgid()}", argv)
             self.assertTrue(any("ASAN_OPTIONS=" in tok and "log_path=/krineon-san/sanitizer.log" in tok for tok in argv))
             self.assertEqual(tel.target_pid, 777)
             self.assertEqual(tel.sandbox_kind, "container-docker")

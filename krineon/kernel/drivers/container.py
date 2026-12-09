@@ -185,6 +185,12 @@ class ContainerDriver(Driver):
             "-e",
             f"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
         ]
+        # Verifier-owned run directories are mode 0700 and owned by the invoking
+        # user.  With every capability dropped, image-root cannot traverse those
+        # bind mounts.  Native GIT_BUILD targets therefore run as that same uid/gid;
+        # OCI targets retain the user declared by their pinned image.
+        if spec.kind == TargetKind.GIT_BUILD:
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
         if allowed_dir is not None and protected_dir is not None:
             cmd.extend(
                 [

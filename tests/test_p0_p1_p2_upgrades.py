@@ -571,6 +571,197 @@ class P0P1P2UpgradesTests(unittest.TestCase):
             for retired in ("register-self", "submit-task", "worker-packet", "reality_runner.py", "primitive_verifier.py"):
                 self.assertNotIn(retired, txt, f"{retired} found in {rel}")
 
+    def test_campaign_feedback_fixes_sandbox_export_dedup_rust_siblings_prune_and_dag_edges(self) -> None:
+        from krineon.discovery.code_intel import find_sibling_patterns
+        from krineon.export import build_sarif, render_markdown
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            camp = root / "campaign"
+            src = root / "rust_repo"
+            (src / "update-agent" / "src").mkdir(parents=True)
+            (src / "update-agent" / "src" / "util.rs").write_text(
+                "use std::path::{Path, PathBuf};\n"
+                "pub fn make_component_path(parent: &Path, unique_name: &str) -> PathBuf {\n"
+                "    parent.join(unique_name)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src / "update-agent" / "src" / "claim.rs").write_text(
+                "pub fn check(d: &std::path::Path, n: &str) {\n"
+                "    let _p = util::make_component_path(d, n);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (src / "update-agent" / "src" / "component.rs").write_text(
+                "pub fn process_helper(d: &std::path::Path, n: &str) {\n"
+                "    let _p = util::make_component_path(d, n);\n"
+                "}\n"
+                "pub fn download(d: &std::path::Path, n: &str) {\n"
+                "    let _q = util::make_component_path(d, n);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 1. Diff-aware Rust sibling sweep finds both same-file & cross-file unpatched call sites
+            patch_bytes = (
+                b"diff --git a/update-agent/src/component.rs b/update-agent/src/component.rs\n"
+                b"--- a/update-agent/src/component.rs\n"
+                b"+++ b/update-agent/src/component.rs\n"
+                b"@@ -4,3 +4,4 @@\n"
+                b" pub fn download(d: &std::path::Path, n: &str) {\n"
+                b"+    validate(n);\n"
+                b"     let _q = util::make_component_path(d, n);\n"
+                b" }\n"
+            )
+            siblings = find_sibling_patterns(src, patch_diff=patch_bytes)
+            sib_locs = {(h["filePath"], h["line"], h["symbol"]) for h in siblings}
+            self.assertIn(("update-agent/src/claim.rs", 2, "make_component_path"), sib_locs)
+            self.assertIn(("update-agent/src/component.rs", 2, "make_component_path"), sib_locs)
+            # Patched hunk line 5 and definition line in util.rs are NOT reported as siblings
+            self.assertNotIn(("update-agent/src/component.rs", 5, "make_component_path"), sib_locs)
+            self.assertNotIn(("update-agent/src/util.rs", 2, "make_component_path"), sib_locs)
+
+            # 2. Export sandboxKind, deduplication, scoping, and DAG edges
+            with CampaignStore(camp) as store:
+                store.upsert_node("CHECKOUT-1", "isolated_checkout", fingerprint="chk1", payload={})
+                store.upsert_node("SPEC-spec-a", "target_spec", fingerprint="speca", payload={"specId": "spec-a"})
+                store.upsert_node("SPEC-spec-b", "target_spec", fingerprint="specb", payload={"specId": "spec-b"})
+
+                witness_sha = "1" * 64
+                unpatched_receipt = {
+                    "schemaVersion": 1,
+                    "status": "confirmed",
+                    "reason": "differential verification passed",
+                    "derivationSha256": "a" * 64,
+                    "targetSpecId": "spec-a",
+                    "targetSpecSha256": "2" * 64,
+                    "oracleId": "native-path-escape",
+                    "proofTier": "harness-only",
+                    "trustBoundary": "local-unisolated",
+                    "differentialMatrix": {"witnessRuns": [{"violated": True}]},
+                    "telemetryBlobs": {
+                        "witnessSha256": witness_sha,
+                        "baseline": {"sandboxKind": "container-docker"},
+                        "witnessRuns": [{"sandboxKind": "container-docker"}],
+                    },
+                }
+                patched_receipt = {
+                    **unpatched_receipt,
+                    "derivationSha256": "b" * 64,
+                    "differentialMatrix": {
+                        "witnessRuns": [{"violated": True}, {"violated": True}],
+                        "patch": {
+                            "applied": True,
+                            "pinnedTestsPassed": True,
+                            "witnessViolatedAfterPatch": False,
+                            "touchedFiles": ["update-agent/src/component.rs"],
+                        },
+                    },
+                }
+                other_receipt = {
+                    **unpatched_receipt,
+                    "derivationSha256": "c" * 64,
+                    "targetSpecId": "spec-b",
+                    "oracleId": "native-integrity-bypass",
+                    "telemetryBlobs": {
+                        "witnessSha256": "9" * 64,
+                        "baseline": {"sandboxKind": "container-nsjail"},
+                        "witnessRuns": [{"sandboxKind": "container-nsjail"}],
+                    },
+                }
+                v1 = store.record_receipt(unpatched_receipt, file_path="update-agent/src/util.rs", start_line=2)
+                v2 = store.record_receipt(patched_receipt, file_path="update-agent/src/component.rs", start_line=5)
+                v3 = store.record_receipt(other_receipt, file_path="update-agent/src/claim.rs", start_line=2)
+
+                store.record_lead(
+                    title="Conditional escape lead",
+                    summary="Harness confirmed escape",
+                    severity="High",
+                    confidence="conditional",
+                    file_path="update-agent/src/component.rs",
+                    spec_id="spec-a",
+                    evidence_digests=[witness_sha],
+                )
+                store.suppress(
+                    oracle_id="native-integrity-bypass",
+                    file_path="update-agent/src/claim.rs",
+                    justification="reviewed non-stock",
+                    source_root=src,
+                    start_line=1,
+                    end_line=3,
+                )
+
+                # Default SARIF & Markdown deduplicate v1+v2 -> 2 results total, preserving v2 with sandboxKind
+                sarif = build_sarif(store, source_root=src)
+                results = sarif["runs"][0]["results"]
+                self.assertEqual(len(results), 2)
+                by_id = {r["properties"]["verdictId"]: r for r in results}
+                self.assertIn(v2["id"], by_id)
+                self.assertNotIn(v1["id"], by_id)
+                self.assertEqual(by_id[v2["id"]]["properties"]["sandboxKind"], "container-docker")
+                self.assertIn("sandbox:container-docker", by_id[v2["id"]]["properties"]["tags"])
+                self.assertIn("sandbox=container-docker", by_id[v2["id"]]["message"]["text"])
+                self.assertEqual(by_id[v2["id"]]["properties"]["supersededVerdictIds"], [v1["id"]])
+                self.assertEqual(by_id[v3["id"]]["properties"]["sandboxKind"], "container-nsjail")
+
+                # Markdown shows Sandbox column & Supersedes line
+                md = render_markdown(store, source_root=src)
+                self.assertIn("| Sandbox |", md)
+                self.assertIn("- **Sandbox:** `container-docker`", md)
+                self.assertIn(f"- **Supersedes:** `{v1['id']}`", md)
+
+                # Scoped export (e.g. repair bundle) includes only requested verdict and omits leads
+                scoped_sarif = build_sarif(store, verdict_ids={v2["id"]})
+                self.assertEqual(len(scoped_sarif["runs"][0]["results"]), 1)
+                self.assertEqual(scoped_sarif["runs"][0]["results"][0]["properties"]["verdictId"], v2["id"])
+                scoped_md = render_markdown(store, verdict_ids={v2["id"]}, include_leads=False)
+                self.assertIn(v2["id"], scoped_md)
+                self.assertNotIn(v3["id"], scoped_md)
+                self.assertNotIn("Conditional escape lead", scoped_md)
+
+                # deduplicate=False retains all 3 confirmed verdicts
+                raw_sarif = build_sarif(store, deduplicate=False)
+                self.assertEqual(len(raw_sarif["runs"][0]["results"]), 3)
+
+                # DAG edges table populated cleanly
+                edges = store.list_edges()
+                relations = {e["relation"] for e in edges}
+                self.assertTrue(
+                    {"verifies_target", "uses_witness", "targets", "related_run", "cites_artifact", "suppresses"}.issubset(
+                        relations
+                    ),
+                    edges,
+                )
+
+            # 3. prune detects custom-named Cargo target caches via CACHEDIR.TAG / .rustc_info.json
+            #    while protecting directories containing Cargo.toml
+            custom_cache = camp / "workers" / "w1" / "build-target"
+            (custom_cache / "debug" / "deps").mkdir(parents=True)
+            (custom_cache / "CACHEDIR.TAG").write_text(
+                "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n",
+                encoding="utf-8",
+            )
+            (custom_cache / "debug" / "deps" / "blob.rlib").write_bytes(b"x" * 1024)
+
+            rustc_cache = camp / "workers" / "w2" / "build"
+            rustc_cache.mkdir(parents=True)
+            (rustc_cache / ".rustc_info.json").write_text("{}", encoding="utf-8")
+
+            harness_dir = camp / "workers" / "w1" / "harness"
+            harness_dir.mkdir(parents=True)
+            (harness_dir / "Cargo.toml").write_text("[package]\nname='h'\n", encoding="utf-8")
+            (harness_dir / "CACHEDIR.TAG").write_text(
+                "Signature: 8a477f597d28d172789f06886806bc55\n",
+                encoding="utf-8",
+            )
+
+            pruned = prune_campaign(camp, apply=False)
+            cand_paths = {c["path"] for c in pruned["candidates"]}
+            self.assertIn("workers/w1/build-target", cand_paths)
+            self.assertIn("workers/w2/build", cand_paths)
+            self.assertNotIn("workers/w1/harness", cand_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

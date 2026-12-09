@@ -273,13 +273,18 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"),
             media_type="application/json",
         )
+        spec_node_id = f"SPEC-{spec.spec_id}"
         store.upsert_node(
-            f"SPEC-{spec.spec_id}",
+            spec_node_id,
             "target_spec",
             fingerprint=spec_sha,
             payload={"specId": spec.spec_id, "kind": spec.kind.value, "proofTier": spec.compute_proof_tier().value},
             blob_sha256=blob_sha,
         )
+        for chk in store.conn.execute("SELECT id FROM nodes WHERE kind = 'isolated_checkout'").fetchall():
+            store.link_if_exists(spec_node_id, str(chk[0]), "uses_checkout")
+        for dep in store.conn.execute("SELECT id FROM nodes WHERE kind = 'dependency_cache'").fetchall():
+            store.link_if_exists(spec_node_id, str(dep[0]), "uses_deps")
     out_doc: dict[str, Any] = {
         "specId": spec.spec_id,
         "specSha256": spec_sha,
@@ -494,6 +499,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     source_root = Path(args.source).expanduser().resolve() if args.source else None
     out_path = Path(args.output).expanduser().resolve() if args.output else None
+    spec_ids = list(getattr(args, "spec_id", None) or []) or None
+    dedup = False if getattr(args, "no_deduplicate", False) else None
     with CampaignStore(campaign) as store:
         if args.format == "sarif":
             doc = export_sarif(
@@ -501,6 +508,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 output_path=out_path,
                 source_root=source_root,
                 include_non_confirmed=bool(args.include_all),
+                spec_ids=spec_ids,
+                deduplicate=dedup,
             )
             if out_path is not None:
                 _emit(
@@ -520,6 +529,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 output_path=out_path,
                 source_root=source_root,
                 include_non_confirmed=bool(args.include_all),
+                spec_ids=spec_ids,
+                deduplicate=dedup,
             )
             if out_path is not None:
                 _emit(
@@ -748,6 +759,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--output", type=Path)
     p_exp.add_argument("--source", type=Path)
     p_exp.add_argument("--include-all", action="store_true")
+    p_exp.add_argument("--spec-id", action="append", default=[])
+    p_exp.add_argument("--no-deduplicate", action="store_true")
     p_exp.set_defaults(func=_cmd_export)
 
     p_st = sub.add_parser("status", help="summarize campaign DAG store, tables, and verdicts")

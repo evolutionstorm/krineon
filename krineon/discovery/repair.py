@@ -51,8 +51,9 @@ def run_repair_bundle(
 
     # Record the patch blob in CAS and link it as a `patch` node
     patch_sha = store.put_blob(patch_bytes, media_type="text/x-diff")
+    patch_node_id = f"PAT-{patch_sha[:16]}"
     store.upsert_node(
-        f"PAT-{patch_sha[:16]}",
+        patch_node_id,
         "patch",
         fingerprint=patch_sha,
         payload={
@@ -62,35 +63,45 @@ def run_repair_bundle(
         },
         blob_sha256=patch_sha,
     )
+    deriv_id = str(receipt.get("derivationSha256") or "")
+    if deriv_id:
+        store.link_if_exists(f"DRV-{deriv_id[:16]}", patch_node_id, "verified_patch")
+    store.link_if_exists(patch_node_id, f"SPEC-{spec_id}", "patches_target")
 
     siblings: list[dict[str, Any]] = []
     if source_root is not None and source_root.is_dir():
         siblings = find_sibling_patterns(
             source_root,
-            exclude_files=set(touched_files),
+            patch_diff=patch_bytes,
         )
         for idx, hit in enumerate(siblings):
+            sib_node_id = f"LEAD-SIB-{patch_sha[:10]}-{idx:02d}"
             store.upsert_node(
-                f"LEAD-SIB-{patch_sha[:10]}-{idx:02d}",
+                sib_node_id,
                 "lead",
                 fingerprint=f"{hit['filePath']}:{hit['line']}:{hit['symbol']}",
                 payload={"stage": "repair-sibling-sweep", **hit},
             )
+            store.link_if_exists(patch_node_id, sib_node_id, "sibling_lead")
 
     out_root = (output_dir or (store.root / "reports")).expanduser().resolve()
     sarif_path = out_root / f"{spec_id}-repair.sarif"
     md_path = out_root / f"{spec_id}-repair.md"
+    scoped_verdicts = {verdict_row["id"]}
     sarif_doc = export_sarif(
         store,
         output_path=sarif_path,
         source_root=source_root,
         include_non_confirmed=False,
+        verdict_ids=scoped_verdicts,
     )
     export_markdown(
         store,
         output_path=md_path,
         source_root=source_root,
         include_non_confirmed=False,
+        verdict_ids=scoped_verdicts,
+        include_leads=False,
     )
 
     return {

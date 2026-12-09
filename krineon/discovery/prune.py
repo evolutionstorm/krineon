@@ -42,14 +42,43 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+_PROJECT_ROOT_SENTINELS = (
+    "Cargo.toml",
+    "pyproject.toml",
+    "package.json",
+    "CMakeLists.txt",
+    "Makefile",
+    "campaign.json",
+)
+_CACHEDIR_TAG_PREFIX = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def _has_valid_cachedir_tag(path: Path) -> bool:
+    tag = path / "CACHEDIR.TAG"
+    if not tag.is_file() or tag.is_symlink():
+        return False
+    try:
+        with tag.open("rb") as fh:
+            return fh.read(len(_CACHEDIR_TAG_PREFIX)) == _CACHEDIR_TAG_PREFIX
+    except OSError:
+        return False
+
+
 def _is_rust_target_cache(path: Path) -> bool:
-    if path.name != "target":
+    if any((path / sentinel).exists() for sentinel in _PROJECT_ROOT_SENTINELS):
+        return False
+    if _has_valid_cachedir_tag(path) or (path / ".rustc_info.json").is_file():
+        return True
+    has_cargo_profile_deps = (
+        (path / "debug" / "deps").is_dir() or (path / "release" / "deps").is_dir()
+    )
+    if not has_cargo_profile_deps:
         return False
     return (
-        (path / "CACHEDIR.TAG").is_file()
-        or (path / ".rustc_info.json").is_file()
-        or (path / "debug" / "deps").is_dir()
-        or (path / "release" / "deps").is_dir()
+        path.name == "target"
+        or (path / ".cargo-lock").is_file()
+        or (path / "debug" / ".fingerprint").is_dir()
+        or (path / "release" / ".fingerprint").is_dir()
     )
 
 
