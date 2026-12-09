@@ -140,6 +140,7 @@ def build_sarif(
                 oracle_id=oracle_id,
                 file_path=file_path,
                 source_root=source_root,
+                start_line=start_line if isinstance(start_line, int) else None,
             )
             if suppression is not None:
                 sup_kind = str(suppression.get("suppressionKind") or "external")

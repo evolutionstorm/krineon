@@ -7,18 +7,15 @@ download newer and older versions for diffing.
 
 ## Add a dependency
 
-First derive the repository and revision from target-owned evidence such as a
-lockfile, vendoring manifest, generated bundle, build graph, module inventory,
-or runtime linkage record. Then pin it:
+First derive the exact locked dependency revisions from target-owned lockfiles
+(`Cargo.lock`, `go.sum`, `package-lock.json`, `requirements.txt`), then hydrate
+them read-only into `$CAMPAIGN/deps/` without mutating the pinned checkout:
 
 ```bash
-python3 scripts/research_harness.py dependency-add CAMPAIGN library-name \
-  --repo https://github.com/example/library \
-  --commit EXACT_LOCK_RESOLVED_REVISION \
-  --relationship runtime \
-  --scope-status supporting-context \
-  --lock-evidence package-lock.json:120 \
-  --reason "Public parser input crosses into this library before the native sink"
+scripts/krineon --compact --campaign "$CAMPAIGN" hydrate-deps --source "$TARGET"
+scripts/krineon --compact --campaign "$CAMPAIGN" hydrate-deps --source "$TARGET" --apply
+scripts/krineon --compact --campaign "$CAMPAIGN" register-target \
+  --spec-json target-spec.json --use-hydrated-env --verify-baseline
 ```
 
 `--relationship` records whether the code is runtime, bundled, native, build,

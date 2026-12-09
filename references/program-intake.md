@@ -26,28 +26,19 @@ does not require intake or an `AUTHORIZATION.md` file.
 
 ## One-command bootstrap
 
-With an existing checkout:
+With an existing pinned checkout:
 
 ```bash
-python3 scripts/campaign_bootstrap.py CAMPAIGN \
-  --guidelines PROGRAM_RULES.md --scope PROGRAM_SCOPE.md --checkout SOURCE \
-  --confirm-authorization
+scripts/krineon --compact --campaign "$CAMPAIGN" init \
+  --target "$TARGET" --source "$SOURCE" --revision "$COMMIT" --confirm-local-lab
+scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout \
+  --source "$SOURCE" --revision "$COMMIT"
 ```
 
-The confirmation covers only source review and bounded local-owned testing.
-It does not authorize live testing.
-
-To let the bootstrap clone one uniquely identified public repository:
-
-```bash
-python3 scripts/campaign_bootstrap.py CAMPAIGN \
-  --guidelines PROGRAM_RULES.md --clone --confirm-authorization
-```
-
-Without `--confirm-authorization`, the plan and durable queue are still
-created, but dynamic execution stays disabled. Without a unique repository,
-the setup task receives `pending-source-repository` and `pending-pin`; it must
-resolve both before runtime work.
+The `--confirm-local-lab` flag covers only source review and bounded local-owned
+testing. It does not authorize live testing. Store any supplied program rules
+verbatim inside `$CAMPAIGN/PROGRAM_GUIDELINES.md` and register immutable
+`TargetSpec`s via `scripts/krineon register-target --verify-baseline`.
 
 Pass `--authorization-record` only when a human-readable `AUTHORIZATION.md`
 summary is useful. Structured authorization in `campaign.json`, not the

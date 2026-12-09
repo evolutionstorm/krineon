@@ -18,8 +18,8 @@ Read and follow the canonical skill, then read
 
 - Use `scripts/krineon --compact` (it auto-activates `.venv` and `~/.local/share/krineon/tools/bin` inside every fresh OpenCode `bash` subshell).
 - Run `scripts/krineon setup-clients --client opencode --apply` and `scripts/krineon install-tools` for one-step host setup.
-- Generate compact child prompts with `scripts/krineon --compact --campaign "$C" worker-packet --client opencode --task-id "$T"`.
-- Dispatch native subagents: `krineon-researcher` (local-lab/source), `explore` (read-only web/source), and a fresh `krineon-verifier` (independent replay).
+- Isolate checkouts read-only with `scripts/krineon --compact --campaign "$C" isolate-checkout --source "$SRC"` and search strictly via `scripts/krineon --compact search`.
+- Dispatch native subagents: `krineon-researcher` (local-lab/source), `explore` (read-only web/source), and a fresh `krineon-verifier` (independent verification). Workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
 
 The canonical skill contains the OpenCode `task`-tool orchestration rules and
 the durable worker protocol. The primary agent owns web authorization, secrets,

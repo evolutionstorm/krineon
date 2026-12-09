@@ -114,18 +114,16 @@ scripts/krineon setup-clients --client codex --apply
 # Detect active Codex session identity and verify links
 scripts/krineon --compact client-info
 
-# Generate a narrow spawn_agent(fork_turns="none") task packet (~70% smaller prompts)
-scripts/krineon --compact --campaign "$CAMPAIGN" worker-packet \
-  --client codex --task-id "$TASK_ID" --role originator
+# Initialize single store, isolate checkout read-only, and register TargetSpec
+scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab
+scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source "$TARGET" --revision "$REV"
+scripts/krineon --compact --campaign "$CAMPAIGN" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Inside each spawned child: bind immutable codex:<id> and claim work
-scripts/krineon --compact --campaign "$CAMPAIGN" register-self --claim-task "$TASK_ID"
-
-# Fast single-command exploration and closed-loop discovery
-scripts/krineon --compact --campaign "$CAMPAIGN" quickstart --checkout "$TARGET" --confirm-local-lab
-scripts/krineon --compact --campaign "$CAMPAIGN" hunt --source "$TARGET"
-scripts/krineon --compact --campaign "$CAMPAIGN" submit-task --task-id "$TASK_ID" \
-  --worker-id "$WORKER_ID" --lease-token "$LEASE" --summary "..." --conclusion "..."
+# Clean-room discovery, budgeted hunt, and ProofKernel verification
+scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
+scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"
+scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10
+scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID" --oracle asan-fault --witness "$WITNESS"
 ```
 
-For independent review, generate a reviewer packet (`worker-packet --client codex --role reviewer --finding-id "$FINDING"`) and dispatch a fresh `spawn_agent(fork_turns="none")` rather than `followup_task`.
+For independent review, dispatch a fresh `spawn_agent(fork_turns="none")` rather than `followup_task`, passing only the pinned `TargetSpec` digest, pure-data witness, and `scripts/krineon verify`.

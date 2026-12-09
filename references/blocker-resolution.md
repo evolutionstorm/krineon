@@ -15,24 +15,19 @@ Resolve blockers from the pinned source and exact-revision runtime. Do not use
 changelogs, advisories, Git history, historical commits, patched versions, or
 internet patch diffs as an unblocking shortcut.
 
-## Expand a campaign at runtime
+## Record a blocker or conditional lead
 
-Add a task without regenerating or discarding the reviewed launch plan:
+When a technical blocker prevents immediate Proof Kernel verification, record
+the concrete blocker and evidence digests in `store/krineon.db`:
 
 ```bash
-python3 scripts/research_harness.py task-add CAMPAIGN adjacent-path-01 \
+scripts/krineon --compact --campaign "$CAMPAIGN" record-lead \
   --title "Follow adjacent representation transition" \
-  --lane open-ended-expansion \
-  --objective "Determine whether the sibling lowering omits the same guard" \
-  --success-criterion "Confirm or disprove the path with source and runtime evidence" \
-  --depends-on jit-compiler-invariants \
-  --priority 80
+  --summary "Determine whether the sibling lowering omits the same guard" \
+  --severity High --confidence conditional \
+  --file-path "src/example.cc" --start-line 42 \
+  --blocker "release build omits diagnostic signal; derive release-visible discriminator"
 ```
-
-The task packet tells the worker to explore adjacent paths and preserve both
-positive and negative knowledge. Dependencies, leases, retries, timeouts,
-worker isolation, and result ingestion apply exactly as they do to profile
-tasks.
 
 ## Submit a blocker
 
@@ -91,13 +86,9 @@ continues the same loop; it does not silently terminate the campaign.
 
 ## Schedule an unblock experiment
 
-```bash
-python3 scripts/research_harness.py schedule-unblock CAMPAIGN TASK_ID \
-  --title "Recover release-state observability" \
-  --strategy "Use a diagnostic build only to derive a release-visible control" \
-  --success-criterion "Retain a discriminator usable by the original release lane" \
-  --exclude-worker ORIGINAL_WORKER
-```
+Spawn a fresh isolated worker (different agent session) seeded with the recorded
+lead ID (`LEAD-W-...`), blocker fingerprint, and cheapest discriminator, and
+submit any resulting candidate 4-tuple through `scripts/krineon verify`.
 
 The unblock task receives high priority and retains only the original task's
 already-completed dependencies. If a task is merely transitively blocked,

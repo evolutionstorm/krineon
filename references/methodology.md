@@ -180,8 +180,8 @@ controls, and list observations that would disprove the claim.
 The proof must contain no unresolved assumptions. A different worker must try
 to contradict the entry point, attacker control, each transition, each branch,
 the sink, and the impact. Candidate promotion remains blocked until all
-contradictions are resolved with evidence and `scripts/path_proof.py audit`
-passes. See [false-positive-control.md](false-positive-control.md).
+contradictions are resolved with evidence and `scripts/krineon verify` emits
+`VerdictStatus.CONFIRMED`. See [false-positive-control.md](false-positive-control.md).
 
 ## Phase 9: independent falsification
 

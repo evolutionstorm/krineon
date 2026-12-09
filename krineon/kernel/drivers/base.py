@@ -13,10 +13,13 @@ import secrets
 import signal
 import subprocess
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from krineon.kernel.oracles import RawTelemetry
 from krineon.kernel.spec import KernelError, TargetSpec, sha256_bytes
@@ -67,13 +70,16 @@ def expand_boundary_argv(
     allowed_dir: str,
     protected_dir: str,
     canary_bin: str = "",
+    peer_url: str = "",
 ) -> list[str]:
-    """Expand Verifier-owned boundary directory/canary tokens inside ingress argv."""
+    """Expand Verifier-owned boundary directory/canary/peer tokens inside ingress argv."""
     expanded: list[str] = []
     for tok in argv:
         out = tok.replace("{allowedDir}", allowed_dir).replace("{protectedDir}", protected_dir)
         if canary_bin:
             out = out.replace("{canaryBin}", canary_bin)
+        if peer_url:
+            out = out.replace("{peerUrl}", peer_url)
         expanded.append(out)
     return expanded
 
@@ -85,6 +91,7 @@ def materialize_boundary_witness(
     protected_dir: str,
     nonce_hex: str,
     canary_bin: str = "",
+    peer_url: str = "",
 ) -> bytes:
     """Substitute Verifier-owned per-run boundary tokens in pure-data witness bytes."""
     out = (
@@ -95,7 +102,138 @@ def materialize_boundary_witness(
     )
     if canary_bin:
         out = out.replace(b"{krineonCanaryBin}", canary_bin.encode("utf-8"))
+    if peer_url:
+        out = out.replace(b"{peerUrl}", peer_url.encode("ascii"))
     return out
+
+
+class LoopbackProtocolPeer:
+    """Offline loopback-only HTTP mock peer for `ingress.kind == 'protocol'` targets."""
+
+    def __init__(self, script_bytes: bytes) -> None:
+        self._raw_script = script_bytes
+        self.requests: list[dict[str, Any]] = []
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._queues: dict[str, list[dict[str, Any]]] = {}
+        self.base_url: str = ""
+
+    def _load_queues(self, base_url: str) -> None:
+        materialized = self._raw_script.replace(b"{peerUrl}", base_url.encode("ascii"))
+        try:
+            doc = json.loads(materialized.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise KernelError(f"protocol witness must be valid JSON: {exc}") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("responses"), list):
+            raise KernelError("protocol witness JSON must contain a 'responses' list")
+        self._queues = {}
+        for item in doc["responses"]:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "/")
+            self._queues.setdefault(path, []).append(item)
+
+    def start(self) -> str:
+        peer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _serve(self) -> None:
+                req_path = urlparse(self.path).path or "/"
+                with peer._lock:
+                    bucket = peer._queues.get(req_path) or peer._queues.get("*") or []
+                    if bucket:
+                        entry = bucket.pop(0) if len(bucket) > 1 else bucket[0]
+                    else:
+                        entry = {"status": 404, "body": "not found"}
+                    status = int(entry.get("status", 200))
+                    headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
+                    body_raw = str(entry.get("body") or "").encode("utf-8")
+                    peer.requests.append({"method": self.command, "path": req_path, "status": status})
+                self.send_response(status)
+                for hk, hv in headers.items():
+                    self.send_header(str(hk), str(hv))
+                if "Content-Length" not in {str(k) for k in headers}:
+                    self.send_header("Content-Length", str(len(body_raw)))
+                self.end_headers()
+                self.wfile.write(body_raw)
+
+            do_GET = _serve
+            do_POST = _serve
+            do_PUT = _serve
+            do_HEAD = _serve
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self._load_queues(self.base_url)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except OSError:
+                pass
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+
+CONTAINER_PROTOCOL_PEER_SCRIPT = '''#!/usr/bin/env python3
+import json, subprocess, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+script_path, log_path, sep = sys.argv[1], sys.argv[2], sys.argv[3]
+assert sep == "--"
+target_argv = sys.argv[4:]
+raw = open(script_path, "rb").read()
+queues = {}
+reqs = []
+lock = threading.Lock()
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def _s(self):
+        p = urlparse(self.path).path or "/"
+        with lock:
+            b = queues.get(p) or queues.get("*") or []
+            e = b.pop(0) if len(b) > 1 else (b[0] if b else {"status": 404, "body": ""})
+            st = int(e.get("status", 200))
+            hdr = e.get("headers") if isinstance(e.get("headers"), dict) else {}
+            body = str(e.get("body") or "").encode("utf-8")
+            reqs.append({"method": self.command, "path": p, "status": st})
+        self.send_response(st)
+        for k, v in hdr.items(): self.send_header(str(k), str(v))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_GET = do_POST = do_PUT = do_HEAD = _s
+
+srv = ThreadingHTTPServer(("127.0.0.1", 18080), H)
+base = "http://127.0.0.1:18080"
+doc = json.loads(raw.replace(b"{peerUrl}", base.encode()).decode("utf-8"))
+for item in doc.get("responses", []):
+    queues.setdefault(str(item.get("path") or "/"), []).append(item)
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    proc = subprocess.run(target_argv, check=False)
+    rc = proc.returncode
+finally:
+    srv.shutdown()
+    srv.server_close()
+    open(log_path, "w", encoding="utf-8").write(json.dumps(reqs))
+raise SystemExit(rc)
+'''
 
 
 def _snapshot_directory(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
@@ -280,9 +418,9 @@ class LocalNativeDriver(Driver):
             raise KernelError(f"target binary is absent: {request.binary_path}")
 
         ingress = request.target_spec.ingress
-        if ingress.kind not in {"stdin", "file"}:
+        if ingress.kind not in {"stdin", "file", "protocol"}:
             raise KernelError(
-                f"LocalNativeDriver supports stdin/file ingress; got {ingress.kind!r}"
+                f"LocalNativeDriver supports stdin/file/protocol ingress; got {ingress.kind!r}"
             )
 
         with tempfile.TemporaryDirectory(prefix="krineon-kern-run-") as run_tmp:
@@ -344,6 +482,19 @@ class LocalNativeDriver(Driver):
                     canary_bin=canary_bin_str,
                 )
 
+            peer: LoopbackProtocolPeer | None = None
+            peer_url = ""
+            if ingress.kind == "protocol":
+                peer = LoopbackProtocolPeer(effective_witness)
+                peer_url = peer.start()
+                effective_ingress_argv = expand_boundary_argv(
+                    effective_ingress_argv,
+                    allowed_dir=str(exec_cwd),
+                    protected_dir=str(protected_dir) if protected_dir else "",
+                    canary_bin=canary_bin_str,
+                    peer_url=peer_url,
+                )
+
             argv = [str(request.binary_path.resolve()), *effective_ingress_argv]
             stdin_payload: bytes | None = None
             if ingress.kind == "stdin":
@@ -371,29 +522,33 @@ class LocalNativeDriver(Driver):
                 ),
             }
 
-            process = subprocess.Popen(
-                argv,
-                cwd=str(exec_cwd),
-                env=env,
-                stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                shell=False,
-                start_new_session=True,
-            )
-            timed_out = False
             try:
-                stdout, stderr = process.communicate(
-                    input=stdin_payload,
-                    timeout=request.timeout_seconds,
+                process = subprocess.Popen(
+                    argv,
+                    cwd=str(exec_cwd),
+                    env=env,
+                    stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    shell=False,
+                    start_new_session=True,
                 )
-            except subprocess.TimeoutExpired:
-                timed_out = True
+                timed_out = False
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    process.kill()
-                stdout, stderr = process.communicate()
+                    stdout, stderr = process.communicate(
+                        input=stdin_payload,
+                        timeout=request.timeout_seconds,
+                    )
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        process.kill()
+                    stdout, stderr = process.communicate()
+            finally:
+                if peer is not None:
+                    peer.stop()
 
             target_pid = process.pid
             san_bytes = b""
@@ -413,6 +568,11 @@ class LocalNativeDriver(Driver):
                     exec_receipt_file=exec_receipt_file,
                     exec_expected_secret=exec_secret,
                 )
+                if peer is not None:
+                    boundary_obs["protocolPeer"] = {
+                        "baseUrl": peer_url,
+                        "requests": list(peer.requests),
+                    }
 
             return RawTelemetry(
                 exit_code=process.returncode,

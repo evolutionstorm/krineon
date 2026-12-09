@@ -5,64 +5,33 @@ No process can guarantee that a report is absolutely free of error, but Krineon
 refuses candidate promotion until the claim survives a mechanical path audit
 and independent human review.
 
-## Required source-to-sink proof
+## Required proof derivation & verification
 
-Create one proof per registered finding:
-
-```bash
-python3 scripts/path_proof.py init CAMPAIGN F001
-```
-
-Complete `CAMPAIGN/evidence/path-proofs/F001.json`. The proof must contain:
-
-1. The exact attacker-accessible entry point and exact security-relevant sink.
-2. Every ordered source-to-sink transition, including the attacker-controlled
-   value and a `machineEvidence` reference to a matched assertion in a retained
-   Krineon reality attestation.
-3. Every conditional statement on the selected path. For each condition,
-   record its exact expression, required outcome, how the attacker causes that
-   outcome, the concrete input or state, and a recomputable runtime assertion.
-4. A function and source-range inventory. Retain and hash each reviewed source artifact
-   and explicitly attest that every path condition was enumerated.
-5. An empty `assumptions` array. An unresolved assumption is a blocker, not a
-   field to explain away.
-6. At least one contradiction challenge, its resolution, and retained
-   evidence. Every challenge must end as `resolved-no-contradiction`; otherwise
-   the claim remains blocked or is disproved.
-7. Negative controls and checks for observations that would disprove the
-   proposed path.
-8. Originator and reviewer machine attestations produced from the same recipe
-   and target hashes, but different fresh processes and random challenges.
-
-File existence is not execution evidence. `path_proof.py` re-hashes the recipe,
-targets, source snapshots, raw stdout and stderr, then recomputes every linked
-assertion. The entry point must match the first step, the sink must match the
-last step, and condition IDs must exactly equal the inventory.
-
-## Audit and gate
-
-Run the recipe once as the originator and again as the reviewer:
+Krineon replaced prose checklists and self-attested path-proof scripts with the
+hermetic Proof Kernel (`krineon/kernel/`) backed by the single CAS + 4-table
+DAG store (`store/krineon.db`):
 
 ```bash
-python3 scripts/reality_runner.py CAMPAIGN F001 \
-  --recipe evidence/recipes/F001.json --worker-id worker-a --role originator
-python3 scripts/reality_runner.py CAMPAIGN F001 \
-  --recipe evidence/recipes/F001.json --worker-id worker-b --role reviewer
+scripts/krineon --compact --campaign "$CAMPAIGN" register-target --spec-json target-spec.json --verify-baseline
+scripts/krineon --compact --campaign "$CAMPAIGN" verify \
+  --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch]
 ```
 
-Link the two attestation paths and SHA-256 values in the proof, then audit it:
+Every promoted finding must satisfy:
 
-```bash
-python3 scripts/path_proof.py audit CAMPAIGN F001 --update-gate --json
-python3 scripts/research_harness.py gate CAMPAIGN F001 --level candidate --json
-```
-
-`path_proof_complete` is necessary but not sufficient. The candidate gate
-loads the proof again and re-runs the validator. Manually changing the Boolean
-cannot bypass missing conditions, artifacts, review identity, contradiction
-resolution, or assumptions. It also resolves both identities through the
-durable worker registry and rejects aliases that map to the same runtime-agent
-identity.
+1. An immutable `TargetSpec` pinned inside the Verifier registry with an exact
+   revision, stock ingress, and benign baseline.
+2. Differential verification: benign baseline PASSES, `WitnessBlob` triggers
+   the fixed out-of-band `OracleId` across `N` fresh-nonce isolated runs, and
+   any optional `PatchBlob` passes confined diff application, witness
+   elimination, and pinned upstream tests.
+3. Mechanical exclusions: findings requiring a user to clone/download untrusted
+   code or impacting only a development server are unconditionally refuted.
+4. Non-waivable `PolicySignOff` confirming scope and severity after
+   `VerdictStatus.CONFIRMED`.
+5. Structured unverified or conditional findings stay recorded via
+   `scripts/krineon record-lead` and are never promoted to confirmed verdicts or
+   SARIF findings.
 
 ## Reviewer procedure
 

@@ -54,7 +54,6 @@ remain small. Rules add only the references needed for a lane's measured
 environment. REA, Burp MCP, browser, native fuzzing, and fingerprint follow-up
 references are conditional.
 
-`research_harness.py plan` writes `lane-activation.json`, adds activation state
-to each task packet, and lowers planning-only priority without deleting the
-lane. An explicit `--lane` selection still does not manufacture missing runtime
-authority.
+Record measured host and compiler capabilities via `scripts/krineon client-info`
+and `scripts/krineon install-tools` (dry-run) before dispatching lanes; tool
+availability still never manufactures missing runtime authority.

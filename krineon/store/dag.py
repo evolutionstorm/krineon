@@ -22,6 +22,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from krineon.kernel.exclusions import check_finding_exclusions, format_rejection_summary, is_dev_server_only_path
+from krineon.kernel.spec import KernelError
 from krineon.store.cas import CASStore
 
 SCHEMA_VERSION = 2
@@ -36,6 +38,8 @@ VALID_NODE_KINDS = frozenset(
         "suppression",
         "observation",
         "hypothesis",
+        "dependency_cache",
+        "isolated_checkout",
     }
 )
 
@@ -77,7 +81,7 @@ def hash_source_snippet(
     if start_line is not None:
         lines = raw.splitlines()
         lo = max(1, int(start_line))
-        hi = len(lines) if end_line is None else min(len(lines), int(end_line))
+        hi = lo if end_line is None else min(len(lines), int(end_line))
         if lo > hi or lo > len(lines):
             return None
         snippet = "\n".join(lines[lo - 1 : hi])
@@ -391,6 +395,8 @@ def evaluate_suppression(
         "nodeId": suppression_node["id"],
         "oracleId": payload.get("oracleId"),
         "filePath": payload.get("filePath"),
+        "startLine": payload.get("startLine"),
+        "endLine": payload.get("endLine"),
         "recordedSnippetSha256": recorded,
         "currentSnippetSha256": actual,
         "active": active,
@@ -401,6 +407,21 @@ def evaluate_suppression(
     }
 
 
+def _line_range_matches(
+    payload: dict[str, Any],
+    query_line: int | None,
+) -> bool:
+    if query_line is None:
+        return True
+    s_line = payload.get("startLine")
+    e_line = payload.get("endLine")
+    if s_line is None:
+        return True
+    lo = int(s_line)
+    hi = lo if e_line is None else int(e_line)
+    return lo <= int(query_line) <= hi
+
+
 def find_active_suppression(
     connection: sqlite3.Connection,
     *,
@@ -408,8 +429,9 @@ def find_active_suppression(
     file_path: str,
     source_root: Path | None = None,
     current_snippet_sha256: str | None = None,
+    start_line: int | None = None,
 ) -> dict[str, Any] | None:
-    """Return the first active (non-stale) suppression matching `(oracle_id, file_path)`."""
+    """Return the first active (non-stale) suppression matching `(oracle_id, file_path[, start_line])`."""
     norm_oracle = oracle_id.strip().lower()
     norm_path = file_path.strip()
     for node in list_nodes(connection, kind="suppression"):
@@ -417,6 +439,8 @@ def find_active_suppression(
         if str(payload.get("oracleId", "")).lower() != norm_oracle:
             continue
         if str(payload.get("filePath", "")).strip() != norm_path:
+            continue
+        if not _line_range_matches(payload, start_line):
             continue
         checked = evaluate_suppression(
             node,
@@ -549,6 +573,84 @@ class CampaignStore:
         return [
             evaluate_suppression(node, source_root=source_root)
             for node in list_nodes(self.conn, kind="suppression")
+        ]
+
+    def record_lead(
+        self,
+        *,
+        title: str,
+        summary: str,
+        severity: str = "Medium",
+        confidence: str = "conditional",
+        file_path: str = "",
+        start_line: int | None = None,
+        oracle_hint: str = "",
+        blocker: str = "",
+        spec_id: str = "",
+        author: str = "worker",
+        evidence_digests: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a structured unverified/conditional security lead in the DAG store."""
+        if not title.strip() or not summary.strip():
+            raise ValueError("record_lead requires non-empty title and summary")
+        valid_severities = {"Critical", "High", "Medium", "Low", "Info"}
+        if severity not in valid_severities:
+            raise ValueError(f"lead severity must be one of {sorted(valid_severities)}")
+        valid_conf = {"source-backed", "conditional", "partial-repro"}
+        if confidence not in valid_conf:
+            raise ValueError(f"lead confidence must be one of {sorted(valid_conf)}")
+
+        combined_text = f"{title}. {summary}. {blocker}"
+        exclusions = check_finding_exclusions(
+            dev_server_only=bool(file_path and is_dev_server_only_path(file_path)),
+            notes=combined_text,
+        )
+        if exclusions:
+            raise KernelError(format_rejection_summary(exclusions))
+
+        fp_src = f"worker-lead|{title.strip()}|{file_path.strip()}|{start_line or 0}|{oracle_hint.strip()}"
+        fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()
+        node_id = f"LEAD-W-{fp[:14]}"
+        payload: dict[str, Any] = {
+            "stage": "worker-lead",
+            "title": title.strip(),
+            "summary": summary.strip(),
+            "severity": severity,
+            "confidence": confidence,
+            "filePath": file_path.strip(),
+            "startLine": start_line,
+            "oracleId": oracle_hint.strip(),
+            "blocker": blocker.strip(),
+            "specId": spec_id.strip(),
+            "author": author.strip() or "worker",
+            "evidenceDigests": list(evidence_digests or []),
+        }
+        blob_sha = self.put_blob(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            media_type="application/json",
+        )
+        node = self.upsert_node(
+            node_id,
+            "lead",
+            fingerprint=fp,
+            payload=payload,
+            blob_sha256=blob_sha,
+        )
+        if spec_id.strip():
+            spec_node_id = f"SPEC-{spec_id.strip()}"
+            exists = self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id = ?", (spec_node_id,)
+            ).fetchone()
+            if exists:
+                self.link(node_id, spec_node_id, "targets")
+        return node
+
+    def list_worker_leads(self) -> list[dict[str, Any]]:
+        """Return structured worker/analyst leads recorded via `record_lead`."""
+        return [
+            node
+            for node in list_nodes(self.conn, kind="lead")
+            if (node.get("payload") or {}).get("stage") == "worker-lead"
         ]
 
     def summary(self) -> dict[str, Any]:

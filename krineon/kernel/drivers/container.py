@@ -14,6 +14,7 @@ Enforces:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from krineon.kernel.drivers.base import (
+    CONTAINER_PROTOCOL_PEER_SCRIPT,
     Driver,
     ExecutionRequest,
     SandboxUnavailableError,
@@ -146,6 +148,7 @@ class ContainerDriver(Driver):
         allowed_dir: Path | None = None,
         protected_dir: Path | None = None,
         canary_dir: Path | None = None,
+        peer_dir: Path | None = None,
         ingress_argv: list[str] | None = None,
     ) -> list[str]:
         spec = request.target_spec
@@ -195,6 +198,8 @@ class ContainerDriver(Driver):
             )
         if canary_dir is not None:
             cmd.extend(["-v", f"{canary_dir}:/krineon-canary:ro"])
+        if peer_dir is not None:
+            cmd.extend(["-v", f"{peer_dir}:/krineon-peer:ro"])
         if witness_file is not None:
             cmd.extend(["-v", f"{witness_file}:/krineon-input/witness.bin:ro"])
 
@@ -229,6 +234,16 @@ class ContainerDriver(Driver):
                 "-ex",
                 "info registers pc rip eip",
                 "--args",
+                *target_argv,
+            ]
+
+        if peer_dir is not None:
+            target_argv = [
+                "python3",
+                "/krineon-peer/run_with_peer.py",
+                "/krineon-peer/script.json",
+                "/krineon-san/peer-requests.json",
+                "--",
                 *target_argv,
             ]
 
@@ -314,8 +329,8 @@ class ContainerDriver(Driver):
         spec = request.target_spec
         if spec.kind not in {TargetKind.GIT_BUILD, TargetKind.OCI_IMAGE}:
             raise KernelError(f"ContainerDriver does not support target kind {spec.kind.value!r}")
-        if spec.ingress.kind not in {"stdin", "file"}:
-            raise KernelError(f"ContainerDriver supports stdin/file ingress; got {spec.ingress.kind!r}")
+        if spec.ingress.kind not in {"stdin", "file", "protocol"}:
+            raise KernelError(f"ContainerDriver supports stdin/file/protocol ingress; got {spec.ingress.kind!r}")
 
         backend_name, backend_bin = self._select_backend(spec.kind)
 
@@ -381,15 +396,31 @@ class ContainerDriver(Driver):
 
             witness_file: Path | None = None
             stdin_payload: bytes | None = None
+            peer_dir: Path | None = None
             if spec.ingress.kind == "stdin":
                 stdin_payload = effective_witness
-            else:
+            elif spec.ingress.kind == "file":
                 witness_file = tmp_root / "witness.bin"
                 witness_file.write_bytes(effective_witness)
                 try:
                     witness_file.chmod(0o444)
                 except OSError:
                     pass
+            elif spec.ingress.kind == "protocol":
+                peer_dir = tmp_root / "peer"
+                peer_dir.mkdir(mode=0o755)
+                script_file = peer_dir / "script.json"
+                script_file.write_bytes(effective_witness)
+                launcher = peer_dir / "run_with_peer.py"
+                launcher.write_text(CONTAINER_PROTOCOL_PEER_SCRIPT, encoding="utf-8")
+                launcher.chmod(0o555)
+                base_argv = effective_argv if effective_argv is not None else list(spec.ingress.argv)
+                effective_argv = expand_boundary_argv(
+                    base_argv,
+                    allowed_dir=allowed_label or "/krineon-allowed",
+                    protected_dir=protected_label or "/krineon-protected",
+                    peer_url="http://127.0.0.1:18080",
+                )
 
             if backend_name == "docker":
                 cmd = self._build_docker_command(
@@ -400,6 +431,7 @@ class ContainerDriver(Driver):
                     allowed_dir=allowed_dir,
                     protected_dir=protected_dir,
                     canary_dir=canary_dir,
+                    peer_dir=peer_dir,
                     ingress_argv=effective_argv,
                 )
             else:
@@ -440,6 +472,15 @@ class ContainerDriver(Driver):
                     exec_receipt_file=exec_receipt_file,
                     exec_expected_secret=exec_secret,
                 )
+                peer_log = san_dir / "peer-requests.json"
+                if peer_log.is_file() and not peer_log.is_symlink():
+                    try:
+                        boundary_obs["protocolPeer"] = {
+                            "baseUrl": "http://127.0.0.1:18080",
+                            "requests": json.loads(peer_log.read_text(encoding="utf-8")),
+                        }
+                    except (OSError, json.JSONDecodeError):
+                        pass
 
             return RawTelemetry(
                 exit_code=rc,

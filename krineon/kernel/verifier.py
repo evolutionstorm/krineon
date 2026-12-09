@@ -371,6 +371,127 @@ class ProofKernel:
             signature=signature,
         )
 
+    def verify_target_baseline(
+        self,
+        spec_id: str,
+        *,
+        run_tests: bool = False,
+        expected_spec_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Pre-flight check: materialize, build, run benign baseline, and optionally run pinned tests."""
+        spec = self.registry.get(spec_id, expected_sha256=expected_spec_sha256)
+        driver = self.drivers.get(spec.kind)
+        if driver is None:
+            return {
+                "ok": False,
+                "specId": spec.spec_id,
+                "specSha256": spec.canonical_sha256(),
+                "stage": "driver",
+                "error": f"no driver registered for {spec.kind.value}",
+            }
+
+        with tempfile.TemporaryDirectory(prefix="krineon-preflight-") as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            out_dir = root / "out"
+            binary_path: Path | None = None
+            build_ok = True
+            tests_ok: bool | None = None
+            tests_reason = ""
+
+            if spec.kind == TargetKind.GIT_BUILD:
+                try:
+                    self._materialize_source(spec, src_dir)
+                    binary_path = self._run_build(spec, src_dir, out_dir)
+                except KernelError as exc:
+                    err = str(exc)
+                    offline_miss = any(
+                        tok in err
+                        for tok in (
+                            "--offline was specified",
+                            "failed to download",
+                            "no matching package named",
+                            "GOPROXY=off",
+                            "ENOTCACHED",
+                        )
+                    )
+                    return {
+                        "ok": False,
+                        "specId": spec.spec_id,
+                        "specSha256": spec.canonical_sha256(),
+                        "stage": "build",
+                        "buildOk": False,
+                        "missingOfflineDependency": offline_miss,
+                        "remediation": (
+                            "Run 'scripts/krineon --campaign <C> hydrate-deps --source <SRC> --apply' "
+                            "and register with '--use-hydrated-env'."
+                            if offline_miss
+                            else ""
+                        ),
+                        "error": err,
+                    }
+                if run_tests and spec.test_command:
+                    tests_ok, tests_reason = self._run_pinned_tests(spec, src_dir, out_dir)
+                    if not tests_ok:
+                        return {
+                            "ok": False,
+                            "specId": spec.spec_id,
+                            "specSha256": spec.canonical_sha256(),
+                            "stage": "tests",
+                            "buildOk": True,
+                            "testsOk": False,
+                            "error": tests_reason,
+                        }
+            else:
+                src_dir.mkdir(parents=True, exist_ok=True)
+
+            nonce = self._generate_nonce(OracleId.ASAN_FAULT)
+            try:
+                tel = driver.execute(
+                    ExecutionRequest(
+                        target_spec=spec,
+                        work_dir=src_dir,
+                        binary_path=binary_path,
+                        witness_bytes=spec.benign_baseline,
+                        nonce_hex=nonce,
+                        timeout_seconds=self.timeout_seconds,
+                    )
+                )
+            except (KernelError, SandboxUnavailableError) as exc:
+                return {
+                    "ok": False,
+                    "specId": spec.spec_id,
+                    "specSha256": spec.canonical_sha256(),
+                    "stage": "baseline",
+                    "buildOk": build_ok,
+                    "error": str(exc),
+                }
+
+            asan_eval = evaluate_oracle(OracleId.ASAN_FAULT, tel)
+            ubsan_eval = evaluate_oracle(OracleId.UBSAN_FAULT, tel)
+            baseline_clean = (
+                not tel.timed_out
+                and tel.signal_name is None
+                and not asan_eval.violated
+                and not ubsan_eval.violated
+            )
+            return {
+                "ok": baseline_clean,
+                "specId": spec.spec_id,
+                "specSha256": spec.canonical_sha256(),
+                "stage": "complete" if baseline_clean else "baseline",
+                "buildOk": build_ok,
+                "testsOk": tests_ok,
+                "baselineExitCode": tel.exit_code,
+                "baselineSignal": tel.signal_name,
+                "timedOut": tel.timed_out,
+                "error": (
+                    ""
+                    if baseline_clean
+                    else f"benign baseline failed (timedOut={tel.timed_out}, signal={tel.signal_name}, asan={asan_eval.violated}, ubsan={ubsan_eval.violated})"
+                ),
+            }
+
     def verify(
         self,
         spec_id: str,

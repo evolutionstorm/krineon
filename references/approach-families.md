@@ -26,12 +26,10 @@ runtime-added task must supply at least one registered family with
 families and add `blocker-alternative-route`. Independent replay tasks use
 `validation-replay`.
 
-The durable SQLite tables are `approach_families` and
-`task_approach_families`. The human-readable campaign snapshot is
-`approach-registry.json`. Inspect it with:
+Inspect campaign state and recorded leads in `store/krineon.db` with:
 
 ```bash
-python3 scripts/research_harness.py approach-status CAMPAIGN --json
+scripts/krineon --compact --campaign "$CAMPAIGN" status
 ```
 
 ## Dominance prevention and redirection

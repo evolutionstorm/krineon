@@ -234,9 +234,10 @@ scripts/krineon --compact client-info
 `scripts/krineon` automatically activates `.venv` and prepends
 `~/.local/share/krineon/tools/bin` to `PATH` inside every fresh client subshell.
 In all four clients, the top-level session remains the coordinator—retaining
-authorization, literal credentials, browser state, MCP dispatch, budgets,
-cleanup, and final replay—while isolated workers receive redacted evidence and
-submit durably to `orchestration.db`.
+authorization, literal credentials, browser state, MCP dispatch, `TargetSpec`
+registration, cleanup, and final Proof Kernel verification—while isolated
+workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`
+stored in `store/krineon.db`.
 
 ### Load the skill in Codex
 

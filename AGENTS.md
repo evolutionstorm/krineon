@@ -7,47 +7,44 @@ Pass `--compact` for token-efficient single-line JSON output.
 ## Fast Lifecycle
 
 ```bash
-# Step 0 (once per host): link clients & install missing helper tools
+# Step 0 (once per host): link clients & preview/install missing helper tools
 scripts/krineon setup-clients --client all --apply
 scripts/krineon install-tools --tier core --tier python --apply
 
-# Fast exploration (<60s to first dynamic test; unified orchestration.db)
-scripts/krineon --campaign "$C" quickstart --checkout "$TARGET" --confirm-local-lab
-scripts/krineon --campaign "$C" build --source "$TARGET" --extract-bitcode
-scripts/krineon --campaign "$C" hunt --source "$TARGET"
-scripts/krineon --campaign "$C" probe --claim "..." -- ./target_bin input.bin
-scripts/krineon --campaign "$C" observe --kind guard --source file.c:10-25 --claim "..."
-scripts/krineon --campaign "$C" query-code --kind slice --target fn_name
-scripts/krineon --campaign "$C" audit-binary ./target_bin
-
-# Multi-agent dispatch & immutable identity binding
+# Campaign init, read-only checkout isolation & locked dependency hydration
 scripts/krineon --compact client-info
-scripts/krineon --compact --campaign "$C" worker-packet --client auto --task-id "$T"
-scripts/krineon --compact --campaign "$C" register-self --claim-task "$T"
-scripts/krineon --campaign "$C" submit-task --task-id "$T" --worker-id "$W" \
-  --lease-token "$L" --summary "..." --conclusion "..."
+scripts/krineon --compact --campaign "$C" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab
+scripts/krineon --compact --campaign "$C" isolate-checkout --source "$TARGET" --revision "$REV"
+scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"        # dry-run; add --apply as a single isolated step if needed
+scripts/krineon --compact --campaign "$C" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Strict promotion gate & verification
-scripts/krineon --campaign "$C" freeze evidence/bin/target
-scripts/krineon --campaign "$C" hypothesize --mechanism ... --baseline ... --negative ... --positive ...
-scripts/krineon --campaign "$C" run-experiment HYP-...
-scripts/krineon --campaign "$C" replay FINDING-ID --worker-id reviewer-b --role reviewer
-scripts/krineon --campaign "$C" hunt-variants --source "$TARGET" --pattern uaf-lifetime
-scripts/krineon --campaign "$C" verify-patch --source "$TARGET" --patch fix.patch ...
-scripts/krineon benchmark
+# Clean-room discovery & budgeted hunting (single CAS + 4-table DAG store/krineon.db)
+scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
+scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5
+scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL"
+
+# Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
+scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch]
+scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-path "$REL" --source "$TARGET" --start-line 10 --end-line 25 --justification "..."
+scripts/krineon --compact --campaign "$C" repair --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" --patch fix.patch --source "$TARGET"
+scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGET" --output report.sarif
+scripts/krineon --compact --campaign "$C" export --format markdown --source "$TARGET" --output report.md
+scripts/krineon --compact --campaign "$C" prune                                  # dry-run; add --apply to remove build caches
+scripts/krineon --compact benchmark
 ```
 
 ## Runtime Adapter Routing
 
-- **Codex** (`$krineon`): read `references/codex.md`. Spawn isolated children with `fork_turns="none"` using `krineon worker-packet --client codex`.
-- **OpenCode** (`@krineon`): read `references/opencode.md`. Dispatch `krineon-researcher` / `krineon-verifier` (or `explore` for read-only web work) using `krineon worker-packet --client opencode`.
-- **OMP** (`skill://krineon`): read `references/omp.md`. Dispatch `task` batches with shared `context` using `krineon worker-packet --client omp`; children bind `omp:$PI_SESSION_ID` via `krineon register-self`.
-- **Antigravity** (`krineon` via `~/.gemini/config/skills/krineon` or `.agents/skills/krineon/`): read `references/antigravity.md`. Keep builds/probes in Standard Sandbox Mode (`BypassSandbox: false`), dispatch isolated workers with `invoke_subagent` (`TypeName="self"`, `Workspace="share"`, or `TypeName="research"` for read-only web work) or `run_workflow` for parallel fan-outs using `krineon worker-packet --client antigravity`; children bind `antigravity:$ANTIGRAVITY_CONVERSATION_ID` via `krineon register-self`.
+- **Codex** (`$krineon`): read `references/codex.md`. Spawn isolated stateless children with `spawn_agent(fork_turns="none")`; workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+- **OpenCode** (`@krineon`): read `references/opencode.md`. Dispatch `krineon-researcher` / `krineon-verifier` (or `explore` for read-only work) returning pure-data 4-tuples to the coordinator.
+- **OMP** (`skill://krineon`): read `references/omp.md`. Dispatch `task` batches with shared `context`; children stay stateless and return pure-data 4-tuples.
+- **Antigravity** (`krineon` via `~/.gemini/config/skills/krineon` or `.agents/skills/krineon/`): read `references/antigravity.md`. Keep builds/probes in Standard Sandbox Mode (`BypassSandbox: false`), dispatch isolated workers with `invoke_subagent` (`TypeName="self"`, `Workspace="share"`, or `TypeName="research"` for read-only work) or `run_workflow` for parallel fan-outs.
 
 ## Invariants
 
-- Keep authorization, credentials, browser profiles, Burp MCP dispatch, and final replay in the root coordinator.
-- Never promote static leads, SMT models, or single-run crashes without independent fresh-identity replay and enforcing controls.
+- Keep authorization, credentials, browser profiles, `TargetSpec` registration, Burp MCP dispatch, and final Proof Kernel verification in the root coordinator or Verifier daemon.
+- Never promote static leads, SMT models, or single-run crashes without Proof Kernel differential verification (benign baseline + N fresh-nonce runs + enforcing controls).
 - Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (enforced mechanically in `krineon/kernel/exclusions.py`).
 - Isolate target checkouts read-only via `scripts/krineon isolate-checkout` and run repo searches via `scripts/krineon search` so `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, and `deny.toml` are automatically excluded and the pinned checkout is never mutated.
-- Keep worker prompts narrow: pass absolute paths and artifact IDs, not full chat history.
+- Keep worker prompts narrow: pass absolute paths, read-only isolated checkout paths, and CAS digests, not full chat history.

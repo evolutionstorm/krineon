@@ -34,6 +34,7 @@ from krineon.discovery.hydrate import (
     plan_dependency_hydration,
 )
 from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
+from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.websocket import (
     WebSocketDiscoveryError,
@@ -69,6 +70,7 @@ __all__ = [
     "load_hydrated_build_env",
     "plan_dependency_hydration",
     "probe_compiler_backends",
+    "prune_campaign",
     "read_frame",
     "remove_isolated_checkout",
     "run_budgeted_hunt",

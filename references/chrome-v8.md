@@ -22,18 +22,12 @@ because its first harness or assumption failed.
 Pin an existing local V8 checkout and its exact revision:
 
 ```bash
-python3 scripts/research_harness.py init CAMPAIGN \
-  --profile chrome-v8 \
-  --target v8 \
-  --repo https://chromium.googlesource.com/v8/v8 \
-  --checkout /owned/checkouts/v8 \
-  --commit V8_COMMIT \
-  --mode local-lab
-
-python3 scripts/research_harness.py plan CAMPAIGN \
-  --max-concurrency auto --lease-seconds 1800 \
-  --task-timeout-seconds 21600 --max-attempts 2
-python3 scripts/research_harness.py queue CAMPAIGN
+scripts/krineon --compact --campaign "$CAMPAIGN" init \
+  --target v8 --source /owned/checkouts/v8 --revision "$V8_COMMIT" --confirm-local-lab
+scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout \
+  --source /owned/checkouts/v8 --revision "$V8_COMMIT"
+scripts/krineon --compact --campaign "$CAMPAIGN" register-target \
+  --spec-json v8-target-spec.json --verify-baseline
 ```
 
 Set structured authorization in `campaign.json` before dynamic execution. An

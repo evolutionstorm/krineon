@@ -23,6 +23,7 @@ from krineon.discovery import (
     isolate_checkout,
     list_cleanroom_files,
     load_hydrated_build_env,
+    prune_campaign,
     run_budgeted_hunt,
     run_prepass,
     run_repair_bundle,
@@ -247,6 +248,26 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
         )
 
     spec_sha = kernel.registry.register(spec)
+    preflight: dict[str, Any] | None = None
+    if getattr(args, "verify_baseline", False):
+        preflight = kernel.verify_target_baseline(
+            spec.spec_id,
+            run_tests=bool(getattr(args, "run_tests", False)),
+            expected_spec_sha256=spec_sha,
+        )
+        if not preflight.get("ok"):
+            # Roll back unbuildable/broken spec registration so broken targets are never pinned
+            spec_file = kernel.registry.targets_dir / f"{spec.spec_id}.json"
+            spec_file.unlink(missing_ok=True)
+            _emit(
+                {
+                    "specId": spec.spec_id,
+                    "registered": False,
+                    "preflight": preflight,
+                },
+                compact=args.compact,
+            )
+            return 1
     with CampaignStore(campaign) as store:
         blob_sha = store.put_blob(
             json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -259,17 +280,48 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             payload={"specId": spec.spec_id, "kind": spec.kind.value, "proofTier": spec.compute_proof_tier().value},
             blob_sha256=blob_sha,
         )
-    _emit(
-        {
-            "specId": spec.spec_id,
-            "specSha256": spec_sha,
-            "proofTier": spec.compute_proof_tier().value,
-            "buildEnvKeys": sorted((spec.metadata.get("buildEnv") or {}).keys()),
-            "stateDir": str(state_dir),
-        },
-        compact=args.compact,
-    )
+    out_doc: dict[str, Any] = {
+        "specId": spec.spec_id,
+        "specSha256": spec_sha,
+        "proofTier": spec.compute_proof_tier().value,
+        "buildEnvKeys": sorted((spec.metadata.get("buildEnv") or {}).keys()),
+        "stateDir": str(state_dir),
+    }
+    if preflight is not None:
+        out_doc["preflight"] = preflight
+    _emit(out_doc, compact=args.compact)
     return 0
+
+
+def _cmd_record_lead(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        node = store.record_lead(
+            title=args.title,
+            summary=args.summary,
+            severity=args.severity,
+            confidence=args.confidence,
+            file_path=args.file_path or "",
+            start_line=args.start_line,
+            oracle_hint=args.oracle or "",
+            blocker=args.blocker or "",
+            spec_id=args.spec_id or "",
+            author=args.author or "worker",
+            evidence_digests=list(args.evidence_sha256 or []),
+        )
+    _emit(node, compact=args.compact)
+    return 0
+
+
+def _cmd_prune(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    result = prune_campaign(
+        campaign,
+        apply=bool(args.apply),
+        include_deps=bool(args.include_deps),
+    )
+    _emit(result, compact=args.compact)
+    return 0 if not result.get("failed") else 1
 
 
 def _cmd_prepass(args: argparse.Namespace) -> int:
@@ -488,14 +540,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_client_info(args: argparse.Namespace) -> int:
-    from scripts.client_runtime import detect_client_runtime
+    from krineon.runtime.client_runtime import detect_client_runtime
 
     _emit(detect_client_runtime(), compact=args.compact)
     return 0
 
 
 def _cmd_setup_clients(args: argparse.Namespace) -> int:
-    from scripts.client_runtime import inspect_or_setup_clients
+    from krineon.runtime.client_runtime import inspect_or_setup_clients
 
     result = inspect_or_setup_clients(
         clients=args.client or ["all"],
@@ -509,7 +561,7 @@ def _cmd_setup_clients(args: argparse.Namespace) -> int:
 
 
 def _cmd_install_tools(args: argparse.Namespace) -> int:
-    from scripts.tool_installer import main as installer_main
+    from krineon.runtime.tool_installer import main as installer_main
 
     argv: list[str] = []
     for tier in args.tier or []:
@@ -577,6 +629,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--build-env", action="append", default=[], help="allowlisted build env var KEY=VALUE")
     p_reg.add_argument("--use-hydrated-env", action="store_true", help="merge buildEnv from hydrated campaign deps")
     p_reg.add_argument("--build-timeout", type=int, help="build timeout seconds (10-1800)")
+    p_reg.add_argument("--verify-baseline", action="store_true", help="pre-flight build and benign baseline check before pinning")
+    p_reg.add_argument("--run-tests", action="store_true", help="also run pinned test_command during --verify-baseline")
     p_reg.add_argument("--baseline", type=Path)
     p_reg.add_argument("--pinned-test-path", action="append", default=[])
     p_reg.add_argument("--state-dir", type=Path)
@@ -698,6 +752,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("status", help="summarize campaign DAG store, tables, and verdicts")
     p_st.set_defaults(func=_cmd_status)
+
+    p_lead = sub.add_parser("record-lead", help="record a structured unverified/conditional security lead in store/krineon.db")
+    p_lead.add_argument("--title", required=True)
+    p_lead.add_argument("--summary", required=True)
+    p_lead.add_argument("--severity", default="Medium", choices=("Critical", "High", "Medium", "Low", "Info"))
+    p_lead.add_argument("--confidence", default="conditional", choices=("source-backed", "conditional", "partial-repro"))
+    p_lead.add_argument("--file-path", default="")
+    p_lead.add_argument("--start-line", type=int)
+    p_lead.add_argument("--oracle", default="")
+    p_lead.add_argument("--blocker", default="")
+    p_lead.add_argument("--spec-id", default="")
+    p_lead.add_argument("--author", default="worker")
+    p_lead.add_argument("--evidence-sha256", action="append", default=[])
+    p_lead.set_defaults(func=_cmd_record_lead)
+
+    p_prn = sub.add_parser("prune", help="preview or remove intermediate build caches and empty worker dirs")
+    p_prn.add_argument("--apply", action="store_true")
+    p_prn.add_argument("--include-deps", action="store_true")
+    p_prn.set_defaults(func=_cmd_prune)
 
     p_ci = sub.add_parser("client-info", help="inspect active Codex/OpenCode/OMP/Antigravity runtime")
     p_ci.set_defaults(func=_cmd_client_info)

@@ -104,18 +104,17 @@ class Phase3ArchitectureExitGateTests(unittest.TestCase):
 
     def test_kernel_store_export_have_zero_scripts_imports(self) -> None:
         violations: list[str] = []
-        for subpkg in ("kernel", "store", "export"):
-            for py_file in sorted((PROJECT / "krineon" / subpkg).rglob("*.py")):
-                tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            if alias.name == "scripts" or alias.name.startswith("scripts."):
-                                violations.append(f"{py_file}:{node.lineno}")
-                    elif isinstance(node, ast.ImportFrom):
-                        mod = node.module or ""
-                        if mod == "scripts" or mod.startswith("scripts."):
+        for py_file in sorted((PROJECT / "krineon").rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "scripts" or alias.name.startswith("scripts."):
                             violations.append(f"{py_file}:{node.lineno}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "scripts" or mod.startswith("scripts."):
+                        violations.append(f"{py_file}:{node.lineno}")
         self.assertEqual(violations, [], f"Back-imports into scripts/: {violations}")
 
 
