@@ -49,4 +49,5 @@ scripts/krineon benchmark
 - Keep authorization, credentials, browser profiles, Burp MCP dispatch, and final replay in the root coordinator.
 - Never promote static leads, SMT models, or single-run crashes without independent fresh-identity replay and enforcing controls.
 - Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (enforced mechanically in `krineon/kernel/exclusions.py`).
+- Isolate target checkouts read-only via `scripts/krineon isolate-checkout` and run repo searches via `scripts/krineon search` so `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, and `deny.toml` are automatically excluded and the pinned checkout is never mutated.
 - Keep worker prompts narrow: pass absolute paths and artifact IDs, not full chat history.

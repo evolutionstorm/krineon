@@ -5,6 +5,17 @@ from krineon.discovery.budgeted_hunt import (
     probe_compiler_backends,
     run_budgeted_hunt,
 )
+from krineon.discovery.cleanroom import (
+    CLEANROOM_EXCLUDED_DIRS,
+    CLEANROOM_EXCLUDED_FILE_RE,
+    cleanroom_search,
+    is_cleanroom_excluded,
+    is_cleanroom_excluded_dir,
+    isolate_checkout,
+    list_cleanroom_files,
+    remove_isolated_checkout,
+    verify_isolated_checkout,
+)
 from krineon.discovery.code_intel import (
     build_source_call_graph,
     find_sibling_patterns,
@@ -33,10 +44,13 @@ from krineon.discovery.websocket import (
 )
 
 __all__ = [
+    "CLEANROOM_EXCLUDED_DIRS",
+    "CLEANROOM_EXCLUDED_FILE_RE",
     "MANIFEST_FILENAMES",
     "SUPPORTED_ECOSYSTEMS",
     "WebSocketDiscoveryError",
     "build_source_call_graph",
+    "cleanroom_search",
     "decode_ws_frame",
     "discover_c_functions",
     "encode_ws_frame",
@@ -47,12 +61,18 @@ __all__ = [
     "find_sibling_patterns",
     "function_distances",
     "hydrate_dependencies",
+    "is_cleanroom_excluded",
+    "is_cleanroom_excluded_dir",
+    "isolate_checkout",
+    "list_cleanroom_files",
     "load_compile_database",
     "load_hydrated_build_env",
     "plan_dependency_hydration",
     "probe_compiler_backends",
     "read_frame",
+    "remove_isolated_checkout",
     "run_budgeted_hunt",
     "run_prepass",
     "run_repair_bundle",
+    "verify_isolated_checkout",
 ]

@@ -99,9 +99,13 @@ Every Antigravity conversation and subagent receives a unique
   `"enabled": false`). Setting `"enabled": true` activates:
   - `PreToolUse` (`run_command`): blocks accidental shell access to
     coordinator-private secret stores or private Burp MCP payloads (and blocks
-    git-history patch-diff mining when `KRINEON_FIRST_PRINCIPLES_HOOK=1`).
+    git-history/changelog/advisory access when `KRINEON_FIRST_PRINCIPLES_HOOK=1`).
   - `Stop`: reminds a worker once before exiting if `orchestration.db` still
     holds an unsubmitted claimed task lease for its `ANTIGRAVITY_CONVERSATION_ID`.
+- Always materialize a read-only worker checkout via
+  `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source "$SRC" --revision "$COMMIT"`
+  and instruct workers to search strictly via `scripts/krineon --compact search`
+  (automatically excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, and `deny.toml`).
 
 ## Browser, MCP, and recovery
 

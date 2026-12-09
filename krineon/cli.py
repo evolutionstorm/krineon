@@ -18,11 +18,15 @@ from typing import Any
 from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     SUPPORTED_ECOSYSTEMS,
+    cleanroom_search,
     hydrate_dependencies,
+    isolate_checkout,
+    list_cleanroom_files,
     load_hydrated_build_env,
     run_budgeted_hunt,
     run_prepass,
     run_repair_bundle,
+    verify_isolated_checkout,
 )
 from krineon.export import export_markdown, export_sarif
 from krineon.kernel import (
@@ -132,6 +136,59 @@ def _cmd_hydrate_deps(args: argparse.Namespace) -> int:
     _emit(result, compact=args.compact)
     if args.apply and not result.get("ok"):
         return 1
+    return 0
+
+
+def _cmd_isolate_checkout(args: argparse.Namespace) -> int:
+    if args.verify:
+        target = Path(args.dest or args.source).expanduser().resolve()
+        result = verify_isolated_checkout(
+            target,
+            manifest_path=Path(args.manifest).expanduser().resolve() if args.manifest else None,
+        )
+        _emit(result, compact=args.compact)
+        return 0 if result.get("clean") else 1
+
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve()
+    with CampaignStore(campaign) as store:
+        result = isolate_checkout(
+            store,
+            source_root,
+            revision=str(args.revision or "HEAD"),
+            mode=str(args.mode),
+            dest_dir=Path(args.dest).expanduser().resolve() if args.dest else None,
+            strip_excluded=not bool(args.keep_excluded),
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    source_root = Path(args.source).expanduser().resolve()
+    globs = list(args.glob or []) or None
+    if args.files_only:
+        result = list_cleanroom_files(
+            source_root,
+            globs=globs,
+            include_markdown=bool(args.include_markdown),
+            max_files=int(args.max_matches),
+        )
+        _emit(result, compact=args.compact)
+        return 0
+    pattern = args.pattern or args.pattern_pos
+    if not pattern:
+        raise ValueError("search requires --pattern (or positional pattern) unless --files-only is set")
+    result = cleanroom_search(
+        source_root,
+        pattern,
+        globs=globs,
+        case_sensitive=not bool(args.ignore_case),
+        literal=bool(args.literal),
+        max_matches=int(args.max_matches),
+        include_markdown=bool(args.include_markdown),
+    )
+    _emit(result, compact=args.compact)
     return 0
 
 
@@ -536,6 +593,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_hyd.add_argument("--apply", action="store_true")
     p_hyd.add_argument("--timeout", type=int, default=300)
     p_hyd.set_defaults(func=_cmd_hydrate_deps)
+
+    p_iso = sub.add_parser(
+        "isolate-checkout",
+        help="materialize a read-only isolated target checkout (zero .git/ & stripped docs) or verify integrity",
+    )
+    p_iso.add_argument("--source", required=True, type=Path)
+    p_iso.add_argument("--revision", default="HEAD")
+    p_iso.add_argument("--mode", default="archive", choices=("archive", "worktree"))
+    p_iso.add_argument("--dest", type=Path)
+    p_iso.add_argument("--keep-excluded", action="store_true")
+    p_iso.add_argument("--verify", action="store_true")
+    p_iso.add_argument("--manifest", type=Path)
+    p_iso.set_defaults(func=_cmd_isolate_checkout)
+
+    p_srch = sub.add_parser(
+        "search",
+        help="first-principles repo search/file listing excluding .git/, docs/, CHANGELOG*, RELEASES*, README*, deny.toml",
+    )
+    p_srch.add_argument("pattern_pos", nargs="?", help="regex or literal search pattern")
+    p_srch.add_argument("--source", required=True, type=Path)
+    p_srch.add_argument("--pattern", help="regex or literal search pattern")
+    p_srch.add_argument("--files-only", action="store_true")
+    p_srch.add_argument("--glob", action="append", default=[])
+    p_srch.add_argument("-i", "--ignore-case", action="store_true")
+    p_srch.add_argument("-F", "--literal", action="store_true")
+    p_srch.add_argument("--max-matches", type=int, default=200)
+    p_srch.add_argument("--include-markdown", action="store_true")
+    p_srch.set_defaults(func=_cmd_search)
 
     p_pre = sub.add_parser("prepass", help="run fast Stage-0 (<5s) manifest + structural pre-pass into the DAG")
     p_pre.add_argument("--source", required=True, type=Path)

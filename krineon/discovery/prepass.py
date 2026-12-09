@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.kernel.exclusions import is_dev_server_only_path
 from krineon.store import CampaignStore, find_active_suppression, hash_source_snippet
 
@@ -200,7 +201,7 @@ def run_prepass(
             continue
         files_visited += 1
         rel = rel_path.as_posix()
-        if is_dev_server_only_path(rel):
+        if is_dev_server_only_path(rel) or is_cleanroom_excluded(rel, exclude_markdown=False):
             skipped_excluded += 1
             continue
 
@@ -253,7 +254,7 @@ def run_prepass(
     skipped_suppressed = 0
     for hit in structural_hits:
         rel = str(hit["filePath"])
-        if is_dev_server_only_path(rel):
+        if is_dev_server_only_path(rel) or is_cleanroom_excluded(rel, exclude_markdown=False):
             skipped_excluded += 1
             continue
         oracle_id = str(hit["oracleId"])

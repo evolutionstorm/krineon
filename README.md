@@ -296,10 +296,16 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    `scripts/krineon --compact --campaign "$CAMPAIGN" register-target
    --spec-json target-spec.json --use-hydrated-env` (stock ingress, build
    command, pinned upstream test command, benign baseline).
-3. Fast Stage-0 Pre-Pass (<5s): run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` to
-   index manifests/lockfiles and structural leads into `store/krineon.db` while
-   automatically skipping active snippet-hashed suppressions.
+3. Read-only isolation, clean-room search & Stage-0 Pre-Pass (<5s): isolate the
+   pinned checkout read-only via
+   `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source .
+   --revision "$COMMIT"` (zero `.git/`, `0444`/`0555`, `:ro` mount spec), use
+   `scripts/krineon --compact search --source "$RO_SRC"` for all code searches
+   (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`,
+   `deny.toml`), and run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
+   to index manifests/lockfiles and structural leads into `store/krineon.db`
+   while automatically skipping active snippet-hashed suppressions.
 4. Stateless compiler-native discovery: run budgeted multi-round fuzzing via
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (persists corpus and
@@ -345,10 +351,14 @@ Execute the complete Krineon lifecycle:
    unmodified target inside Verifier state via `register-target --spec-json
    target-spec.json` (stock ingress, build command, pinned test command, benign
    baseline).
-3. Fast Stage-0 Pre-Pass (<5s): run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` to
-   write prioritized `lead` nodes into `store/krineon.db` while skipping active
-   snippet-hashed suppressions.
+3. Read-only isolation, clean-room search & Stage-0 Pre-Pass (<5s): isolate the
+   checkout read-only via `isolate-checkout --source . --revision "$COMMIT"`,
+   use `scripts/krineon --compact search --source "$RO_SRC"` for all repo
+   searches (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`,
+   `README*`, `deny.toml`), and run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
+   to write prioritized `lead` nodes into `store/krineon.db` while skipping
+   active snippet-hashed suppressions.
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (libFuzzer

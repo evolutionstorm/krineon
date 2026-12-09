@@ -37,7 +37,7 @@ scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-pat
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
 ```
 
-Additional helper verbs: `register-target`, `hydrate-deps`, `repair`, `status`, `client-info`, `setup-clients`.
+Additional helper verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `repair`, `status`, `client-info`, `setup-clients`.
 
 ## Non-Negotiable Rules
 
@@ -47,6 +47,7 @@ Additional helper verbs: `register-target`, `hydrate-deps`, `repair`, `status`, 
 4. **Automatic suppression freshness:** Suppressions hash the normalized source snippet and automatically re-open if the snippet changes.
 5. **Credential custody:** Web credentials and sessions stay inside `WebBrokerDriver`'s `PrincipalVault`; stored blobs are automatically redacted.
 6. **Mandatory rejections (non-waivable):** Reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/__open-in-editor`).
+7. **Read-only clean-room isolation:** Isolate target checkouts with `isolate-checkout` (`0444`/`0555`, `:ro` mounts) and search only via `search` (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`).
 
 ## On-Demand Profile Cards & Client Adapters
 

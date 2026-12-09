@@ -25,6 +25,13 @@ Pin a `git-build` or digest-pinned `oci-image` target inside Verifier state:
 - **ProofTier:** Stock CLI/file ingress earns `stock-ingress`; custom libFuzzer harnesses are mechanically labeled `harness-only`.
 - **Mandatory rejections:** Findings requiring a user to clone or download untrusted code/repositories, or impacting only a dev server, are unconditionally rejected by `ProofKernel`, `TargetSpecRegistry`, and `PolicySignOff`.
 
+## Clean-Room Read-Only Isolation & Repo Search
+
+Never let discovery workers read or format the writable source checkout directly, and never run unscoped `rg`/`find` globs that can leak `.git/packed-refs`, `CHANGELOG*`, `RELEASES*`, `README*`, `docs/`, or `deny.toml`:
+
+1. **Isolate checkout read-only:** `scripts/krineon --compact --campaign "$C" isolate-checkout --source "$SRC" --revision "$REV"` extracts a `0444`/`0555` snapshot with zero `.git/` metadata, strips excluded docs/changelogs/advisories, records a SHA-256 manifest (`isolate-checkout --verify`), and returns `dockerMountArg` (`<path>:/workspace:ro`) for container runs.
+2. **Search cleanly:** Use `scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"` (or `--files-only`) instead of raw `rg`/`find`.
+
 ## Locked Offline Dependency Hydration (Cargo / Go / npm / pip)
 
 `ProofKernel` extracts pinned `git-build` revisions via `git archive` into a fresh temp `{src}` directory, so untracked caches inside the repo are invisible during verification. Never pin a broken `--offline` build into `TargetSpec`. Instead split setup cleanly:

@@ -27,7 +27,10 @@ PRIVATE_ACCESS_PATTERNS = (
 )
 
 PATCH_MINING_PATTERN = re.compile(
-    r"\bgit\b(?:\s+-C\s+\S+)?\s+(?:log|blame|bisect|whatchanged)\b", re.I
+    r"\bgit\b(?:\s+-C\s+\S+)?\s+(?:log|blame|bisect|whatchanged)\b|"
+    r"(?:^|[\s/'\"=])(?:\.git/(?:packed-refs|logs|HEAD|refs)|"
+    r"CHANGELOG(?:\.[A-Za-z0-9]+)?|RELEASES?(?:\.[A-Za-z0-9]+)?|deny\.toml)(?:$|[\s/'\"])",
+    re.I,
 )
 
 
@@ -56,8 +59,10 @@ def evaluate_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = 
         return {
             "decision": "deny",
             "reason": (
-                "Krineon first-principles hook blocked git history/blame inspection during "
-                "candidate discovery. Analyze only the pinned source revision."
+                "Krineon first-principles hook blocked git history/blame or excluded "
+                "changelog/advisory metadata access during discovery. Use "
+                "`scripts/krineon isolate-checkout` and `scripts/krineon search` on "
+                "the pinned source revision."
             ),
         }
 
