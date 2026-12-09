@@ -1,10 +1,10 @@
 ---
-description: Run Krineon closed-loop autonomous discovery (static -> harness -> fuzz -> SMT -> RCA -> variants)
+description: Run Krineon budgeted compiler-native discovery (`hunt`) backed by single CAS and Proof Kernel verification
 ---
 
-Run Krineon's closed-loop autonomous hunt against an authorized local checkout:
+Run Krineon's stateless compiler-native discovery against an authorized pinned TargetSpec:
 
-1. Resolve `--campaign` and `--source` from `$ARGUMENTS` (verify campaign authorization is confirmed).
-2. Execute `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --source "$TARGET"`.
-3. Report static leads, compiled harness status, confirmed minimized crashes with RCA, drafted ASan+GDB primitive recipes, and discovered sibling variants.
-4. For any confirmed crash, recommend spawning a fresh `krineon-verifier` subagent using `scripts/krineon worker-packet --client opencode --role reviewer`.
+1. Resolve `--campaign` and `--spec-id` (or `--source` for Stage-0 prepass) from `$ARGUMENTS`, ensuring the checkout is isolated read-only (`isolate-checkout`) and baseline pre-flight passed (`register-target --verify-baseline`).
+2. Execute `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5`.
+3. Report corpus blobs stored in `store/blobs/sha256/`, coverage progression, plateau rotations, and Proof Kernel verdicts recorded in `store/krineon.db`.
+4. For any candidate 4-tuple or patch diff, dispatch a fresh `krineon-verifier` subagent to independently run `scripts/krineon verify` / `scripts/krineon repair` and export SARIF 2.1.0 via `scripts/krineon export`.

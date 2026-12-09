@@ -248,6 +248,16 @@ class ContainerDriver(Driver):
             ]
 
         cmd.append(image)
+        if peer_dir is not None:
+            python_bin = self._which("python3") or "python3"
+            target_argv = [
+                python_bin,
+                str(peer_dir / "run_with_peer.py"),
+                str(peer_dir / "script.json"),
+                str(san_dir / "peer-requests.json"),
+                "--",
+                *target_argv,
+            ]
         cmd.extend(target_argv)
         return cmd
 
@@ -260,6 +270,7 @@ class ContainerDriver(Driver):
         exec_tmp: Path,
         witness_file: Path | None,
         cwd_dir: Path | None = None,
+        peer_dir: Path | None = None,
         ingress_argv: list[str] | None = None,
     ) -> list[str]:
         if request.binary_path is None or not request.binary_path.is_file():
@@ -320,6 +331,16 @@ class ContainerDriver(Driver):
                 "-ex",
                 "info registers pc rip eip",
                 "--args",
+                *target_argv,
+            ]
+        if peer_dir is not None:
+            python_bin = self._which("python3") or "python3"
+            target_argv = [
+                python_bin,
+                str(peer_dir / "run_with_peer.py"),
+                str(peer_dir / "script.json"),
+                str(san_dir / "peer-requests.json"),
+                "--",
                 *target_argv,
             ]
         cmd.extend(target_argv)
@@ -442,6 +463,7 @@ class ContainerDriver(Driver):
                     exec_tmp=exec_tmp,
                     witness_file=witness_file,
                     cwd_dir=allowed_dir,
+                    peer_dir=peer_dir,
                     ingress_argv=effective_argv,
                 )
 

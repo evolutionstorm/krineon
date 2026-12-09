@@ -376,7 +376,7 @@ def run_budgeted_hunt(
     oracle_id: OracleId = OracleId.ASAN_FAULT,
     budget_minutes: float = 0.25,
     max_rounds: int = 3,
-    require_sandbox: bool = False,
+    require_sandbox: bool | None = None,
 ) -> dict[str, Any]:
     """Run continuous budgeted compiler-native fuzzing across targets with plateau rotation."""
     started = time.monotonic()

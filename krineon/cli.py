@@ -352,7 +352,7 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
                 oracle_id=OracleId(args.oracle),
                 budget_minutes=float(args.budget_minutes),
                 max_rounds=int(args.max_rounds),
-                require_sandbox=False,
+                require_sandbox=None,
             )
         _emit(result, compact=args.compact)
         return 0
@@ -384,7 +384,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             file_path=str(args.file_path or ""),
             start_line=int(args.start_line) if args.start_line is not None else None,
             repetitions=int(args.repetitions),
-            require_sandbox=False,
+            require_sandbox=None,
         )
     _emit(result, compact=args.compact)
     return 0 if result.get("patchVerified") else 1

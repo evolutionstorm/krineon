@@ -163,8 +163,19 @@ class ProofKernel:
             TargetKind.KERNEL_IMAGE: MicroVMDriver(),
             TargetKind.WEB_CONTRACT: WebBrokerDriver(),
         }
+        self._custom_driver_kinds: set[TargetKind] = set(drivers.keys()) if drivers else set()
         if drivers:
             self.drivers.update(drivers)
+
+    def _select_driver(self, spec: TargetSpec, *, sandbox_required: bool) -> Driver | None:
+        if (
+            spec.kind == TargetKind.GIT_BUILD
+            and TargetKind.GIT_BUILD not in self._custom_driver_kinds
+            and sandbox_required
+            and (spec.metadata.get("containerImage") or shutil.which("nsjail"))
+        ):
+            return ContainerDriver(backend="auto")
+        return self.drivers.get(spec.kind)
 
     def _retain_telemetry(self, telemetry: RawTelemetry) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -377,10 +388,16 @@ class ProofKernel:
         *,
         run_tests: bool = False,
         expected_spec_sha256: str | None = None,
+        require_sandbox: bool | None = None,
     ) -> dict[str, Any]:
         """Pre-flight check: materialize, build, run benign baseline, and optionally run pinned tests."""
         spec = self.registry.get(spec_id, expected_sha256=expected_spec_sha256)
-        driver = self.drivers.get(spec.kind)
+        sandbox_required = (
+            require_sandbox
+            if require_sandbox is not None
+            else os.environ.get("KRINEON_SANDBOX", "").strip().lower() == "require"
+        )
+        driver = self._select_driver(spec, sandbox_required=sandbox_required)
         if driver is None:
             return {
                 "ok": False,
@@ -388,6 +405,14 @@ class ProofKernel:
                 "specSha256": spec.canonical_sha256(),
                 "stage": "driver",
                 "error": f"no driver registered for {spec.kind.value}",
+            }
+        if sandbox_required and not driver.is_isolated:
+            return {
+                "ok": False,
+                "specId": spec.spec_id,
+                "specSha256": spec.canonical_sha256(),
+                "stage": "sandbox",
+                "error": f"sandbox-unavailable: driver {driver.sandbox_kind!r} is not sandbox-isolated",
             }
 
         with tempfile.TemporaryDirectory(prefix="krineon-preflight-") as tmp:
@@ -445,6 +470,29 @@ class ProofKernel:
             else:
                 src_dir.mkdir(parents=True, exist_ok=True)
 
+            needs_boundary = (
+                spec.ingress.kind == "protocol"
+                or bool(spec.metadata.get("boundary"))
+                or any(
+                    tok in arg
+                    for arg in spec.ingress.argv
+                    for tok in ("{allowedDir}", "{protectedDir}", "{canaryBin}", "{peerUrl}")
+                )
+                or any(
+                    tok in spec.benign_baseline
+                    for tok in (
+                        b"{krineonAllowedDir}",
+                        b"{krineonProtectedDir}",
+                        b"{krineonProtectedFile}",
+                        b"{krineonNonce}",
+                        b"{krineonCanaryBin}",
+                    )
+                )
+            )
+            needs_cmd = (
+                any("{canaryBin}" in arg for arg in spec.ingress.argv)
+                or b"{krineonCanaryBin}" in spec.benign_baseline
+            )
             nonce = self._generate_nonce(OracleId.ASAN_FAULT)
             try:
                 tel = driver.execute(
@@ -455,6 +503,8 @@ class ProofKernel:
                         witness_bytes=spec.benign_baseline,
                         nonce_hex=nonce,
                         timeout_seconds=self.timeout_seconds,
+                        observe_boundary=needs_boundary,
+                        observe_command_exec=needs_cmd,
                     )
                 )
             except (KernelError, SandboxUnavailableError) as exc:
@@ -469,11 +519,15 @@ class ProofKernel:
 
             asan_eval = evaluate_oracle(OracleId.ASAN_FAULT, tel)
             ubsan_eval = evaluate_oracle(OracleId.UBSAN_FAULT, tel)
+            escape_eval = (
+                evaluate_oracle(OracleId.NATIVE_PATH_ESCAPE, tel) if needs_boundary else None
+            )
             baseline_clean = (
                 not tel.timed_out
                 and tel.signal_name is None
                 and not asan_eval.violated
                 and not ubsan_eval.violated
+                and not (escape_eval is not None and escape_eval.violated)
             )
             return {
                 "ok": baseline_clean,
@@ -488,7 +542,7 @@ class ProofKernel:
                 "error": (
                     ""
                     if baseline_clean
-                    else f"benign baseline failed (timedOut={tel.timed_out}, signal={tel.signal_name}, asan={asan_eval.violated}, ubsan={ubsan_eval.violated})"
+                    else f"benign baseline failed (timedOut={tel.timed_out}, signal={tel.signal_name}, asan={asan_eval.violated}, ubsan={ubsan_eval.violated}, pathEscape={bool(escape_eval and escape_eval.violated)})"
                 ),
             }
 
@@ -543,12 +597,12 @@ class ProofKernel:
                 trust_boundary_override=trust_boundary_override,
             )
 
-        driver = self.drivers.get(spec.kind)
         sandbox_required = (
             require_sandbox
             if require_sandbox is not None
             else os.environ.get("KRINEON_SANDBOX", "").strip().lower() == "require"
         )
+        driver = self._select_driver(spec, sandbox_required=sandbox_required)
         if driver is None:
             return self._emit_receipt(
                 derivation=derivation,

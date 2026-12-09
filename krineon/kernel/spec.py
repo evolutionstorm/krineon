@@ -6,6 +6,7 @@ anything from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -173,10 +174,19 @@ class IngressSpec:
         argv_raw = data.get("argv", [])
         if not isinstance(argv_raw, list):
             raise KernelError("ingress.argv must be a list")
+        has_default = "defaultConfig" in data
+        has_non_default = "nonDefaultConfig" in data or "non_default_config" in data
+        non_default_val = bool(data.get("nonDefaultConfig", data.get("non_default_config", False)))
+        if has_default and has_non_default and bool(data["defaultConfig"]) == non_default_val:
+            raise KernelError("contradictory ingress.defaultConfig and ingress.nonDefaultConfig")
+        if has_non_default:
+            default_cfg = not non_default_val
+        else:
+            default_cfg = bool(data.get("defaultConfig", True))
         return cls(
             kind=str(data.get("kind") or ""),
             argv=tuple(str(item) for item in argv_raw),
-            default_config=bool(data.get("defaultConfig", True)),
+            default_config=default_cfg,
             custom_harness=bool(data.get("customHarness", False)),
             library_entrypoint=bool(data.get("libraryEntrypoint", False)),
             requires_untrusted_code=bool(
@@ -283,10 +293,30 @@ class TargetSpec:
         except ValueError as exc:
             raise KernelError(f"unsupported TargetSpec kind: {data.get('kind')!r}") from exc
         baseline_hex = str(data.get("benignBaselineHex") or "")
-        try:
-            baseline = bytes.fromhex(baseline_hex) if baseline_hex else b""
-        except ValueError as exc:
-            raise KernelError("invalid benignBaselineHex") from exc
+        baseline_b64 = str(data.get("benignBaselineBase64") or "")
+        baseline_from_hex: bytes | None = None
+        baseline_from_b64: bytes | None = None
+        if baseline_hex:
+            try:
+                baseline_from_hex = bytes.fromhex(baseline_hex)
+            except ValueError as exc:
+                raise KernelError("invalid benignBaselineHex") from exc
+        if baseline_b64:
+            try:
+                baseline_from_b64 = base64.b64decode(baseline_b64.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError) as exc:
+                raise KernelError("invalid benignBaselineBase64") from exc
+        if (
+            baseline_from_hex is not None
+            and baseline_from_b64 is not None
+            and baseline_from_hex != baseline_from_b64
+        ):
+            raise KernelError("conflicting benignBaselineHex and benignBaselineBase64 values")
+        baseline = (
+            baseline_from_hex
+            if baseline_from_hex is not None
+            else (baseline_from_b64 if baseline_from_b64 is not None else b"")
+        )
         digests_raw = data.get("artifactDigests", [])
         if not isinstance(digests_raw, list):
             raise KernelError("artifactDigests must be a list")

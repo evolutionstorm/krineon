@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
-from krineon.discovery import prune_campaign, run_budgeted_hunt
+from krineon.discovery import prune_campaign, run_budgeted_hunt, run_repair_bundle
 from krineon.export import export_markdown, export_sarif
 from krineon.kernel import (
     ContainerDriver,
@@ -23,6 +25,7 @@ from krineon.kernel import (
     KernelError,
     OracleId,
     ProofKernel,
+    ProofTier,
     TargetKind,
     TargetSpec,
     VerdictStatus,
@@ -429,6 +432,144 @@ class P0P1P2UpgradesTests(unittest.TestCase):
         self.assertTrue(callable(tool_installer_main))
         info = detect_client_runtime({"PATH": "/usr/bin"})
         self.assertEqual(info["client"], "generic")
+
+    def test_p0_fixes_base64_baseline_non_default_config_sandbox_preflight_and_nsjail_peer(self) -> None:
+        # 1. benignBaselineBase64 + nonDefaultConfig parsed faithfully (no ProofTier inflation!)
+        v8_spec = TargetSpec.from_dict(
+            {
+                "specId": "v8-d8",
+                "kind": "git-build",
+                "sourceUri": "/tmp/v8",
+                "revision": "a" * 40,
+                "ingress": {"kind": "file", "argv": ["--allow-natives-syntax"], "nonDefaultConfig": True},
+                "benignBaselineBase64": "Y29uc29sZS5sb2coMSk7Cg==",
+            }
+        )
+        self.assertEqual(v8_spec.benign_baseline, b"console.log(1);\n")
+        self.assertEqual(v8_spec.compute_proof_tier(), ProofTier.NON_DEFAULT_CONFIG)
+
+        with self.assertRaises(KernelError):
+            TargetSpec.from_dict(
+                {
+                    "specId": "conflict-base",
+                    "kind": "git-build",
+                    "sourceUri": "/tmp/x",
+                    "revision": "b" * 40,
+                    "ingress": {"kind": "stdin"},
+                    "benignBaselineHex": b"abc".hex(),
+                    "benignBaselineBase64": "ZGVm",
+                }
+            )
+        with self.assertRaises(KernelError):
+            IngressSpec.from_dict({"kind": "file", "defaultConfig": True, "nonDefaultConfig": True})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "client.py").write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, urllib.request\n"
+                "from pathlib import Path\n"
+                "ep, dl = sys.argv[1], Path(sys.argv[2])\n"
+                "doc = json.loads(urllib.request.urlopen(ep + '/cfg', timeout=5).read().decode())\n"
+                "(dl / doc['name']).write_text(doc['body'], encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            kernel = ProofKernel(root / "verifier")
+
+            # 2. KRINEON_SANDBOX=require is NOT bypassed by run_repair_bundle
+            plain_spec = TargetSpec(
+                spec_id="plain-git",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(repo),
+                revision="c" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("true",),
+                test_command=("true",),
+                benign_baseline=b"ok",
+            )
+            kernel.registry.register(plain_spec)
+            with mock.patch.dict(os.environ, {"KRINEON_SANDBOX": "require"}):
+                with mock.patch("shutil.which", return_value=None):
+                    with CampaignStore(root / "camp") as store:
+                        rep = run_repair_bundle(
+                            store,
+                            kernel,
+                            spec_id="plain-git",
+                            oracle_id=OracleId.ASAN_FAULT,
+                            witness_bytes=b"w",
+                            patch_bytes=b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+                        )
+            self.assertEqual(rep["status"], VerdictStatus.NOT_VERIFIED.value, rep)
+            self.assertFalse(rep["patchVerified"])
+
+            # GIT_BUILD with metadata.containerImage selects isolated ContainerDriver when sandbox required
+            ctr_git_spec = TargetSpec(
+                spec_id="ctr-git",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(repo),
+                revision="d" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                metadata={"containerImage": "local/img@sha256:" + "e" * 64},
+            )
+            selected = kernel._select_driver(ctr_git_spec, sandbox_required=True)
+            self.assertIsInstance(selected, ContainerDriver)
+            self.assertTrue(selected.is_isolated)
+
+            # 3. verify_target_baseline enables boundary/protocol staging cleanly
+            proto_spec = TargetSpec(
+                spec_id="proto-preflight",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(repo),
+                revision="f" * 40,
+                ingress=IngressSpec(kind="protocol", argv=("{peerUrl}", "{allowedDir}")),
+                build_command=("sh", "-c", "cp {src}/client.py {out}/target && chmod +x {out}/target"),
+                benign_baseline=json.dumps(
+                    {
+                        "protocol": "http",
+                        "responses": [
+                            {"path": "/cfg", "status": 200, "body": json.dumps({"name": "ok.txt", "body": "{krineonNonce}"})}
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            kernel.registry.register(proto_spec)
+            pre_ok = kernel.verify_target_baseline("proto-preflight", require_sandbox=False)
+            self.assertTrue(pre_ok["ok"], pre_ok)
+
+            # 4. ContainerDriver nsjail backend wires run_with_peer.py for protocol ingress
+            mock_bin = root / "bin"
+            mock_bin.write_bytes(b"\x7fELF")
+            captured: list[list[str]] = []
+            nsjail_drv = ContainerDriver(
+                backend="nsjail",
+                which_fn=lambda n: f"/usr/bin/{n}" if n in {"nsjail", "python3"} else None,
+                runner_fn=lambda argv, **_kw: (captured.append(list(argv)), (0, b"", b"", False))[1],
+            )
+            nsjail_drv.execute(
+                ExecutionRequest(
+                    target_spec=proto_spec,
+                    work_dir=root,
+                    binary_path=mock_bin,
+                    witness_bytes=proto_spec.benign_baseline,
+                    nonce_hex="1234abcd",
+                    observe_boundary=True,
+                )
+            )
+            self.assertTrue(any("run_with_peer.py" in tok for tok in captured[0]), captured[0])
+            self.assertIn("http://127.0.0.1:18080", captured[0])
+
+        # 5. OpenCode agents/commands contain zero deleted legacy commands
+        for rel in (
+            ".opencode/agents/krineon-researcher.md",
+            ".opencode/agents/krineon-verifier.md",
+            ".opencode/commands/krineon-hunt.md",
+            ".opencode/commands/krineon-quickstart.md",
+        ):
+            txt = (PROJECT / rel).read_text(encoding="utf-8")
+            for retired in ("register-self", "submit-task", "worker-packet", "reality_runner.py", "primitive_verifier.py"):
+                self.assertNotIn(retired, txt, f"{retired} found in {rel}")
 
 
 if __name__ == "__main__":

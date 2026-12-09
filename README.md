@@ -397,28 +397,38 @@ test only in an owned local environment (never live systems).
 Execute the complete Krineon lifecycle:
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store & pin immutable TargetSpec: run
+2. Initialize single store, isolate checkout, hydrate locked deps if needed, &
+   pin immutable TargetSpec: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab` and register the
-   unmodified target inside Verifier state via `register-target --spec-json
-   target-spec.json`.
-3. Fast Stage-0 Pre-Pass (<5s): run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` into
-   the single 4-table DAG store (`store/krineon.db`).
+   --source . --revision "$COMMIT" --confirm-local-lab` and
+   `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source .
+   --revision "$COMMIT"`. If lockfile deps are missing offline, dry-run
+   `hydrate-deps --source .` and ask permission to run `--apply` as a single
+   isolated step. Then pin via `register-target --spec-json target-spec.json
+   --use-hydrated-env --verify-baseline`.
+3. Clean-room search & Stage-0 Pre-Pass (<5s): search strictly via
+   `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
+   `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
+   into `store/krineon.db`.
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
-   persistence, plateau rotation, direct Proof Kernel submission).
+   persistence, plateau rotation, direct Proof Kernel submission). Record any
+   conditional/non-Critical leads via `record-lead`.
 5. Multi-agent isolation: remain primary coordinator and dispatch bounded
    parallel `task` workers (`krineon-researcher` for isolated source/fuzzing
    discovery, `explore` for read-only analysis). Workers return only pure-data
    candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
-6. Hermetic verification, repair bundle & SARIF export: unconditionally reject
-   any finding that requires a user to clone/download untrusted code or that
-   impacts only a dev server. Verify every candidate via `verify --spec-id
-   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`, manage snippet-hashed
+6. Hermetic verification, repair bundle, hygiene & SARIF export: unconditionally
+   reject any finding that requires a user to clone/download untrusted code or
+   that impacts only a dev server. Verify every candidate via `verify --spec-id
+   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (memory-safety oracles
+   and native integrity/boundary oracles `native-path-escape`,
+   `native-integrity-bypass`, `native-command-exec`), manage snippet-hashed
    suppressions via `suppress`, run `repair` for patch verification + sibling
-   sweep, and export SARIF 2.1.0 + Markdown via `export`.
+   sweep, prune build caches via `prune --apply`, and export SARIF 2.1.0 +
+   Markdown via `export`.
 ```
 
 ### OMP (`/skill:krineon`)
@@ -434,27 +444,37 @@ systems).
 Execute the complete Krineon lifecycle:
 1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
    dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store & pin immutable TargetSpec: run
+2. Initialize single store, isolate checkout, hydrate locked deps if needed, &
+   pin immutable TargetSpec: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab` and register the
-   unmodified target inside Verifier state via `register-target --spec-json
-   target-spec.json`.
-3. Fast Stage-0 Pre-Pass (<5s): run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source .` into
-   the single 4-table DAG store (`store/krineon.db`).
+   --source . --revision "$COMMIT" --confirm-local-lab` and
+   `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source .
+   --revision "$COMMIT"`. If lockfile deps are missing offline, dry-run
+   `hydrate-deps --source .` and ask permission to run `--apply` as a single
+   isolated step. Then pin via `register-target --spec-json target-spec.json
+   --use-hydrated-env --verify-baseline`.
+3. Clean-room search & Stage-0 Pre-Pass (<5s): search strictly via
+   `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
+   `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
+   into `store/krineon.db`.
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
-   persistence, plateau rotation, direct Proof Kernel submission).
+   persistence, plateau rotation, direct Proof Kernel submission). Record any
+   conditional/non-Critical leads via `record-lead`.
 5. Multi-agent isolation: remain top-level coordinator and dispatch parallel
    `task` batches with shared `context`. Workers stay stateless and return only
    pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
-6. Hermetic verification, repair bundle & SARIF export: unconditionally reject
-   any finding that requires a user to clone/download untrusted code or that
-   impacts only a dev server. Verify every candidate via `verify --spec-id
-   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"`, manage snippet-hashed
+6. Hermetic verification, repair bundle, hygiene & SARIF export: unconditionally
+   reject any finding that requires a user to clone/download untrusted code or
+   that impacts only a dev server. Verify every candidate via `verify --spec-id
+   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (memory-safety oracles
+   and native integrity/boundary oracles `native-path-escape`,
+   `native-integrity-bypass`, `native-command-exec`), manage snippet-hashed
    suppressions via `suppress`, run `repair` for patch verification + sibling
-   sweep, and export SARIF 2.1.0 + Markdown via `export`.
+   sweep, prune build caches via `prune --apply`, and export SARIF 2.1.0 +
+   Markdown via `export`.
 ```
 
 > **Tip (other target profiles):** Swap `references/profile-native.md` for the

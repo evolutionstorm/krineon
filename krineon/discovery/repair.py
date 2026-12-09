@@ -32,7 +32,7 @@ def run_repair_bundle(
     file_path: str = "",
     start_line: int | None = None,
     repetitions: int = 2,
-    require_sandbox: bool = False,
+    require_sandbox: bool | None = None,
 ) -> dict[str, Any]:
     """Verify a patch via ProofKernel, sweep sibling sites, and export SARIF + Markdown."""
     receipt = kernel.verify(
