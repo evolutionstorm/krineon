@@ -16,17 +16,23 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from krineon.kernel.drivers.base import (
     Driver,
     ExecutionRequest,
     SandboxUnavailableError,
+    collect_boundary_observations,
+    create_exec_canary,
+    expand_boundary_argv,
+    materialize_boundary_witness,
+    seed_protected_boundary,
     signal_name_from_returncode,
 )
 from krineon.kernel.oracles import RawTelemetry
@@ -137,6 +143,10 @@ class ContainerDriver(Driver):
         *,
         san_dir: Path,
         witness_file: Path | None,
+        allowed_dir: Path | None = None,
+        protected_dir: Path | None = None,
+        canary_dir: Path | None = None,
+        ingress_argv: list[str] | None = None,
     ) -> list[str]:
         spec = request.target_spec
         image = spec.revision if spec.kind == TargetKind.OCI_IMAGE else (
@@ -172,19 +182,33 @@ class ContainerDriver(Driver):
             "-e",
             f"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
         ]
+        if allowed_dir is not None and protected_dir is not None:
+            cmd.extend(
+                [
+                    "-v",
+                    f"{allowed_dir}:/krineon-allowed:rw",
+                    "-v",
+                    f"{protected_dir}:/krineon-protected:rw",
+                    "-w",
+                    "/krineon-allowed",
+                ]
+            )
+        if canary_dir is not None:
+            cmd.extend(["-v", f"{canary_dir}:/krineon-canary:ro"])
         if witness_file is not None:
             cmd.extend(["-v", f"{witness_file}:/krineon-input/witness.bin:ro"])
 
+        effective_argv = list(ingress_argv) if ingress_argv is not None else list(spec.ingress.argv)
         target_argv: list[str]
         if spec.kind == TargetKind.GIT_BUILD:
             if request.binary_path is None or not request.binary_path.is_file():
                 raise KernelError("ContainerDriver requires compiled binary_path for GIT_BUILD target")
             cmd.extend(["-v", f"{request.binary_path.resolve()}:/krineon-target/target:ro"])
-            target_argv = ["/krineon-target/target", *spec.ingress.argv]
+            target_argv = ["/krineon-target/target", *effective_argv]
         else:
-            if not spec.ingress.argv:
+            if not effective_argv:
                 raise KernelError("OCI_IMAGE TargetSpec requires non-empty ingress.argv entrypoint")
-            target_argv = list(spec.ingress.argv)
+            target_argv = effective_argv
 
         if witness_file is not None:
             target_argv.append("/krineon-input/witness.bin")
@@ -220,6 +244,8 @@ class ContainerDriver(Driver):
         san_dir: Path,
         exec_tmp: Path,
         witness_file: Path | None,
+        cwd_dir: Path | None = None,
+        ingress_argv: list[str] | None = None,
     ) -> list[str]:
         if request.binary_path is None or not request.binary_path.is_file():
             raise KernelError("nsjail ContainerDriver requires compiled binary_path")
@@ -240,7 +266,7 @@ class ContainerDriver(Driver):
             "--rlimit_nproc",
             str(self.pids_limit),
             "--cwd",
-            str(exec_tmp),
+            str(cwd_dir or exec_tmp),
             "--env",
             f"PATH={os.defpath}",
             "--env",
@@ -257,7 +283,8 @@ class ContainerDriver(Driver):
             f"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
             "--",
         ]
-        target_argv = [str(request.binary_path.resolve()), *spec.ingress.argv]
+        effective_argv = list(ingress_argv) if ingress_argv is not None else list(spec.ingress.argv)
+        target_argv = [str(request.binary_path.resolve()), *effective_argv]
         if witness_file is not None:
             target_argv.append(str(witness_file))
         if request.observe_pc:
@@ -299,13 +326,66 @@ class ContainerDriver(Driver):
             san_dir.mkdir(mode=0o700)
             exec_tmp.mkdir(mode=0o700)
 
+            observe_boundary = bool(request.observe_boundary or request.observe_command_exec)
+            boundary_cfg = dict(spec.metadata.get("boundary") or {})
+            allowed_dir: Path | None = None
+            protected_dir: Path | None = None
+            canary_dir: Path | None = None
+            before_snapshot: dict[str, dict[str, Any]] = {}
+            exec_receipt_file: Path | None = None
+            exec_secret = ""
+            effective_witness = request.witness_bytes
+            effective_argv: list[str] | None = None
+            allowed_label = ""
+            protected_label = ""
+
+            if observe_boundary:
+                allowed_dir = tmp_root / "allowed"
+                protected_dir = tmp_root / "protected"
+                allowed_dir.mkdir(mode=0o777 if backend_name == "docker" else 0o700)
+                protected_dir.mkdir(mode=0o777 if backend_name == "docker" else 0o700)
+                before_snapshot = seed_protected_boundary(
+                    protected_dir,
+                    nonce_hex=request.nonce_hex,
+                    boundary_cfg=boundary_cfg,
+                )
+                allowed_label = "/krineon-allowed" if backend_name == "docker" else str(allowed_dir)
+                protected_label = "/krineon-protected" if backend_name == "docker" else str(protected_dir)
+                canary_bin_label = ""
+                if request.observe_command_exec:
+                    canary_dir = tmp_root / "canary"
+                    receipt_name = f"exec-canary.{secrets.token_hex(6)}.json"
+                    exec_receipt_file = san_dir / receipt_name
+                    guest_receipt = f"/krineon-san/{receipt_name}" if backend_name == "docker" else None
+                    canary_script, exec_secret = create_exec_canary(
+                        canary_dir,
+                        exec_receipt_file,
+                        nonce_hex=request.nonce_hex,
+                        receipt_path_in_guest=guest_receipt,
+                        executable_mode=0o555 if backend_name == "docker" else 0o500,
+                    )
+                    canary_bin_label = "/krineon-canary/trigger" if backend_name == "docker" else str(canary_script)
+                effective_argv = expand_boundary_argv(
+                    spec.ingress.argv,
+                    allowed_dir=allowed_label,
+                    protected_dir=protected_label,
+                    canary_bin=canary_bin_label,
+                )
+                effective_witness = materialize_boundary_witness(
+                    request.witness_bytes,
+                    allowed_dir=allowed_label,
+                    protected_dir=protected_label,
+                    nonce_hex=request.nonce_hex,
+                    canary_bin=canary_bin_label,
+                )
+
             witness_file: Path | None = None
             stdin_payload: bytes | None = None
             if spec.ingress.kind == "stdin":
-                stdin_payload = request.witness_bytes
+                stdin_payload = effective_witness
             else:
                 witness_file = tmp_root / "witness.bin"
-                witness_file.write_bytes(request.witness_bytes)
+                witness_file.write_bytes(effective_witness)
                 try:
                     witness_file.chmod(0o444)
                 except OSError:
@@ -313,7 +393,14 @@ class ContainerDriver(Driver):
 
             if backend_name == "docker":
                 cmd = self._build_docker_command(
-                    backend_bin, request, san_dir=san_dir, witness_file=witness_file
+                    backend_bin,
+                    request,
+                    san_dir=san_dir,
+                    witness_file=witness_file,
+                    allowed_dir=allowed_dir,
+                    protected_dir=protected_dir,
+                    canary_dir=canary_dir,
+                    ingress_argv=effective_argv,
                 )
             else:
                 cmd = self._build_nsjail_command(
@@ -322,6 +409,8 @@ class ContainerDriver(Driver):
                     san_dir=san_dir,
                     exec_tmp=exec_tmp,
                     witness_file=witness_file,
+                    cwd_dir=allowed_dir,
+                    ingress_argv=effective_argv,
                 )
 
             rc, stdout, stderr, timed_out = self._runner(
@@ -339,6 +428,18 @@ class ContainerDriver(Driver):
 
             san_bytes, parsed_pid = self._read_private_san_log(san_dir)
             debugger_bytes = stdout + b"\n" + stderr if request.observe_pc else b""
+            boundary_obs: dict[str, Any] = {}
+            if observe_boundary and protected_dir is not None:
+                boundary_obs = collect_boundary_observations(
+                    protected_dir,
+                    before_snapshot,
+                    nonce_hex=request.nonce_hex,
+                    allowed_dir_label=allowed_label,
+                    protected_dir_label=protected_label,
+                    boundary_cfg=boundary_cfg,
+                    exec_receipt_file=exec_receipt_file,
+                    exec_expected_secret=exec_secret,
+                )
 
             return RawTelemetry(
                 exit_code=rc,
@@ -350,6 +451,7 @@ class ContainerDriver(Driver):
                 asan_private_log=san_bytes,
                 ubsan_private_log=san_bytes,
                 debugger_transcript=debugger_bytes,
+                boundary_observations=boundary_obs,
                 sandbox_kind=f"container-{backend_name}",
                 nonce_hex=request.nonce_hex,
             )

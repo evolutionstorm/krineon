@@ -52,6 +52,9 @@ class OracleId(str, Enum):
     ASAN_FAULT = "asan-fault"
     UBSAN_FAULT = "ubsan-fault"
     CONTROLLED_PC = "controlled-pc"
+    NATIVE_PATH_ESCAPE = "native-path-escape"
+    NATIVE_INTEGRITY_BYPASS = "native-integrity-bypass"
+    NATIVE_COMMAND_EXEC = "native-command-exec"
     KASAN_SPLAT = "kasan-splat"
     KCSAN_RACE = "kcsan-race"
     WEB_CROSS_TENANT_READ = "web-cross-tenant-read"
@@ -225,6 +228,19 @@ class TargetSpec:
             raw_timeout = self.metadata["buildTimeoutSeconds"]
             if not isinstance(raw_timeout, (int, float)) or isinstance(raw_timeout, bool) or not 10 <= float(raw_timeout) <= 1800:
                 raise KernelError("TargetSpec.metadata.buildTimeoutSeconds must be between 10 and 1800")
+        if "boundary" in self.metadata and self.metadata["boundary"] is not None:
+            boundary = self.metadata["boundary"]
+            if not isinstance(boundary, dict):
+                raise KernelError("TargetSpec.metadata.boundary must be a JSON object")
+            commit_art = boundary.get("commitArtifact")
+            if commit_art is not None:
+                if (
+                    not isinstance(commit_art, str)
+                    or not commit_art.strip()
+                    or Path(commit_art).is_absolute()
+                    or ".." in Path(commit_art).parts
+                ):
+                    raise KernelError(f"invalid boundary.commitArtifact relative path: {commit_art!r}")
 
     def compute_proof_tier(self) -> ProofTier:
         """Compute objective proof tier strictly from TargetSpec.ingress."""

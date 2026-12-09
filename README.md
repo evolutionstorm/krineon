@@ -322,8 +322,11 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    requires a user to clone/download untrusted code or that impacts only a
    dev server. Verify every candidate via
    `scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID"
-   --oracle "$ORACLE" --witness "$WITNESS"` (set `KRINEON_SANDBOX=require` when
-   an isolated container/KVM sandbox is available). Record reviewed suppressions
+   --oracle "$ORACLE" --witness "$WITNESS"` (supports memory-safety oracles
+   `asan-fault`/`ubsan-fault`/`controlled-pc` AND out-of-band native integrity/
+   boundary oracles `native-path-escape`, `native-integrity-bypass`,
+   `native-command-exec`; set `KRINEON_SANDBOX=require` when an isolated
+   container/KVM sandbox is available). Record reviewed suppressions
    with `suppress` (auto-invalidates if the source snippet changes). For
    confirmed defects with a fix diff, run the one-command repair bundle:
    `scripts/krineon --compact --campaign "$CAMPAIGN" repair --spec-id "$SPEC_ID"

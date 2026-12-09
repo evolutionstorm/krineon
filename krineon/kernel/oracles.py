@@ -48,6 +48,7 @@ class RawTelemetry:
     debugger_transcript: bytes = b""
     vm_serial_log: bytes = b""
     web_observations: dict[str, Any] = field(default_factory=dict)
+    boundary_observations: dict[str, Any] = field(default_factory=dict)
     sandbox_kind: str = "local-process"
     nonce_hex: str = ""
 
@@ -355,10 +356,170 @@ def _eval_web_ssrf_oob(telemetry: RawTelemetry) -> OracleEvaluation:
     )
 
 
+def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.boundary_observations
+    if not isinstance(obs, dict) or not obs:
+        return OracleEvaluation(
+            violated=False,
+            reason="native-path-escape requires out-of-band driver boundary observations",
+        )
+    if obs.get("driverOwned") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="boundary observations must originate from a verifier-owned Driver",
+        )
+    if not telemetry.nonce_hex:
+        return OracleEvaluation(
+            violated=False,
+            reason="native-path-escape requires a fresh verifier run nonce",
+        )
+
+    created = [c for c in obs.get("createdFiles") or [] if isinstance(c, dict)]
+    modified = [m for m in obs.get("modifiedFiles") or [] if isinstance(m, dict)]
+    deleted = [str(d) for d in obs.get("deletedFiles") or [] if str(d)]
+    symlinks = [s for s in obs.get("createdSymlinks") or [] if isinstance(s, dict)]
+
+    nonce_writes = [
+        item for item in (*created, *modified) if item.get("containsNonce") is True
+    ]
+    sentinel_tampered = [
+        item for item in modified if item.get("isSentinel") is True
+    ]
+    sentinel_deleted = [path for path in deleted if path == "sentinel.txt"]
+    nonce_symlinks = [
+        item for item in symlinks if item.get("containsNonce") is True or item.get("path") == "sentinel.txt"
+    ]
+
+    if nonce_writes or sentinel_tampered or sentinel_deleted or nonce_symlinks:
+        return OracleEvaluation(
+            violated=True,
+            reason="native-path-escape",
+            details={
+                "source": "driver-boundary-fs",
+                "nonceMatchedFiles": [item.get("path") for item in nonce_writes],
+                "sentinelModified": bool(sentinel_tampered),
+                "sentinelDeleted": bool(sentinel_deleted),
+                "createdSymlinks": [item.get("path") for item in nonce_symlinks],
+                "exitCode": telemetry.exit_code,
+            },
+        )
+    return OracleEvaluation(
+        violated=False,
+        reason="no unauthorized write, sentinel modification, or nonce-bound escape observed in protected boundary",
+    )
+
+
+def _eval_native_integrity_bypass(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.boundary_observations
+    if not isinstance(obs, dict) or not obs:
+        return OracleEvaluation(
+            violated=False,
+            reason="native-integrity-bypass requires out-of-band driver boundary observations",
+        )
+    if obs.get("driverOwned") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="boundary observations must originate from a verifier-owned Driver",
+        )
+    if not telemetry.nonce_hex:
+        return OracleEvaluation(
+            violated=False,
+            reason="native-integrity-bypass requires a fresh verifier run nonce",
+        )
+
+    allow_nonzero = bool(obs.get("allowNonZeroExit", False))
+    if not allow_nonzero and telemetry.exit_code != 0:
+        return OracleEvaluation(
+            violated=False,
+            reason=f"target did not accept payload cleanly (exit_code={telemetry.exit_code})",
+        )
+
+    commit_artifact = str(obs.get("commitArtifact") or "").strip().lstrip("./")
+    candidates = [
+        item
+        for item in (*(obs.get("createdFiles") or []), *(obs.get("modifiedFiles") or []))
+        if isinstance(item, dict) and item.get("containsNonce") is True
+    ]
+    if commit_artifact:
+        matched = [item for item in candidates if str(item.get("path") or "") == commit_artifact]
+    else:
+        matched = candidates
+
+    if matched:
+        return OracleEvaluation(
+            violated=True,
+            reason="native-integrity-bypass",
+            details={
+                "source": "driver-boundary-integrity",
+                "committedArtifacts": [item.get("path") for item in matched],
+                "expectedCommitArtifact": commit_artifact or None,
+                "exitCode": telemetry.exit_code,
+            },
+        )
+    return OracleEvaluation(
+        violated=False,
+        reason=(
+            f"committed artifact {commit_artifact!r} did not receive run nonce"
+            if commit_artifact
+            else "no committed artifact in protected boundary received unverified run nonce"
+        ),
+    )
+
+
+def _eval_native_command_exec(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.boundary_observations
+    if not isinstance(obs, dict) or not obs:
+        return OracleEvaluation(
+            violated=False,
+            reason="native-command-exec requires out-of-band driver canary observations",
+        )
+    if obs.get("driverOwned") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="command-exec observations must originate from a verifier-owned Driver",
+        )
+    if not telemetry.nonce_hex:
+        return OracleEvaluation(
+            violated=False,
+            reason="native-command-exec requires a fresh verifier run nonce",
+        )
+    canary = obs.get("execCanary")
+    if not isinstance(canary, dict) or not canary.get("triggered"):
+        return OracleEvaluation(
+            violated=False,
+            reason="verifier-owned command canary was not executed",
+        )
+    if canary.get("secretMatched") is not True or canary.get("nonceMatched") is not True:
+        return OracleEvaluation(
+            violated=False,
+            reason="command canary receipt failed secret or run-nonce verification",
+        )
+    child_pid = int(canary.get("pid") or 0)
+    if child_pid <= 0 or (telemetry.target_pid > 0 and child_pid == telemetry.target_pid):
+        return OracleEvaluation(
+            violated=False,
+            reason="command canary receipt lacks distinct executed child PID",
+        )
+    return OracleEvaluation(
+        violated=True,
+        reason="native-command-exec",
+        details={
+            "source": "driver-exec-canary",
+            "childPid": child_pid,
+            "childPpid": int(canary.get("ppid") or 0),
+            "targetPid": telemetry.target_pid,
+            "exitCode": telemetry.exit_code,
+        },
+    )
+
+
 _DISPATCH = {
     OracleId.ASAN_FAULT: _eval_asan_fault,
     OracleId.UBSAN_FAULT: _eval_ubsan_fault,
     OracleId.CONTROLLED_PC: _eval_controlled_pc,
+    OracleId.NATIVE_PATH_ESCAPE: _eval_native_path_escape,
+    OracleId.NATIVE_INTEGRITY_BYPASS: _eval_native_integrity_bypass,
+    OracleId.NATIVE_COMMAND_EXEC: _eval_native_command_exec,
     OracleId.KASAN_SPLAT: _eval_kasan_splat,
     OracleId.KCSAN_RACE: _eval_kcsan_race,
     OracleId.WEB_CROSS_TENANT_READ: _eval_web_cross_tenant_read,

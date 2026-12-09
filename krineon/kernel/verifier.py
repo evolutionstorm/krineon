@@ -188,6 +188,10 @@ class ProofKernel:
             record["webObservationsSha256"] = self.blobs.put(
                 json.dumps(telemetry.web_observations, sort_keys=True).encode("utf-8")
             )
+        if telemetry.boundary_observations:
+            record["boundaryObservationsSha256"] = self.blobs.put(
+                json.dumps(telemetry.boundary_observations, sort_keys=True).encode("utf-8")
+            )
         return record
 
     def _materialize_source(self, spec: TargetSpec, dest_src: Path) -> None:
@@ -482,6 +486,13 @@ class ProofKernel:
             else:
                 src_dir.mkdir(parents=True, exist_ok=True)
 
+            observe_boundary = oracle_id in {
+                OracleId.NATIVE_PATH_ESCAPE,
+                OracleId.NATIVE_INTEGRITY_BYPASS,
+                OracleId.NATIVE_COMMAND_EXEC,
+            }
+            observe_command_exec = oracle_id == OracleId.NATIVE_COMMAND_EXEC
+
             # 1. Counterfactual Baseline: benign baseline MUST NOT violate oracle
             baseline_nonce = self._generate_nonce(oracle_id)
             try:
@@ -494,6 +505,8 @@ class ProofKernel:
                         nonce_hex=baseline_nonce,
                         timeout_seconds=self.timeout_seconds,
                         observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
+                        observe_boundary=observe_boundary,
+                        observe_command_exec=observe_command_exec,
                     )
                 )
             except SandboxUnavailableError as exc:
@@ -539,6 +552,8 @@ class ProofKernel:
                             nonce_hex=run_nonce,
                             timeout_seconds=self.timeout_seconds,
                             observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
+                            observe_boundary=observe_boundary,
+                            observe_command_exec=observe_command_exec,
                         )
                     )
                 except SandboxUnavailableError as exc:
@@ -657,6 +672,8 @@ class ProofKernel:
                         nonce_hex=patch_nonce,
                         timeout_seconds=self.timeout_seconds,
                         observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
+                        observe_boundary=observe_boundary,
+                        observe_command_exec=observe_command_exec,
                     )
                 )
                 patched_eval = evaluate_oracle(oracle_id, patched_tel)
