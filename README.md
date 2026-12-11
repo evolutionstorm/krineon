@@ -305,8 +305,11 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`,
    `deny.toml`), and run
    `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   to index manifests/lockfiles and structural leads into `store/krineon.db`
-   while automatically skipping active snippet-hashed suppressions.
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   to index manifests/lockfiles, structural leads, and compositional control-plane
+   chains (routes, systemd/proxy authority, list-based subprocess option injection,
+   IPC authority switches, persistent writes, and lifecycle reload triggers) into
+   `store/krineon.db` while skipping active snippet-hashed suppressions.
 4. Stateless compiler-native discovery: run budgeted multi-round fuzzing via
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (persists corpus and
@@ -361,8 +364,11 @@ Execute the complete Krineon lifecycle:
    searches (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`,
    `README*`, `deny.toml`), and run
    `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   to write prioritized `lead` nodes into `store/krineon.db` while skipping
-   active snippet-hashed suppressions.
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   to write prioritized `lead` nodes and compositional attack-graph chains
+   (ingress, service/systemd authority, argv option injection, IPC switches,
+   writers/consumers, and reload triggers) into `store/krineon.db` while
+   skipping active snippet-hashed suppressions.
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (libFuzzer
@@ -410,7 +416,9 @@ Execute the complete Krineon lifecycle:
    `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
    `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
    `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   into `store/krineon.db`.
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   into `store/krineon.db` (manifests, structural leads, and compositional
+   control-plane attack chains).
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
@@ -457,7 +465,9 @@ Execute the complete Krineon lifecycle:
    `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
    `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
    `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   into `store/krineon.db`.
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   into `store/krineon.db` (manifests, structural leads, and compositional
+   control-plane attack chains).
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
    --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
@@ -491,6 +501,11 @@ Execute the complete Krineon lifecycle:
 >   inside `WebBrokerDriver`, isolated per-principal sessions, automatic secret
 >   redaction, `web-cross-tenant-read` / `web-authz-mutation` / `web-ssrf-oob`
 >   oracles, and minimal post-`Confirmed` `PolicySignOff`).
+> - **Privileged control planes & compositional chains:**
+>   `references/profile-control-plane.md` (`krineon compose` attack-graph pass
+>   correlating routes, systemd/proxy/D-Bus configs, list-based subprocess option
+>   injection, IPC authority switches, persistent writers, lifecycle triggers,
+>   numeric UID canary oracle, and fact-vs-assumption separation).
 
 ## Test a web application
 

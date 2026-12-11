@@ -695,6 +695,9 @@ class CampaignStore:
         spec_id: str = "",
         author: str = "worker",
         evidence_digests: list[str] | None = None,
+        demonstrated_facts: list[str] | None = None,
+        deployment_assumptions: list[str] | None = None,
+        matched_controls: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a structured unverified/conditional security lead in the DAG store."""
         if not title.strip() or not summary.strip():
@@ -706,7 +709,10 @@ class CampaignStore:
         if confidence not in valid_conf:
             raise ValueError(f"lead confidence must be one of {sorted(valid_conf)}")
 
-        combined_text = f"{title}. {summary}. {blocker}"
+        facts = [str(f).strip() for f in (demonstrated_facts or []) if str(f).strip()]
+        assumptions = [str(a).strip() for a in (deployment_assumptions or []) if str(a).strip()]
+        controls = dict(matched_controls or {})
+        combined_text = f"{title}. {summary}. {blocker}. {' '.join(facts)} {' '.join(assumptions)}"
         exclusions = check_finding_exclusions(
             dev_server_only=bool(file_path and is_dev_server_only_path(file_path)),
             notes=combined_text,
@@ -730,6 +736,9 @@ class CampaignStore:
             "specId": spec_id.strip(),
             "author": author.strip() or "worker",
             "evidenceDigests": list(evidence_digests or []),
+            "demonstratedFacts": facts,
+            "deploymentAssumptions": assumptions,
+            "matchedControls": controls,
         }
         blob_sha = self.put_blob(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),

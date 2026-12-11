@@ -500,16 +500,47 @@ def _eval_native_command_exec(telemetry: RawTelemetry) -> OracleEvaluation:
             violated=False,
             reason="command canary receipt lacks distinct executed child PID",
         )
+    child_uid = int(canary["uid"]) if isinstance(canary.get("uid"), int) else -1
+    child_euid = int(canary["euid"]) if isinstance(canary.get("euid"), int) else -1
+    child_gid = int(canary["gid"]) if isinstance(canary.get("gid"), int) else -1
+    child_egid = int(canary["egid"]) if isinstance(canary.get("egid"), int) else -1
+
+    expected_uid = obs.get("expectedUid")
+    if expected_uid is not None and not isinstance(expected_uid, bool):
+        if child_euid < 0 or child_euid != int(expected_uid):
+            return OracleEvaluation(
+                violated=False,
+                reason=f"command canary euid={child_euid} did not match expectedUid={int(expected_uid)}",
+            )
+    if obs.get("requirePrivilegeGain") is True:
+        caller_uid = obs.get("callerUid")
+        if child_euid < 0 or (
+            child_euid != 0 and isinstance(caller_uid, int) and child_euid == caller_uid
+        ):
+            return OracleEvaluation(
+                violated=False,
+                reason=f"command canary euid={child_euid} did not demonstrate privilege transition from callerUid={caller_uid}",
+            )
+
+    details: dict[str, Any] = {
+        "source": "driver-exec-canary",
+        "childPid": child_pid,
+        "childPpid": int(canary.get("ppid") or 0),
+        "targetPid": telemetry.target_pid,
+        "exitCode": telemetry.exit_code,
+    }
+    if child_uid >= 0:
+        details["childUid"] = child_uid
+    if child_euid >= 0:
+        details["childEuid"] = child_euid
+    if child_gid >= 0:
+        details["childGid"] = child_gid
+    if child_egid >= 0:
+        details["childEgid"] = child_egid
     return OracleEvaluation(
         violated=True,
         reason="native-command-exec",
-        details={
-            "source": "driver-exec-canary",
-            "childPid": child_pid,
-            "childPpid": int(canary.get("ppid") or 0),
-            "targetPid": telemetry.target_pid,
-            "exitCode": telemetry.exit_code,
-        },
+        details=details,
     )
 
 

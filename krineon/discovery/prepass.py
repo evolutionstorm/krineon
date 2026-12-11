@@ -61,11 +61,25 @@ _STRUCTURAL_RULES: tuple[tuple[frozenset[str], str, str, re.Pattern[str], str], 
         "Dynamic command or deserialization boundary candidate.",
     ),
     (
+        frozenset({".py"}),
+        "python-argv-option-injection",
+        "native-command-exec",
+        re.compile(r"\b(?:subprocess\.(?:run|Popen|call|check_output|check_call)|create_subprocess_exec)\s*\("),
+        "List-based subprocess invocation requires argument-position / leading-'-' option-injection review (run `krineon compose`).",
+    ),
+    (
+        frozenset({".rs", ".go"}),
+        "native-argv-option-injection",
+        "native-command-exec",
+        re.compile(r"\b(?:Command::new|exec\.Command)\s*\("),
+        "External command invocation requires argument-position / IPC authority-switch review (run `krineon compose`).",
+    ),
+    (
         frozenset({".js", ".ts", ".jsx", ".tsx"}),
         "js-dynamic-sink",
         "web-cross-tenant-read",
-        re.compile(r"\b(?:innerHTML\s*=|dangerouslySetInnerHTML|child_process\.exec\s*\()"),
-        "Client or runtime sink boundary candidate.",
+        re.compile(r"\b(?:innerHTML\s*=|dangerouslySetInnerHTML|child_process\.(?:exec|spawn|execFile)\s*\()"),
+        "Client or runtime subprocess/sink boundary candidate.",
     ),
 )
 

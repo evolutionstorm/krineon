@@ -27,6 +27,10 @@ from krineon.discovery.compile_ctx import (
     find_compile_entry,
     load_compile_database,
 )
+from krineon.discovery.compose import (
+    TOOL_AUTHORITY_CAPABILITIES,
+    run_composition_analysis,
+)
 from krineon.discovery.hydrate import (
     SUPPORTED_ECOSYSTEMS,
     hydrate_dependencies,
@@ -49,6 +53,7 @@ __all__ = [
     "CLEANROOM_EXCLUDED_FILE_RE",
     "MANIFEST_FILENAMES",
     "SUPPORTED_ECOSYSTEMS",
+    "TOOL_AUTHORITY_CAPABILITIES",
     "WebSocketDiscoveryError",
     "build_source_call_graph",
     "cleanroom_search",
@@ -74,6 +79,7 @@ __all__ = [
     "read_frame",
     "remove_isolated_checkout",
     "run_budgeted_hunt",
+    "run_composition_analysis",
     "run_prepass",
     "run_repair_bundle",
     "verify_isolated_checkout",

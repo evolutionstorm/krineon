@@ -54,9 +54,14 @@ load-bearing artifact.
 In parallel, map:
 
 - unauthenticated and low-privilege entry points and attacker-controlled data;
-- process creation, function construction, executable memory, dynamic module
-  loading, native calls, unsafe deserialization, write-then-load, and equivalent
-  program-defined Critical sinks;
+- service and deployment authority (systemd units, `User=`, `EnvironmentFile=`,
+  reverse-proxy routes, listening addresses, D-Bus/polkit policies, writable
+  paths, and downstream restart/reload triggers via `krineon compose`);
+- process creation (including list-based `subprocess.run`/`Command::new`
+  argument positions susceptible to leading-`-` option or destination injection
+  and IPC authority switches, not only `shell=True`), function construction,
+  executable memory, dynamic module loading, native calls, unsafe
+  deserialization, write-then-load, and equivalent program-defined Critical sinks;
 - memory, ownership, lifetime, integer, parser, serializer, capability,
   manifest, and namespace invariants between those ends.
 

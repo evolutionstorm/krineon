@@ -251,6 +251,13 @@ class TargetSpec:
                     or ".." in Path(commit_art).parts
                 ):
                     raise KernelError(f"invalid boundary.commitArtifact relative path: {commit_art!r}")
+            exp_uid = boundary.get("expectedUid")
+            if exp_uid is not None and (
+                not isinstance(exp_uid, int) or isinstance(exp_uid, bool) or exp_uid < 0
+            ):
+                raise KernelError(f"invalid boundary.expectedUid: {exp_uid!r}")
+            if "requirePrivilegeGain" in boundary and not isinstance(boundary["requirePrivilegeGain"], bool):
+                raise KernelError("boundary.requirePrivilegeGain must be a boolean")
 
     def compute_proof_tier(self) -> ProofTier:
         """Compute objective proof tier strictly from TargetSpec.ingress."""

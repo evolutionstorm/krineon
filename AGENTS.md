@@ -18,11 +18,12 @@ scripts/krineon --compact --campaign "$C" isolate-checkout --source "$TARGET" --
 scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"        # dry-run; add --apply as a single isolated step if needed
 scripts/krineon --compact --campaign "$C" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Clean-room discovery & budgeted hunting (single CAS + 4-table DAG store/krineon.db)
+# Clean-room discovery, compositional attack-graph & budgeted hunting (single CAS + 4-table DAG store/krineon.db)
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
 scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5
-scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL"
+scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
 
 # Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
 scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch]

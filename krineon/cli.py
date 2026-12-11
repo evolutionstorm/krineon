@@ -25,6 +25,7 @@ from krineon.discovery import (
     load_hydrated_build_env,
     prune_campaign,
     run_budgeted_hunt,
+    run_composition_analysis,
     run_prepass,
     run_repair_bundle,
     verify_isolated_checkout,
@@ -298,6 +299,23 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_kv_pairs(pairs: list[str] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for item in pairs or []:
+        if "=" not in item:
+            raise ValueError(f"expected KEY=VALUE, got: {item!r}")
+        k, v = item.split("=", 1)
+        k = k.strip()
+        v_str = v.strip()
+        if v_str.lower() == "true":
+            out[k] = True
+        elif v_str.lower() == "false":
+            out[k] = False
+        else:
+            out[k] = v_str
+    return out
+
+
 def _cmd_record_lead(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     with CampaignStore(campaign) as store:
@@ -313,8 +331,24 @@ def _cmd_record_lead(args: argparse.Namespace) -> int:
             spec_id=args.spec_id or "",
             author=args.author or "worker",
             evidence_digests=list(args.evidence_sha256 or []),
+            demonstrated_facts=list(args.fact or []),
+            deployment_assumptions=list(args.assumption or []),
+            matched_controls=_parse_kv_pairs(args.control),
         )
     _emit(node, compact=args.compact)
+    return 0
+
+
+def _cmd_compose(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve()
+    with CampaignStore(campaign) as store:
+        summary = run_composition_analysis(
+            store,
+            source_root,
+            max_files=int(args.max_files),
+        )
+    _emit(summary, compact=args.compact)
     return 0
 
 
@@ -464,6 +498,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             allow_non_stock_tier=bool(args.allow_non_stock_tier),
             requires_untrusted_code=bool(args.requires_untrusted_code),
             dev_server_only=bool(args.dev_server_only),
+            demonstrated_facts=tuple(args.policy_fact or ()),
+            deployment_assumptions=tuple(args.policy_assumption or ()),
         )
         output["promotion"] = evaluate_promotion(receipt, policy)
 
@@ -740,6 +776,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--allow-non-stock-tier", action="store_true")
     p_ver.add_argument("--requires-untrusted-code", action="store_true")
     p_ver.add_argument("--dev-server-only", action="store_true")
+    p_ver.add_argument("--policy-fact", action="append", default=[])
+    p_ver.add_argument("--policy-assumption", action="append", default=[])
     p_ver.set_defaults(func=_cmd_verify)
 
     p_sup = sub.add_parser("suppress", help="record or inspect snippet-hashed cross-campaign suppressions")
@@ -778,7 +816,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_lead.add_argument("--spec-id", default="")
     p_lead.add_argument("--author", default="worker")
     p_lead.add_argument("--evidence-sha256", action="append", default=[])
+    p_lead.add_argument("--fact", action="append", default=[])
+    p_lead.add_argument("--assumption", action="append", default=[])
+    p_lead.add_argument("--control", action="append", default=[])
     p_lead.set_defaults(func=_cmd_record_lead)
+
+    p_cmp = sub.add_parser("compose", help="build compositional control-plane attack graph (ingress, argv options, IPC, writers, systemd/configs)")
+    p_cmp.add_argument("--source", required=True, type=Path)
+    p_cmp.add_argument("--max-files", type=int, default=3000)
+    p_cmp.set_defaults(func=_cmd_compose)
 
     p_prn = sub.add_parser("prune", help="preview or remove intermediate build caches and empty worker dirs")
     p_prn.add_argument("--apply", action="store_true")

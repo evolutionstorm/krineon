@@ -197,9 +197,9 @@ _DEV_SERVER_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bonly\s+(?:impacts?|affects?|works?\s+(?:in|on)|triggers?\s+(?:in|on)|"
-        r"reproduc(?:es|ible)\s+(?:in|on)|reachable\s+(?:in|on))\s+(?:the\s+|a\s+)?"
-        r"(?:local\s+)?(?:dev(?:elopment)?[\s-]*server|hmr\s+server)\b",
+        r"\bonly\s+(?:impacts?|affects?|works?\s+(?:in|on|against)|triggers?\s+(?:in|on|against)|"
+        r"reproduc(?:es|ible)\s+(?:in|on|against)|reachable\s+(?:in|on|via))\s+(?:the\s+|a\s+)?"
+        r"(?:local\s+)?(?:(?:vite|next|webpack|parcel|nuxt)\s+)?(?:dev(?:elopment)?[\s-]*server|hmr\s+server)\b",
         re.IGNORECASE,
     ),
     re.compile(

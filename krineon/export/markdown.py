@@ -119,6 +119,14 @@ def render_markdown(
                 f"- **Receipt Blob SHA-256:** `{verdict['receiptBlobSha256']}`",
                 f"- **Patch Verification:** {patch_summary}",
             ]
+            witness_runs = (receipt.get("differentialMatrix") or {}).get("witnessRuns") or []
+            if witness_runs and isinstance(witness_runs[0], dict):
+                run_details = witness_runs[0].get("details") or {}
+                if isinstance(run_details, dict) and "childEuid" in run_details:
+                    section.append(
+                        f"- **Observed Privilege (Numeric UID):** `uid={run_details.get('childUid', '?')}`, "
+                        f"`euid={run_details.get('childEuid', '?')}`, `gid={run_details.get('childGid', '?')}`"
+                    )
             if entry.superseded_verdict_ids:
                 section.append(
                     "- **Supersedes:** "
@@ -170,6 +178,21 @@ def render_markdown(
             ]
             if p.get("blocker"):
                 detail.append(f"- **Promotion Blocker:** {p['blocker']}")
+            if p.get("demonstratedFacts"):
+                detail.append(
+                    "- **Demonstrated Facts:** "
+                    + "; ".join(str(x) for x in p["demonstratedFacts"])
+                )
+            if p.get("deploymentAssumptions"):
+                detail.append(
+                    "- **Deployment Assumptions (Unverified):** "
+                    + "; ".join(str(x) for x in p["deploymentAssumptions"])
+                )
+            if p.get("matchedControls"):
+                ctrl_str = ", ".join(
+                    f"`{k}={v}`" for k, v in sorted(p["matchedControls"].items())
+                )
+                detail.append(f"- **Matched Controls:** {ctrl_str}")
             if p.get("evidenceDigests"):
                 detail.append(f"- **Evidence Digests:** {', '.join(f'`{d}`' for d in p['evidenceDigests'])}")
             detail.append("")

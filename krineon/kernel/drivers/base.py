@@ -303,8 +303,13 @@ def create_exec_canary(
     script = canary_dir / "trigger"
     script.write_text(
         "#!/bin/sh\n"
-        f"printf '{{\"secret\":\"{secret}\",\"nonce\":\"{nonce_hex}\",\"pid\":%s,\"ppid\":%s}}\\n' "
-        f'"$$" "${{PPID:-0}}" > "{target_receipt}"\n'
+        "_uid=$(id -ru 2>/dev/null || echo -1)\n"
+        "_euid=$(id -u 2>/dev/null || echo -1)\n"
+        "_gid=$(id -rg 2>/dev/null || echo -1)\n"
+        "_egid=$(id -g 2>/dev/null || echo -1)\n"
+        f"printf '{{\"secret\":\"{secret}\",\"nonce\":\"{nonce_hex}\","
+        '"pid":%s,"ppid":%s,"uid":%s,"euid":%s,"gid":%s,"egid":%s}\\n\' '
+        f'"$$" "${{PPID:-0}}" "$_uid" "$_euid" "$_gid" "$_egid" > "{target_receipt}"\n'
         "exit 0\n",
         encoding="utf-8",
     )
@@ -382,6 +387,10 @@ def collect_boundary_observations(
                 "nonceMatched": bool(nonce_hex and doc.get("nonce") == nonce_hex),
                 "pid": int(doc.get("pid") or 0),
                 "ppid": int(doc.get("ppid") or 0),
+                "uid": int(doc["uid"]) if isinstance(doc.get("uid"), int) else -1,
+                "euid": int(doc["euid"]) if isinstance(doc.get("euid"), int) else -1,
+                "gid": int(doc["gid"]) if isinstance(doc.get("gid"), int) else -1,
+                "egid": int(doc["egid"]) if isinstance(doc.get("egid"), int) else -1,
             }
 
     return {
@@ -390,6 +399,11 @@ def collect_boundary_observations(
         "protectedDir": protected_dir_label,
         "commitArtifact": str(boundary_cfg.get("commitArtifact") or ""),
         "allowNonZeroExit": bool(boundary_cfg.get("allowNonZeroExit", False)),
+        "expectedUid": boundary_cfg.get("expectedUid"),
+        "requirePrivilegeGain": bool(boundary_cfg.get("requirePrivilegeGain", False)),
+        "callerUid": int(boundary_cfg["callerUid"])
+        if isinstance(boundary_cfg.get("callerUid"), int) and not isinstance(boundary_cfg.get("callerUid"), bool)
+        else os.getuid(),
         "createdFiles": created_files,
         "modifiedFiles": modified_files,
         "deletedFiles": deleted_files,

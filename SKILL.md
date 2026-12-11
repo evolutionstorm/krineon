@@ -37,7 +37,7 @@ scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-pat
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
 ```
 
-Additional helper verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `repair`, `status`, `client-info`, `setup-clients`.
+Additional helper verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `repair`, `status`, `client-info`, `setup-clients`.
 
 ## Non-Negotiable Rules
 
@@ -51,6 +51,6 @@ Additional helper verbs: `register-target`, `isolate-checkout`, `search`, `hydra
 
 ## On-Demand Profile Cards & Client Adapters
 
-- Profiles (<100L each): [native](references/profile-native.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md)
+- Profiles (<100L each): [native](references/profile-native.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [control-plane](references/profile-control-plane.md)
 - Safety policy: [references/safety.md](references/safety.md)
 - Client adapters: [Codex](references/codex.md) (`fork_turns="none"` for isolated workers) · [OpenCode](references/opencode.md) · [OMP](references/omp.md) · [Antigravity](references/antigravity.md)

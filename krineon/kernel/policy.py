@@ -8,7 +8,7 @@ web replay booleans.
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from krineon.kernel.exclusions import (
@@ -34,6 +34,9 @@ class PolicySignOff:
     allow_non_stock_tier: bool = False
     requires_untrusted_code: bool = False
     dev_server_only: bool = False
+    demonstrated_facts: tuple[str, ...] = ()
+    deployment_assumptions: tuple[str, ...] = ()
+    matched_controls: dict[str, Any] = field(default_factory=dict)
     signed_at: str = ""
 
     def __post_init__(self) -> None:
@@ -43,10 +46,13 @@ class PolicySignOff:
             raise KernelError(f"severity must be one of {sorted(VALID_SEVERITIES)}")
         if not self.program_scope_confirmed:
             raise KernelError("program_scope_confirmed must be True to approve filing")
+        combined_notes = " ".join(
+            [self.notes, *self.demonstrated_facts, *self.deployment_assumptions]
+        ).strip()
         exclusions = check_finding_exclusions(
             requires_untrusted_code=self.requires_untrusted_code,
             dev_server_only=self.dev_server_only,
-            notes=self.notes,
+            notes=combined_notes,
         )
         if exclusions:
             raise KernelError(format_rejection_summary(exclusions))
@@ -62,6 +68,9 @@ class PolicySignOff:
             "requiresUntrustedCode": self.requires_untrusted_code,
             "devServerOnly": self.dev_server_only,
             "notes": self.notes,
+            "demonstratedFacts": list(self.demonstrated_facts),
+            "deploymentAssumptions": list(self.deployment_assumptions),
+            "matchedControls": dict(self.matched_controls),
             "signedAt": self.signed_at
             or dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
         }

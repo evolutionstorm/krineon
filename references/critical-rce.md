@@ -65,8 +65,12 @@ Run complementary agents in parallel for:
 - public ingress and attacker authority;
 - backward reachability from execution and native sinks;
 - memory, ownership, lifetime, and numeric invariants;
-- parser, serializer, and representation disagreement; and
-- capabilities, manifests, module loading, and callback authority.
+- parser, serializer, and representation disagreement;
+- capabilities, manifests, module loading, and callback authority; and
+- compositional control-plane graphs (`krineon compose`: service/systemd/proxy
+  authority, list-based subprocess option/destination injection without `--`,
+  IPC authority transitions, persistent writer-to-privileged-consumer pairs,
+  and lifecycle reload/restart activation — see [profile-control-plane.md](profile-control-plane.md)).
 
 Then rotate agents into composition, acquisition, primitive escalation,
 stock-deployment replay, controls, and falsification. Do not assign the
