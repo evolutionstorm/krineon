@@ -63,7 +63,21 @@ In parallel, map:
   executable memory, dynamic module loading, native calls, unsafe
   deserialization, write-then-load, and equivalent program-defined Critical sinks;
 - memory, ownership, lifetime, integer, parser, serializer, capability,
-  manifest, and namespace invariants between those ends.
+  manifest, and namespace invariants between those ends; and
+- four complementary cognitive lenses for deep logic/protocol targets
+  ([profile-protocol-audit.md](profile-protocol-audit.md)): positive proof of
+  sub-properties, adversarial pull-negation + hostile-committer backdoor
+  framing, design/spec soundness, and no-hypothesis careful code reads.
+
+Keep worker dispatches narrow (1–3 closely related items per batch) with
+aviation-style per-leaf readback, fresh-context anti-anchoring (never
+"verify and tick"), and honest deferral over shallow completion. After
+execution waves, mine worker rejection dossiers for buried near-misses via
+`record-lead`, run `scripts/krineon blindspots --source "$RO_SRC"` to audit
+0%-coverage packages and lockfile version drift, apply three-orientation review
+(invalidate / **try to make it worse** / find related bugs), and verify
+`calibrationPassed: true` on `repair` variant sweeps before trusting
+zero-sibling results.
 
 Work forward from ingress and backward from sinks. Record guard dominance,
 identity, provenance, and every required state transition.

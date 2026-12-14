@@ -26,108 +26,32 @@ _IGNORED_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__
 _CODE_EXTS = frozenset({".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".go", ".c", ".cc", ".cpp", ".sh"})
 _CONFIG_EXTS = frozenset({".service", ".socket", ".timer", ".path", ".conf", ".rules", ".yml", ".yaml", ".env", ".ini"})
 
+def _cap(cat: str, flags: tuple[str, ...], caps: tuple[str, ...]) -> dict[str, Any]:
+    return {"category": cat, "authorityFlags": flags, "capabilities": caps}
+
+
 # Curated external utility capability & authority-switch matrix
 TOOL_AUTHORITY_CAPABILITIES: dict[str, dict[str, Any]] = {
-    "busctl": {
-        "category": "ipc-dbus",
-        "authorityFlags": ("--system", "--address", "--host", "-H", "--machine", "--user"),
-        "capabilities": ("switch-private-to-system-bus", "select-privileged-service", "invoke-privileged-method", "trigger-systemd-lifecycle"),
-    },
-    "dbus-send": {
-        "category": "ipc-dbus",
-        "authorityFlags": ("--system", "--address", "--dest", "--type", "--session"),
-        "capabilities": ("switch-private-to-system-bus", "select-privileged-service", "invoke-privileged-method"),
-    },
-    "gdbus": {
-        "category": "ipc-dbus",
-        "authorityFlags": ("--system", "--address", "--dest", "--object-path"),
-        "capabilities": ("switch-private-to-system-bus", "select-privileged-service", "invoke-privileged-method"),
-    },
-    "systemctl": {
-        "category": "service-lifecycle",
-        "authorityFlags": ("--system", "--host", "-H", "--machine", "--root", "--property", "-p"),
-        "capabilities": ("restart-or-reload-service", "modify-unit-property", "switch-target-authority"),
-    },
-    "systemd-run": {
-        "category": "service-lifecycle",
-        "authorityFlags": ("--system", "--host", "-H", "--property", "-p", "--setenv", "--unit"),
-        "capabilities": ("execute-transient-unit", "set-process-environment", "switch-target-authority"),
-    },
-    "docker": {
-        "category": "container-supervisor",
-        "authorityFlags": ("-H", "--host", "--context", "-v", "--volume", "--privileged", "--entrypoint", "-e"),
-        "capabilities": ("switch-daemon-socket", "mount-host-filesystem", "privileged-exec"),
-    },
-    "podman": {
-        "category": "container-supervisor",
-        "authorityFlags": ("--url", "--connection", "-v", "--volume", "--privileged", "--entrypoint"),
-        "capabilities": ("switch-daemon-socket", "mount-host-filesystem", "privileged-exec"),
-    },
-    "ssh": {
-        "category": "remote-transport",
-        "authorityFlags": ("-o", "-F", "-i", "ProxyCommand"),
-        "capabilities": ("execute-proxy-command", "load-config"),
-    },
-    "scp": {
-        "category": "remote-transport",
-        "authorityFlags": ("-o", "-F", "-S"),
-        "capabilities": ("execute-helper-command", "write-file"),
-    },
-    "rsync": {
-        "category": "remote-transport",
-        "authorityFlags": ("-e", "--rsh", "--rsync-path", "--config"),
-        "capabilities": ("execute-helper-command", "write-file"),
-    },
-    "git": {
-        "category": "vcs-helper",
-        "authorityFlags": ("-c", "--config-env", "--upload-pack", "--receive-pack", "--exec-path"),
-        "capabilities": ("execute-configured-helper", "override-config"),
-    },
-    "curl": {
-        "category": "http-transfer",
-        "authorityFlags": ("-o", "-O", "--output", "-K", "--config", "-T", "--next"),
-        "capabilities": ("write-arbitrary-file", "load-config", "redirect-destination"),
-    },
-    "wget": {
-        "category": "http-transfer",
-        "authorityFlags": ("-O", "--output-document", "-P", "--config"),
-        "capabilities": ("write-arbitrary-file", "load-config"),
-    },
-    "tar": {
-        "category": "archive-exec",
-        "authorityFlags": ("--checkpoint-action", "--to-command", "-I", "--use-compress-program", "-C"),
-        "capabilities": ("execute-helper-command", "extract-outside-directory"),
-    },
-    "find": {
-        "category": "archive-exec",
-        "authorityFlags": ("-exec", "-execdir", "-ok", "-fprint"),
-        "capabilities": ("execute-helper-command", "write-file"),
-    },
-    "openssl": {
-        "category": "crypto-config",
-        "authorityFlags": ("-config", "-engine", "-provider", "-out"),
-        "capabilities": ("load-engine-or-provider", "write-file"),
-    },
-    "nginx": {
-        "category": "service-lifecycle",
-        "authorityFlags": ("-c", "-g", "-p", "-s"),
-        "capabilities": ("load-config", "reload-service"),
-    },
-    "env": {
-        "category": "env-exec",
-        "authorityFlags": ("-S", "--split-string", "-u", "-i"),
-        "capabilities": ("modify-process-environment", "execute-command"),
-    },
-    "sudo": {
-        "category": "privilege-exec",
-        "authorityFlags": ("-u", "-g", "-E", "-C"),
-        "capabilities": ("switch-uid-authority", "preserve-environment"),
-    },
-    "mount": {
-        "category": "privilege-fs",
-        "authorityFlags": ("-o", "-t", "--bind"),
-        "capabilities": ("mount-filesystem", "override-path-authority"),
-    },
+    "busctl": _cap("ipc-dbus", ("--system", "--address", "--host", "-H", "--machine", "--user"), ("switch-private-to-system-bus", "select-privileged-service", "invoke-privileged-method", "trigger-systemd-lifecycle")),
+    "dbus-send": _cap("ipc-dbus", ("--system", "--address", "--dest", "--type", "--session"), ("switch-private-to-system-bus", "select-privileged-service", "invoke-privileged-method")),
+    "gdbus": _cap("ipc-dbus", ("--system", "--address", "--dest", "--object-path"), ("switch-private-to-system-bus", "select-privileged-service", "invoke-privileged-method")),
+    "systemctl": _cap("service-lifecycle", ("--system", "--host", "-H", "--machine", "--root", "--property", "-p"), ("restart-or-reload-service", "modify-unit-property", "switch-target-authority")),
+    "systemd-run": _cap("service-lifecycle", ("--system", "--host", "-H", "--property", "-p", "--setenv", "--unit"), ("execute-transient-unit", "set-process-environment", "switch-target-authority")),
+    "docker": _cap("container-supervisor", ("-H", "--host", "--context", "-v", "--volume", "--privileged", "--entrypoint", "-e"), ("switch-daemon-socket", "mount-host-filesystem", "privileged-exec")),
+    "podman": _cap("container-supervisor", ("--url", "--connection", "-v", "--volume", "--privileged", "--entrypoint"), ("switch-daemon-socket", "mount-host-filesystem", "privileged-exec")),
+    "ssh": _cap("remote-transport", ("-o", "-F", "-i", "ProxyCommand"), ("execute-proxy-command", "load-config")),
+    "scp": _cap("remote-transport", ("-o", "-F", "-S"), ("execute-helper-command", "write-file")),
+    "rsync": _cap("remote-transport", ("-e", "--rsh", "--rsync-path", "--config"), ("execute-helper-command", "write-file")),
+    "git": _cap("vcs-helper", ("-c", "--config-env", "--upload-pack", "--receive-pack", "--exec-path"), ("execute-configured-helper", "override-config")),
+    "curl": _cap("http-transfer", ("-o", "-O", "--output", "-K", "--config", "-T", "--next"), ("write-arbitrary-file", "load-config", "redirect-destination")),
+    "wget": _cap("http-transfer", ("-O", "--output-document", "-P", "--config"), ("write-arbitrary-file", "load-config")),
+    "tar": _cap("archive-exec", ("--checkpoint-action", "--to-command", "-I", "--use-compress-program", "-C"), ("execute-helper-command", "extract-outside-directory")),
+    "find": _cap("archive-exec", ("-exec", "-execdir", "-ok", "-fprint"), ("execute-helper-command", "write-file")),
+    "openssl": _cap("crypto-config", ("-config", "-engine", "-provider", "-out"), ("load-engine-or-provider", "write-file")),
+    "nginx": _cap("service-lifecycle", ("-c", "-g", "-p", "-s"), ("load-config", "reload-service")),
+    "env": _cap("env-exec", ("-S", "--split-string", "-u", "-i"), ("modify-process-environment", "execute-command")),
+    "sudo": _cap("privilege-exec", ("-u", "-g", "-E", "-C"), ("switch-uid-authority", "preserve-environment")),
+    "mount": _cap("privilege-fs", ("-o", "-t", "--bind"), ("mount-filesystem", "override-path-authority")),
 }
 
 _ROUTE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -336,22 +260,16 @@ def _analyze_non_py_subprocesses(rel: str, text: str) -> list[dict[str, Any]]:
             has_var = bool(re.search(r"\b[A-Za-z_]\w*\b", re.sub(r"\b(?:arg|args|vec|format)\b", "", stripped_lits)))
             cap_info = TOOL_AUTHORITY_CAPABILITIES.get(tool, {})
             if (has_var and not has_guard) or tool in TOOL_AUTHORITY_CAPABILITIES:
-                hits.append(
-                    {
-                        "filePath": rel,
-                        "line": lineno,
-                        "tool": tool,
-                        "invocationKind": kind,
-                        "shell": False,
-                        "hasEndOfOptionsGuard": has_guard,
-                        "optionSensitivePositions": [1] if (has_var and not has_guard) else [],
-                        "flagValuePositions": [],
-                        "staticFlags": re.findall(r"['\"](--?[A-Za-z0-9_-]+)['\"]", tail),
-                        "toolCategory": cap_info.get("category", "external-command"),
-                        "toolCapabilities": list(cap_info.get("capabilities", ())),
-                        "authorityFlags": list(cap_info.get("authorityFlags", ())),
-                    }
-                )
+                hits.append({
+                    "filePath": rel, "line": lineno, "tool": tool, "invocationKind": kind, "shell": False,
+                    "hasEndOfOptionsGuard": has_guard,
+                    "optionSensitivePositions": [1] if (has_var and not has_guard) else [],
+                    "flagValuePositions": [],
+                    "staticFlags": re.findall(r"['\"](--?[A-Za-z0-9_-]+)['\"]", tail),
+                    "toolCategory": cap_info.get("category", "external-command"),
+                    "toolCapabilities": list(cap_info.get("capabilities", ())),
+                    "authorityFlags": list(cap_info.get("authorityFlags", ())),
+                })
     return hits
 
 
@@ -384,18 +302,12 @@ def _parse_systemd_unit(rel: str, text: str) -> dict[str, Any]:
             if p not in consumed_paths:
                 consumed_paths.append(p)
     return {
-        "filePath": rel,
-        "unitName": Path(rel).name,
-        "kind": "systemd-unit",
-        "user": user,
-        "privileged": is_privileged,
+        "filePath": rel, "unitName": Path(rel).name, "kind": "systemd-unit",
+        "user": user, "privileged": is_privileged,
         "capabilities": data.get("Service.AmbientCapabilities", []),
-        "execStart": exec_starts,
-        "execReload": data.get("Service.ExecReload", []),
-        "environmentFiles": env_files,
-        "readWritePaths": rw_paths,
-        "listenAddresses": listen,
-        "consumedPaths": consumed_paths,
+        "execStart": exec_starts, "execReload": data.get("Service.ExecReload", []),
+        "environmentFiles": env_files, "readWritePaths": rw_paths,
+        "listenAddresses": listen, "consumedPaths": consumed_paths,
     }
 
 
@@ -404,40 +316,16 @@ def _parse_proxy_or_policy(rel: str, text: str) -> list[dict[str, Any]]:
     if "<busconfig" in text and "<policy" in text:
         dests = sorted(set(re.findall(r"(?:send_destination|own)\s*=\s*\"([^\"]+)\"", text)))
         users = sorted(set(re.findall(r"<policy\s+(?:user|group)\s*=\s*\"([^\"]+)\"", text)))
-        records.append(
-            {
-                "filePath": rel,
-                "kind": "dbus-policy",
-                "busDestinations": dests,
-                "policyPrincipals": users,
-                "privileged": "root" in users or bool(dests),
-            }
-        )
+        records.append({"filePath": rel, "kind": "dbus-policy", "busDestinations": dests, "policyPrincipals": users, "privileged": "root" in users or bool(dests)})
     if "proxy_pass" in text or "reverse_proxy" in text:
         listens = sorted(set(re.findall(r"\blisten\s+([^;\n]+)", text)))
         routes = sorted(set(re.findall(r"\blocation\s+([^{\s]+)", text)))
         upstreams = sorted(set(re.findall(r"\b(?:proxy_pass|reverse_proxy)\s+([^;\s]+)", text)))
         has_auth = bool(re.search(r"\b(?:auth_basic|auth_request|basicauth)\b", text))
-        records.append(
-            {
-                "filePath": rel,
-                "kind": "reverse-proxy",
-                "listenAddresses": listens,
-                "routes": routes,
-                "upstreams": upstreams,
-                "hasProxyAuth": has_auth,
-            }
-        )
+        records.append({"filePath": rel, "kind": "reverse-proxy", "listenAddresses": listens, "routes": routes, "upstreams": upstreams, "hasProxyAuth": has_auth})
     if rel.endswith(".rules") and "polkit.addRule" in text:
         actions = sorted(set(re.findall(r"[\"']([a-z0-9.-]+\.[a-z0-9.-]+)[\"']", text)))
-        records.append(
-            {
-                "filePath": rel,
-                "kind": "polkit-rule",
-                "actions": actions[:20],
-                "privileged": True,
-            }
-        )
+        records.append({"filePath": rel, "kind": "polkit-rule", "actions": actions[:20], "privileged": True})
     return records
 
 
@@ -513,17 +401,11 @@ def run_composition_analysis(
             priv = bool(re.search(r"privileged\s*:\s*true", text, re.IGNORECASE))
             ports = re.findall(r"-\s*[\"']?(\d+:\d+)[\"']?", text)
             if priv or ports:
-                services.append(
-                    {
-                        "filePath": rel,
-                        "unitName": path.name,
-                        "kind": "compose-service",
-                        "user": "root" if priv else "container-default",
-                        "privileged": priv,
-                        "listenAddresses": ports,
-                        "consumedPaths": _ABS_PATH_RE.findall(text)[:20],
-                    }
-                )
+                services.append({
+                    "filePath": rel, "unitName": path.name, "kind": "compose-service",
+                    "user": "root" if priv else "container-default", "privileged": priv,
+                    "listenAddresses": ports, "consumedPaths": _ABS_PATH_RE.findall(text)[:20],
+                })
             continue
 
         if suffix not in _CODE_EXTS:
@@ -542,39 +424,15 @@ def run_composition_analysis(
             for kind, pat in _ROUTE_PATTERNS:
                 m = pat.search(line)
                 if m:
-                    ingresses.append(
-                        {
-                            "filePath": rel,
-                            "line": lineno,
-                            "kind": kind,
-                            "route": m.group(1),
-                            "authObserved": bool(_AUTH_HINT_RE.search(window)),
-                        }
-                    )
-            # 4. File / config writers
+                    ingresses.append({"filePath": rel, "line": lineno, "kind": kind, "route": m.group(1), "authObserved": bool(_AUTH_HINT_RE.search(window))})
             for wpat in _WRITE_PATTERNS:
                 wm = wpat.search(line)
                 if wm:
-                    writers.append(
-                        {
-                            "filePath": rel,
-                            "line": lineno,
-                            "targetExpr": wm.group(1).strip()[:160],
-                            "snippet": line.strip()[:160],
-                        }
-                    )
+                    writers.append({"filePath": rel, "line": lineno, "targetExpr": wm.group(1).strip()[:160], "snippet": line.strip()[:160]})
                     break
-            # 5. Lifecycle triggers & shell activation
             for lkind, lpat in _LIFECYCLE_PATTERNS:
                 if lpat.search(line):
-                    lifecycle_triggers.append(
-                        {
-                            "filePath": rel,
-                            "line": lineno,
-                            "kind": lkind,
-                            "snippet": line.strip()[:160],
-                        }
-                    )
+                    lifecycle_triggers.append({"filePath": rel, "line": lineno, "kind": lkind, "snippet": line.strip()[:160]})
                     break
 
     # Persist discovered primitives into the canonical DAG store
@@ -645,30 +503,17 @@ def run_composition_analysis(
             for svc in privileged_services:
                 store.link_if_exists(tid, svc_ids[svc["filePath"]], "triggers_lifecycle")
 
-        present_stages: list[str] = []
-        missing_stages: list[str] = []
-        if linked_ingresses:
-            present_stages.append("ingress")
-        else:
-            missing_stages.append("ingress")
-        if privileged_services:
-            present_stages.append("service_authority")
-        else:
-            missing_stages.append("service_authority")
-        present_stages.append("argv_option_injection")
-        present_stages.append("ipc_authority_transition")
-        if wrt_ids:
-            present_stages.append("persistent_write")
-        else:
-            missing_stages.append("persistent_write")
-        if write_consume_pairs:
-            present_stages.append("privileged_consumer")
-        else:
-            missing_stages.append("privileged_consumer")
-        if matched_triggers or tool_triggers_lifecycle:
-            present_stages.append("lifecycle_trigger")
-        else:
-            missing_stages.append("lifecycle_trigger")
+        stage_checks = (
+            ("ingress", bool(linked_ingresses)),
+            ("service_authority", bool(privileged_services)),
+            ("argv_option_injection", True),
+            ("ipc_authority_transition", True),
+            ("persistent_write", bool(wrt_ids)),
+            ("privileged_consumer", bool(write_consume_pairs)),
+            ("lifecycle_trigger", bool(matched_triggers or tool_triggers_lifecycle)),
+        )
+        present_stages = [name for name, ok in stage_checks if ok]
+        missing_stages = [name for name, ok in stage_checks if not ok]
 
         complete = not missing_stages
         facts: list[str] = [
@@ -694,33 +539,15 @@ def run_composition_analysis(
 
         chain_id = _nid("HYP-CHAIN", f"{cmd['filePath']}:{cmd['line']}:{cmd['tool']}")
         chain_doc: dict[str, Any] = {
-            "chainId": chain_id,
-            "complete": complete,
-            "promotable": False,
-            "score": len(present_stages),
-            "maxScore": 7,
-            "presentStages": present_stages,
-            "missingStages": missing_stages,
-            "tool": cmd["tool"],
-            "filePath": cmd["filePath"],
-            "line": cmd["line"],
+            "chainId": chain_id, "complete": complete, "promotable": False,
+            "score": len(present_stages), "maxScore": 7,
+            "presentStages": present_stages, "missingStages": missing_stages,
+            "tool": cmd["tool"], "filePath": cmd["filePath"], "line": cmd["line"],
             "ingressRoutes": [ing["route"] for _, ing in linked_ingresses],
             "privilegedUnits": [s["unitName"] for s in privileged_services],
-            "writeConsumeLinks": [
-                {"writer": f"{w['filePath']}:{w['line']}", "unit": s["unitName"], "path": cp}
-                for _, w, _, s, cp in write_consume_pairs
-            ],
-            "demonstratedFacts": facts,
-            "deploymentAssumptions": assumptions,
-            "requiredControls": [
-                "authFailAndPass",
-                "benignBoundaryStay",
-                "manipulatedBoundaryCross",
-                "inertWriteOnly",
-                "lifecycleActivates",
-                "numericUidCanary",
-                "multiRunReplay",
-            ],
+            "writeConsumeLinks": [{"writer": f"{w['filePath']}:{w['line']}", "unit": s["unitName"], "path": cp} for _, w, _, s, cp in write_consume_pairs],
+            "demonstratedFacts": facts, "deploymentAssumptions": assumptions,
+            "requiredControls": ["authFailAndPass", "benignBoundaryStay", "manipulatedBoundaryCross", "inertWriteOnly", "lifecycleActivates", "numericUidCanary", "multiRunReplay"],
         }
         store.upsert_node(
             chain_id,
@@ -741,23 +568,15 @@ def run_composition_analysis(
     chains.sort(key=lambda c: (-int(c["score"]), c["filePath"], int(c["line"])))
 
     return {
-        "schemaVersion": 1,
-        "stage": "compose",
-        "source": str(root),
-        "elapsedSeconds": round(time.monotonic() - started, 3),
-        "filesScanned": visited,
+        "schemaVersion": 1, "stage": "compose", "source": str(root),
+        "elapsedSeconds": round(time.monotonic() - started, 3), "filesScanned": visited,
         "counts": {
-            "ingresses": len(ingresses),
-            "services": len(services),
-            "privilegedServices": len(privileged_services),
-            "policies": len(policies),
+            "ingresses": len(ingresses), "services": len(services),
+            "privilegedServices": len(privileged_services), "policies": len(policies),
             "subprocessArgvSites": len(subprocesses),
             "optionInjectionCandidates": sum(1 for c in subprocesses if c.get("optionSensitivePositions") or c.get("flagValuePositions")),
-            "fileWriters": len(writers),
-            "lifecycleTriggers": len(lifecycle_triggers),
-            "candidateChains": len(chains),
-            "completeChains": sum(1 for c in chains if c["complete"]),
+            "fileWriters": len(writers), "lifecycleTriggers": len(lifecycle_triggers),
+            "candidateChains": len(chains), "completeChains": sum(1 for c in chains if c["complete"]),
         },
-        "chains": chains,
-        "policies": policies,
+        "chains": chains, "policies": policies,
     }

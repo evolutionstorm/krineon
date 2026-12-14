@@ -66,11 +66,15 @@ Run complementary agents in parallel for:
 - backward reachability from execution and native sinks;
 - memory, ownership, lifetime, and numeric invariants;
 - parser, serializer, and representation disagreement;
-- capabilities, manifests, module loading, and callback authority; and
+- capabilities, manifests, module loading, and callback authority;
 - compositional control-plane graphs (`krineon compose`: service/systemd/proxy
   authority, list-based subprocess option/destination injection without `--`,
   IPC authority transitions, persistent writer-to-privileged-consumer pairs,
-  and lifecycle reload/restart activation — see [profile-control-plane.md](profile-control-plane.md)).
+  and lifecycle reload/restart activation — see [profile-control-plane.md](profile-control-plane.md)); and
+- deep protocol/logic blindspot & four-lens review ([profile-protocol-audit.md](profile-protocol-audit.md):
+  hostile-committer backdoor framing, small-batch aviation readback,
+  three-orientation "try to make it worse" review, `krineon blindspots`
+  coverage/drift diff, and positive-control calibrated `repair` variant sweeps).
 
 Then rotate agents into composition, acquisition, primitive escalation,
 stock-deployment replay, controls, and falsification. Do not assign the

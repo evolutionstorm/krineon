@@ -27,6 +27,7 @@ from krineon.discovery import (
     list_cleanroom_files,
     load_hydrated_build_env,
     prune_campaign,
+    run_blindspot_audit,
     run_budgeted_hunt,
     run_composition_analysis,
     run_prepass,
@@ -353,6 +354,19 @@ def _cmd_compose(args: argparse.Namespace) -> int:
             store,
             source_root,
             max_files=int(args.max_files),
+        )
+    _emit(summary, compact=args.compact)
+    return 0
+
+
+def _cmd_blindspots(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source_root = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(campaign) as store:
+        summary = run_blindspot_audit(
+            store,
+            source_root,
+            max_unexamined_sample=int(args.max_sample),
         )
     _emit(summary, compact=args.compact)
     return 0
@@ -1097,6 +1111,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--source", required=True, type=Path)
     p_cmp.add_argument("--max-files", type=int, default=3000)
     p_cmp.set_defaults(func=_cmd_compose)
+
+    p_bld = sub.add_parser("blindspots", help="audit file/package coverage diff, oracle asymmetry, and lockfile version drift")
+    p_bld.add_argument("--source", type=Path)
+    p_bld.add_argument("--max-sample", type=int, default=40)
+    p_bld.set_defaults(func=_cmd_blindspots)
 
     p_prn = sub.add_parser("prune", help="preview or remove intermediate build caches and empty worker dirs")
     p_prn.add_argument("--apply", action="store_true")

@@ -551,6 +551,11 @@ Execute the complete Krineon lifecycle:
 >   correlating routes, systemd/proxy/D-Bus configs, list-based subprocess option
 >   injection, IPC authority switches, persistent writers, lifecycle triggers,
 >   numeric UID canary oracle, and fact-vs-assumption separation).
+> - **Protocol, cryptography & deep logic audits:**
+>   `references/profile-protocol-audit.md` (four cognitive postures, hostile-
+>   committer backdoor framing, aviation-style per-leaf readback, three-
+>   orientation "try to make it worse" review, `krineon blindspots` coverage &
+>   lockfile drift audit, and positive-control calibrated variant sweeps).
 
 ## Test a web application
 

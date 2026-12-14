@@ -278,10 +278,152 @@ class CompositionAttackGraphTests(unittest.TestCase):
                 )
 
     def test_profile_control_plane_card_and_skill_budget(self) -> None:
-        card = PROJECT / "references" / "profile-control-plane.md"
-        self.assertTrue(card.is_file())
-        self.assertLess(len(card.read_text(encoding="utf-8").splitlines()), 150)
+        for name in ("profile-control-plane.md", "profile-protocol-audit.md"):
+            card = PROJECT / "references" / name
+            self.assertTrue(card.is_file(), name)
+            self.assertLess(len(card.read_text(encoding="utf-8").splitlines()), 150)
         self.assertLessEqual((PROJECT / "SKILL.md").stat().st_size, 4096)
+
+    def test_blindspots_coverage_drift_and_calibrated_variant_sweep(self) -> None:
+        from krineon.discovery import run_blindspot_audit, sweep_sibling_variants
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "pkg_a" / "src").mkdir(parents=True)
+            (repo / "pkg_b" / "src").mkdir(parents=True)
+            (repo / "pkg_a" / "tests").mkdir(parents=True)
+
+            (repo / "pkg_a" / "src" / "component.rs").write_text(
+                "pub fn helper(d: &Path, n: &str) { let _x = util::make_component_path(d, n); }\n"
+                "pub fn download(d: &Path, n: &str) {\n"
+                "    let _p = util::make_component_path(d, n);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "pkg_a" / "src" / "claim.rs").write_text(
+                "pub fn check(d: &Path, n: &str) { let _q = util::make_component_path(d, n); }\n",
+                encoding="utf-8",
+            )
+            (repo / "pkg_b" / "src" / "signer.rs").write_text("pub fn sign() {}\n", encoding="utf-8")
+            (repo / "pkg_b" / "src" / "verify.rs").write_text("pub fn verify() {}\n", encoding="utf-8")
+            (repo / "pkg_a" / "tests" / "unit.rs").write_text("#[test] fn t() {}\n", encoding="utf-8")
+
+            (repo / "Cargo.lock").write_text(
+                '[[package]]\nname = "ring"\nversion = "0.16.20"\n\n'
+                '[[package]]\nname = "ring"\nversion = "0.17.8"\n\n'
+                '[[package]]\nname = "log"\nversion = "0.4.20"\n\n'
+                '[[package]]\nname = "log"\nversion = "0.4.22"\n',
+                encoding="utf-8",
+            )
+            (repo / "package-lock.json").write_text(
+                json.dumps({
+                    "packages": {
+                        "": {},
+                        "node_modules/jsonwebtoken": {"version": "8.5.1"},
+                        "node_modules/sub/node_modules/jsonwebtoken": {"version": "9.0.2"},
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            # 1. Calibrated variant sweep: positive control passes and catches both siblings
+            patch_bytes = (
+                b"diff --git a/pkg_a/src/component.rs b/pkg_a/src/component.rs\n"
+                b"--- a/pkg_a/src/component.rs\n"
+                b"+++ b/pkg_a/src/component.rs\n"
+                b"@@ -2,3 +2,4 @@\n"
+                b" pub fn download(d: &Path, n: &str) {\n"
+                b"+    validate(n);\n"
+                b"     let _p = util::make_component_path(d, n);\n"
+                b" }\n"
+            )
+            good_sweep = sweep_sibling_variants(repo, patch_diff=patch_bytes)
+            self.assertTrue(good_sweep["calibrationPassed"], good_sweep)
+            self.assertTrue(
+                any(h["filePath"] == "pkg_a/src/component.rs" and h["line"] == 3 for h in good_sweep["calibrationHits"]),
+                good_sweep,
+            )
+            sib_set = {(h["filePath"], h["line"]) for h in good_sweep["siblings"]}
+            self.assertIn(("pkg_a/src/component.rs", 1), sib_set)
+            self.assertIn(("pkg_a/src/claim.rs", 1), sib_set)
+            self.assertNotIn(("pkg_a/src/component.rs", 3), sib_set)
+
+            # Bad keyword filter fails positive-control calibration (warns not to trust 0 siblings)
+            bad_sweep = sweep_sibling_variants(repo, patch_diff=patch_bytes, keywords=["nonexistent_symbol"])
+            self.assertFalse(bad_sweep["calibrationPassed"], bad_sweep)
+            self.assertEqual(bad_sweep["siblingCount"], 0)
+
+            # 2. Blindspots audit via CLI (coverage diff, worker dossier pickup, asymmetry, drift, stale path)
+            camp = root / "campaign"
+            (camp / "workers" / "w1").mkdir(parents=True)
+            (camp / "workers" / "w1" / "dossier.md").write_text(
+                "Reviewed pkg_a/src/claim.rs and confirmed input handling.\n",
+                encoding="utf-8",
+            )
+            with CampaignStore(camp) as store:
+                store.upsert_node(
+                    "CHECKOUT-1",
+                    "isolated_checkout",
+                    fingerprint="abc",
+                    payload={"isolatedPath": str(repo)},
+                )
+                store.record_receipt(
+                    {
+                        "schemaVersion": 1,
+                        "status": "confirmed",
+                        "reason": "differential verification passed",
+                        "derivationSha256": "d" * 64,
+                        "targetSpecId": "demo-spec",
+                        "targetSpecSha256": "e" * 64,
+                        "oracleId": "asan-fault",
+                        "proofTier": "harness-only",
+                        "trustBoundary": "local-unisolated",
+                        "differentialMatrix": {},
+                        "telemetryBlobs": {},
+                    },
+                    file_path="pkg_a/src/component.rs",
+                    start_line=3,
+                )
+                store.record_lead(
+                    title="Stale path lead",
+                    summary="References deleted file",
+                    file_path="deleted/ghost.rs",
+                    deployment_assumptions=["Assumes prod config"],
+                )
+
+            # CLI resolves isolated_checkout automatically when --source is omitted
+            rc, out, err = _run_cli(["--compact", "--campaign", str(camp), "blindspots"])
+            self.assertEqual(rc, 0, err)
+            rep = json.loads(out)
+            cov = rep["coverage"]
+            self.assertEqual(cov["totalProductionFiles"], 4, cov)
+            self.assertEqual(cov["totalTestFiles"], 1, cov)
+            self.assertEqual(cov["examinedProductionFiles"], 2, cov)  # component.rs (store) + claim.rs (worker dossier)
+            self.assertEqual(cov["unexaminedProductionFiles"], 2, cov)
+            self.assertEqual(cov["zeroCoveragePackages"], [{"package": "pkg_b", "productionFiles": 2}])
+            self.assertIn("deleted/ghost.rs", cov["staleStorePaths"])
+
+            sec_pkgs = {d["package"] for d in rep["versionDrift"]["securityCriticalDrift"]}
+            self.assertEqual(sec_pkgs, {"ring", "jsonwebtoken"}, rep["versionDrift"])
+            self.assertEqual(rep["versionDrift"]["otherMultiVersionCount"], 1)
+
+            lenses = {b["lens"] for b in rep["blindspots"]}
+            self.assertTrue(
+                {
+                    "file-coverage-diff",
+                    "asymmetric-oracle-density",
+                    "proof-tier-asymmetry",
+                    "lockfile-version-drift",
+                    "stale-store-entries",
+                }.issubset(lenses),
+                rep["blindspots"],
+            )
+
+            # Direct Python call with explicit --source matches CLI
+            with CampaignStore(camp) as store:
+                direct = run_blindspot_audit(store, repo)
+                self.assertEqual(direct["coverage"]["coverageRatio"], 0.5)
 
 
 if __name__ == "__main__":

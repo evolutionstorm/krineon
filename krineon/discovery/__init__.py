@@ -1,5 +1,6 @@
 """Stateless compiler-native discovery package (zero imports from legacy scripts)."""
 
+from krineon.discovery.blindspots import run_blindspot_audit
 from krineon.discovery.budgeted_hunt import (
     extract_seed_tokens,
     probe_compiler_backends,
@@ -29,6 +30,7 @@ from krineon.discovery.code_intel import (
     build_source_call_graph,
     find_sibling_patterns,
     function_distances,
+    sweep_sibling_variants,
 )
 from krineon.discovery.compile_ctx import (
     discover_c_functions,
@@ -93,11 +95,13 @@ __all__ = [
     "prune_campaign",
     "read_frame",
     "remove_isolated_checkout",
+    "run_blindspot_audit",
     "run_budgeted_hunt",
     "run_composition_analysis",
     "run_prepass",
     "run_repair_bundle",
     "restore_sources",
+    "sweep_sibling_variants",
     "verify_isolated_checkout",
     "write_interface_inventory",
 ]

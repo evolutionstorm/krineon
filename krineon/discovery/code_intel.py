@@ -150,15 +150,15 @@ def build_source_call_graph(source_root: Path) -> dict[str, set[str]]:
     return graph
 
 
-def find_sibling_patterns(
+def sweep_sibling_variants(
     source_root: Path,
     *,
     exclude_files: set[str] | None = None,
     keywords: list[str] | None = None,
     patch_diff: str | bytes | None = None,
     max_results: int = 30,
-) -> list[dict[str, Any]]:
-    """Sweep sibling source files (and unpatched regions of touched files) for matching call families."""
+) -> dict[str, Any]:
+    """Sweep sibling call sites with blind positive-control calibration on patched hunks."""
     root = source_root.expanduser().resolve()
     excluded = {p.strip() for p in (exclude_files or set())}
 
@@ -182,7 +182,14 @@ def find_sibling_patterns(
         tokens = list(dict.fromkeys([*diff_tokens, *fallback]))
 
     if not tokens:
-        return []
+        return {
+            "tokens": [],
+            "diffTokens": diff_tokens,
+            "calibrationPassed": False if patched_ranges else None,
+            "calibrationHits": [],
+            "siblingCount": 0,
+            "siblings": [],
+        }
 
     diff_token_set = set(diff_tokens)
     pattern = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in tokens) + r")\s*\(")
@@ -202,6 +209,9 @@ def find_sibling_patterns(
     per_symbol_cap = max(8, max_results // max(1, min(len(tokens), 4)))
     symbol_counts: dict[str, int] = {}
     ranked_hits: list[tuple[int, int, str, int, dict[str, Any]]] = []
+    calibration_hits: list[dict[str, Any]] = []
+    patched_targets_present = False
+
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
@@ -211,10 +221,10 @@ def find_sibling_patterns(
             continue
         if path.suffix.lower() not in _SIBLING_EXTENSIONS:
             continue
+        if rel in patched_ranges:
+            patched_targets_present = True
         same_pkg = 0 if (touched_prefixes and len(rel_path.parts) > 1 and rel_path.parts[0] in touched_prefixes) else 1
         for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if _in_patched_hunk(rel, lineno):
-                continue
             match = pattern.search(line)
             if not match:
                 continue
@@ -222,10 +232,6 @@ def find_sibling_patterns(
             m_def = def_re.match(line)
             if m_def and m_def.group(1) == sym:
                 continue
-            cap_key = f"{same_pkg}:{sym}"
-            if symbol_counts.get(cap_key, 0) >= per_symbol_cap:
-                continue
-            symbol_counts[cap_key] = symbol_counts.get(cap_key, 0) + 1
             from_patch = sym in diff_token_set
             hit = {
                 "filePath": rel,
@@ -234,6 +240,13 @@ def find_sibling_patterns(
                 "snippet": line.strip()[:160],
                 "matchedFromPatch": from_patch,
             }
+            if _in_patched_hunk(rel, lineno):
+                calibration_hits.append(hit)
+                continue
+            cap_key = f"{same_pkg}:{sym}"
+            if symbol_counts.get(cap_key, 0) >= per_symbol_cap:
+                continue
+            symbol_counts[cap_key] = symbol_counts.get(cap_key, 0) + 1
             ranked_hits.append((0 if from_patch else 1, same_pkg, rel, lineno, hit))
 
     sym_totals: dict[str, int] = {}
@@ -243,4 +256,35 @@ def find_sibling_patterns(
     ranked_hits.sort(
         key=lambda item: (item[0], item[1], sym_totals.get(str(item[4]["symbol"]), 999), item[2], item[3])
     )
-    return [item[4] for item in ranked_hits[:max_results]]
+    siblings = [item[4] for item in ranked_hits[:max_results]]
+    calibration_passed: bool | None = (
+        bool(calibration_hits) if (patched_ranges and patched_targets_present) else None
+    )
+    return {
+        "tokens": tokens,
+        "diffTokens": diff_tokens,
+        "calibrationPassed": calibration_passed,
+        "calibrationHits": calibration_hits,
+        "siblingCount": len(siblings),
+        "siblings": siblings,
+    }
+
+
+def find_sibling_patterns(
+    source_root: Path,
+    *,
+    exclude_files: set[str] | None = None,
+    keywords: list[str] | None = None,
+    patch_diff: str | bytes | None = None,
+    max_results: int = 30,
+) -> list[dict[str, Any]]:
+    """Sweep sibling source files (and unpatched regions of touched files) for matching call families."""
+    return list(
+        sweep_sibling_variants(
+            source_root,
+            exclude_files=exclude_files,
+            keywords=keywords,
+            patch_diff=patch_diff,
+            max_results=max_results,
+        )["siblings"]
+    )

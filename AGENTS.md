@@ -22,6 +22,7 @@ scripts/krineon --compact --campaign "$C" register-target --spec-json target-spe
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
 scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5
 scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
 

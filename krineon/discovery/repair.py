@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from krineon.discovery.code_intel import find_sibling_patterns
+from krineon.discovery.code_intel import sweep_sibling_variants
 from krineon.export import export_markdown, export_sarif
 from krineon.kernel import OracleId, ProofKernel, VerdictStatus
 from krineon.store import CampaignStore
@@ -69,11 +69,18 @@ def run_repair_bundle(
     store.link_if_exists(patch_node_id, f"SPEC-{spec_id}", "patches_target")
 
     siblings: list[dict[str, Any]] = []
+    calibration_passed: bool | None = None
+    calibration_hits: list[dict[str, Any]] = []
+    sweep_tokens: list[str] = []
     if source_root is not None and source_root.is_dir():
-        siblings = find_sibling_patterns(
+        sweep = sweep_sibling_variants(
             source_root,
             patch_diff=patch_bytes,
         )
+        siblings = list(sweep["siblings"])
+        calibration_passed = sweep["calibrationPassed"]
+        calibration_hits = list(sweep["calibrationHits"])
+        sweep_tokens = list(sweep["tokens"])
         for idx, hit in enumerate(siblings):
             sib_node_id = f"LEAD-SIB-{patch_sha[:10]}-{idx:02d}"
             store.upsert_node(
@@ -118,6 +125,9 @@ def run_repair_bundle(
             and not patch_info.get("witnessViolatedAfterPatch")
         ),
         "touchedFiles": touched_files,
+        "calibrationPassed": calibration_passed,
+        "calibrationHits": calibration_hits,
+        "sweepTokens": sweep_tokens,
         "siblingCount": len(siblings),
         "siblings": siblings,
         "sarifPath": str(sarif_path),
