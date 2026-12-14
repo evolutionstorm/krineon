@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Run executable differentials and source-bound models into validation tasks."""
-
 from __future__ import annotations
-
 import argparse
 import datetime as dt
 import hashlib
@@ -17,8 +15,6 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable
-
-
 PROJECT = Path(__file__).resolve().parents[1]
 HARNESS = PROJECT / "scripts" / "research_harness.py"
 Z3_SOLVER = PROJECT / "scripts" / "z3_boundary_solver.py"
@@ -42,7 +38,6 @@ ALLOWED_FAMILIES = {
     "browser-integration",
     "dependency-integration",
 }
-
 MANDATORY_AVAILABLE_TOOLS = (
     "trailmark",
     "joern",
@@ -113,26 +108,18 @@ IGNORED_SOURCE_PARTS = {
     ".git", ".next", "build", "dist", "node_modules", "target", "vendor",
     "worktrees", "third_party",
 }
-
-
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
-
-
 def read_json(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise RuntimeError(f"expected JSON object: {path}")
     return value
-
-
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
-
-
 def command_record(
     name: str,
     command: list[str],
@@ -182,8 +169,6 @@ def command_record(
             "stdout": stdout_path.name,
             "stderr": stderr_path.name,
         }
-
-
 def source_language_inventory(source: Path) -> dict[str, Any]:
     """Infer analyzer languages without pretending mixed-language trees are uniform."""
     counts: dict[str, int] = {}
@@ -274,8 +259,6 @@ def source_language_inventory(source: Path) -> dict[str, Any]:
         "inferCompatible": infer_files > 0,
         "llvmAnalysisCompatible": llvm_files > 0,
     }
-
-
 def discover_llvm_module(
     source: Path, explicit: Path | None, campaign_root: Path | None = None
 ) -> tuple[Path | None, str | None]:
@@ -308,8 +291,6 @@ def discover_llvm_module(
     if not modules:
         return None, "no pinned LLVM .ll or .bc module was found; pass --llvm-module"
     return None, "multiple LLVM modules were found; pass --llvm-module to select one exact build artifact"
-
-
 def discover_compile_commands(source: Path, campaign_root: Path | None = None) -> Path | None:
     if source.is_dir() and (source / "compile_commands.json").is_file():
         return (source / "compile_commands.json").resolve()
@@ -318,8 +299,6 @@ def discover_compile_commands(source: Path, campaign_root: Path | None = None) -
         if found:
             return found[-1].resolve()
     return None
-
-
 def _invoke_inprocess(
     name: str,
     entry_fn: Any,
@@ -328,7 +307,6 @@ def _invoke_inprocess(
 ) -> dict[str, Any]:
     import contextlib
     import io
-
     out_buf, err_buf = io.StringIO(), io.StringIO()
     started = time.monotonic()
     rc = 0
@@ -354,8 +332,6 @@ def _invoke_inprocess(
         "stdoutPath": stdout_path.name,
         "stderrPath": stderr_path.name,
     }
-
-
 def language_adapter_result(
     *,
     tool: str,
@@ -371,7 +347,6 @@ def language_adapter_result(
         from language_analysis_adapter import main as lang_main
     except ModuleNotFoundError:
         from scripts.language_analysis_adapter import main as lang_main
-
     argv = [
         "--tool",
         tool,
@@ -405,8 +380,6 @@ def language_adapter_result(
             result["status"] = "failed"
             result["reason"] = "adapter completed without its required run and semantic artifacts"
     return result
-
-
 def not_applicable_tool(name: str, reason: str, capability: dict[str, Any]) -> dict[str, Any]:
     """Retain an honest applicability result after exercising an installed tool."""
     return {
@@ -415,15 +388,11 @@ def not_applicable_tool(name: str, reason: str, capability: dict[str, Any]) -> d
         "reason": reason,
         "capabilityCheck": capability,
     }
-
-
 def stable_lead_id(tool: str, kind: str, location: str, title: str) -> str:
     digest = hashlib.sha256(
         json.dumps([tool, kind, location, title], separators=(",", ":")).encode()
     ).hexdigest()[:16]
     return f"SL-{digest}"
-
-
 def normalize_lead(
     raw: dict[str, Any],
     *,
@@ -486,8 +455,6 @@ def normalize_lead(
         }
     )
     return lead
-
-
 def select_normalized_leads(
     raw_leads: Iterable[tuple[dict[str, Any], list[str]]],
     *,
@@ -518,8 +485,6 @@ def select_normalized_leads(
         ),
     )
     return ranked[:max_leads], len(ranked)
-
-
 def differential_leads(path: Path) -> list[dict[str, Any]]:
     record = read_json(path)
     if record.get("producer") != "krineon-differential-witness":
@@ -550,8 +515,6 @@ def differential_leads(path: Path) -> list[dict[str, Any]]:
             }
         )
     return leads
-
-
 CPPCHECK_NON_DEFECT_IDS = {
     "syntaxError",
     "internalAstError",
@@ -568,7 +531,6 @@ CPPCHECK_NON_DEFECT_IDS = {
     "constParameterPointer",
     "constVariablePointer",
 }
-
 CPPCHECK_DEFECT_SPECS: dict[str, tuple[str, str, int]] = {
     "deallocuse": ("use-after-free", "memory-lifetime", 92),
     "deallocret": ("use-after-free", "memory-lifetime", 91),
@@ -599,8 +561,6 @@ CPPCHECK_DEFECT_SPECS: dict[str, tuple[str, str, int]] = {
     "invalidPrintfArgType_s": ("format-string-pointer-mismatch", "execution-sink-backtrace", 87),
     "sizeofwithnumericparameter": ("allocation-sizeof-bug", "representation-parser", 85),
 }
-
-
 def parse_cppcheck_xml_leads(xml_text: str) -> list[dict[str, Any]]:
     raw = xml_text.strip()
     if not raw or "<results" not in raw:
@@ -664,8 +624,6 @@ def parse_cppcheck_xml_leads(xml_text: str) -> list[dict[str, Any]]:
             "trace": locations,
         })
     return leads
-
-
 def parse_joern_query_leads(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         raise ValueError(f"Joern query output is absent: {path}")
@@ -692,8 +650,6 @@ def parse_joern_query_leads(path: Path) -> list[dict[str, Any]]:
         lead["runtimeValidated"] = False
         leads.append(lead)
     return leads
-
-
 def _sarif_cwe_ids(rule_meta: dict[str, Any], result: dict[str, Any]) -> list[str]:
     tags: list[str] = []
     for obj in (rule_meta, result):
@@ -706,8 +662,6 @@ def _sarif_cwe_ids(rule_meta: dict[str, Any], result: dict[str, Any]) -> list[st
         if match:
             cwes.append(match.group(1))
     return sorted(set(cwes))
-
-
 def _sarif_classification(rule_id: str, message: str, cwes: list[str]) -> tuple[str, str, int]:
     haystack = f"{rule_id} {message}".lower()
     cwe_set = set(cwes)
@@ -732,8 +686,6 @@ def _sarif_classification(rule_id: str, message: str, cwes: list[str]) -> tuple[
     ):
         return ("ingress-authority-flow", "ingress-authority", 88)
     return ("sarif-security-finding", "representation-parser", 84)
-
-
 def parse_sarif_leads(path: Path, *, default_tool: str = "codeql") -> list[dict[str, Any]]:
     record = read_json(path)
     runs = record.get("runs") if isinstance(record, dict) else None
@@ -820,8 +772,6 @@ def parse_sarif_leads(path: Path, *, default_tool: str = "codeql") -> list[dict[
                 "trace": thread_steps,
             })
     return leads
-
-
 def parse_z3_spec(path: Path, *, allow_unbound: bool) -> dict[str, Any]:
     spec = read_json(path)
     kind = spec.get("kind")
@@ -856,8 +806,6 @@ def parse_z3_spec(path: Path, *, allow_unbound: bool) -> dict[str, Any]:
                 f"Z3 spec {path} binding missing: {', '.join(sorted(binding_missing))}"
             )
     return spec
-
-
 def z3_args(spec_path: Path, source: Path, output: Path, emit_dir: Path) -> list[str]:
     return [
         "--spec",
@@ -869,8 +817,6 @@ def z3_args(spec_path: Path, source: Path, output: Path, emit_dir: Path) -> list
         "--emit-dir",
         str(emit_dir),
     ]
-
-
 def resolve_source(campaign: dict[str, Any], explicit: Path | None) -> Path:
     value = explicit or (Path(campaign["localCheckout"]) if campaign.get("localCheckout") else None)
     if value is None:
@@ -879,8 +825,6 @@ def resolve_source(campaign: dict[str, Any], explicit: Path | None) -> Path:
     if not source.exists():
         raise RuntimeError(f"source does not exist: {source}")
     return source
-
-
 def source_identity(source: Path) -> dict[str, Any]:
     identity: dict[str, Any] = {"path": str(source), "kind": "file" if source.is_file() else "directory"}
     if source.is_file():
@@ -903,12 +847,8 @@ def source_identity(source: Path) -> dict[str, Any]:
             )
             identity["trackedWorktreeDirty"] = bool(dirty.stdout.strip()) if dirty.returncode == 0 else None
     return identity
-
-
 def relative_evidence(campaign_root: Path, path: Path) -> str:
     return path.resolve().relative_to(campaign_root.resolve()).as_posix()
-
-
 def run_pipeline(args: argparse.Namespace) -> int:
     campaign_root = args.campaign_dir.expanduser().resolve()
     campaign_path = campaign_root / "campaign.json"
@@ -954,7 +894,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
         source, args.llvm_module, campaign_root=campaign_root
     )
     compile_commands_db = discover_compile_commands(source, campaign_root=campaign_root)
-
     if "trailmark" in selected:
         executable = shutil.which("trailmark")
         if not executable:
@@ -1002,7 +941,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     (run_dir / entries["stdout"]).replace(entries_file)
                     entries["stdout"] = entries_file.name
                 tools.extend((summary, entries))
-
     if "joern" in selected:
         executable = shutil.which("joern-parse")
         if not executable:
@@ -1088,7 +1026,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "evidence": [relative_evidence(campaign_root, retained_joern)],
                 "staticLeadCandidates": j_leads,
             })
-
     if "aisec-cpg" in selected:
         executable = shutil.which("cpg-neo4j")
         if not executable:
@@ -1116,7 +1053,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     from aisec_cpg_adapter import main as aisec_main
                 except ModuleNotFoundError:
                     from scripts.aisec_cpg_adapter import main as aisec_main
-
                 result = _invoke_inprocess(
                     f"aisec-cpg-{aisec_language}",
                     aisec_main,
@@ -1166,7 +1102,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         result["status"] = "failed"
                         result["reason"] = "adapter completed without its required evidence set"
                 tools.append(result)
-
     if "cppcheck" in selected:
         executable = shutil.which("cppcheck")
         if not executable:
@@ -1213,7 +1148,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     cppcheck_result["evidence"] = evidence_files
                     cppcheck_result["staticLeadCandidates"] = parse_cppcheck_xml_leads(xml_payload)
             tools.append(cppcheck_result)
-
     if "codeql" in selected or args.codeql_database or args.sarif_report:
         if args.codeql_database:
             codeql_bin = shutil.which("codeql")
@@ -1244,7 +1178,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "evidence": [relative_evidence(campaign_root, retained_sarif)],
                 "staticLeadCandidates": s_leads,
             })
-
     if "svf" in selected:
         executable = shutil.which("wpa")
         if not executable:
@@ -1272,7 +1205,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     extra=extra,
                 )
             )
-
     if "phasar" in selected:
         executable = shutil.which("phasar-cli")
         if not executable:
@@ -1304,7 +1236,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     extra=extra,
                 )
             )
-
     if "pysa" in selected:
         executable = shutil.which("pyre")
         source_root = source if source.is_dir() else source.parent
@@ -1343,7 +1274,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     extra=extra,
                 )
             )
-
     if "infer" in selected:
         executable = shutil.which("infer")
         if not executable:
@@ -1381,7 +1311,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     extra=["--build-spec", str(args.infer_build_spec.resolve())],
                 )
             )
-
     if "go-callgraph" in selected:
         executable = shutil.which("callgraph")
         if not executable:
@@ -1413,7 +1342,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     ],
                 )
             )
-
     if "differential" in selected:
         tools.append(
             {
@@ -1422,7 +1350,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "reason": "legacy differential_witness script retired in Phase 3; submit via krineon verify",
             }
         )
-
     if "z3" in selected:
         if not args.z3_spec:
             executable = shutil.which("z3")
@@ -1451,7 +1378,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 from z3_boundary_solver import main as z3_main
             except ModuleNotFoundError:
                 from scripts.z3_boundary_solver import main as z3_main
-
             result = _invoke_inprocess(
                 f"z3-{index}",
                 z3_main,
@@ -1496,7 +1422,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                             ],
                         )
                     )
-
     if "rea" in selected:
         tools.append(
             {
@@ -1505,7 +1430,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 "reason": "legacy rea_adapter retired in Phase 3",
             }
         )
-
     for item in tools:
         candidates = item.get("staticLeadCandidates")
         if not isinstance(candidates, list):
@@ -1513,7 +1437,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
         for candidate in candidates:
             if isinstance(candidate, dict):
                 raw_leads.append((candidate, list(item.get("evidence") or [])))
-
     normalized, untruncated_lead_count = select_normalized_leads(
         raw_leads,
         run_id=run_id,
@@ -1582,14 +1505,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
     if args.ingest:
         return ingest_run(campaign_root, run_record_path, args.max_leads)
     return 0
-
-
 def task_exists(database: Path, task_id: str) -> bool:
     with sqlite3.connect(database) as connection:
         row = connection.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone()
     return row is not None
-
-
 def ingest_run(campaign_root: Path, run_path: Path, max_leads: int) -> int:
     run = read_json(run_path)
     registry_path = campaign_root / "tools" / "static-leads.json"
@@ -1610,7 +1529,6 @@ def ingest_run(campaign_root: Path, run_path: Path, max_leads: int) -> int:
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
         from krineon.store import CampaignStore
-
         with CampaignStore(campaign_root) as store:
             store.upsert_node(
                 task_id,
@@ -1650,16 +1568,12 @@ def ingest_run(campaign_root: Path, run_path: Path, max_leads: int) -> int:
     print(f"ingested {min(len(run.get('leads', [])), max_leads)} leads; created {created} validation tasks")
     print(registry_path)
     return 0
-
-
 def ingest_command(args: argparse.Namespace) -> int:
     return ingest_run(
         args.campaign_dir.expanduser().resolve(),
         args.run.expanduser().resolve(),
         args.max_leads,
     )
-
-
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     sub = root.add_subparsers(dest="command", required=True)
@@ -1764,8 +1678,6 @@ def parser() -> argparse.ArgumentParser:
     ingest.add_argument("--max-leads", type=int, default=100)
     ingest.set_defaults(func=ingest_command)
     return root
-
-
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if getattr(args, "timeout", 1) < 1 or args.max_leads < 1:
@@ -1775,7 +1687,5 @@ def main(argv: list[str] | None = None) -> int:
     except (RuntimeError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
-
 if __name__ == "__main__":
     sys.exit(main())

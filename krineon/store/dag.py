@@ -19,6 +19,7 @@ import datetime as dt
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,18 @@ from krineon.kernel.exclusions import check_finding_exclusions, format_rejection
 from krineon.kernel.spec import KernelError
 from krineon.store.cas import CASStore
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+SQLITE_WAL_RESET_SAFE = ((3, 44, 6), (3, 50, 7), (3, 51, 3))
+
+
+class RevisionConflict(RuntimeError):
+    """Raised when an optimistic node update observes a stale revision."""
+
+
+def _wal_reset_version_safe(version: tuple[int, int, int]) -> bool:
+    return version >= SQLITE_WAL_RESET_SAFE[2] or any(
+        version[:2] == fixed[:2] and version >= fixed for fixed in SQLITE_WAL_RESET_SAFE[:2]
+    )
 
 VALID_NODE_KINDS = frozenset(
     {
@@ -40,6 +52,14 @@ VALID_NODE_KINDS = frozenset(
         "hypothesis",
         "dependency_cache",
         "isolated_checkout",
+        "artifact_inventory",
+        "restoration_manifest",
+        "interface_inventory",
+        "scan_gap",
+        "finding_lifecycle",
+        "lifecycle_event",
+        "review_attestation",
+        "execution_trace",
     }
 )
 
@@ -99,6 +119,8 @@ def suppression_fingerprint(oracle_id: str, file_path: str, snippet_sha256: str)
 def initialize(connection: sqlite3.Connection) -> None:
     """Install the 4-table canonical DAG schema (+ schema_migrations + nodes_fts)."""
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 10000")
+    connection.execute("PRAGMA synchronous = NORMAL")
     connection.executescript(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -117,6 +139,7 @@ def initialize(connection: sqlite3.Connection) -> None:
           fingerprint TEXT NOT NULL DEFAULT '',
           payload_json TEXT NOT NULL DEFAULT '{}',
           blob_sha256 TEXT REFERENCES blobs(sha256),
+          revision INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
@@ -161,6 +184,11 @@ def initialize(connection: sqlite3.Connection) -> None:
         END;
         """
     )
+    node_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
+    }
+    if "revision" not in node_columns:
+        connection.execute("ALTER TABLE nodes ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
     connection.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
         (SCHEMA_VERSION, _now()),
@@ -202,32 +230,58 @@ def upsert_node(
     fingerprint: str = "",
     payload: dict[str, Any] | None = None,
     blob_sha256: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     now = _now()
     payload_dict = dict(payload or {})
-    connection.execute(
-        """INSERT INTO nodes(id, kind, fingerprint, payload_json, blob_sha256, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             kind=excluded.kind,
-             fingerprint=excluded.fingerprint,
-             payload_json=excluded.payload_json,
-             blob_sha256=excluded.blob_sha256""",
-        (node_id, kind, fingerprint, _json(payload_dict), blob_sha256, now),
-    )
+    current = connection.execute(
+        "SELECT revision FROM nodes WHERE id = ?", (node_id,)
+    ).fetchone()
+    if expected_revision is not None:
+        actual = int(current[0]) if current is not None else 0
+        if actual != int(expected_revision):
+            raise RevisionConflict(
+                f"node {node_id!r} revision conflict: expected {expected_revision}, observed {actual}"
+            )
+    if current is None:
+        revision = 1
+        connection.execute(
+            """INSERT INTO nodes
+               (id, kind, fingerprint, payload_json, blob_sha256, revision, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (node_id, kind, fingerprint, _json(payload_dict), blob_sha256, revision, now),
+        )
+    else:
+        revision = int(current[0]) + 1
+        cursor = connection.execute(
+            """UPDATE nodes SET kind = ?, fingerprint = ?, payload_json = ?,
+               blob_sha256 = ?, revision = ? WHERE id = ? AND revision = ?""",
+            (
+                kind,
+                fingerprint,
+                _json(payload_dict),
+                blob_sha256,
+                revision,
+                node_id,
+                int(current[0]),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RevisionConflict(f"node {node_id!r} changed during update")
     return {
         "id": node_id,
         "kind": kind,
         "fingerprint": fingerprint,
         "payload": payload_dict,
         "blobSha256": blob_sha256,
+        "revision": revision,
         "createdAt": now,
     }
 
 
 def get_node(connection: sqlite3.Connection, node_id: str) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT id, kind, fingerprint, payload_json, blob_sha256, created_at FROM nodes WHERE id = ?",
+        "SELECT id, kind, fingerprint, payload_json, blob_sha256, revision, created_at FROM nodes WHERE id = ?",
         (node_id,),
     ).fetchone()
     if row is None:
@@ -238,19 +292,20 @@ def get_node(connection: sqlite3.Connection, node_id: str) -> dict[str, Any] | N
         "fingerprint": row[2],
         "payload": json.loads(row[3]),
         "blobSha256": row[4],
-        "createdAt": row[5],
+        "revision": row[5],
+        "createdAt": row[6],
     }
 
 
 def list_nodes(connection: sqlite3.Connection, *, kind: str | None = None) -> list[dict[str, Any]]:
     if kind is not None:
         rows = connection.execute(
-            "SELECT id, kind, fingerprint, payload_json, blob_sha256, created_at FROM nodes WHERE kind = ? ORDER BY created_at, id",
+            "SELECT id, kind, fingerprint, payload_json, blob_sha256, revision, created_at FROM nodes WHERE kind = ? ORDER BY created_at, id",
             (kind,),
         ).fetchall()
     else:
         rows = connection.execute(
-            "SELECT id, kind, fingerprint, payload_json, blob_sha256, created_at FROM nodes ORDER BY created_at, id"
+            "SELECT id, kind, fingerprint, payload_json, blob_sha256, revision, created_at FROM nodes ORDER BY created_at, id"
         ).fetchall()
     return [
         {
@@ -259,7 +314,8 @@ def list_nodes(connection: sqlite3.Connection, *, kind: str | None = None) -> li
             "fingerprint": row[2],
             "payload": json.loads(row[3]),
             "blobSha256": row[4],
-            "createdAt": row[5],
+            "revision": row[5],
+            "createdAt": row[6],
         }
         for row in rows
     ]
@@ -501,14 +557,47 @@ def find_active_suppression(
 class CampaignStore:
     """Unified campaign persistence backed by 1 CAS root + 1 SQLite DB (<=6 tables)."""
 
-    def __init__(self, campaign_root: Path) -> None:
+    def __init__(self, campaign_root: Path, *, read_only: bool = False) -> None:
         self.root = campaign_root.expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.cas = CASStore(self.root)
         self.db_path = self.root / "store" / "krineon.db"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
-        initialize(self.conn)
+        self.read_only = bool(read_only)
+        if self.read_only:
+            self.conn = sqlite3.connect(
+                f"file:{self.db_path}?mode=ro",
+                uri=True,
+                timeout=10.0,
+                isolation_level=None,
+            )
+            self.conn.execute("PRAGMA query_only = ON")
+            self.conn.execute("PRAGMA busy_timeout = 10000")
+        else:
+            self.conn = sqlite3.connect(
+                str(self.db_path), timeout=10.0, isolation_level=None
+            )
+            self.conn.execute("PRAGMA busy_timeout = 10000")
+            self.conn.execute("PRAGMA journal_mode = WAL")
+            initialize(self.conn)
+
+    @contextmanager
+    def write_transaction(self):
+        """Serialize a bounded write batch and roll it back atomically on failure."""
+        if self.read_only:
+            raise RuntimeError("campaign store was opened read-only")
+        nested = self.conn.in_transaction
+        if not nested:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.conn
+        except BaseException:
+            if not nested and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        else:
+            if not nested and self.conn.in_transaction:
+                self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -520,8 +609,8 @@ class CampaignStore:
         self.close()
 
     def put_blob(self, data: bytes, *, media_type: str = "application/octet-stream") -> str:
-        digest = put_blob(self.conn, data, media_type=media_type, cas=self.cas)
-        self.conn.commit()
+        with self.write_transaction():
+            digest = put_blob(self.conn, data, media_type=media_type, cas=self.cas)
         return digest
 
     def get_blob(self, digest: str) -> bytes:
@@ -535,21 +624,23 @@ class CampaignStore:
         fingerprint: str = "",
         payload: dict[str, Any] | None = None,
         blob_sha256: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
-        node = upsert_node(
-            self.conn,
-            node_id,
-            kind,
-            fingerprint=fingerprint,
-            payload=payload,
-            blob_sha256=blob_sha256,
-        )
-        self.conn.commit()
+        with self.write_transaction():
+            node = upsert_node(
+                self.conn,
+                node_id,
+                kind,
+                fingerprint=fingerprint,
+                payload=payload,
+                blob_sha256=blob_sha256,
+                expected_revision=expected_revision,
+            )
         return node
 
     def link(self, src_id: str, dst_id: str, relation: str) -> None:
-        link_nodes(self.conn, src_id, dst_id, relation)
-        self.conn.commit()
+        with self.write_transaction():
+            link_nodes(self.conn, src_id, dst_id, relation)
 
     def link_if_exists(self, src_id: str, dst_id: str, relation: str) -> bool:
         """Create a DAG edge only if both endpoint nodes currently exist."""
@@ -559,8 +650,8 @@ class CampaignStore:
         ).fetchone()[0]
         if int(found) < (1 if src_id == dst_id else 2):
             return False
-        link_nodes(self.conn, src_id, dst_id, relation)
-        self.conn.commit()
+        with self.write_transaction():
+            link_nodes(self.conn, src_id, dst_id, relation)
         return True
 
     def list_edges(
@@ -798,6 +889,10 @@ class CampaignStore:
             "dbPath": str(self.db_path),
             "casRoot": str(self.cas.blobs_root),
             "schemaVersion": SCHEMA_VERSION,
+            "sqlite": {
+                "version": sqlite3.sqlite_version,
+                "walResetVersionSafe": _wal_reset_version_safe(sqlite3.sqlite_version_info),
+            },
             "tables": list_logical_tables(self.conn),
             "blobs": blob_count,
             "edges": edge_count,

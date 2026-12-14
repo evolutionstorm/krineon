@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Synthesize and iteratively repair evidence-bound fuzz harnesses.
-
 Supports both reviewed target adapters (`abiInferred: False`) and automatic
 source/header/`compile_commands.json` ABI discovery (`abiInferred: True`) across:
 - `libfuzzer` / `libfuzzer-custom-mutator`
@@ -11,9 +10,7 @@ source/header/`compile_commands.json` ABI discovery (`abiInferred: True`) across
 - `fuzzilli-template` / `fuzzilli-profile` (JS engine Swift & JS generators)
 - `syzkaller-syzlang` (Linux kernel syscall/`ioctl` `syzlang` + static C harness)
 """
-
 from __future__ import annotations
-
 import argparse
 import hashlib
 import json
@@ -22,17 +19,12 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
-
 try:
     from compile_context import discover_abi as discover_clang_abi
 except ModuleNotFoundError:
     from scripts.compile_context import discover_abi as discover_clang_abi
-
-
 class HarnessSynthesisError(RuntimeError):
     pass
-
-
 KINDS = {
     "libfuzzer",
     "libfuzzer-custom-mutator",
@@ -46,7 +38,6 @@ KINDS = {
 }
 IMAGE_DIGEST = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_:<>]*$")
-
 FALLBACK_FDP_SHIM = """#if __has_include(<fuzzer/FuzzedDataProvider.h>)
 #include <fuzzer/FuzzedDataProvider.h>
 #else
@@ -118,27 +109,19 @@ class FuzzedDataProvider {
 };
 #endif
 """
-
-
 def read_object(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise HarnessSynthesisError(f"expected a JSON object: {path}")
     return value
-
-
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
 def safe_relative(root: Path, value: Any, field: str) -> Path:
     relative = Path(str(value or ""))
     if not str(relative) or relative.is_absolute() or ".." in relative.parts:
@@ -151,16 +134,12 @@ def safe_relative(root: Path, value: Any, field: str) -> Path:
     if not path.is_file():
         raise HarnessSynthesisError(f"{field} does not exist: {relative}")
     return path
-
-
 def string_list(value: Any, field: str, *, maximum: int = 64) -> list[str]:
     if not isinstance(value, list) or len(value) > maximum:
         raise HarnessSynthesisError(f"{field} must be an array of at most {maximum} strings")
     if not all(isinstance(item, str) and "\x00" not in item for item in value):
         raise HarnessSynthesisError(f"{field} contains a non-string or NUL")
     return value
-
-
 def include_lines(
     headers: list[str], *, c_only: bool = False, include_defaults: bool = True
 ) -> str:
@@ -182,8 +161,6 @@ def include_lines(
                 raise HarnessSynthesisError(f"unsafe header name: {header}")
             rendered.append(f'#include "{header}"')
     return "\n".join(rendered)
-
-
 def _split_c_params(raw: str) -> list[dict[str, str]]:
     cleaned = raw.strip()
     if not cleaned or cleaned == "void":
@@ -215,14 +192,10 @@ def _split_c_params(raw: str) -> list[dict[str, str]]:
             pname = f"arg{idx}"
         result.append({"type": ptype, "name": pname})
     return result
-
-
 def _strip_comments(text: str) -> str:
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     text = re.sub(r"//[^\n]*", " ", text)
     return text
-
-
 def _enclosing_namespaces(text: str, pos: int) -> list[str]:
     prefix = text[:pos]
     stack: list[tuple[str | None, int]] = []
@@ -240,8 +213,6 @@ def _enclosing_namespaces(text: str, pos: int) -> list[str]:
                 stack.pop()
             depth = max(0, depth - 1)
     return [ns for ns, _ in stack if ns]
-
-
 def discover_target_abi(
     source_root: Path,
     source_path: Path,
@@ -251,7 +222,6 @@ def discover_target_abi(
     kind = str(spec.get("kind") or "libfuzzer-fdp")
     target_fn = str(spec.get("function") or "").strip()
     target_class = str(spec.get("class") or "").strip()
-
     if kind == "cargo-fuzz":
         cargo_toml = source_root / "Cargo.toml"
         crate_name = source_root.name.replace("-", "_")
@@ -280,7 +250,6 @@ def discover_target_abi(
             "function": fn_name,
             "parameters": rust_params,
         }
-
     if kind == "syzkaller-syzlang":
         c_text = _strip_comments(source_path.read_text(encoding="utf-8", errors="replace"))
         dev_match = re.search(r'"(/dev/[A-Za-z0-9_.-]+)"', c_text) or re.search(
@@ -325,7 +294,6 @@ def discover_target_abi(
                 }
             )
         return {"devicePath": dev_path, "structs": structs, "ioctls": ioctls}
-
     if kind == "fuzzilli-profile":
         js_text = source_path.read_text(encoding="utf-8", errors="replace")
         constructors = sorted(set(re.findall(r"\bclass\s+([A-Z][A-Za-z0-9_]*)", js_text)))
@@ -341,7 +309,6 @@ def discover_target_abi(
             "constructors": constructors[:8],
             "operations": methods or ["triggerBoundary"],
         }
-
     compile_commands = Path(str(spec["compileCommands"])) if spec.get("compileCommands") else None
     frozen_manifest = Path(str(spec["frozenManifest"])) if spec.get("frozenManifest") else None
     clang_value = discover_clang_abi(
@@ -354,20 +321,17 @@ def discover_target_abi(
     )
     if clang_value is not None:
         return clang_value
-
     # C / C++ header + function / class discovery
     search_files: list[Path] = []
     for ext in ("*.h", "*.hh", "*.hpp", "*.hxx"):
         search_files.extend(sorted(source_root.rglob(ext)))
     if source_path not in search_files:
         search_files.insert(0, source_path)
-
     headers: list[str] = []
     stem = source_path.stem
     for h in search_files:
         if h.suffix.lower() in {".h", ".hh", ".hpp", ".hxx"} and h.stem == stem:
             headers.append(h.relative_to(source_root).as_posix())
-
     if target_class:
         for candidate_file in search_files:
             raw = _strip_comments(candidate_file.read_text(encoding="utf-8", errors="replace"))
@@ -405,7 +369,6 @@ def discover_target_abi(
                     "class": qualified,
                     "methods": methods,
                 }
-
     for candidate_file in search_files:
         raw = _strip_comments(candidate_file.read_text(encoding="utf-8", errors="replace"))
         pattern = (
@@ -435,8 +398,6 @@ def discover_target_abi(
     raise HarnessSynthesisError(
         f"unable to auto-discover C/C++ target ABI in {source_path}; supply function, class, or adapter"
     )
-
-
 def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple[list[str], list[str]]:
     """Render C++ local variable declarations and call arguments using FuzzedDataProvider."""
     decls: list[str] = []
@@ -448,7 +409,6 @@ def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple
         clean = ptype.replace("const ", "").replace("struct ", "").strip()
         compact_type = ptype.replace(" ", "")
         vname = f"{prefix}_{idx}"
-
         # Detect (pointer, length) pair
         if (
             ("*" in clean and any(t in clean for t in ("uint8_t", "char", "void", "unsigned char", "byte")))
@@ -478,7 +438,6 @@ def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple
             call_args.append(f"static_cast<{len_type}>({buf_var}.size())")
             idx += 2
             continue
-
         if compact_type in {"constchar*", "charconst*"}:
             decls.append(f"std::string {vname}_cstr = fdp.ConsumeRandomLengthString(1024);")
             call_args.append(f"{vname}_cstr.c_str()")
@@ -522,8 +481,6 @@ def _render_fdp_args(params: list[dict[str, str]], prefix: str = "arg") -> tuple
             call_args.append(vname)
         idx += 1
     return decls, call_args
-
-
 def libfuzzer_fdp_source(adapter: dict[str, Any]) -> str:
     headers = string_list(adapter.get("headers", []), "adapter.headers")
     extra_std = ["<string>", "<string_view>", "<vector>"]
@@ -532,7 +489,6 @@ def libfuzzer_fdp_source(adapter: dict[str, Any]) -> str:
     teardown = string_list(adapter.get("teardown", []), "adapter.teardown")
     body: list[str] = ["  FuzzedDataProvider fdp(data, size);"]
     body.extend(f"  {line}" for line in setup)
-
     if adapter.get("class") and isinstance(adapter.get("methods"), list) and adapter["methods"]:
         cls = str(adapter["class"])
         ctor_args = str(adapter.get("constructorArgs") or "").strip()
@@ -565,7 +521,6 @@ def libfuzzer_fdp_source(adapter: dict[str, Any]) -> str:
         for d in decls:
             body.append(f"  {d}")
         body.append(f"  (void){fn}({', '.join(cargs)});")
-
     body.extend(f"  {line}" for line in teardown)
     c_linkage = set(string_list(adapter.get("cLinkageHeaders", []), "adapter.cLinkageHeaders"))
     normal_headers = [header for header in all_headers if header not in c_linkage]
@@ -584,8 +539,6 @@ def libfuzzer_fdp_source(adapter: dict[str, Any]) -> str:
         + "\n".join(body)
         + "\n  return 0;\n}\n"
     )
-
-
 def cargo_fuzz_source(adapter: dict[str, Any]) -> str:
     crate = str(adapter.get("crateName") or "").strip()
     fn = str(adapter.get("function") or "").strip()
@@ -636,8 +589,6 @@ def cargo_fuzz_source(adapter: dict[str, Any]) -> str:
         + f"\n    let _ = {crate}::{fn}({', '.join(call_vars)});\n"
         "});\n"
     )
-
-
 def fuzzilli_profile_source(adapter: dict[str, Any]) -> str:
     name = str(adapter.get("name") or "KrineonAutoProfile")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
@@ -666,8 +617,6 @@ def fuzzilli_profile_source(adapter: dict[str, Any]) -> str:
         ]
     )
     return "\n".join(lines) + "\n"
-
-
 def syzkaller_syzlang_source(adapter: dict[str, Any]) -> str:
     dev_path = str(adapter.get("devicePath") or "/dev/krineon_target")
     if not re.fullmatch(r"/dev/[A-Za-z0-9_./-]+", dev_path):
@@ -717,8 +666,6 @@ def syzkaller_syzlang_source(adapter: dict[str, Any]) -> str:
                 lines.append(f"    {fname} {base_syz}")
         lines.append("}")
     return "\n".join(lines) + "\n"
-
-
 def libfuzzer_source(adapter: dict[str, Any]) -> str:
     headers = string_list(adapter.get("headers", []), "adapter.headers")
     setup = string_list(adapter.get("setup", []), "adapter.setup")
@@ -736,8 +683,6 @@ def libfuzzer_source(adapter: dict[str, Any]) -> str:
         + "\n".join(body)
         + "\n  return 0;\n}\n"
     )
-
-
 def libfuzzer_custom_mutator_source(adapter: dict[str, Any]) -> str:
     source = libfuzzer_source(adapter)
     tokens = adapter.get("dictionaryTokensHex")
@@ -753,14 +698,12 @@ def libfuzzer_custom_mutator_source(adapter: dict[str, Any]) -> str:
         arrays.append(f"static const uint8_t kToken{index}[] = {{{octets}}};")
         entries.append(f"  {{kToken{index}, sizeof(kToken{index})}},")
     mutator = """
-
 extern "C" size_t LLVMFuzzerMutate(uint8_t*, size_t, size_t);
 struct KrineonToken { const uint8_t* data; size_t size; };
 %s
 static const KrineonToken kKrineonTokens[] = {
 %s
 };
-
 extern "C" size_t LLVMFuzzerCustomMutator(
     uint8_t* data, size_t size, size_t max_size, unsigned int seed) {
   size = LLVMFuzzerMutate(data, size, max_size);
@@ -774,8 +717,6 @@ extern "C" size_t LLVMFuzzerCustomMutator(
 }
 """ % ("\n".join(arrays), "\n".join(entries))
     return source + mutator
-
-
 def state_sequence_source(adapter: dict[str, Any]) -> str:
     headers = string_list(adapter.get("headers", []), "adapter.headers")
     setup = string_list(adapter.get("setup", []), "adapter.setup")
@@ -805,8 +746,6 @@ def state_sequence_source(adapter: dict[str, Any]) -> str:
     source += "\n".join(f"  {line}" for line in teardown) + ("\n" if teardown else "")
     source += "  return 0;\n}\n"
     return source
-
-
 def fuzztest_source(adapter: dict[str, Any]) -> str:
     headers = string_list(adapter.get("headers", []), "adapter.headers")
     message_type = str(adapter.get("messageType") or "")
@@ -821,8 +760,6 @@ def fuzztest_source(adapter: dict[str, Any]) -> str:
         + f"\n\nvoid {target}(const {message_type}& sequence) {{\n  {function}(sequence);\n}}\n\n"
         + f"FUZZ_TEST(KrineonStateSequence, {target});\n"
     )
-
-
 def fuzzilli_template(adapter: dict[str, Any]) -> str:
     name = str(adapter.get("name") or "KrineonStateSequence")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
@@ -849,8 +786,6 @@ def fuzzilli_template(adapter: dict[str, Any]) -> str:
         + "\n".join(statements)
         + "\n  ]\n)\n"
     )
-
-
 def harness_extension(kind: str) -> str:
     if kind in {"fuzzilli-template", "fuzzilli-profile"}:
         return ".swift"
@@ -859,8 +794,6 @@ def harness_extension(kind: str) -> str:
     if kind == "syzkaller-syzlang":
         return ".txt"
     return ".cc"
-
-
 def synthesize(
     candidate: dict[str, Any], spec: dict[str, Any], source_root: Path
 ) -> tuple[str, dict[str, Any]]:
@@ -877,7 +810,6 @@ def synthesize(
     kind = str(spec.get("kind") or "")
     if kind not in KINDS:
         raise HarnessSynthesisError(f"spec.kind must be one of {', '.join(sorted(KINDS))}")
-
     abi_inferred = False
     adapter = spec.get("adapter")
     if adapter is None or spec.get("autoDiscoverAbi") is True:
@@ -891,7 +823,6 @@ def synthesize(
         abi_inferred = True
     if not isinstance(adapter, dict):
         raise HarnessSynthesisError("spec.adapter must be an object or autoDiscoverAbi enabled")
-
     renderers = {
         "libfuzzer": libfuzzer_source,
         "libfuzzer-custom-mutator": libfuzzer_custom_mutator_source,
@@ -922,8 +853,6 @@ def synthesize(
         "compileVerification": "separate-runtime-record-required",
     }
     return rendered, manifest
-
-
 def write_supporting_files(kind: str, adapter: dict[str, Any] | None, output_dir: Path) -> None:
     if kind == "cargo-fuzz" and isinstance(adapter, dict):
         crate = str(adapter.get("crateName") or "target_crate")
@@ -965,8 +894,6 @@ def write_supporting_files(kind: str, adapter: dict[str, Any] | None, output_dir
             "}\n"
         )
         (output_dir / "kernel_repro.c").write_text(c_repro, encoding="utf-8")
-
-
 def compile_recipe(
     campaign: Path,
     output_dir: Path,
@@ -1045,8 +972,6 @@ def compile_recipe(
     path = output_dir / "compile-recipe.json"
     path.write_text(json.dumps(recipe, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path, recipe
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
@@ -1075,7 +1000,6 @@ def main(argv: list[str] | None = None) -> int:
         (output / "manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-
         if args.repair_loop:
             try:
                 from build_repair_loop import run_harness_repair_loop
@@ -1093,7 +1017,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(repair_result, indent=2))
             return 0 if repair_result.get("compileVerified") else 1
-
         recipe_path = None
         compiled_recipe: dict[str, Any] = {}
         if args.prepare_compile or args.run_compile:
@@ -1183,7 +1106,5 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(f"harness-synthesizer: {exc}", file=sys.stderr)
         return 2
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

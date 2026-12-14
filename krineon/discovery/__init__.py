@@ -5,6 +5,15 @@ from krineon.discovery.budgeted_hunt import (
     probe_compiler_backends,
     run_budgeted_hunt,
 )
+from krineon.discovery.artifacts import (
+    ArtifactError,
+    ArtifactLimits,
+    extract_artifact,
+    index_artifact,
+    ingest_artifact,
+    restore_sources,
+)
+from krineon.discovery.interfaces import inventory_interfaces, write_interface_inventory
 from krineon.discovery.cleanroom import (
     CLEANROOM_EXCLUDED_DIRS,
     CLEANROOM_EXCLUDED_FILE_RE,
@@ -54,6 +63,8 @@ __all__ = [
     "MANIFEST_FILENAMES",
     "SUPPORTED_ECOSYSTEMS",
     "TOOL_AUTHORITY_CAPABILITIES",
+    "ArtifactError",
+    "ArtifactLimits",
     "WebSocketDiscoveryError",
     "build_source_call_graph",
     "cleanroom_search",
@@ -62,11 +73,15 @@ __all__ = [
     "encode_ws_frame",
     "exchange_frames",
     "extract_seed_tokens",
+    "extract_artifact",
     "extract_semantic_flags",
     "find_compile_entry",
     "find_sibling_patterns",
     "function_distances",
     "hydrate_dependencies",
+    "index_artifact",
+    "ingest_artifact",
+    "inventory_interfaces",
     "is_cleanroom_excluded",
     "is_cleanroom_excluded_dir",
     "isolate_checkout",
@@ -82,5 +97,7 @@ __all__ = [
     "run_composition_analysis",
     "run_prepass",
     "run_repair_bundle",
+    "restore_sources",
     "verify_isolated_checkout",
+    "write_interface_inventory",
 ]

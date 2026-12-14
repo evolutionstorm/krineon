@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Run bounded local dynamic tests, fuzz targets, and preserve crash evidence.
-
 The runner executes explicit argument vectors without a shell. Resource limits
 reduce accidental resource exhaustion; they are not a security sandbox. Use a
 disposable VM or container for targets that may execute unsafe payloads.
 """
-
 from __future__ import annotations
-
 import argparse
 import dataclasses
 import datetime as dt
@@ -27,11 +24,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
-
 from crash_triage import triage_campaign, triage_one
 from platform_support import host_platform, resource_limit_plan
-
-
 ENGINE_VERSION = "2"
 INPUT_PLACEHOLDER = "{input}"
 MAX_COVERAGE_EDGES = 65536
@@ -44,12 +38,8 @@ SANITIZER_RE = re.compile(
     r"|^(?:\S+:\d+(?::\d+)?: )?runtime error:[^\n]*)"
 )
 RESERVED_ENV = {"KRINEON_INPUT_FILE", "KRINEON_COVERAGE_FILE", "TMPDIR"}
-
-
 class DynamicError(Exception):
     """A user-facing dynamic harness error."""
-
-
 @dataclasses.dataclass
 class Execution:
     input_data: bytes
@@ -57,12 +47,8 @@ class Execution:
     stdout: bytes
     stderr: bytes
     coverage_raw: bytes
-
-
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
-
-
 def read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -73,8 +59,6 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise DynamicError(f"expected a JSON object in {path}")
     return data
-
-
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -86,35 +70,23 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
 def write_json(path: Path, data: dict[str, Any]) -> None:
     atomic_write_bytes(path, (json.dumps(data, indent=2, sort_keys=False) + "\n").encode("utf-8"))
-
-
 def append_jsonl(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(data, sort_keys=False) + "\n")
         handle.flush()
-
-
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
 def campaign_root(value: str) -> Path:
     return Path(value).expanduser().resolve()
-
-
 def require_dynamic_campaign(root: Path) -> dict[str, Any]:
     campaign = read_json(root / "campaign.json")
     authorization = campaign.get("authorization")
@@ -131,21 +103,15 @@ def require_dynamic_campaign(root: Path) -> dict[str, Any]:
     if not revision or revision in {"replace-with-tested-revision", "pending-pin"}:
         raise DynamicError("dynamic testing refused: pin the exact tested revision in campaign.json")
     return campaign
-
-
 def resolve_from_cwd(value: str, cwd: Path) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = cwd / path
     return path.resolve()
-
-
 def artifact_record(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise DynamicError(f"target artifact is not a file: {path}")
     return {"path": str(path), "sha256": sha256_file(path), "size": path.stat().st_size}
-
-
 def parse_env(values: Iterable[str]) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in values:
@@ -158,8 +124,6 @@ def parse_env(values: Iterable[str]) -> dict[str, str]:
             raise DynamicError(f"environment variable is managed by the runner: {key}")
         result[key] = value
     return result
-
-
 def build_config(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     command = list(args.command)
     if command and command[0] == "--":
@@ -168,11 +132,9 @@ def build_config(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         raise DynamicError("provide a target command after --")
     if not SAFE_NAME_RE.fullmatch(args.name):
         raise DynamicError("target name must start with a letter and use at most 64 letters, digits, _ or -")
-
     cwd = resolve_from_cwd(args.cwd, Path.cwd()) if args.cwd else root
     if not cwd.is_dir():
         raise DynamicError(f"target working directory does not exist: {cwd}")
-
     executable_value = command[0]
     if os.path.dirname(executable_value):
         executable = resolve_from_cwd(executable_value, cwd)
@@ -184,16 +146,13 @@ def build_config(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     if not executable.is_file():
         raise DynamicError(f"target executable is not a file: {executable}")
     command[0] = str(executable)
-
     if args.input_mode == "file" and not any(INPUT_PLACEHOLDER in item for item in command):
         raise DynamicError(f"file input mode requires {INPUT_PLACEHOLDER} in the target command")
-
     artifacts: dict[str, dict[str, Any]] = {str(executable): artifact_record(executable)}
     for value in args.target_artifact:
         path = resolve_from_cwd(value, cwd)
         record = artifact_record(path)
         artifacts[record["path"]] = record
-
     environment = {
         "PATH": os.environ.get("PATH", os.defpath),
         "LANG": "C",
@@ -201,7 +160,6 @@ def build_config(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         "PYTHONHASHSEED": "0",
     }
     environment.update(parse_env(args.env or ()))
-
     config = {
         "schemaVersion": 1,
         "name": args.name,
@@ -218,8 +176,6 @@ def build_config(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
     validate_config(config)
     return config
-
-
 def validate_config(config: dict[str, Any]) -> None:
     command = config.get("command")
     if not isinstance(command, list) or not command or not all(isinstance(item, str) for item in command):
@@ -241,8 +197,6 @@ def validate_config(config: dict[str, Any]) -> None:
         raise DynamicError("invalid recorded environment")
     if not isinstance(config.get("targetArtifacts"), list) or not config["targetArtifacts"]:
         raise DynamicError("recorded target has no pinned artifacts")
-
-
 def verify_artifacts(config: dict[str, Any]) -> None:
     for record in config["targetArtifacts"]:
         if not isinstance(record, dict) or not isinstance(record.get("path"), str):
@@ -256,8 +210,6 @@ def verify_artifacts(config: dict[str, Any]) -> None:
                 f"target artifact changed since recording: {path}\n"
                 f"expected {record.get('sha256')}, got {actual}"
             )
-
-
 def _uses_sanitizer_shadow_memory(config: dict[str, Any]) -> bool:
     markers = (b"__asan_init", b"__msan_init", b"__tsan_init", b"__hwasan_init")
     candidates: list[str] = []
@@ -275,16 +227,12 @@ def _uses_sanitizer_shadow_memory(config: dict[str, Any]) -> bool:
         if any(marker in data for marker in markers):
             return True
     return False
-
-
 def apply_resource_limits(config: dict[str, Any]) -> Any:
     if os.name != "posix":
         return None
     shadow_sanitizer = _uses_sanitizer_shadow_memory(config)
-
     def limits() -> None:
         import resource
-
         operations: list[tuple[int, tuple[int, int]]] = []
         if hasattr(resource, "RLIMIT_CORE"):
             operations.append((resource.RLIMIT_CORE, (0, 0)))
@@ -305,23 +253,16 @@ def apply_resource_limits(config: dict[str, Any]) -> Any:
                 # The retained resource plan marks Darwin address-space limits
                 # as best effort. Wall-clock cleanup remains authoritative.
                 continue
-
     return limits
-
-
 def read_path_capped(path: Path, limit: int) -> tuple[bytes, bool]:
     with path.open("rb") as handle:
         data = handle.read(limit + 1)
     return data[:limit], len(data) > limit
-
-
 def kill_process_group(process: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
-
-
 def capture_process(
     process: subprocess.Popen[bytes], timeout_ms: int, output_limit: int
 ) -> tuple[int, bool, bytes, bytes, bool, bool, int, int]:
@@ -337,7 +278,6 @@ def capture_process(
     for stream in streams:
         os.set_blocking(stream.fileno(), False)
         selector.register(stream, selectors.EVENT_READ)
-
     deadline = time.monotonic() + timeout_ms / 1000
     drain_deadline: float | None = None
     timed_out = False
@@ -361,7 +301,6 @@ def capture_process(
                 for state in states.values():
                     state["truncated"] = True
                 break
-
             events = selector.select(0.05)
             for key, _ in events:
                 stream = key.fileobj
@@ -407,7 +346,6 @@ def capture_process(
                 pass
             stream.close()
         selector.close()
-
     stdout_state = states[streams[0]]
     stderr_state = states[streams[1]]
     return (
@@ -420,8 +358,6 @@ def capture_process(
         int(stdout_state["size"]),
         int(stderr_state["size"]),
     )
-
-
 def signal_label(return_code: int | None) -> str | None:
     if return_code is None or return_code >= 0:
         return None
@@ -429,16 +365,12 @@ def signal_label(return_code: int | None) -> str | None:
         return signal.Signals(-return_code).name
     except ValueError:
         return f"SIG{-return_code}"
-
-
 def normalize_diagnostic(value: str) -> str:
     value = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", value)
     value = re.sub(r"(?<![A-Za-z0-9_])(?:\d{4,})(?![A-Za-z0-9_])", "N", value)
     value = re.sub(r"(:\d+)(?::\d+)?", ":LINE", value)
     value = re.sub(r"(/[^\s:]+)+/", "/", value)
     return value.strip()
-
-
 def crash_signature(
     config: dict[str, Any], result: dict[str, Any], stdout: bytes, stderr: bytes
 ) -> tuple[str, str, str | None]:
@@ -474,8 +406,6 @@ def crash_signature(
         ]
     )
     return sha256_bytes(signature.encode("utf-8", errors="replace")), signature[:8000], sanitizer
-
-
 def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | None = None) -> Execution:
     if len(input_data) > config["maxInputBytes"]:
         raise DynamicError(
@@ -483,7 +413,6 @@ def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | No
         )
     if not Path(config["cwd"]).is_dir():
         raise DynamicError(f"recorded target working directory is missing: {config['cwd']}")
-
     with tempfile.TemporaryDirectory(prefix="krineon-case-") as temporary:
         work = Path(temporary)
         input_path = work / "input.bin"
@@ -498,7 +427,6 @@ def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | No
                 "TMPDIR": str(work),
             }
         )
-
         if os.name != "posix":
             raise DynamicError("the bounded process runner currently requires a POSIX operating system")
         started = time.monotonic()
@@ -532,7 +460,6 @@ def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | No
         finally:
             if stdin_handle is not None:
                 stdin_handle.close()
-
         coverage_raw = b""
         coverage_truncated = False
         if coverage_path.is_file():
@@ -548,7 +475,6 @@ def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | No
         if len(coverage_set) > MAX_COVERAGE_EDGES:
             coverage_truncated = True
         coverage = sorted(coverage_set)[:MAX_COVERAGE_EDGES]
-
         result: dict[str, Any] = {
             "schemaVersion": 1,
             "platform": host_platform(),
@@ -593,7 +519,6 @@ def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | No
             result["fingerprint"] = fingerprint
             result["signature"] = signature
             result["sanitizer"] = sanitizer
-
     execution = Execution(input_data, result, stdout, stderr, coverage_raw)
     if case_dir is not None:
         atomic_write_bytes(case_dir / "input.bin", input_data)
@@ -602,8 +527,6 @@ def execute_input(config: dict[str, Any], input_data: bytes, case_dir: Path | No
         atomic_write_bytes(case_dir / "coverage.txt", coverage_raw)
         write_json(case_dir / "result.json", result)
     return execution
-
-
 def new_run(root: Path, campaign: dict[str, Any], config: dict[str, Any], kind: str) -> tuple[str, Path, dict[str, Any]]:
     run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:10]
     run_dir = root / "dynamic" / "runs" / run_id
@@ -627,21 +550,15 @@ def new_run(root: Path, campaign: dict[str, Any], config: dict[str, Any], kind: 
     }
     write_json(run_dir / "run.json", record)
     return run_id, run_dir, record
-
-
 def finish_run(run_dir: Path, record: dict[str, Any], status: str, summary: dict[str, Any]) -> None:
     record["status"] = status
     record["endedAt"] = utc_now()
     record["summary"] = summary
     write_json(run_dir / "run.json", record)
-
-
 def persist_case(run_dir: Path, case_number: int, config: dict[str, Any], input_data: bytes) -> tuple[Path, Execution]:
     case_dir = run_dir / "cases" / f"{case_number:08d}"
     execution = execute_input(config, input_data, case_dir)
     return case_dir, execution
-
-
 def save_crash(
     root: Path,
     run_id: str,
@@ -695,8 +612,6 @@ def save_crash(
     # same record with full symbolization.
     triage_one(root, fingerprint, symbolize=False)
     return fingerprint, is_new
-
-
 def summarize(results: Iterable[dict[str, Any]], coverage: set[str], new_crashes: set[str]) -> dict[str, Any]:
     outcomes: dict[str, int] = {}
     total = 0
@@ -710,8 +625,6 @@ def summarize(results: Iterable[dict[str, Any]], coverage: set[str], new_crashes
         "coverageEdges": len(coverage),
         "uniqueNewCrashes": len(new_crashes),
     }
-
-
 def cmd_run(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     campaign = require_dynamic_campaign(root)
@@ -745,8 +658,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     if crash_id:
         print(f"crash: {crash_id}")
     return 0
-
-
 def load_seed(path_value: str, max_size: int) -> tuple[bytes, dict[str, Any]]:
     path = Path(path_value).expanduser().resolve()
     if not path.is_file():
@@ -755,8 +666,6 @@ def load_seed(path_value: str, max_size: int) -> tuple[bytes, dict[str, Any]]:
     if len(data) > max_size:
         raise DynamicError(f"seed exceeds --max-input-bytes: {path}")
     return data, {"path": str(path), "sha256": sha256_bytes(data), "size": len(data)}
-
-
 def load_dictionary(path_value: str | None) -> tuple[list[bytes], str | None]:
     if path_value is None:
         return [], None
@@ -768,8 +677,6 @@ def load_dictionary(path_value: str | None) -> tuple[list[bytes], str | None]:
     if len(tokens) > 65536:
         raise DynamicError("dictionary exceeds 65536 tokens")
     return tokens, sha256_bytes(raw)
-
-
 def mutate_input(
     rng: random.Random,
     data: bytes,
@@ -823,8 +730,6 @@ def mutate_input(
                 start = rng.randrange(len(value))
                 del value[start : start + len(value) - max_size]
     return bytes(value)
-
-
 def cmd_fuzz(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     campaign = require_dynamic_campaign(root)
@@ -857,7 +762,6 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         }
     )
     write_json(run_dir / "run.json", record)
-
     rng = random.Random(args.rng_seed)
     corpus: list[bytes] = []
     corpus_hashes: set[str] = set()
@@ -872,7 +776,6 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     new_crashes: set[str] = set()
     seen_crashes: set[str] = set()
     case_number = 0
-
     def process_case(input_data: bytes, iteration: int | None) -> bool:
         nonlocal case_number
         case_dir, execution = persist_case(run_dir, case_number, config, input_data)
@@ -899,7 +802,6 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
         results.append({"outcome": result["outcome"]})
         case_number += 1
         return args.stop_on_crash and bool(seen_crashes)
-
     try:
         stop = False
         for input_data, _ in loaded:
@@ -914,7 +816,6 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
                 candidate = mutate_input(rng, base, corpus, dictionary, config["maxInputBytes"])
                 if process_case(candidate, iteration):
                     break
-
         summary = summarize(results, known_coverage, new_crashes)
         summary["uniqueCrashesSeen"] = len(seen_crashes)
         summary["corpusInputs"] = len(corpus)
@@ -922,15 +823,12 @@ def cmd_fuzz(args: argparse.Namespace) -> int:
     except Exception:
         finish_run(run_dir, record, "failed", summarize(results, known_coverage, new_crashes))
         raise
-
     print(f"run: {run_id}")
     print(f"cases: {len(results)}; coverage edges: {len(known_coverage)}; corpus: {len(corpus)}")
     print(f"unique crashes seen: {len(seen_crashes)}; new crashes: {len(new_crashes)}")
     for crash_id in sorted(seen_crashes):
         print(f"crash: {crash_id}")
     return 0
-
-
 def find_crash(root: Path, value: str) -> tuple[str, Path, dict[str, Any]]:
     if not re.fullmatch(r"[0-9a-f]{8,64}", value):
         raise DynamicError("crash ID must be a hexadecimal fingerprint or unique prefix")
@@ -940,15 +838,11 @@ def find_crash(root: Path, value: str) -> tuple[str, Path, dict[str, Any]]:
         raise DynamicError(f"crash ID does not identify exactly one crash: {value}")
     crash_dir = matches[0]
     return crash_dir.name, crash_dir, read_json(crash_dir / "crash.json")
-
-
 def save_replay_case(base: Path, config: dict[str, Any], input_data: bytes) -> tuple[Path, Execution]:
     replay_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
     case_dir = base / replay_id
     execution = execute_input(config, input_data, case_dir)
     return case_dir, execution
-
-
 def replay_crash(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     require_dynamic_campaign(root)
@@ -979,8 +873,6 @@ def replay_crash(args: argparse.Namespace) -> int:
     print(f"outcome: {execution.result['outcome']}; fingerprint match: {str(matched).lower()}")
     print(f"replay: {case_dir.relative_to(root)}")
     return 0 if matched else 1
-
-
 def replay_case(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     require_dynamic_campaign(root)
@@ -1029,8 +921,6 @@ def replay_case(args: argparse.Namespace) -> int:
     print(f"outcome: {execution.result['outcome']}; recorded result match: {str(matched).lower()}")
     print(f"replay: {replay_dir.relative_to(root)}")
     return 0 if matched else 1
-
-
 def cmd_minimize(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     require_dynamic_campaign(root)
@@ -1041,7 +931,6 @@ def cmd_minimize(args: argparse.Namespace) -> int:
     original = (crash_dir / "input.bin").read_bytes()
     expected = record["fingerprint"]
     tests = 0
-
     def matches(candidate: bytes) -> bool:
         nonlocal tests
         if tests >= args.max_tests:
@@ -1049,10 +938,8 @@ def cmd_minimize(args: argparse.Namespace) -> int:
         tests += 1
         execution = execute_input(config, candidate)
         return execution.result.get("fingerprint") == expected
-
     if not matches(original):
         raise DynamicError("original crash no longer matches its recorded fingerprint; minimization stopped")
-
     current = original
     chunks = 2
     while len(current) >= 2 and tests < args.max_tests:
@@ -1069,7 +956,6 @@ def cmd_minimize(args: argparse.Namespace) -> int:
             if chunks >= len(current):
                 break
             chunks = min(len(current), chunks * 2)
-
     for index in range(len(current)):
         if tests >= args.max_tests:
             break
@@ -1080,7 +966,6 @@ def cmd_minimize(args: argparse.Namespace) -> int:
             if matches(candidate):
                 current = candidate
                 break
-
     atomic_write_bytes(crash_dir / "minimized.bin", current)
     minimization = {
         "engineVersion": ENGINE_VERSION,
@@ -1100,8 +985,6 @@ def cmd_minimize(args: argparse.Namespace) -> int:
     print(f"crash: {crash_id}")
     print(f"minimized {len(original)} -> {len(current)} bytes in {tests} tests")
     return 0
-
-
 def cmd_regression(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     require_dynamic_campaign(root)
@@ -1148,8 +1031,6 @@ def cmd_regression(args: argparse.Namespace) -> int:
     print(f"reproduced: {sum(row.get('matched') is True for row in rows)}/{len(rows)}")
     print(f"report: {(regression_dir / 'regression.json').relative_to(root)}")
     return 0 if passed else 1
-
-
 def cmd_triage(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     if not (root / "campaign.json").is_file():
@@ -1165,7 +1046,6 @@ def cmd_triage(args: argparse.Namespace) -> int:
         selected_ids = [str(item["crashId"]) for item in triages]
     if not triages:
         raise DynamicError("no recorded crashes to triage")
-
     if args.finding_id:
         if not args.crash_id:
             raise DynamicError("--finding-id requires --crash-id to avoid linking unrelated crashes")
@@ -1212,7 +1092,6 @@ def cmd_triage(args: argparse.Namespace) -> int:
         finding["dynamicTriage"] = linked
         finding.setdefault("gates", {})["automated_triage_reviewed"] = linked["reviewed"]
         write_json(finding_path, finding)
-
     payload = {
         "triaged": len(triages),
         "crashIds": selected_ids,
@@ -1243,8 +1122,6 @@ def cmd_triage(args: argparse.Namespace) -> int:
             )
         print(f"index: {payload['index']}")
     return 0
-
-
 def add_target_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--name", required=True, help="stable local target name")
     parser.add_argument("--input-mode", choices=("stdin", "file"), default="stdin")
@@ -1261,18 +1138,14 @@ def add_target_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-input-bytes", type=int, default=1024 * 1024)
     parser.add_argument("--env", action="append", help="explicit target environment KEY=VALUE; recorded in run metadata")
     parser.add_argument("--crash-on-nonzero", action="store_true", help="treat every nonzero exit as a crash")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command_name", required=True)
-
     run = sub.add_parser("run", help="execute and preserve one input")
     run.add_argument("campaign_dir")
     run.add_argument("--input-file", required=True)
     add_target_arguments(run)
     run.set_defaults(func=cmd_run)
-
     fuzz = sub.add_parser(
         "fuzz",
         help="deterministic smoke mutator; use fuzzer_orchestrator.py for coverage-guided fuzzing",
@@ -1286,13 +1159,11 @@ def build_parser() -> argparse.ArgumentParser:
     fuzz.add_argument("--no-load-corpus", action="store_true", help="do not calibrate previously retained corpus inputs")
     add_target_arguments(fuzz)
     fuzz.set_defaults(func=cmd_fuzz)
-
     minimize = sub.add_parser("minimize", help="minimize an input while preserving its crash fingerprint")
     minimize.add_argument("campaign_dir")
     minimize.add_argument("crash_id")
     minimize.add_argument("--max-tests", type=int, default=200)
     minimize.set_defaults(func=cmd_minimize)
-
     replay = sub.add_parser("replay", help="replay a recorded crash or run case")
     replay_sub = replay.add_subparsers(dest="replay_kind", required=True)
     crash = replay_sub.add_parser("crash")
@@ -1305,13 +1176,11 @@ def build_parser() -> argparse.ArgumentParser:
     case.add_argument("run_id")
     case.add_argument("case_number", type=int)
     case.set_defaults(func=replay_case)
-
     regression = sub.add_parser(
         "regression", help="verify every crash still reproduces against its original pinned target"
     )
     regression.add_argument("campaign_dir")
     regression.set_defaults(func=cmd_regression)
-
     triage = sub.add_parser(
         "triage", help="classify first faults and validate concrete primitive evidence"
     )
@@ -1323,8 +1192,6 @@ def build_parser() -> argparse.ArgumentParser:
     triage.add_argument("--json", action="store_true")
     triage.set_defaults(func=cmd_triage)
     return parser
-
-
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     target_command: list[str] = []
@@ -1347,7 +1214,5 @@ def main(argv: list[str] | None = None) -> int:
     except DynamicError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-
 if __name__ == "__main__":
     sys.exit(main())

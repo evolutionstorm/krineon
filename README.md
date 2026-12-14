@@ -101,6 +101,51 @@ hypothesis until a controlled runtime experiment validates it. See
 [language-specific analysis](references/language-analysis.md), and
 [helper-tool installation](references/install-tools.md).
 
+### Artifact, live-lab, truth-ledger, and preflight commands
+
+Krineon can now begin from packaged artifacts as well as readable source. The
+artifact lane applies decoded-byte/member/ratio limits, source-identity TOCTOU
+checks, traversal and symlink confinement, SHA-256 deduplication, and
+fail-closed offline decompilation under `bwrap --unshare-net`. It emits an
+`artifact-index/v1` plus `restoration-coverage/v3`; unresolved files remain
+explicit coverage gaps. Interface inventory recursively inspects descriptors
+inside JAR/WAR/EAR/ZIP layers to depth four and accounts for every route as
+expanded or unresolved in shards of at most 500 rows.
+
+```bash
+scripts/krineon --campaign "$C" ingest-artifact --artifact app.war --restore
+scripts/krineon --campaign "$C" inventory-interfaces --source artifacts/extracted
+scripts/krineon --campaign "$C" doctor --min-free-gib 5
+scripts/krineon --campaign "$C" lab-readiness --container app --port 8080
+scripts/krineon --campaign "$C" lab-inspect --pid 1234 --path /etc/app/config.json
+scripts/krineon --campaign "$C" lab-reset --container app
+```
+
+The campaign DB uses WAL, a 10-second busy timeout, `BEGIN IMMEDIATE` write
+transactions, per-node optimistic revisions, and true read-only inspection.
+`doctor` also identifies SQLite builds that lack the WAL-reset corruption fix
+(safe lines: 3.44.6, 3.50.7, or 3.51.3+); `status` reports the same safety bit.
+The lifecycle ledger distinguishes blocked, unreproduced, refuted, withdrawn,
+and stale findings. Refuting or withdrawing a premise transitively stales
+dependent chains, originator-disjoint reviews veto future exports, and
+`retract` moves prior reports under `_retracted/` with an audited reason.
+
+```bash
+scripts/krineon --campaign "$C" lifecycle --finding-id VRD-... \
+  --state DYNAMIC_EXISTS --actor analyst --reason reproduced
+scripts/krineon --campaign "$C" attest-replay --finding-id VRD-... \
+  --reviewer reviewer-b --originator analyst --outcome confirmed \
+  --evidence-sha256 "$SHA" --notes 'blind replay passed'
+scripts/krineon --campaign "$C" retract --finding-id VRD-... \
+  --actor reviewer-b --reason 'upstream premise refuted' --export report.md
+scripts/krineon --campaign "$C" trace --event-json trace-event.json
+scripts/krineon --campaign "$C" trace
+```
+
+Trace metering records duration, dependency/rework context, byte/token usage,
+slowest calls, and duplicate context projections. Missing usage remains
+`null`; it is never silently summed as zero.
+
 ### Coordinator SDK and queryable static evidence
 
 Use `scripts/krineon` from a campaign directory (or pass `--campaign`) instead

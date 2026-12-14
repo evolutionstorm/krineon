@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from krineon.export.common import select_verdicts
+from krineon.export.retraction import atomic_export
 from krineon.kernel.exclusions import check_finding_exclusions
 from krineon.store.dag import (
     CampaignStore,
@@ -225,6 +226,5 @@ def export_markdown(
     )
     if output_path is not None:
         dest = output_path.expanduser().resolve()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        atomic_export(dest, text.encode("utf-8"))
     return text

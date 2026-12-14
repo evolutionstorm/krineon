@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Operate pinned AFL++, libFuzzer, and Fuzzilli campaigns with durable evidence."""
-
 from __future__ import annotations
-
 import argparse
 import datetime as dt
 import fcntl
@@ -19,7 +17,6 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
-
 try:
     from .runtime_feedback import decide as decide_runtime_feedback
     from .runtime_feedback import llvm_cov_branch_barriers
@@ -28,8 +25,6 @@ except ImportError:
     from runtime_feedback import decide as decide_runtime_feedback
     from runtime_feedback import llvm_cov_branch_barriers
     from runtime_feedback import schedule as schedule_runtime_feedback
-
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DYNAMIC_HARNESS = PROJECT_ROOT / "scripts" / "dynamic_harness.py"
 RESEARCH_HARNESS = PROJECT_ROOT / "scripts" / "research_harness.py"
@@ -58,28 +53,18 @@ ENGINE_INSTRUMENTATION = {
 }
 SELF_EXECUTING_ENGINES = {"libfuzzer", "cargo-fuzz"}
 SAFE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
-
-
 class FuzzerError(Exception):
     """A fuzzer operation could not be executed safely or deterministically."""
-
-
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
-
-
 def run_id() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(5)
-
-
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
 def read_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -90,8 +75,6 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise FuzzerError(f"expected a JSON object in {path}")
     return value
-
-
 def atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
@@ -104,20 +87,14 @@ def atomic_json(path: Path, value: dict[str, Any]) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
 def append_jsonl(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(value, sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
-
-
 def artifact(path: Path) -> dict[str, Any]:
     return {"path": str(path), "sha256": sha256_file(path), "size": path.stat().st_size}
-
-
 def resolve_file(value: str, *, label: str, executable: bool = False) -> Path:
     path = Path(value).expanduser().resolve()
     if not path.is_file():
@@ -125,12 +102,8 @@ def resolve_file(value: str, *, label: str, executable: bool = False) -> Path:
     if executable and not os.access(path, os.X_OK):
         raise FuzzerError(f"{label} is not executable: {path}")
     return path
-
-
 def campaign_root(value: str) -> Path:
     return Path(value).expanduser().resolve()
-
-
 def require_campaign(root: Path) -> dict[str, Any]:
     campaign = read_json(root / "campaign.json")
     authorization = campaign.get("authorization")
@@ -141,18 +114,12 @@ def require_campaign(root: Path) -> dict[str, Any]:
     if campaign.get("mode") not in {"source", "local-lab"}:
         raise FuzzerError("external fuzzing is limited to source or local-lab campaigns")
     return campaign
-
-
 def profile_root(root: Path, name: str) -> Path:
     if not SAFE_NAME.fullmatch(name):
         raise FuzzerError("profile name must use letters, digits, dot, underscore, or dash")
     return root / "dynamic" / "fuzzers" / name
-
-
 def profile_path(root: Path, name: str) -> Path:
     return profile_root(root, name) / "profile.json"
-
-
 def require_profile(root: Path, name: str) -> dict[str, Any]:
     require_campaign(root)
     profile = read_json(profile_path(root, name))
@@ -172,8 +139,6 @@ def require_profile(root: Path, name: str) -> dict[str, Any]:
     if not target_path.is_file() or sha256_file(target_path) != target.get("sha256"):
         raise FuzzerError(f"registered target artifact changed: {target_path}")
     return profile
-
-
 def parse_json_array(value: str, *, label: str) -> list[str]:
     try:
         parsed = json.loads(value)
@@ -182,8 +147,6 @@ def parse_json_array(value: str, *, label: str) -> list[str]:
     if not isinstance(parsed, list) or not parsed or not all(isinstance(item, str) for item in parsed):
         raise FuzzerError(f"{label} must be a non-empty JSON array of strings")
     return parsed
-
-
 def parse_env(values: Iterable[str]) -> dict[str, str]:
     result: dict[str, str] = {}
     for value in values:
@@ -194,8 +157,6 @@ def parse_env(values: Iterable[str]) -> dict[str, str]:
             raise FuzzerError(f"invalid environment key: {key}")
         result[key] = item
     return result
-
-
 def expand_tokens(command: list[str], values: dict[str, str]) -> list[str]:
     expanded: list[str] = []
     for item in command:
@@ -206,8 +167,6 @@ def expand_tokens(command: list[str], values: dict[str, str]) -> list[str]:
             raise FuzzerError(f"unresolved command token: {value}")
         expanded.append(value)
     return expanded
-
-
 def terminate_process(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is not None:
         return
@@ -223,8 +182,6 @@ def terminate_process(process: subprocess.Popen[bytes]) -> None:
         except (ProcessLookupError, PermissionError):
             process.kill()
         process.wait(timeout=5)
-
-
 def drain_stream(stream: Any, limit: int, destination: bytearray, state: dict[str, bool]) -> None:
     try:
         while True:
@@ -238,8 +195,6 @@ def drain_stream(stream: Any, limit: int, destination: bytearray, state: dict[st
                 state["truncated"] = True
     finally:
         stream.close()
-
-
 class ManagedProcess:
     def __init__(
         self,
@@ -279,7 +234,6 @@ class ManagedProcess:
         self.stdout_thread.start()
         self.stderr_thread.start()
         self.started_at = utc_now()
-
     def finish(self) -> dict[str, Any]:
         terminate_process(self.process)
         self.stdout_thread.join(timeout=5)
@@ -297,8 +251,6 @@ class ManagedProcess:
             "stdout": {**artifact(stdout_path), "truncated": self.stdout_state["truncated"]},
             "stderr": {**artifact(stderr_path), "truncated": self.stderr_state["truncated"]},
         }
-
-
 def cmd_register(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     require_campaign(root)
@@ -389,8 +341,6 @@ def cmd_register(args: argparse.Namespace) -> int:
     print(f"registered {args.engine} profile: {args.name}")
     print(f"target sha256: {profile['target']['sha256']}")
     return 0
-
-
 def instrumentation_environment(kind: str, extra: dict[str, str]) -> dict[str, str]:
     result: dict[str, str] = {}
     if kind == "afl-clang-fast":
@@ -441,8 +391,6 @@ def instrumentation_environment(kind: str, extra: dict[str, str]) -> dict[str, s
         result["KRINEON_FUZZILLI_REPRL_BUILD"] = "1"
     result.update(extra)
     return result
-
-
 def instrumentation_flags(kind: str) -> str:
     if kind == "afl-clang-fast":
         return "afl-clang-fast with ASan and CmpLog"
@@ -451,8 +399,6 @@ def instrumentation_flags(kind: str) -> str:
     if kind == "sanitizer-coverage":
         return "-fsanitize-coverage=trace-pc-guard,trace-cmp,indirect-calls,8bit-counters"
     return "v8_enable_fuzzilli=true"
-
-
 def run_bounded_command(
     command: list[str],
     *,
@@ -477,8 +423,6 @@ def run_bounded_command(
     result = process.finish()
     result["timedOut"] = timed_out
     return result
-
-
 def cmd_instrument(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -666,12 +610,8 @@ def cmd_instrument(args: argparse.Namespace) -> int:
     print(f"target changed: {str(changed).lower()}")
     print(f"record: {(operation_dir / 'instrumentation.json').relative_to(root)}")
     return 0
-
-
 def corpus_dir(root: Path, name: str) -> Path:
     return profile_root(root, name) / "corpus"
-
-
 def corpus_snapshot(directory: Path) -> dict[str, Any]:
     rows = [artifact(path) for path in sorted(directory.iterdir()) if path.is_file()]
     normalized = json.dumps(
@@ -685,8 +625,6 @@ def corpus_snapshot(directory: Path) -> dict[str, Any]:
         "digest": hashlib.sha256(normalized).hexdigest(),
         "files": rows,
     }
-
-
 def add_to_corpus(
     root: Path,
     name: str,
@@ -726,8 +664,6 @@ def add_to_corpus(
             },
         )
     return digest, created
-
-
 def iter_seed_files(sources: list[str], extensions: set[str], max_files: int) -> list[Path]:
     rows: list[Path] = []
     for value in sources:
@@ -745,8 +681,6 @@ def iter_seed_files(sources: list[str], extensions: set[str], max_files: int) ->
                 if len(rows) > max_files:
                     raise FuzzerError("seed harvest exceeds --max-files")
     return rows
-
-
 def cmd_seed_harvest(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -777,8 +711,6 @@ def cmd_seed_harvest(args: argparse.Namespace) -> int:
     print(f"harvested: {len(sources)} files; new corpus inputs: {added}")
     print(f"skipped oversized: {skipped_large}")
     return 0
-
-
 def cmd_structured_generate(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -848,8 +780,6 @@ def cmd_structured_generate(args: argparse.Namespace) -> int:
     print(f"generation: {generation_id}")
     print(f"accepted: {sum(row.get('accepted') is True for row in records)}/{len(records)}; new: {added}")
     return 0 if all(row.get("accepted") is True for row in records) else 1
-
-
 def cmd_framework_generate(args: argparse.Namespace) -> int:
     raise FuzzerError(
         "legacy structured_input_generator was retired in Phase 3; import seeds directly via corpus-add"
@@ -902,8 +832,6 @@ def cmd_framework_generate(args: argparse.Namespace) -> int:
     print(f"generation: {generation_id}")
     print(f"semantic variants: {len(records)}; new corpus inputs: {added}")
     return 0
-
-
 def command_for_workers(
     profile: dict[str, Any],
     run_dir: Path,
@@ -1053,8 +981,6 @@ def command_for_workers(
         ]
         commands.append(("native-jobs", command, run_dir / "workers" / "native"))
     return commands
-
-
 def output_patterns(profile: dict[str, Any]) -> tuple[list[str], list[str]]:
     configured_corpus = profile.get("corpusGlobs")
     configured_crashes = profile.get("crashGlobs")
@@ -1077,8 +1003,6 @@ def output_patterns(profile: dict[str, Any]) -> tuple[list[str], list[str]]:
     if engine == "aflpp":
         return ["afl-sync/*/queue/*"], ["afl-sync/*/crashes/*", "afl-sync/*/hangs/*"]
     return ["fuzzilli-storage/corpus/**/*"], ["fuzzilli-storage/crashes/**/*"]
-
-
 def scan_globs(base: Path, patterns: list[str]) -> list[Path]:
     rows: dict[str, Path] = {}
     for pattern in patterns:
@@ -1086,8 +1010,6 @@ def scan_globs(base: Path, patterns: list[str]) -> list[Path]:
             if path.is_file() and not path.is_symlink() and not path.name.startswith("README"):
                 rows[str(path.resolve())] = path
     return [rows[key] for key in sorted(rows)]
-
-
 def sync_engine_corpus(root: Path, name: str, profile: dict[str, Any], run_dir: Path) -> int:
     patterns, _ = output_patterns(profile)
     added = 0
@@ -1109,8 +1031,6 @@ def sync_engine_corpus(root: Path, name: str, profile: dict[str, Any], run_dir: 
         )
         added += int(created)
     return added
-
-
 def external_crash_record(
     root: Path, name: str, profile: dict[str, Any], run_dir: Path, source: Path
 ) -> tuple[str, Path, bool]:
@@ -1155,8 +1075,6 @@ def external_crash_record(
         },
     )
     return digest, destination, created
-
-
 def replay_template(profile: dict[str, Any]) -> list[str]:
     target = str(profile["target"]["path"])
     target_args = [str(value) for value in profile.get("targetArgs", [])]
@@ -1166,17 +1084,13 @@ def replay_template(profile: dict[str, Any]) -> list[str]:
     if profile.get("inputMode") != "stdin" and "{input}" not in replaced:
         replaced.append("{input}")
     return [target, *replaced]
-
-
 def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Path) -> dict[str, Any]:
     import contextlib
     import io
-
     try:
         from dynamic_harness import main as dynamic_harness_main
     except ModuleNotFoundError:
         from scripts.dynamic_harness import main as dynamic_harness_main
-
     input_path = crash_dir / "input.bin"
     run_argv = [
         "run",
@@ -1272,8 +1186,6 @@ def forward_crash(root: Path, name: str, profile: dict[str, Any], crash_dir: Pat
     )
     atomic_json(crash_dir / "external.json", record)
     return result
-
-
 def queue_unique_stack_cluster(
     root: Path,
     profile_name: str,
@@ -1306,7 +1218,6 @@ def queue_unique_stack_cluster(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     from krineon.store import CampaignStore
-
     try:
         with CampaignStore(root) as store:
             blob_sha = store.put_blob(minimized_path.read_bytes())
@@ -1347,8 +1258,6 @@ def queue_unique_stack_cluster(
         "taskId": task_id if scheduled else None,
         "scheduleError": schedule_error,
     }
-
-
 def ingest_crashes(
     root: Path,
     name: str,
@@ -1383,8 +1292,6 @@ def ingest_crashes(
         )
         new_count += int(created)
     return rows, new_count
-
-
 def collect_engine_stats(engine: str, run_dir: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     patterns = ["afl-sync/*/fuzzer_stats"] if engine == "aflpp" else []
@@ -1412,15 +1319,12 @@ def collect_engine_stats(engine: str, run_dir: Path) -> list[dict[str, Any]]:
             }
         )
     return records
-
-
 def observed_edge_count(
     engine: str,
     run_dir: Path,
     processes: list[tuple[str, ManagedProcess]],
 ) -> int | None:
     """Extract a monotonic coverage count from native engine evidence."""
-
     values: list[int] = []
     for record in collect_engine_stats(engine, run_dir):
         parsed = record.get("parsed")
@@ -1440,8 +1344,6 @@ def observed_edge_count(
                 int(value) for value in re.findall(r"\bcov:\s*(\d+)", text_value)
             )
     return max(values) if values else None
-
-
 def coverage_timeline_sample(
     engine: str,
     run_dir: Path,
@@ -1455,8 +1357,6 @@ def coverage_timeline_sample(
         "uniqueEdges": observed_edge_count(engine, run_dir, processes),
         "corpusInputs": corpus_inputs,
     }
-
-
 def cmd_launch(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -1659,8 +1559,6 @@ def cmd_launch(args: argparse.Namespace) -> int:
     )
     print(f"record: {(run_dir / 'run.json').relative_to(root)}")
     return 0
-
-
 def cmd_sync(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -1685,15 +1583,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
     print(f"runs synchronized: {len(run_dirs)}")
     print(f"new corpus inputs: {added}; crash artifacts: {crashes}; confirmed: {confirmed}")
     return 0
-
-
 def replace_input_token(arguments: list[str], input_path: Path) -> list[str]:
     replaced = [str(input_path) if value in {"@@", "{input}"} else value for value in arguments]
     if str(input_path) not in replaced:
         replaced.append(str(input_path))
     return replaced
-
-
 def coverage_target_command(profile: dict[str, Any], input_path: Path) -> list[str]:
     target = str(profile["target"]["path"])
     if profile["engine"] == "libfuzzer":
@@ -1704,8 +1598,6 @@ def coverage_target_command(profile: dict[str, Any], input_path: Path) -> list[s
             [str(value) for value in profile.get("targetArgs", [])], input_path
         ),
     ]
-
-
 def previous_coverage_record(root: Path, name: str) -> dict[str, Any] | None:
     profile = read_json(profile_path(root, name))
     rows = profile.get("coverageRebuilds")
@@ -1713,8 +1605,6 @@ def previous_coverage_record(root: Path, name: str) -> dict[str, Any] | None:
         return None
     path = root / str(rows[-1].get("record") or "")
     return read_json(path) if path.is_file() else None
-
-
 def coverage_edge_ids_from_llvm(path: Path) -> set[str]:
     value = json.loads(path.read_text(encoding="utf-8"))
     result: set[str] = set()
@@ -1745,8 +1635,6 @@ def coverage_edge_ids_from_llvm(path: Path) -> set[str]:
                     ).hexdigest()
                 )
     return result
-
-
 def finalize_coverage_metrics(
     root: Path,
     name: str,
@@ -1800,8 +1688,6 @@ def finalize_coverage_metrics(
         "elapsedHoursSincePrevious": elapsed_hours,
         "newEdgesPerHour": len(new_ids) / elapsed_hours if elapsed_hours else None,
     }
-
-
 def record_coverage_holes(
     root: Path,
     profile_name: str,
@@ -1852,7 +1738,6 @@ def record_coverage_holes(
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
         from krineon.store import CampaignStore
-
         try:
             with CampaignStore(root) as store:
                 store.upsert_node(
@@ -1876,8 +1761,6 @@ def record_coverage_holes(
         "nextTask": next_task,
         "scheduleError": schedule_error,
     }
-
-
 def cmd_coverage_rebuild(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -2041,8 +1924,6 @@ def cmd_coverage_rebuild(args: argparse.Namespace) -> int:
     print(f"mode: {args.mode}; corpus inputs: {len(inputs)}")
     print(f"record: {output_dir.relative_to(root)}")
     return 0
-
-
 def _escape_dict_bytes(raw: bytes) -> str:
     out: list[str] = []
     for byte in raw:
@@ -2051,8 +1932,6 @@ def _escape_dict_bytes(raw: bytes) -> str:
         else:
             out.append(f"\\x{byte:02x}")
     return "".join(out)
-
-
 def extract_dictionary_tokens(
     *,
     source_paths: Iterable[Path] = (),
@@ -2062,12 +1941,10 @@ def extract_dictionary_tokens(
     """Extract protocol tokens, comparison literals, and magic integer constants."""
     tokens: list[bytes] = []
     seen: set[bytes] = set()
-
     def _add(raw: bytes) -> None:
         if 2 <= len(raw) <= 64 and raw not in seen and len(tokens) < max_tokens:
             seen.add(raw)
             tokens.append(raw)
-
     source_suffixes = {
         ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".rs", ".go", ".py", ".js", ".ts", ".java",
     }
@@ -2077,7 +1954,6 @@ def extract_dictionary_tokens(
     quoted_re = re.compile(r'"([A-Za-z0-9_/:.+-]{2,32})"')
     hex_magic_re = re.compile(r"\b0[xX]([0-9a-fA-F]{4,16})[uUlL]*\b")
     fourcc_re = re.compile(r"'([A-Za-z0-9_!-]{2,4})'")
-
     for src in source_paths:
         files = [src] if src.is_file() else (sorted(src.rglob("*")) if src.is_dir() else [])
         for file_path in files:
@@ -2104,7 +1980,6 @@ def extract_dictionary_tokens(
                 lit = m.group(1)
                 if not lit.startswith("/") and not lit.endswith((".c", ".h", ".cc", ".cpp")):
                     _add(lit.encode("utf-8"))
-
     if binary_path and binary_path.is_file() and len(tokens) < max_tokens:
         strings_bin = shutil.which("strings")
         if strings_bin:
@@ -2124,8 +1999,6 @@ def extract_dictionary_tokens(
                     if len(tokens) >= max_tokens:
                         break
     return tokens
-
-
 def generate_dictionary_file(
     root: Path,
     name: str,
@@ -2158,8 +2031,6 @@ def generate_dictionary_file(
     }
     atomic_json(profile_root(root, name) / "dictionary-provenance.json", provenance)
     return provenance
-
-
 def cmd_dict_generate(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     sources = [Path(s).expanduser().resolve() for s in (args.source or [])]
@@ -2172,8 +2043,6 @@ def cmd_dict_generate(args: argparse.Namespace) -> int:
     )
     print(json.dumps(record, indent=2))
     return 0
-
-
 def minimize_canonical_corpus(
     root: Path,
     name: str,
@@ -2216,7 +2085,6 @@ def minimize_canonical_corpus(
         command = [cmin, "-i", str(canonical), "-o", str(merged_dir), "--", target, *profile.get("targetArgs", [])]
     else:
         return {"status": "unsupported", "reason": f"corpus minimization unsupported for {engine}", "beforeInputs": before_count, "afterInputs": before_count}
-
     merge_env = os.environ.copy()
     merge_env.setdefault("LLVM_PROFILE_FILE", str(work_dir / ".merge-%p.profraw"))
     result = run_bounded_command(
@@ -2261,15 +2129,11 @@ def minimize_canonical_corpus(
     }
     atomic_json(work_dir / "corpus-minimization.json", record)
     return record
-
-
 def cmd_corpus_minimize(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     record = minimize_canonical_corpus(root, args.name, timeout_seconds=args.timeout_seconds)
     print(json.dumps(record, indent=2))
     return 0
-
-
 def synthesize_barrier_seeds(
     root: Path,
     name: str,
@@ -2283,12 +2147,10 @@ def synthesize_barrier_seeds(
     profile = require_profile(root, name)
     export_data = read_json(coverage_export)
     barriers = llvm_cov_branch_barriers(export_data, source_root.resolve())
-
     seed_dir = profile_root(root, name) / "smt-seeds" / run_id()
     seed_dir.mkdir(parents=True, exist_ok=True)
     generated: list[dict[str, Any]] = []
     added_count = 0
-
     for idx, barrier in enumerate(barriers[:max_barriers]):
         expr = str(barrier.get("expression") or "").strip()
         if not expr:
@@ -2296,7 +2158,6 @@ def synthesize_barrier_seeds(
         rel_file = str(barrier.get("file") or "")
         missing_arm = str(barrier.get("missingArm") or "true")
         candidate_payloads: list[bytes] = []
-
         # Direct string, hex, and decimal literal extraction from branch guards
         for lit in re.findall(r'"([^"\\]{2,32})"', expr):
             candidate_payloads.append(lit.encode("utf-8"))
@@ -2311,7 +2172,6 @@ def synthesize_barrier_seeds(
             candidate_payloads.append(val.to_bytes(width, "little"))
             candidate_payloads.append((val + 1).to_bytes(width, "little"))
         solved_model: dict[str, Any] | None = None
-
         seed_files: list[str] = []
         for p_idx, payload in enumerate(candidate_payloads):
             if not payload or len(payload) > profile["maxInputBytes"]:
@@ -2344,7 +2204,6 @@ def synthesize_barrier_seeds(
                 "seedHashes": seed_files,
             }
         )
-
     summary = {
         "schemaVersion": 1,
         "producer": "krineon-smt-barrier-seeds",
@@ -2357,8 +2216,6 @@ def synthesize_barrier_seeds(
     }
     atomic_json(seed_dir / "smt-seeds.json", summary)
     return summary
-
-
 def cmd_smt_seeds(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     summary = synthesize_barrier_seeds(
@@ -2371,8 +2228,6 @@ def cmd_smt_seeds(args: argparse.Namespace) -> int:
     )
     print(json.dumps(summary, indent=2))
     return 0
-
-
 def cmd_status(args: argparse.Namespace) -> int:
     root = campaign_root(args.campaign_dir)
     profile = require_profile(root, args.name)
@@ -2401,12 +2256,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"corpus inputs: {payload['corpusInputs']}")
         print(f"runs: {len(runs)}")
     return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-
     register = sub.add_parser("register", help="pin an external fuzzer and target")
     register.add_argument("campaign_dir")
     register.add_argument("name")
@@ -2434,7 +2286,6 @@ def build_parser() -> argparse.ArgumentParser:
     register.add_argument("--note")
     register.add_argument("--replace", action="store_true")
     register.set_defaults(func=cmd_register)
-
     instrument = sub.add_parser("instrument", help="run and retain an instrumented build")
     instrument.add_argument("campaign_dir")
     instrument.add_argument("name")
@@ -2447,7 +2298,6 @@ def build_parser() -> argparse.ArgumentParser:
     instrument.add_argument("--timeout-seconds", type=int, default=3600)
     instrument.add_argument("--max-output-bytes", type=int, default=16 * 1024 * 1024)
     instrument.set_defaults(func=cmd_instrument)
-
     harvest = sub.add_parser("seed-harvest", help="deduplicate seeds from source tests and fixtures")
     harvest.add_argument("campaign_dir")
     harvest.add_argument("name")
@@ -2456,7 +2306,6 @@ def build_parser() -> argparse.ArgumentParser:
     harvest.add_argument("--max-files", type=int, default=100000)
     harvest.add_argument("--max-total-bytes", type=int, default=4 * 1024 * 1024 * 1024)
     harvest.set_defaults(func=cmd_seed_harvest)
-
     generate = sub.add_parser("structured-generate", help="run a grammar or structured seed generator")
     generate.add_argument("campaign_dir")
     generate.add_argument("name")
@@ -2468,7 +2317,6 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--timeout-seconds", type=int, default=60)
     generate.add_argument("--max-output-bytes", type=int, default=1024 * 1024)
     generate.set_defaults(func=cmd_structured_generate)
-
     framework_generate = sub.add_parser(
         "framework-generate",
         help="generate semantic-equivalent JSON/URL/header/multipart/RSC/action/manifest inputs",
@@ -2481,7 +2329,6 @@ def build_parser() -> argparse.ArgumentParser:
     framework_generate.add_argument("--timeout-seconds", type=int, default=120)
     framework_generate.add_argument("--max-output-bytes", type=int, default=4 * 1024 * 1024)
     framework_generate.set_defaults(func=cmd_framework_generate)
-
     launch = sub.add_parser("launch", help="launch native parallel workers and synchronize corpus")
     launch.add_argument("campaign_dir")
     launch.add_argument("name")
@@ -2502,14 +2349,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="retain the feedback decision without adding its next task to the queue",
     )
     launch.set_defaults(func=cmd_launch)
-
     sync = sub.add_parser("sync", help="merge worker corpora and forward crash artifacts")
     sync.add_argument("campaign_dir")
     sync.add_argument("name")
     sync.add_argument("--run-id")
     sync.add_argument("--forward-crashes", action="store_true")
     sync.set_defaults(func=cmd_sync)
-
     coverage = sub.add_parser("coverage-rebuild", help="rebuild coverage from the canonical corpus")
     coverage.add_argument("campaign_dir")
     coverage.add_argument("name")
@@ -2525,13 +2370,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSON artifact listing instrumented edge IDs and labels for hole scheduling",
     )
     coverage.set_defaults(func=cmd_coverage_rebuild)
-
     status = sub.add_parser("status", help="show corpus and external fuzzer runs")
     status.add_argument("campaign_dir")
     status.add_argument("name")
     status.add_argument("--json", action="store_true")
     status.set_defaults(func=cmd_status)
-
     dict_gen = sub.add_parser("dict-generate", help="extract magic-byte and token dictionary from source/binary")
     dict_gen.add_argument("campaign_dir")
     dict_gen.add_argument("name")
@@ -2539,13 +2382,11 @@ def build_parser() -> argparse.ArgumentParser:
     dict_gen.add_argument("--no-binary-strings", action="store_true")
     dict_gen.add_argument("--max-tokens", type=int, default=256)
     dict_gen.set_defaults(func=cmd_dict_generate)
-
     cmin = sub.add_parser("corpus-minimize", help="minimize canonical corpus via -merge=1 or afl-cmin")
     cmin.add_argument("campaign_dir")
     cmin.add_argument("name")
     cmin.add_argument("--timeout-seconds", type=int, default=120)
     cmin.set_defaults(func=cmd_corpus_minimize)
-
     smt_seeds = sub.add_parser("smt-seeds", help="solve uncovered llvm-cov branch barriers with Z3 into corpus seeds")
     smt_seeds.add_argument("campaign_dir")
     smt_seeds.add_argument("name")
@@ -2555,8 +2396,6 @@ def build_parser() -> argparse.ArgumentParser:
     smt_seeds.add_argument("--timeout-seconds", type=int, default=15)
     smt_seeds.set_defaults(func=cmd_smt_seeds)
     return parser
-
-
 def validate_positive(args: argparse.Namespace) -> None:
     for name in (
         "max_input_bytes",
@@ -2573,8 +2412,6 @@ def validate_positive(args: argparse.Namespace) -> None:
     ):
         if hasattr(args, name) and getattr(args, name) <= 0:
             raise FuzzerError(f"--{name.replace('_', '-')} must be positive")
-
-
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -2588,7 +2425,5 @@ def main(argv: list[str] | None = None) -> int:
     except (FuzzerError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

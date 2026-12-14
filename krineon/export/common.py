@@ -11,6 +11,7 @@ from typing import Any, Iterable
 
 from krineon.kernel.exclusions import check_finding_exclusions
 from krineon.store.dag import CampaignStore, list_nodes, list_verdicts
+from krineon.store.lifecycle import INVALIDATING_STATES, lifecycle_index
 
 
 @dataclass(frozen=True)
@@ -133,9 +134,13 @@ def select_verdicts(
     should_dedup = (not include_non_confirmed) if deduplicate is None else bool(deduplicate)
 
     candidates: list[SelectedVerdict] = []
+    lifecycles = lifecycle_index(store)
     for verdict in list_verdicts(store.conn):
         vid = str(verdict.get("id") or "")
         if verdict_filter is not None and vid not in verdict_filter:
+            continue
+        deriv_id = str(verdict.get("derivationId") or "")
+        if lifecycles.get(vid) in INVALIDATING_STATES or lifecycles.get(deriv_id) in INVALIDATING_STATES:
             continue
         receipt = load_receipt(store, str(verdict["receiptBlobSha256"]))
         target_id = str(receipt.get("targetSpecId") or "")

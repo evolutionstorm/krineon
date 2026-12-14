@@ -5,6 +5,7 @@ from krineon.store.dag import (
     SCHEMA_VERSION,
     VALID_NODE_KINDS,
     CampaignStore,
+    RevisionConflict,
     evaluate_suppression,
     find_active_suppression,
     get_node,
@@ -23,11 +24,20 @@ from krineon.store.dag import (
     upsert_node,
     upsert_suppression,
 )
+from krineon.store.lifecycle import (
+    INVALIDATING_STATES,
+    LIFECYCLE_STATES,
+    current_lifecycle,
+    lifecycle_index,
+    record_review,
+    transition_lifecycle,
+)
 
 __all__ = [
     "CASStore",
     "CASStoreError",
     "CampaignStore",
+    "RevisionConflict",
     "SCHEMA_VERSION",
     "VALID_NODE_KINDS",
     "evaluate_suppression",
@@ -47,4 +57,10 @@ __all__ = [
     "suppression_fingerprint",
     "upsert_node",
     "upsert_suppression",
+    "INVALIDATING_STATES",
+    "LIFECYCLE_STATES",
+    "current_lifecycle",
+    "lifecycle_index",
+    "record_review",
+    "transition_lifecycle",
 ]

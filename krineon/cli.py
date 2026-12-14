@@ -8,6 +8,7 @@ and clean-room Proof Kernel.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -19,6 +20,8 @@ from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     SUPPORTED_ECOSYSTEMS,
     cleanroom_search,
+    ingest_artifact,
+    write_interface_inventory,
     hydrate_dependencies,
     isolate_checkout,
     list_cleanroom_files,
@@ -30,7 +33,7 @@ from krineon.discovery import (
     run_repair_bundle,
     verify_isolated_checkout,
 )
-from krineon.export import export_markdown, export_sarif
+from krineon.export import export_markdown, export_sarif, retract_export
 from krineon.kernel import (
     IngressSpec,
     KernelError,
@@ -45,8 +48,11 @@ from krineon.kernel import (
 )
 from krineon.store import (
     CampaignStore,
+    LIFECYCLE_STATES,
     find_active_suppression,
     hash_source_snippet,
+    record_review,
+    transition_lifecycle,
 )
 
 _MANIFEST_FILENAMES = frozenset(
@@ -586,6 +592,199 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ingest_artifact(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source = Path(args.artifact).expanduser().resolve()
+    output = (
+        Path(args.output).expanduser().resolve()
+        if args.output
+        else campaign / "artifacts" / source.stem
+    )
+    result = ingest_artifact(source, output, restore=bool(args.restore))
+    with CampaignStore(campaign) as store:
+        raw = json.dumps(result, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        blob = store.put_blob(raw, media_type="application/json")
+        artifact = result["artifact"]
+        node = store.upsert_node(
+            f"ART-{artifact['sourceSha256'][:16]}",
+            "artifact_inventory",
+            fingerprint=artifact["sourceSha256"],
+            payload={
+                "source": artifact["source"],
+                "kind": artifact["kind"],
+                "memberCount": artifact["memberCount"],
+                "decodedBytes": artifact["decodedBytes"],
+                "output": str(output),
+            },
+            blob_sha256=blob,
+        )
+        if result.get("restoration"):
+            restoration = result["restoration"]
+            coverage = store.upsert_node(
+                f"RST-{artifact['sourceSha256'][:16]}",
+                "restoration_manifest",
+                fingerprint=artifact["sourceSha256"],
+                payload={
+                    "coverage": restoration["coverage"],
+                    "restoredCount": restoration["restoredCount"],
+                    "unresolvedCount": restoration["unresolvedCount"],
+                    "output": restoration["outputRoot"],
+                },
+                blob_sha256=blob,
+            )
+            store.link(coverage["id"], node["id"], "restores")
+    _emit({"node": node, "manifest": result}, compact=args.compact)
+    return 0
+
+
+def _cmd_inventory_interfaces(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    output = (
+        Path(args.output).expanduser().resolve()
+        if args.output
+        else campaign / "interfaces" / "inventory.json"
+    )
+    result = write_interface_inventory(
+        Path(args.source), output, max_depth=int(args.max_depth), shard_size=int(args.shard_size)
+    )
+    with CampaignStore(campaign) as store:
+        blob = store.put_blob(
+            json.dumps(result, sort_keys=True, separators=(",", ":")).encode(),
+            media_type="application/json",
+        )
+        digest = hashlib.sha256(str(Path(args.source).resolve()).encode()).hexdigest()
+        node = store.upsert_node(
+            f"IFINV-{digest[:16]}",
+            "interface_inventory",
+            fingerprint=digest,
+            payload={key: result[key] for key in ("descriptorCount", "discoveredCount", "unresolvedCount", "accountedCount", "noSilentDrop")},
+            blob_sha256=blob,
+        )
+        for shard in result["shards"]:
+            for item in shard["items"]:
+                if item["disposition"] == "unresolved":
+                    gap = store.upsert_node(
+                        f"GAP-{item['id'][4:]}",
+                        "scan_gap",
+                        fingerprint=item["id"],
+                        payload=item,
+                    )
+                    store.link(gap["id"], node["id"], "gap_in")
+    _emit({"node": node, "output": str(output), **result}, compact=args.compact)
+    return 0 if result["noSilentDrop"] else 1
+
+
+def _cmd_lifecycle(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        result = transition_lifecycle(
+            store,
+            args.finding_id,
+            args.state,
+            actor=args.actor,
+            reason=args.reason,
+            evidence_sha256=args.evidence_sha256 or "",
+            expected_revision=args.expected_revision,
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        result = record_review(
+            store,
+            args.finding_id,
+            review_kind=args.kind,
+            reviewer=args.reviewer,
+            originator=args.originator,
+            outcome=args.outcome,
+            evidence_sha256=args.evidence_sha256,
+            notes=args.notes,
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_retract(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        lifecycle = transition_lifecycle(
+            store, args.finding_id, "WITHDRAWN", actor=args.actor, reason=args.reason
+        )
+    exports = [
+        retract_export(path, finding_id=args.finding_id, actor=args.actor, reason=args.reason)
+        for path in args.export
+    ]
+    _emit({"lifecycle": lifecycle, "exports": exports}, compact=args.compact)
+    return 0
+
+
+def _cmd_trace(args: argparse.Namespace) -> int:
+    from krineon.runtime import record_trace, trace_report
+
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        if args.event_json:
+            event = json.loads(Path(args.event_json).read_text(encoding="utf-8"))
+            result = record_trace(store, event)
+        else:
+            result = trace_report(store)
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from krineon.runtime import run_doctor
+
+    result = run_doctor(
+        _campaign_dir(args),
+        min_free_gib=float(args.min_free_gib),
+        test_docker_teardown=bool(args.test_docker_teardown),
+    )
+    _emit(result, compact=args.compact)
+    return 0 if result["ok"] else 1
+
+
+def _cmd_lab_readiness(args: argparse.Namespace) -> int:
+    from krineon.runtime import wait_for_readiness
+
+    result = wait_for_readiness(
+        systemd_unit=args.systemd_unit,
+        container=args.container,
+        host=args.host,
+        port=args.port,
+        path=args.path,
+        tls=bool(args.tls),
+        auth_markers=tuple(args.auth_marker or ()),
+        business_markers=tuple(args.business_marker or ()),
+        timeout_seconds=float(args.timeout),
+        interval_seconds=float(args.interval),
+    )
+    _emit(result, compact=args.compact)
+    return 0 if result["ready"] else 1
+
+
+def _cmd_lab_inspect(args: argparse.Namespace) -> int:
+    from krineon.runtime import inspect_process_root_file
+
+    result = inspect_process_root_file(args.pid, args.path, max_bytes=int(args.max_bytes))
+    data = result.pop("data")
+    result["sha256"] = hashlib.sha256(data).hexdigest()
+    result["base64"] = base64.b64encode(data).decode("ascii")
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_lab_reset(args: argparse.Namespace) -> int:
+    from krineon.runtime import reset_lab
+
+    result = reset_lab(container=args.container, systemd_unit=args.systemd_unit)
+    _emit(result, compact=args.compact)
+    return 0 if result["reset"] else 1
+
+
 def _cmd_client_info(args: argparse.Namespace) -> int:
     from krineon.runtime.client_runtime import detect_client_runtime
 
@@ -803,6 +1002,79 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_st = sub.add_parser("status", help="summarize campaign DAG store, tables, and verdicts")
     p_st.set_defaults(func=_cmd_status)
+
+    p_art = sub.add_parser("ingest-artifact", help="index and safely extract a packaged/binary artifact")
+    p_art.add_argument("--artifact", required=True, type=Path)
+    p_art.add_argument("--output", type=Path)
+    p_art.add_argument("--restore", action="store_true", help="run available offline restorers and emit coverage")
+    p_art.set_defaults(func=_cmd_ingest_artifact)
+
+    p_if = sub.add_parser("inventory-interfaces", help="inventory XML/OpenAPI/WSDL/gRPC descriptors with no-silent-drop accounting")
+    p_if.add_argument("--source", required=True, type=Path)
+    p_if.add_argument("--output", type=Path)
+    p_if.add_argument("--max-depth", type=int, default=4)
+    p_if.add_argument("--shard-size", type=int, default=500)
+    p_if.set_defaults(func=_cmd_inventory_interfaces)
+
+    p_life = sub.add_parser("lifecycle", help="transition a finding lifecycle and cascade invalidation")
+    p_life.add_argument("--finding-id", required=True)
+    p_life.add_argument("--state", required=True, choices=LIFECYCLE_STATES)
+    p_life.add_argument("--actor", required=True)
+    p_life.add_argument("--reason", required=True)
+    p_life.add_argument("--evidence-sha256")
+    p_life.add_argument("--expected-revision", type=int)
+    p_life.set_defaults(func=_cmd_lifecycle)
+
+    p_review = sub.add_parser("review", aliases=["falsify", "attest-replay"], help="record an originator-disjoint replay or falsification")
+    p_review.add_argument("--finding-id", required=True)
+    p_review.add_argument("--kind", default="blind-replay", choices=("blind-replay", "adversarial-falsification", "corrective-appeal"))
+    p_review.add_argument("--reviewer", required=True)
+    p_review.add_argument("--originator", required=True)
+    p_review.add_argument("--outcome", required=True, choices=("confirmed", "not-reproduced", "refuted"))
+    p_review.add_argument("--evidence-sha256", required=True)
+    p_review.add_argument("--notes", required=True)
+    p_review.set_defaults(func=_cmd_review)
+
+    p_retract = sub.add_parser("retract", help="withdraw a finding and atomically retract prior exports")
+    p_retract.add_argument("--finding-id", required=True)
+    p_retract.add_argument("--actor", required=True)
+    p_retract.add_argument("--reason", required=True)
+    p_retract.add_argument("--export", action="append", required=True, type=Path)
+    p_retract.set_defaults(func=_cmd_retract)
+
+    p_trace = sub.add_parser("trace", help="record or report structured execution traces and honest metering")
+    p_trace.add_argument("--event-json", type=Path)
+    p_trace.set_defaults(func=_cmd_trace)
+
+    p_doc = sub.add_parser("doctor", help="probe sandbox, compiler, SQLite WAL, disk, and optional teardown capabilities")
+    p_doc.add_argument("--min-free-gib", type=float, default=2.0)
+    p_doc.add_argument("--test-docker-teardown", action="store_true")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_ready = sub.add_parser("lab-readiness", help="wait for staged systemd/container/HTTP application readiness")
+    p_ready.add_argument("--systemd-unit")
+    p_ready.add_argument("--container")
+    p_ready.add_argument("--host", default="127.0.0.1")
+    p_ready.add_argument("--port", type=int)
+    p_ready.add_argument("--path", default="/")
+    p_ready.add_argument("--tls", action="store_true")
+    p_ready.add_argument("--auth-marker", action="append", default=[])
+    p_ready.add_argument("--business-marker", action="append", default=[])
+    p_ready.add_argument("--timeout", type=float, default=60.0)
+    p_ready.add_argument("--interval", type=float, default=1.0)
+    p_ready.set_defaults(func=_cmd_lab_readiness)
+
+    p_inspect = sub.add_parser("lab-inspect", help="read one live process-root file without executing a container shell")
+    p_inspect.add_argument("--pid", required=True, type=int)
+    p_inspect.add_argument("--path", required=True)
+    p_inspect.add_argument("--max-bytes", type=int, default=1024 * 1024)
+    p_inspect.set_defaults(func=_cmd_lab_inspect)
+
+    p_reset = sub.add_parser("lab-reset", help="reset one explicitly named lab container or systemd unit")
+    target = p_reset.add_mutually_exclusive_group(required=True)
+    target.add_argument("--container")
+    target.add_argument("--systemd-unit")
+    p_reset.set_defaults(func=_cmd_lab_reset)
 
     p_lead = sub.add_parser("record-lead", help="record a structured unverified/conditional security lead in store/krineon.db")
     p_lead.add_argument("--title", required=True)
