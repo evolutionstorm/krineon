@@ -37,20 +37,20 @@ scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-pat
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
 ```
 
-Additional helper verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `status`, `client-info`, `setup-clients`.
+Helper verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `status`, `client-info`, `setup-clients`.
 
 ## Non-Negotiable Rules
 
 1. **Single store:** All blobs live in `store/blobs/sha256/<aa>/<digest>`; all state lives in `store/krineon.db` (`blobs`, `nodes`, `edges`, `verdicts`, `schema_migrations`, `nodes_fts`).
 2. **Fail-closed isolation:** Set `KRINEON_SANDBOX=require` in CI or production; missing Docker/nsjail/KVM returns `not-verified` rather than downgrading.
 3. **No raw stdout/stderr spoofing:** Sanitizer oracles read exclusively from verifier-private log paths or MicroVM serial logs.
-4. **Automatic suppression freshness:** Suppressions hash the normalized source snippet and automatically re-open if the snippet changes.
-5. **Credential custody:** Web credentials and sessions stay inside `WebBrokerDriver`'s `PrincipalVault`; stored blobs are automatically redacted.
+4. **Automatic suppression freshness:** Suppressions hash the normalized source snippet and re-open if the snippet changes.
+5. **Credential custody:** Web credentials and sessions stay inside `WebBrokerDriver`'s `PrincipalVault`; stored blobs are redacted.
 6. **Mandatory rejections (non-waivable):** Reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/__open-in-editor`).
 7. **Read-only clean-room isolation:** Isolate target checkouts with `isolate-checkout` (`0444`/`0555`, `:ro` mounts) and search only via `search` (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`).
 
 ## On-Demand Profile Cards & Client Adapters
 
-- Profiles (<100L each): [native](references/profile-native.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [control-plane](references/profile-control-plane.md) · [protocol](references/profile-protocol-audit.md)
+- Profiles (<100L each): [native](references/profile-native.md) · [discovery](references/profile-discovery.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [control-plane](references/profile-control-plane.md) · [protocol](references/profile-protocol-audit.md)
 - Safety policy: [references/safety.md](references/safety.md)
 - Client adapters: [Codex](references/codex.md) (`fork_turns="none"` for isolated workers) · [OpenCode](references/opencode.md) · [OMP](references/omp.md) · [Antigravity](references/antigravity.md)

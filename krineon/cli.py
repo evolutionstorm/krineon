@@ -20,16 +20,20 @@ from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     SUPPORTED_ECOSYSTEMS,
     cleanroom_search,
+    explore_flow,
+    generate_library_targets,
     ingest_artifact,
     write_interface_inventory,
     hydrate_dependencies,
     isolate_checkout,
     list_cleanroom_files,
     load_hydrated_build_env,
+    mine_invariants,
     prune_campaign,
     run_blindspot_audit,
     run_budgeted_hunt,
     run_composition_analysis,
+    run_differential,
     run_prepass,
     run_repair_bundle,
     verify_isolated_checkout,
@@ -202,6 +206,25 @@ def _cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _record_spec(store: CampaignStore, spec: TargetSpec, spec_sha: str) -> None:
+    blob_sha = store.put_blob(
+        json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        media_type="application/json",
+    )
+    spec_node_id = f"SPEC-{spec.spec_id}"
+    store.upsert_node(
+        spec_node_id,
+        "target_spec",
+        fingerprint=spec_sha,
+        payload={"specId": spec.spec_id, "kind": spec.kind.value, "proofTier": spec.compute_proof_tier().value},
+        blob_sha256=blob_sha,
+    )
+    for chk in store.conn.execute("SELECT id FROM nodes WHERE kind = 'isolated_checkout'").fetchall():
+        store.link_if_exists(spec_node_id, str(chk[0]), "uses_checkout")
+    for dep in store.conn.execute("SELECT id FROM nodes WHERE kind = 'dependency_cache'").fetchall():
+        store.link_if_exists(spec_node_id, str(dep[0]), "uses_deps")
+
+
 def _cmd_register_target(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     state_dir = _kernel_state_dir(args, campaign)
@@ -278,22 +301,7 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             )
             return 1
     with CampaignStore(campaign) as store:
-        blob_sha = store.put_blob(
-            json.dumps(spec.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"),
-            media_type="application/json",
-        )
-        spec_node_id = f"SPEC-{spec.spec_id}"
-        store.upsert_node(
-            spec_node_id,
-            "target_spec",
-            fingerprint=spec_sha,
-            payload={"specId": spec.spec_id, "kind": spec.kind.value, "proofTier": spec.compute_proof_tier().value},
-            blob_sha256=blob_sha,
-        )
-        for chk in store.conn.execute("SELECT id FROM nodes WHERE kind = 'isolated_checkout'").fetchall():
-            store.link_if_exists(spec_node_id, str(chk[0]), "uses_checkout")
-        for dep in store.conn.execute("SELECT id FROM nodes WHERE kind = 'dependency_cache'").fetchall():
-            store.link_if_exists(spec_node_id, str(dep[0]), "uses_deps")
+        _record_spec(store, spec, spec_sha)
     out_doc: dict[str, Any] = {
         "specId": spec.spec_id,
         "specSha256": spec_sha,
@@ -445,6 +453,63 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
         )
     if prepass is not None:
         result["prepass"] = prepass
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_harness(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    kernel = ProofKernel(_kernel_state_dir(args, campaign))
+    result = generate_library_targets(
+        kernel,
+        args.source,
+        revision=args.revision,
+        header=args.header,
+        functions=args.function,
+        prepare=args.prepare,
+        link_args=args.link_arg,
+        cflags=args.cflag,
+        sanitizer=args.sanitizer,
+    )
+    with CampaignStore(campaign) as store:
+        for item in result["registered"]:
+            spec = item.pop("spec")
+            _record_spec(store, spec, spec.canonical_sha256())
+    _emit(result, compact=args.compact)
+    return 0 if result["registered"] else 1
+
+
+def _cmd_mine_invariants(args: argparse.Namespace) -> int:
+    with CampaignStore(_campaign_dir(args)) as store:
+        result = mine_invariants(
+            store, args.source, min_support=args.min_support, min_confidence=args.min_confidence, max_leads=args.max_leads
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_differential(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    kernel = ProofKernel(_kernel_state_dir(args, campaign))
+    with CampaignStore(campaign) as store:
+        result = run_differential(
+            store,
+            kernel,
+            args.spec_id,
+            seconds=args.seconds,
+            compare=args.compare,
+            seeds=[path.read_bytes() for path in args.seed_file],
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_explore_flow(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    kernel = ProofKernel(_kernel_state_dir(args, campaign))
+    flow = json.loads(args.flow.read_text(encoding="utf-8"))
+    with CampaignStore(campaign) as store:
+        result = explore_flow(store, kernel, args.spec_id, flow, max_variants=args.max_variants)
     _emit(result, compact=args.compact)
     return 0
 
@@ -977,6 +1042,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--source", type=Path)
     p_hunt.add_argument("--timeout", type=int, default=60)
     p_hunt.set_defaults(func=_cmd_hunt)
+
+    p_har = sub.add_parser("harness", help="register fuzzable targets for the public C functions of a header")
+    p_har.add_argument("--source", required=True, type=Path)
+    p_har.add_argument("--revision", required=True)
+    p_har.add_argument("--header", required=True, help="public header, relative to --source")
+    p_har.add_argument("--function", action="append", help="limit to this function (repeatable)")
+    p_har.add_argument("--prepare", default="", help="shell command that builds the library inside the pinned source")
+    p_har.add_argument("--link-arg", action="append", default=[], help="link this instead of compiling every C source")
+    p_har.add_argument("--cflag", action="append", default=[], help="extra compiler flag, e.g. --cflag=-DHAVE_X=1")
+    p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined"])
+    p_har.add_argument("--state-dir", type=Path)
+    p_har.set_defaults(func=_cmd_harness)
+
+    p_inv = sub.add_parser("mine-invariants", help="learn majority rules from source and record the code that breaks them")
+    p_inv.add_argument("--source", required=True, type=Path)
+    p_inv.add_argument("--min-support", type=int, default=4)
+    p_inv.add_argument("--min-confidence", type=float, default=0.75)
+    p_inv.add_argument("--max-leads", type=int, default=50)
+    p_inv.set_defaults(func=_cmd_mine_invariants)
+
+    p_dif = sub.add_parser("differential", help="search for inputs on which targets that should agree do not")
+    p_dif.add_argument("--spec-id", action="append", required=True)
+    p_dif.add_argument("--seconds", type=float, default=30.0)
+    p_dif.add_argument("--compare", default="output", choices=["output", "status"])
+    p_dif.add_argument("--seed-file", action="append", default=[], type=Path)
+    p_dif.add_argument("--state-dir", type=Path)
+    p_dif.set_defaults(func=_cmd_differential)
+
+    p_flow = sub.add_parser("explore-flow", help="find HTTP flow steps the server does not enforce")
+    p_flow.add_argument("--spec-id", required=True)
+    p_flow.add_argument("--flow", required=True, type=Path)
+    p_flow.add_argument("--max-variants", type=int, default=96)
+    p_flow.add_argument("--state-dir", type=Path)
+    p_flow.set_defaults(func=_cmd_explore_flow)
 
     p_rep = sub.add_parser("repair", help="verify patch via ProofKernel, sweep sibling sites, and export SARIF/Markdown")
     p_rep.add_argument("--spec-id", required=True)

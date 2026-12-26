@@ -810,6 +810,13 @@ Krineon includes focused support for these targets and techniques:
   PhASAR, Pysa, Infer, Go call-graph, Z3, and cppcheck analysis
 - Tree-sitter-assisted structural analysis
 - AFL++, libFuzzer, and Fuzzilli campaigns
+- Generated harnesses for C library APIs, majority-rule invariant mining,
+  differential testing, and HTTP flow exploration
+  ([discovery card](references/profile-discovery.md))
+- Disposable HTTP servers with oracles for server-side RCE, denial of service,
+  cache poisoning, request smuggling, SQL injection, and XSS
+  ([web card](references/profile-web.md))
+- N-of-M verdicts for intermittent bugs
 - V8, Istanbul, and source-map-aware JavaScript coverage
 - First-fault crash clustering, minimization, and bounded replay
 - Evidence-linked semantic IR and automatic runtime feedback

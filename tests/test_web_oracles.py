@@ -300,6 +300,37 @@ class WebOracleTests(unittest.TestCase):
         self.assertStatus(self.verdict(OracleId.WEB_SERVER_RCE, plan, require_sandbox=True), "refuted")
         self.assertEqual(containers() - before, set())
 
+    def test_server_rce_in_a_pinned_oci_image(self) -> None:
+        """The image starts as its own user (root without capabilities), not as the user running the Kernel."""
+        docker = shutil.which("docker")
+        listing = subprocess.run(
+            [docker or "false", "image", "inspect", "ubuntu:22.04", "--format", "{{index .RepoDigests 0}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if listing.returncode or "@sha256:" not in listing.stdout:
+            self.skipTest("docker with a pulled ubuntu:22.04 image is required")
+        server = (
+            "use IO::Socket; my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $ARGV[0], Listen => 9, "
+            "ReuseAddr => 1) or die; while (my $c = $s->accept) { my ($n, $b) = (0, ''); while (<$c>) { "
+            "$n = $1 if /^Content-Length: (\\d+)/i; last if /^\\r?$/ } read($c, $b, $n) if $n; system($b) if $b; "
+            "print $c \"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok\"; close $c }"
+        )
+        self.register(
+            kind=TargetKind.OCI_IMAGE,
+            source_uri="docker://ubuntu",
+            revision=listing.stdout.strip(),
+            ingress=IngressSpec(kind="http-server", argv=("perl", "-e", server, "{port}")),
+            build_command=(),
+        )
+        plan = {"steps": [{"method": "POST", "path": "/", "body": "{krineonCanaryBin}"}]}
+        receipt = self.verdict(OracleId.WEB_SERVER_RCE, plan, require_sandbox=True)
+        self.assertStatus(receipt, "confirmed")
+        self.assertEqual(receipt["differentialMatrix"]["witnessRuns"][0]["details"]["childEuid"], 0)
+        plan["steps"][0]["body"] = "echo {krineonNonce} > {krineonProtectedDir}/x"
+        self.assertStatus(self.verdict(OracleId.NATIVE_PATH_ESCAPE, plan, require_sandbox=True), "confirmed")
+
     def test_server_that_never_starts_is_not_a_verdict(self) -> None:
         self.register(build_command=("install", "-m", "755", "/bin/false", "{out}/target"))
         receipt = self.verdict(OracleId.WEB_DOS, {"dosCheck": {"attackSteps": [{"path": "/"}]}})

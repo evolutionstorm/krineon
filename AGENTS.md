@@ -23,11 +23,15 @@ scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
 scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
-scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5
+scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # check `degraded` and `warnings`
+scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h   # C library APIs
+scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B"
+scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" --flow flow.json
 scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
 
 # Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
-scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch]
+scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch] [--repetitions 20 --min-violations 3]
 scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-path "$REL" --source "$TARGET" --start-line 10 --end-line 25 --justification "..."
 scripts/krineon --compact --campaign "$C" repair --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" --patch fix.patch --source "$TARGET"
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGET" --output report.sarif

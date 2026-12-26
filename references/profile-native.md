@@ -25,7 +25,7 @@ Pin a `git-build` or digest-pinned `oci-image` target inside Verifier state:
   - Memory safety / control flow: `asan-fault`, `ubsan-fault`, `controlled-pc`.
   - Native integrity & boundary: `native-path-escape` (unauthorized file write / path traversal / absolute `Path::join` escape into verifier-owned `{protectedDir}`, even before non-zero exit), `native-integrity-bypass` (tampered/unauthenticated payload committed to `{protectedDir}` / `metadata.boundary.commitArtifact` with fresh `{krineonNonce}`), `native-command-exec` (verifier-owned `{krineonCanaryBin}` child execution with per-run secret + nonce receipt).
 - **Boundary tokens (substituted per run by Driver only for integrity/boundary oracles):** `ingress.argv` supports `{allowedDir}`, `{protectedDir}`, `{canaryBin}`; pure-data witnesses support `{krineonAllowedDir}`, `{krineonProtectedDir}`, `{krineonProtectedFile}`, `{krineonNonce}`, `{krineonCanaryBin}`. Stdout/stderr are never trusted.
-- **ProofTier:** Stock CLI/file ingress earns `stock-ingress`; custom libFuzzer harnesses are mechanically labeled `harness-only`.
+- **ProofTier:** Stock CLI/file ingress earns `stock-ingress`; custom and generated library harnesses are mechanically labeled `harness-only`. Fuzzing, library harnesses and intermittent bugs: [discovery](profile-discovery.md).
 - **Mandatory rejections:** Findings requiring a user to clone or download untrusted code/repositories, or impacting only a dev server, are unconditionally rejected by `ProofKernel`, `TargetSpecRegistry`, and `PolicySignOff`.
 
 ## Clean-Room Read-Only Isolation & Repo Search

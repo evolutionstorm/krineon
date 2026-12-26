@@ -23,12 +23,35 @@ Pin an owner-approved `web-contract` with explicit allowed origins, HTTP methods
 }
 ```
 
+## Disposable Lab Servers (`http-server` ingress)
+
+Server-side effects can only be proven on a server the Kernel starts itself. Use kind `git-build` or `oci-image` with:
+
+```json
+"ingress": { "kind": "http-server", "argv": ["node", "server.js", "--port", "{port}"] },
+"metadata": { "http": { "readyPath": "/healthz", "startupSeconds": 30, "memory": "1g", "tmpfs": ["/app/.next/cache"] } }
+```
+
+- `argv` runs in the foreground and must listen on `127.0.0.1:{port}` (also `$PORT`). For `git-build`, `{out}/target` is the executable and `argv` its arguments. For `oci-image`, `argv` replaces the image entrypoint.
+- Each run gets a fresh server. Containers keep `--network=none` and a read-only root. Without `KRINEON_SANDBOX=require`, `git-build` servers run unisolated on the host.
+- Witness: `{"steps": [{"method": "POST", "path": "/run", "body": "{krineonCanaryBin}"}]}` (body as `json`, `body` or `bodyBase64`), plus an optional check below.
+
+| Oracle | Witness | Lab only |
+|---|---|---|
+| `web-server-rce` | `steps` that make the server run `{krineonCanaryBin}` | yes |
+| `native-path-escape`, `asan-fault`, `ubsan-fault` | `steps` | yes |
+| `web-dos` | `dosCheck: {attackSteps}` (at most 10 requests, `readyPath` must stay down for 6 s) | yes |
+| `web-request-smuggling` | `smuggleCheck: {attackRaw, victimStep}` with `{verifierCanary}` in `attackRaw` | yes |
+| `web-cache-poisoning` | `cacheCheck: {poisonStep, victimStep}` (deployed targets need `{nonce}` in both paths) | no |
+| `web-sql-injection` | `sqlCheck: {step, trueMarker}` with `{sqlCond}` in `step` | no |
+| `web-xss` | `xssCheck: {visitPath, storeSteps?}` with `{xssPayload}`, needs Chromium (`KRINEON_CHROME`) | no |
+
 ## Custody & Verification (`WebBrokerDriver`)
 
 - **Out-of-band credentials:** Principal tokens/cookies stay inside `PrincipalVault`; witnesses only reference principal IDs and cannot override `Authorization` or `Cookie` headers.
 - **Isolated sessions:** Each run creates fresh per-principal `CookieJar` openers and enforces scope on redirects.
 - **Fresh canaries & redaction:** `{verifierCanary}`, `{nonce}`, and `{oobUrl}` are generated per run; vault secrets are automatically scrubbed from all retained blobs.
-- **Oracles:** `web-cross-tenant-read`, `web-authz-mutation`, `web-ssrf-oob`.
+- **Oracles:** `web-cross-tenant-read`, `web-authz-mutation`, `web-ssrf-oob`, and the checks not marked lab only above.
 - **Mandatory rejections:** Unconditionally reject findings impacting only a dev server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/@vite/`, `/__open-in-editor`, `/__webpack_hmr`) or requiring a user to clone/download untrusted code.
 
 ## Workflow

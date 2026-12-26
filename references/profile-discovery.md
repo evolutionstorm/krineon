@@ -1,0 +1,44 @@
+# Profile Card: Hunting, Library Harnesses & Semantic Discovery
+
+`K` stands for `scripts/krineon --compact --campaign "$C"`.
+
+## `hunt`: coverage-guided fuzzing
+
+`K hunt --spec-id ID [--oracle ubsan-fault] [--budget-minutes 10] [--max-rounds 5] [--max-len BYTES] [--workers N]`
+
+- Runs the target's own `buildCommand` behind compiler shims, so make/CMake builds, several `main()` functions, `exit()` and C++ work. If that fails it compiles all sources, then falls back to a few blind mutations.
+- `hunt --source SRC` runs prepass, then fuzzes every registered target that pins `SRC`. With none registered it returns `"fuzzed": false`.
+- **Read `degraded` and `warnings` before trusting an empty result.** Rounds also report `buildStrategy`, `executions` and `otherArtifacts` (timeouts, OOMs, faults of another oracle).
+- The budget counts input search only, not builds or verification. The corpus is kept for later hunts.
+- A crash that does not repeat every time is retried as 2 of 20 runs.
+- Coverage guidance needs Linux, clang and stdin/file ingress. Rust, Go and boundary oracles use the mutation fallback.
+
+## `harness`: fuzz a C library through its public header
+
+`K harness --source SRC --revision REV --header include/foo.h [--function foo_parse] [--prepare "./configure && make libfoo.a" --link-arg=libfoo.a] [--cflag=-DX=1]`
+
+- Registers one `lib-<header>-<function>` target per function whose parameters it understands: input buffers, strings, output buffers, integers (passed as 0), and handles with a constructor or `*_init`. Returned handles are read through `f(const T *)` accessors and then freed.
+- Everything else is listed in `skipped` with a reason, including harnesses that already fail on trivial input.
+- Proofs are `harness-only`. Check the listed `assumptions` and show that a real caller can pass the input.
+
+## Semantic discovery: leads, never verdicts
+
+| Command | Finds | Limits |
+|---|---|---|
+| `K mine-invariants --source SRC` | Functions that skip a guard most callers run first, or ignore a result most callers check | Name-based and per function: a check inside a caller or framework looks missing |
+| `K differential --spec-id A --spec-id B [--compare status] [--seed-file F]` | Minimized inputs on which targets that should agree do not | A disagreement matters only if two components in one deployment disagree |
+| `K explore-flow --spec-id SHOP --flow flow.json` | HTTP flow steps that can be skipped, reordered or repeated | Needs a `git-build` target with `http-server` ingress ([web](profile-web.md)) |
+
+`flow.json` lists 2 to 10 requests and ends with the goal. Mark harmless steps `"optional": true`:
+
+```json
+{"steps": [
+  {"name": "cart", "method": "POST", "path": "/cart", "json": {}, "capture": {"order": "\"order\": \"(\\w+)\""}},
+  {"name": "pay", "method": "POST", "path": "/pay", "json": {"order": "{order}"}},
+  {"name": "ship", "method": "POST", "path": "/ship", "json": {"order": "{order}"}}
+]}
+```
+
+## Intermittent bugs
+
+`K verify ... --repetitions 20 --min-violations 3` confirms when at least 3 of 20 runs trigger and records the rate. The benign baseline runs equally often and must stay clean, and a patch must survive enough runs to exclude the observed rate with 99% confidence.

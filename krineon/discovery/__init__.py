@@ -42,6 +42,7 @@ from krineon.discovery.compose import (
     TOOL_AUTHORITY_CAPABILITIES,
     run_composition_analysis,
 )
+from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.hydrate import (
     SUPPORTED_ECOSYSTEMS,
     hydrate_dependencies,
@@ -51,6 +52,7 @@ from krineon.discovery.hydrate import (
 from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
+from krineon.discovery.semantic import explore_flow, mine_invariants, run_differential
 from krineon.discovery.websocket import (
     WebSocketDiscoveryError,
     decode_ws_frame,
@@ -75,11 +77,13 @@ __all__ = [
     "encode_ws_frame",
     "exchange_frames",
     "extract_seed_tokens",
+    "explore_flow",
     "extract_artifact",
     "extract_semantic_flags",
     "find_compile_entry",
     "find_sibling_patterns",
     "function_distances",
+    "generate_library_targets",
     "hydrate_dependencies",
     "index_artifact",
     "ingest_artifact",
@@ -90,6 +94,7 @@ __all__ = [
     "list_cleanroom_files",
     "load_compile_database",
     "load_hydrated_build_env",
+    "mine_invariants",
     "plan_dependency_hydration",
     "probe_compiler_backends",
     "prune_campaign",
@@ -98,6 +103,7 @@ __all__ = [
     "run_blindspot_audit",
     "run_budgeted_hunt",
     "run_composition_analysis",
+    "run_differential",
     "run_prepass",
     "run_repair_bundle",
     "restore_sources",
