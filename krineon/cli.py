@@ -52,6 +52,7 @@ from krineon.store import (
     LIFECYCLE_STATES,
     find_active_suppression,
     hash_source_snippet,
+    list_nodes,
     record_review,
     transition_lifecycle,
 )
@@ -396,33 +397,55 @@ def _cmd_prepass(args: argparse.Namespace) -> int:
     return 0
 
 
+def _specs_for_source(store: CampaignStore, kernel: ProofKernel, source_root: Path) -> list[str]:
+    """Registered git-build targets whose pinned source is ``source_root`` or its original checkout."""
+    roots = {source_root}
+    for node in list_nodes(store.conn, kind="isolated_checkout"):
+        payload = node.get("payload") or {}
+        if Path(str(payload.get("isolatedPath") or "/nonexistent")).resolve() == source_root:
+            roots.add(Path(str(payload.get("source") or source_root)).resolve())
+    return [
+        str(item["specId"])
+        for item in kernel.registry.list_specs()
+        if item["kind"] == TargetKind.GIT_BUILD.value
+        and Path(kernel.registry.get(str(item["specId"])).source_uri).expanduser().resolve() in roots
+    ]
+
+
 def _cmd_hunt(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     state_dir = _kernel_state_dir(args, campaign)
     kernel = ProofKernel(state_dir)
 
     spec_ids = list(args.spec_id or [])
-    if spec_ids:
-        with CampaignStore(campaign) as store:
-            result = run_budgeted_hunt(
-                store,
-                kernel,
-                spec_ids,
-                oracle_id=OracleId(args.oracle),
-                budget_minutes=float(args.budget_minutes),
-                max_rounds=int(args.max_rounds),
-                require_sandbox=None,
-            )
-        _emit(result, compact=args.compact)
-        return 0
+    if not spec_ids and not args.source:
+        raise ValueError("hunt requires --spec-id and/or --source")
 
-    if not args.source:
-        raise ValueError("hunt requires --spec-id (compiler-native budgeted hunt) or --source")
-    source_root = Path(args.source).expanduser().resolve()
     with CampaignStore(campaign) as store:
-        summary = run_prepass(store, source_root)
-    summary["stage"] = "hunt"
-    _emit(summary, compact=args.compact)
+        prepass: dict[str, Any] | None = None
+        if args.source:
+            source_root = Path(args.source).expanduser().resolve()
+            prepass = run_prepass(store, source_root)
+            spec_ids = spec_ids or _specs_for_source(store, kernel, source_root)
+        if not spec_ids:
+            assert prepass is not None
+            message = "nothing was fuzzed: no registered git-build target pins this source; run register-target first"
+            _emit({**prepass, "fuzzed": False, "degraded": True, "warnings": [message]}, compact=args.compact)
+            return 0
+        result = run_budgeted_hunt(
+            store,
+            kernel,
+            spec_ids,
+            oracle_id=OracleId(args.oracle),
+            budget_minutes=float(args.budget_minutes),
+            max_rounds=int(args.max_rounds),
+            require_sandbox=None,
+            max_len=args.max_len,
+            workers=int(args.workers),
+        )
+    if prepass is not None:
+        result["prepass"] = prepass
+    _emit(result, compact=args.compact)
     return 0
 
 
@@ -946,6 +969,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--oracle", default="asan-fault", choices=[o.value for o in OracleId])
     p_hunt.add_argument("--budget-minutes", type=float, default=0.25)
     p_hunt.add_argument("--max-rounds", type=int, default=3)
+    p_hunt.add_argument("--max-len", type=int, help="largest generated input in bytes (default: 4096 or the largest seed)")
+    p_hunt.add_argument("--workers", type=int, default=1, help="parallel libFuzzer processes")
     p_hunt.add_argument("--state-dir", type=Path)
     p_hunt.add_argument("--source", type=Path)
     p_hunt.add_argument("--timeout", type=int, default=60)

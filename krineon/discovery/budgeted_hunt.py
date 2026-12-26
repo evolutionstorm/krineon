@@ -1,33 +1,42 @@
 """Stateless compiler-native continuous test-input discovery (Phase 4 / P1 upgrade).
 
-Supports bounded multi-round fuzzing (`--budget-minutes`, `--max-rounds`) across:
-  - C / C++ `stdin` and `file` ingress via libFuzzer (`-fsanitize=fuzzer,address,undefined`,
-    `-fsanitize-coverage=trace-cmp`, honoring `compile_commands.json` semantic flags)
-  - Rust / Go / multi-file `TargetSpec.build_command` targets via a TargetSpec-native
-    build + dictionary/boundary mutation runner (honoring `metadata.buildEnv`, e.g.
-    hydrated offline `CARGO_HOME` / `GOMODCACHE`, and supporting both memory-safety
-    and native integrity/boundary oracles)
-  - Optional `AFL++` / `cargo-fuzz` / `SymCC` / `QSYM` capability detection
+Bounded multi-round hunting (`--budget-minutes`, `--max-rounds`):
+  - C / C++ `stdin` and `file` targets: libFuzzer built from the target's own
+    `build_command` (see ``fuzz_build``), in fork mode so that crashes, hangs and
+    OOMs never end a round early
+  - Everything else (Rust, Go, boundary oracles): TargetSpec-native build plus a
+    small dictionary / boundary mutation runner
 
-Persists all corpus inputs and candidate witnesses in the single CAS store, rotates
-targets on coverage plateaus, and submits witnesses directly to `ProofKernel`.
-Zero imports from legacy ``scripts/``.
+The corpus survives rounds and later hunts (CAS blobs indexed by one observation
+node per target), crashes are de-duplicated by first-fault signature before they
+reach the ``ProofKernel``, and every fallback or idle round is reported in
+``warnings`` / ``degraded``. The budget counts input-search time only, not builds
+or Proof Kernel runs. Zero imports from legacy ``scripts/``.
 """
 
 from __future__ import annotations
 
-import os
+import hashlib
+import json
 import random
 import re
 import shutil
-import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from krineon.discovery.cleanroom import is_cleanroom_excluded
-from krineon.discovery.compile_ctx import extract_semantic_flags, find_compile_entry
+from krineon.discovery.fuzz_build import (
+    MAX_INPUT_BYTES,
+    FuzzBuild,
+    build_fuzzer,
+    fuzz_env,
+    run_group,
+    triage_crash,
+)
 from krineon.kernel import (
     ExecutionRequest,
     OracleId,
@@ -37,9 +46,19 @@ from krineon.kernel import (
     VerdictStatus,
     evaluate_oracle,
 )
-from krineon.store import CampaignStore
+from krineon.store import CampaignStore, list_nodes
 
 _COV_LINE_RE = re.compile(r"\bcov:\s*(\d+)\b")
+_EXEC_LINE_RE = re.compile(r"^#(\d+)[:\s]", re.MULTILINE)
+_MEMORY_ORACLES = frozenset({OracleId.ASAN_FAULT, OracleId.UBSAN_FAULT})
+_BOUNDARY_ORACLES = frozenset(
+    {OracleId.NATIVE_PATH_ESCAPE, OracleId.NATIVE_INTEGRITY_BYPASS, OracleId.NATIVE_COMMAND_EXEC}
+)
+_MAX_CORPUS_FILES = 20_000
+_MAX_TRIAGE_PER_ROUND = 256
+_TRIAGE_WORKERS = 4
+_MAX_SUBMISSIONS_PER_ROUND = 8
+_MIN_USEFUL_EXECUTIONS = 100
 _ASCII_TOKEN_RE = re.compile(rb'"([A-Za-z0-9_:/.-]{3,20})"')
 _SEED_SOURCE_SUFFIXES = frozenset(
     {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts"}
@@ -59,7 +78,7 @@ def probe_compiler_backends() -> dict[str, dict[str, Any]]:
         "libfuzzer": {
             "available": bool(clangxx or clang),
             "compiler": clangxx or clang,
-            "flags": ["-fsanitize=fuzzer,address,undefined", "-fsanitize-coverage=trace-cmp"],
+            "flags": ["-fsanitize=fuzzer-no-link", "-fsanitize=address|undefined (selected by oracle)"],
         },
         "aflpp": {
             "available": bool(afl),
@@ -76,12 +95,19 @@ def probe_compiler_backends() -> dict[str, dict[str, Any]]:
     }
 
 
-def extract_seed_tokens(source_root: Path, *, max_tokens: int = 48) -> list[bytes]:
-    """Harvest short literal tokens from clean-room source files as dictionary/seed hints."""
+def extract_seed_tokens(
+    source_root: Path,
+    *,
+    max_tokens: int = 48,
+    priority_files: list[str] | None = None,
+) -> list[bytes]:
+    """Harvest short literal tokens from clean-room source files, ``priority_files`` first."""
     tokens: list[bytes] = []
     seen: set[bytes] = set()
     root = source_root.expanduser().resolve()
-    for path in sorted(root.rglob("*")):
+    rank = {rel: idx for idx, rel in enumerate(priority_files or [])}
+    ordered = sorted(root.rglob("*"), key=lambda p: (rank.get(p.relative_to(root).as_posix(), len(rank)), p))
+    for path in ordered:
         if len(tokens) >= max_tokens:
             break
         if not path.is_file() or path.is_symlink():
@@ -105,152 +131,206 @@ def extract_seed_tokens(source_root: Path, *, max_tokens: int = 48) -> list[byte
     return tokens
 
 
-def _parse_max_coverage(stderr_text: str) -> int:
-    values = [int(m.group(1)) for m in _COV_LINE_RE.finditer(stderr_text)]
-    return max(values) if values else 0
+@dataclass
+class _TargetState:
+    """Per-target hunting state that persists across rounds."""
+
+    spec: TargetSpec
+    work_dir: Path
+    fuzz: FuzzBuild = field(default_factory=FuzzBuild)
+    tokens: list[bytes] = field(default_factory=list)
+    lead_files: list[str] = field(default_factory=list)
+    mutation_src: Path | None = None
+    mutation_binary: Path | None = None
+    mutation_error: str = ""
+    corpus_digests: dict[str, str] = field(default_factory=dict)  # file name -> CAS digest
+    processed_artifacts: set[str] = field(default_factory=set)
+    signatures: set[str] = field(default_factory=set)
+    pending: list[tuple[bytes, str]] = field(default_factory=list)  # triaged, not yet verified
+    best_cov: int = 0
+
+    @property
+    def corpus_dir(self) -> Path:
+        return self.work_dir / "corpus"
+
+    @property
+    def crash_dir(self) -> Path:
+        return self.work_dir / "crashes"
 
 
-def _c_escape(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"', '\\"')
+def _corpus_node_id(spec_id: str) -> str:
+    return f"OBS-CORPUS-{hashlib.sha256(spec_id.encode('utf-8')).hexdigest()[:16]}"
 
 
-def _compile_native_libfuzzer(spec: TargetSpec, work_dir: Path) -> Path | None:
-    """Compile a libFuzzer harness for C/C++ GIT_BUILD targets (stdin OR file ingress)."""
-    if spec.kind != TargetKind.GIT_BUILD or spec.ingress.kind not in {"stdin", "file"}:
-        return None
-    src_root = Path(spec.source_uri).expanduser().resolve()
-    if not src_root.is_dir():
-        return None
+def _load_corpus(store: CampaignStore, spec_id: str) -> list[bytes]:
+    """Load the corpus retained by earlier hunts of the same target."""
+    row = store.conn.execute(
+        "SELECT blob_sha256 FROM nodes WHERE id = ?", (_corpus_node_id(spec_id),)
+    ).fetchone()
+    if row is None or not row[0]:
+        return []
+    blobs: list[bytes] = []
+    try:
+        for digest in json.loads(store.get_blob(str(row[0])).decode("utf-8"))[:_MAX_CORPUS_FILES]:
+            blobs.append(store.get_blob(str(digest)))
+    except (OSError, ValueError, KeyError):
+        pass  # a pruned blob only costs seeds
+    return blobs
 
-    c_sources: list[Path] = []
-    cpp_sources: list[Path] = []
-    for path in sorted(src_root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(src_root)
-        if is_cleanroom_excluded(rel, exclude_markdown=True):
-            continue
-        if "test" in path.stem.lower() or "tests" in rel.parts:
-            continue
-        suf = path.suffix.lower()
-        if suf == ".c":
-            c_sources.append(path)
-        elif suf in {".cc", ".cpp", ".cxx"}:
-            cpp_sources.append(path)
 
-    sources = c_sources + cpp_sources
-    if not sources:
-        return None
-
-    is_cpp = bool(cpp_sources)
-    compiler = shutil.which("clang++" if is_cpp else "clang")
-    if not compiler:
-        return None
-
-    # Harvest semantic compiler flags from compile_commands.json if present
-    extra_flags: list[str] = []
-    comp_db = src_root / "compile_commands.json"
-    if comp_db.is_file():
-        seen_flags: set[str] = set()
-        for src_file in sources:
-            entry = find_compile_entry(comp_db, src_file)
-            if entry is not None:
-                for flag in extract_semantic_flags(entry, src_file):
-                    if flag not in seen_flags:
-                        seen_flags.add(flag)
-                        extra_flags.append(flag)
-
-    extern_decl = (
-        'extern "C" int krineon_target_main(int argc, char **argv);'
-        if is_cpp
-        else "int krineon_target_main(int argc, char **argv);"
-    )
-    fuzzer_sig = (
-        'extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)'
-        if is_cpp
-        else "int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)"
+def _save_corpus(store: CampaignStore, state: _TargetState) -> None:
+    for item in sorted(state.corpus_dir.iterdir()):
+        if item.is_file() and item.name not in state.corpus_digests:
+            state.corpus_digests[item.name] = store.put_blob(item.read_bytes())
+    digests = sorted(set(state.corpus_digests.values()))[:_MAX_CORPUS_FILES]
+    manifest = store.put_blob(json.dumps(digests).encode("utf-8"), media_type="application/json")
+    store.upsert_node(
+        _corpus_node_id(state.spec.spec_id),
+        "observation",
+        fingerprint=manifest,
+        payload={"category": "hunt_corpus", "specId": state.spec.spec_id, "entries": len(digests)},
+        blob_sha256=manifest,
     )
 
-    static_argv_entries = [f'"{_c_escape(tok)}"' for tok in spec.ingress.argv]
-    driver_ext = ".cpp" if is_cpp else ".c"
-    driver_src = work_dir / f"krineon_fuzz_driver{driver_ext}"
 
-    if spec.ingress.kind == "stdin":
-        argv_init = ", ".join(['"target"', *static_argv_entries, "NULL"])
-        argc_val = 1 + len(static_argv_entries)
-        driver_src.write_text(
-            "#include <stddef.h>\n"
-            "#include <stdint.h>\n"
-            "#include <stdio.h>\n"
-            "#include <unistd.h>\n"
-            f"{extern_decl}\n"
-            f"{fuzzer_sig} {{\n"
-            "    if (size == 0 || size > 4096) return 0;\n"
-            "    int fds[2];\n"
-            "    if (pipe(fds) != 0) return 0;\n"
-            "    ssize_t ignored = write(fds[1], data, size);\n"
-            "    (void)ignored;\n"
-            "    close(fds[1]);\n"
-            "    int saved_in = dup(STDIN_FILENO);\n"
-            "    dup2(fds[0], STDIN_FILENO);\n"
-            "    close(fds[0]);\n"
-            "    setvbuf(stdin, NULL, _IONBF, 0);\n"
-            "    clearerr(stdin);\n"
-            f"    const char *cargv[] = {{ {argv_init} }};\n"
-            f"    (void)krineon_target_main({argc_val}, (char **)cargv);\n"
-            "    if (saved_in >= 0) {\n"
-            "        dup2(saved_in, STDIN_FILENO);\n"
-            "        close(saved_in);\n"
-            "    }\n"
-            "    return 0;\n"
-            "}\n",
-            encoding="utf-8",
-        )
-    else:
-        argv_init = ", ".join(['"target"', *static_argv_entries, "tmpl", "NULL"])
-        argc_val = 2 + len(static_argv_entries)
-        driver_src.write_text(
-            "#include <stddef.h>\n"
-            "#include <stdint.h>\n"
-            "#include <stdio.h>\n"
-            "#include <stdlib.h>\n"
-            "#include <unistd.h>\n"
-            f"{extern_decl}\n"
-            f"{fuzzer_sig} {{\n"
-            "    if (size == 0 || size > 65536) return 0;\n"
-            '    char tmpl[] = "/tmp/krineon_fuzz_XXXXXX";\n'
-            "    int fd = mkstemp(tmpl);\n"
-            "    if (fd < 0) return 0;\n"
-            "    ssize_t ignored = write(fd, data, size);\n"
-            "    (void)ignored;\n"
-            "    close(fd);\n"
-            f"    const char *cargv[] = {{ {argv_init} }};\n"
-            f"    (void)krineon_target_main({argc_val}, (char **)cargv);\n"
-            "    unlink(tmpl);\n"
-            "    return 0;\n"
-            "}\n",
-            encoding="utf-8",
-        )
+def _lead_files(store: CampaignStore, source_root: Path) -> list[str]:
+    """Source files named by recorded leads, highest priority first."""
+    ranked: dict[str, int] = {}
+    for node in list_nodes(store.conn, kind="lead"):
+        payload = node.get("payload") or {}
+        rel = str(payload.get("filePath") or "")
+        if Path(rel).suffix.lower() not in _SEED_SOURCE_SUFFIXES or not (source_root / rel).is_file():
+            continue
+        try:
+            priority = int(payload.get("priority") or 100)  # analyst leads carry no score: rank them first
+        except (TypeError, ValueError):
+            priority = 100
+        ranked[rel] = max(priority, ranked.get(rel, 0))
+    return sorted(ranked, key=lambda rel: (-ranked[rel], rel))
 
-    out_bin = work_dir / "fuzzer_bin"
+
+def _prepare_target(
+    store: CampaignStore,
+    kernel: ProofKernel,
+    spec: TargetSpec,
+    oracle_id: OracleId,
+    work_dir: Path,
+) -> _TargetState:
+    state = _TargetState(spec=spec, work_dir=work_dir)
+    state.corpus_dir.mkdir(parents=True)
+    state.crash_dir.mkdir()
+    source_root = Path(spec.source_uri)
+    if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir():
+        state.lead_files = _lead_files(store, source_root)
+        state.tokens = extract_seed_tokens(source_root, max_tokens=256, priority_files=state.lead_files)
+    if oracle_id in _MEMORY_ORACLES:
+        state.fuzz = build_fuzzer(spec, kernel, oracle_id, work_dir / "fuzz")
+    if state.fuzz.binary is not None:
+        seeds = [spec.benign_baseline or b"ok\n", *_load_corpus(store, spec.spec_id)]
+        for blob in seeds:
+            name = hashlib.sha1(blob, usedforsecurity=False).hexdigest()  # libFuzzer's own naming
+            (state.corpus_dir / name).write_bytes(blob)
+        return state
+
+    # Mutation fallback: build the pinned target once and reuse it for every round.
+    src, out = work_dir / "ts-src", work_dir / "ts-out"
+    try:
+        if spec.kind == TargetKind.GIT_BUILD:
+            kernel._materialize_source(spec, src)
+            state.mutation_binary = kernel._run_build(spec, src, out)
+        else:
+            src.mkdir()
+        state.mutation_src = src
+    except Exception as exc:  # reported to the caller, never swallowed
+        state.mutation_error = f"target could not be built: {exc}"
+    return state
+
+
+def _fuzz_round(state: _TargetState, *, seconds: int, workers: int, max_len: int | None) -> dict[str, Any]:
+    """Run one fork-mode libFuzzer round on the target's persistent corpus."""
+    assert state.fuzz.binary is not None
+    corpus_files = [p for p in state.corpus_dir.iterdir() if p.is_file()]
+    largest = max((p.stat().st_size for p in corpus_files), default=0)
+    length = min(MAX_INPUT_BYTES, max_len if max_len else max(4096, largest))
     cmd = [
-        compiler,
-        "-O1",
-        "-g",
-        "-Dmain=krineon_target_main",
-        "-fsanitize=fuzzer,address,undefined",
-        "-fsanitize-coverage=trace-cmp",
-        f"-I{src_root}",
-        *extra_flags,
-        *(str(p) for p in sources),
-        str(driver_src),
-        "-o",
-        str(out_bin),
+        str(state.fuzz.binary),
+        str(state.corpus_dir),
+        f"-artifact_prefix={state.crash_dir}/",
+        f"-max_total_time={seconds}",
+        f"-max_len={length}",
+        f"-fork={max(1, workers)}",
+        "-ignore_crashes=1",
+        "-ignore_timeouts=1",
+        "-ignore_ooms=1",
+        "-timeout=2",
+        "-use_value_profile=1",
+        "-detect_leaks=0",
+        "-close_fd_mask=3",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=90)
-    if proc.returncode != 0 or not out_bin.is_file():
-        return None
-    return out_bin
+    if state.tokens:
+        dict_path = state.work_dir / "tokens.dict"
+        dict_path.write_text(
+            "".join(f'tok{i}="{t.decode("latin1")}"\n' for i, t in enumerate(state.tokens)), encoding="utf-8"
+        )
+        cmd.append(f"-dict={dict_path}")
+    scratch = state.work_dir / "cwd"
+    scratch.mkdir(exist_ok=True)
+    _, log = run_group(
+        cmd,
+        cwd=scratch,
+        env=fuzz_env(state.work_dir),
+        timeout=seconds + 15,
+        log_path=state.work_dir / "fuzz.log",
+    )
+    return {
+        "maxCov": max((int(v) for v in _COV_LINE_RE.findall(log)), default=0),
+        "executions": max((int(v) for v in _EXEC_LINE_RE.findall(log)), default=0),
+        "seedCorpusFiles": len(corpus_files),
+        "maxLen": length,
+        "logTail": " ".join(log.split())[-300:],
+    }
+
+
+def _collect_witnesses(
+    store: CampaignStore, state: _TargetState, oracle_id: OracleId
+) -> tuple[list[tuple[bytes, str]], dict[str, int]]:
+    """Triage new artifacts; return one witness per new signature plus counts of the rest."""
+    counts: dict[str, int] = {}
+    binary = state.fuzz.binary
+    assert binary is not None
+    fresh = [p for p in state.crash_dir.iterdir() if p.is_file() and p.name not in state.processed_artifacts]
+    crashes = sorted((p for p in fresh if p.name.startswith("crash-")), key=lambda p: (p.stat().st_size, p.name))
+    for path in fresh:
+        if path not in crashes:  # timeout-*, oom-*, slow-unit-*: leads, not oracle witnesses
+            label = path.name.rsplit("-", 1)[0]
+            counts[label] = counts.get(label, 0) + 1
+            state.processed_artifacts.add(path.name)
+            store.put_blob(path.read_bytes())
+    # One shallow bug can produce hundreds of small duplicates: alternate small and large inputs
+    # so the triage cap cannot starve a bug that needs a longer input.
+    half = (len(crashes) + 1) // 2
+    ordered = [p for pair in zip(crashes[:half], reversed(crashes[half:])) for p in pair]
+    ordered += crashes[len(ordered) // 2 : half]
+    batch = ordered[:_MAX_TRIAGE_PER_ROUND]
+    with ThreadPoolExecutor(_TRIAGE_WORKERS) as pool:
+        signatures = list(pool.map(lambda p: triage_crash(binary, p, state.work_dir), batch))
+    for path, signature in zip(batch, signatures):
+        state.processed_artifacts.add(path.name)
+        raw = path.read_bytes()
+        if signature.kind != oracle_id.value:
+            label = signature.key if signature.kind == "other" else signature.kind
+            counts[label] = counts.get(label, 0) + 1
+            store.put_blob(raw)
+        elif signature.key in state.signatures:
+            counts["duplicate"] = counts.get("duplicate", 0) + 1
+        else:
+            state.signatures.add(signature.key)
+            state.pending.append((raw, signature.key))
+    if len(crashes) > len(batch):
+        counts["untriaged"] = len(crashes) - len(batch)
+    witnesses = state.pending[:_MAX_SUBMISSIONS_PER_ROUND]
+    state.pending = state.pending[_MAX_SUBMISSIONS_PER_ROUND:]
+    return witnesses, counts
 
 
 def _generate_structured_candidates(
@@ -302,70 +382,46 @@ def _generate_structured_candidates(
 
 
 def _run_targetspec_mutation_round(
-    spec: TargetSpec,
+    state: _TargetState,
     kernel: ProofKernel,
     oracle_id: OracleId,
     *,
-    tokens: list[bytes],
     round_idx: int,
-    work_dir: Path,
     deadline: float,
-) -> tuple[list[bytes], list[bytes]]:
-    """Fallback hunter for Rust/Go/C++ targets built via TargetSpec.build_command + buildEnv."""
+) -> tuple[list[bytes], list[bytes], str]:
+    """Fallback hunter for Rust/Go/boundary targets built via TargetSpec.build_command + buildEnv."""
+    spec = state.spec
+    if state.mutation_error or state.mutation_src is None:
+        return [], [], state.mutation_error or "target was not built"
     driver = kernel.drivers.get(spec.kind)
     if driver is None:
-        return [], []
-    src_dir = work_dir / "src"
-    out_dir = work_dir / "out"
-    binary_path: Path | None = None
-    if spec.kind == TargetKind.GIT_BUILD:
-        try:
-            kernel._materialize_source(spec, src_dir)
-            binary_path = kernel._run_build(spec, src_dir, out_dir)
-        except Exception:
-            return [], []
-    else:
-        src_dir.mkdir(parents=True, exist_ok=True)
-
-    observe_boundary = oracle_id in {
-        OracleId.NATIVE_PATH_ESCAPE,
-        OracleId.NATIVE_INTEGRITY_BYPASS,
-        OracleId.NATIVE_COMMAND_EXEC,
-    }
-    observe_cmd = oracle_id == OracleId.NATIVE_COMMAND_EXEC
-    candidates = _generate_structured_candidates(
-        spec.benign_baseline,
-        tokens,
-        oracle_id=oracle_id,
-        round_idx=round_idx,
-    )
+        return [], [], f"no driver registered for {spec.kind.value}"
     tried: list[bytes] = []
-    hits: list[bytes] = []
-    for cand in candidates:
+    for cand in _generate_structured_candidates(
+        spec.benign_baseline, state.tokens, oracle_id=oracle_id, round_idx=round_idx
+    ):
         if time.monotonic() >= deadline:
             break
         tried.append(cand)
-        nonce = f"{round_idx:08x}{len(tried):08x}"
         try:
             tel = driver.execute(
                 ExecutionRequest(
                     target_spec=spec,
-                    work_dir=src_dir,
-                    binary_path=binary_path,
+                    work_dir=state.mutation_src,
+                    binary_path=state.mutation_binary,
                     witness_bytes=cand,
-                    nonce_hex=nonce,
+                    nonce_hex=f"{round_idx:08x}{len(tried):08x}",
                     timeout_seconds=min(5.0, max(1.0, deadline - time.monotonic())),
                     observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
-                    observe_boundary=observe_boundary,
-                    observe_command_exec=observe_cmd,
+                    observe_boundary=oracle_id in _BOUNDARY_ORACLES,
+                    observe_command_exec=oracle_id == OracleId.NATIVE_COMMAND_EXEC,
                 )
             )
-        except Exception:
-            break
+        except Exception as exc:  # reported to the caller, never swallowed
+            return tried, [], f"target could not be executed: {exc}"
         if evaluate_oracle(oracle_id, tel).violated:
-            hits.append(cand)
-            break
-    return tried, hits
+            return tried, [cand], ""
+    return tried, [], ""
 
 
 def run_budgeted_hunt(
@@ -377,121 +433,78 @@ def run_budgeted_hunt(
     budget_minutes: float = 0.25,
     max_rounds: int = 3,
     require_sandbox: bool | None = None,
+    max_len: int | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Run continuous budgeted compiler-native fuzzing across targets with plateau rotation."""
     started = time.monotonic()
-    deadline = started + max(2.0, float(budget_minutes) * 60.0)
-    backends = probe_compiler_backends()
-
-    if not spec_ids:
-        return {
-            "stage": "hunt",
-            "backends": backends,
-            "roundsCompleted": 0,
-            "corpusBlobsStored": 0,
-            "witnessesSubmitted": 0,
-            "confirmedVerdicts": [],
-            "elapsedSeconds": 0.0,
-        }
+    budget_left = max(2.0, float(budget_minutes) * 60.0)
+    total_rounds = max(1, int(max_rounds))
 
     confirmed_verdicts: list[dict[str, Any]] = []
     corpus_digests: set[str] = set()
     witness_digests: set[str] = set()
     round_history: list[dict[str, Any]] = []
-    last_cov_by_spec: dict[str, int] = {}
+    warnings: list[str] = []
+    states: dict[str, _TargetState] = {}
     spec_cursor = 0
-    is_memory_oracle = oracle_id in {OracleId.ASAN_FAULT, OracleId.UBSAN_FAULT}
+
+    def _warn(message: str) -> None:
+        if message not in warnings:
+            warnings.append(message)
 
     with tempfile.TemporaryDirectory(prefix="krineon-hunt-") as tmp:
-        work_root = Path(tmp)
-        compiled_cache: dict[str, Path | None] = {}
-
-        for round_idx in range(1, max(1, int(max_rounds)) + 1):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5:
+        for round_idx in range(1, total_rounds + 1 if spec_ids else 1):
+            if budget_left <= 0.5:
                 break
-
             spec_id = spec_ids[spec_cursor % len(spec_ids)]
-            spec = kernel.registry.get(spec_id)
-            round_dir = work_root / f"round-{round_idx}-{spec_id}"
-            corpus_dir = round_dir / "corpus"
-            crash_dir = round_dir / "crashes"
-            corpus_dir.mkdir(parents=True, exist_ok=True)
-            crash_dir.mkdir(parents=True, exist_ok=True)
-
-            # Seed corpus from benign baseline + clean-room source literal tokens
-            (corpus_dir / "seed-baseline").write_bytes(spec.benign_baseline or b"ok\n")
-            tokens: list[bytes] = []
-            if spec.kind == TargetKind.GIT_BUILD and Path(spec.source_uri).is_dir():
-                tokens = extract_seed_tokens(Path(spec.source_uri))
-            dict_path: Path | None = None
-            if tokens:
-                dict_path = round_dir / "tokens.dict"
-                dict_path.write_text(
-                    "\n".join(f'tok{i}="{t.decode("latin1")}"' for i, t in enumerate(tokens)) + "\n",
-                    encoding="utf-8",
+            if spec_id not in states:
+                states[spec_id] = _prepare_target(
+                    store, kernel, kernel.registry.get(spec_id), oracle_id, Path(tmp) / f"target-{len(states)}"
                 )
+                if oracle_id in _MEMORY_ORACLES and states[spec_id].fuzz.binary is None:
+                    _warn(
+                        f"{spec_id}: no coverage-guided fuzzer, using a few blind mutations instead "
+                        f"({'; '.join(states[spec_id].fuzz.reasons)})"
+                    )
+            state = states[spec_id]
+            entry: dict[str, Any] = {"round": round_idx, "specId": spec_id}
+            share = max(1.0, budget_left / (total_rounds - round_idx + 1))
+            search_started = time.monotonic()
+            witnesses: list[tuple[bytes, str]]
 
-            if is_memory_oracle and spec_id not in compiled_cache:
-                bin_dir = work_root / f"bin-{spec_id}"
-                bin_dir.mkdir(parents=True, exist_ok=True)
-                compiled_cache[spec_id] = _compile_native_libfuzzer(spec, bin_dir)
-
-            fuzzer_bin = compiled_cache.get(spec_id) if is_memory_oracle else None
-            candidate_witnesses: list[bytes] = []
-            driver_mode = "libfuzzer"
-            max_cov = 0
-
-            if fuzzer_bin is not None:
-                per_round_sec = max(1, min(int(remaining), max(2, int((budget_minutes * 60.0) / max(1, max_rounds)))))
-                cmd = [
-                    str(fuzzer_bin),
-                    str(corpus_dir),
-                    f"-artifact_prefix={crash_dir}/",
-                    f"-max_total_time={per_round_sec}",
-                    "-use_value_profile=1",
-                    "-max_len=256",
-                ]
-                if dict_path is not None:
-                    cmd.append(f"-dict={dict_path}")
-
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=per_round_sec + 20,
-                )
-                max_cov = _parse_max_coverage(proc.stderr)
-                for item in sorted(corpus_dir.iterdir()):
-                    if item.is_file():
-                        corpus_digests.add(store.put_blob(item.read_bytes()))
-                for artifact in sorted(crash_dir.iterdir()):
-                    if artifact.is_file():
-                        candidate_witnesses.append(artifact.read_bytes())
+            if state.fuzz.binary is not None:
+                stats = _fuzz_round(state, seconds=max(1, int(share)), workers=workers, max_len=max_len)
+                budget_left -= time.monotonic() - search_started
+                log_tail = stats.pop("logTail")
+                entry.update(driverMode="libfuzzer", buildStrategy=state.fuzz.strategy, **stats)
+                if state.fuzz.reasons:
+                    entry["buildNotes"] = state.fuzz.reasons
+                if stats["executions"] < _MIN_USEFUL_EXECUTIONS:
+                    _warn(f"{spec_id}: round executed only {stats['executions']} inputs: {log_tail}")
+                _save_corpus(store, state)
+                corpus_digests.update(state.corpus_digests.values())
+                witnesses, entry["otherArtifacts"] = _collect_witnesses(store, state, oracle_id)
             else:
-                driver_mode = "targetspec-mutation"
-                tried, hits = _run_targetspec_mutation_round(
-                    spec,
-                    kernel,
-                    oracle_id,
-                    tokens=tokens,
-                    round_idx=round_idx,
-                    work_dir=round_dir / "ts-run",
-                    deadline=min(deadline, time.monotonic() + max(2.0, remaining / max(1, max_rounds - round_idx + 1))),
+                tried, hits, error = _run_targetspec_mutation_round(
+                    state, kernel, oracle_id, round_idx=round_idx, deadline=search_started + max(2.0, share)
                 )
-                max_cov = len(tried)
-                for blob in tried:
-                    corpus_digests.add(store.put_blob(blob))
-                candidate_witnesses.extend(hits)
+                budget_left -= time.monotonic() - search_started
+                entry.update(driverMode="targetspec-mutation", maxCov=0, executions=len(tried))
+                if state.fuzz.reasons:
+                    entry["fallbackReasons"] = state.fuzz.reasons
+                if error:
+                    entry["error"] = error
+                    _warn(f"{spec_id}: {error}")
+                corpus_digests.update(store.put_blob(blob) for blob in tried)
+                witnesses = [(blob, "") for blob in hits]
 
-            prev_cov = last_cov_by_spec.get(spec_id, 0)
-            plateau = max_cov <= prev_cov and round_idx > 1
-            last_cov_by_spec[spec_id] = max(prev_cov, max_cov)
+            plateau = entry["maxCov"] <= state.best_cov and round_idx > 1
+            state.best_cov = max(state.best_cov, entry["maxCov"])
 
             # Persist candidate witnesses in CAS and submit directly to ProofKernel
             round_confirmed = 0
-            for raw in candidate_witnesses:
+            for raw, signature in witnesses:
                 w_sha = store.put_blob(raw)
                 if w_sha in witness_digests:
                     continue
@@ -500,7 +513,12 @@ def run_budgeted_hunt(
                     f"WIT-{w_sha[:16]}",
                     "witness",
                     fingerprint=w_sha,
-                    payload={"specId": spec_id, "oracleId": oracle_id.value, "round": round_idx},
+                    payload={
+                        "specId": spec_id,
+                        "oracleId": oracle_id.value,
+                        "round": round_idx,
+                        "crashSignature": signature,
+                    },
                     blob_sha256=w_sha,
                 )
                 receipt = kernel.verify(
@@ -519,33 +537,41 @@ def run_budgeted_hunt(
                             "specId": spec_id,
                             "oracleId": oracle_id.value,
                             "witnessSha256": w_sha,
+                            "crashSignature": signature,
                             "proofTier": receipt.get("proofTier"),
                             "derivationSha256": receipt.get("derivationSha256"),
                         }
                     )
+                else:
+                    entry.setdefault("unconfirmed", []).append(
+                        {"witnessSha256": w_sha, "status": receipt.get("status"), "reason": receipt.get("reason")}
+                    )
+                    if receipt.get("status") == VerdictStatus.NOT_VERIFIED.value:
+                        _warn(f"{spec_id}: a witness could not be verified: {str(receipt.get('reason'))[:300]}")
 
-            round_history.append(
-                {
-                    "round": round_idx,
-                    "specId": spec_id,
-                    "driverMode": driver_mode,
-                    "maxCov": max_cov,
-                    "plateauRotated": plateau,
-                    "confirmed": round_confirmed,
-                }
-            )
+            entry.update(plateauRotated=plateau, confirmed=round_confirmed)
+            round_history.append(entry)
             if plateau or round_confirmed > 0 or len(spec_ids) > 1:
                 spec_cursor += 1
             if round_confirmed > 0 and len(spec_ids) == 1:
                 break
 
+    for spec_id, state in states.items():
+        for raw, _ in state.pending:
+            store.put_blob(raw)
+        if state.pending:
+            _warn(f"{spec_id}: {len(state.pending)} distinct crashes were not verified, run more rounds")
+
     return {
         "stage": "hunt",
-        "backends": backends,
+        "backends": probe_compiler_backends(),
         "roundsCompleted": len(round_history),
         "rounds": round_history,
         "corpusBlobsStored": len(corpus_digests),
         "witnessesSubmitted": len(witness_digests),
         "confirmedVerdicts": confirmed_verdicts,
+        "leadFilesUsed": {sid: st.lead_files[:20] for sid, st in states.items() if st.lead_files},
+        "degraded": bool(warnings),
+        "warnings": warnings,
         "elapsedSeconds": round(time.monotonic() - started, 3),
     }
