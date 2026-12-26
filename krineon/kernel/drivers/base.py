@@ -432,6 +432,10 @@ class LocalNativeDriver(Driver):
             raise KernelError(f"target binary is absent: {request.binary_path}")
 
         ingress = request.target_spec.ingress
+        if ingress.kind == "http-server":
+            from krineon.kernel.drivers.server import execute_http_server  # imports this module
+
+            return execute_http_server(request)
         if ingress.kind not in {"stdin", "file", "protocol"}:
             raise KernelError(
                 f"LocalNativeDriver supports stdin/file/protocol ingress; got {ingress.kind!r}"

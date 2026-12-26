@@ -503,6 +503,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             patch_diff=patch_bytes,
             expected_spec_sha256=args.expected_spec_sha256,
             repetitions=int(args.repetitions),
+            min_violations=args.min_violations,
             requires_untrusted_code=bool(args.requires_untrusted_code),
             dev_server_only=bool(args.dev_server_only),
             notes=str(args.policy_notes or ""),
@@ -517,6 +518,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             patch_diff=patch_bytes,
             expected_spec_sha256=args.expected_spec_sha256,
             repetitions=int(args.repetitions),
+            min_violations=args.min_violations,
             requires_untrusted_code=bool(args.requires_untrusted_code),
             dev_server_only=bool(args.dev_server_only),
             notes=str(args.policy_notes or ""),
@@ -1004,6 +1006,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--socket", type=Path)
     p_ver.add_argument("--expected-spec-sha256")
     p_ver.add_argument("--repetitions", type=int, default=2)
+    p_ver.add_argument(
+        "--min-violations", type=int, help="confirm an intermittent bug when at least this many of --repetitions runs trigger"
+    )
     p_ver.add_argument("--timeout", type=float, default=15.0)
     p_ver.add_argument("--file-path", default="")
     p_ver.add_argument("--start-line", type=int)

@@ -103,6 +103,9 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                         raise ValueError("patchDiffBase64 must be a non-empty base64 string")
                     patch_bytes = base64.b64decode(patch_b64.encode("ascii"), validate=True)
                 repetitions = int(req.get("repetitions", 2))
+                min_violations = req.get("minViolations")
+                if min_violations is not None:
+                    min_violations = int(min_violations)
                 require_sandbox = req.get("requireSandbox")
                 if require_sandbox is not None:
                     require_sandbox = bool(require_sandbox)
@@ -116,6 +119,7 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                     witness_bytes,
                     patch_diff=patch_bytes,
                     repetitions=repetitions,
+                    min_violations=min_violations,
                     expected_spec_sha256=expected_sha,
                     require_sandbox=require_sandbox,
                     trust_boundary_override=self._effective_trust_boundary(peer_uid),
@@ -185,6 +189,7 @@ class VerifyAttestClient:
         *,
         patch_diff: bytes | None = None,
         repetitions: int = 2,
+        min_violations: int | None = None,
         expected_spec_sha256: str | None = None,
         require_sandbox: bool | None = None,
         requires_untrusted_code: bool = False,
@@ -198,6 +203,8 @@ class VerifyAttestClient:
             "witnessBase64": base64.b64encode(witness_bytes).decode("ascii"),
             "repetitions": repetitions,
         }
+        if min_violations is not None:
+            req["minViolations"] = min_violations
         if expected_spec_sha256 is not None:
             req["expectedSpecSha256"] = expected_spec_sha256
         if patch_diff is not None:

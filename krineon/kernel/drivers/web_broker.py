@@ -21,6 +21,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from krineon.kernel.drivers.base import Driver, ExecutionRequest, SandboxUnavailableError
+from krineon.kernel.drivers.http_lab import (
+    CHECK_KEYS,
+    HttpReply,
+    browser_renderer,
+    build_request,
+    exchange,
+    run_checks,
+    tcp_connector,
+)
 from krineon.kernel.oracles import RawTelemetry
 from krineon.kernel.spec import KernelError, TargetKind
 
@@ -29,6 +38,7 @@ _GENERIC_SECRET_PATTERNS = (
     re.compile(r"(?i)((?:cookie|set-cookie)\s*:\s*)[^\r\n]{8,}"),
     re.compile(r"(?i)((?:api[_-]?key|client[_-]?secret|access[_-]?token|session[_-]?token)\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{8,}"),
 )
+_BROKER_HEADERS = frozenset({"authorization", "cookie", "host", "content-length", "transfer-encoding", "connection"})
 _ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
@@ -382,8 +392,9 @@ class WebBrokerDriver(Driver):
                 )
                 owner_state_before = redact_secrets(raw_before, all_secrets)
 
-            actor_steps = plan.get("actorSteps")
-            if not isinstance(actor_steps, list) or not actor_steps:
+            has_checks = any(plan.get(key) for key in CHECK_KEYS)
+            actor_steps = plan.get("actorSteps") or ([] if has_checks else None)
+            if not isinstance(actor_steps, list) or not (actor_steps or has_checks):
                 raise KernelError("web witness requires non-empty actorSteps list")
             for step in actor_steps:
                 _budget_check()
@@ -412,6 +423,38 @@ class WebBrokerDriver(Driver):
                 )
                 owner_state_after = redact_secrets(raw_after, all_secrets)
 
+            checks: dict[str, Any] = {}
+            if has_checks:
+                origin = urllib.parse.urlsplit(base_origin)
+                tls = origin.scheme == "https"
+                connect = tcp_connector(origin.hostname or "", origin.port or (443 if tls else 80), tls=tls)
+
+                def _send(step: dict[str, Any], principal: str) -> HttpReply:
+                    _budget_check()
+                    own = step.get("headers") if isinstance(step.get("headers"), dict) else {}
+                    # Credentials, routing and framing stay under broker control
+                    kept = {k: v for k, v in own.items() if str(k).lower() not in _BROKER_HEADERS}
+                    creds = self._build_session(scope, self.vault.get(principal))[1] if principal else {}
+                    method, path, raw = build_request(
+                        {**step, "headers": kept},
+                        {**replacements, **(step.get("__tokens__") or {})},
+                        host=origin.netloc,
+                        extra_headers=creds,
+                    )
+                    scope.validate_request(method, f"{origin.scheme}://{origin.netloc}{path}")
+                    reply = exchange(connect, raw, method=method, timeout=request.timeout_seconds)
+                    if reply.error.startswith("connect"):
+                        raise SandboxUnavailableError(f"web target unreachable: {reply.error}")
+                    return reply
+
+                checks = run_checks(
+                    plan,
+                    _send,
+                    canary=verifier_canary,
+                    tokens=replacements,
+                    render=browser_renderer(_send) if plan.get("xssCheck") else None,
+                )
+
             if oob_ctx is not None:
                 oob_receipts = [
                     {k: redact_secrets(v, all_secrets) for k, v in item.items()}
@@ -434,6 +477,7 @@ class WebBrokerDriver(Driver):
             "oobReceipts": oob_receipts,
             "requestsDispatched": request_count,
             "redacted": True,
+            **checks,
         }
         return RawTelemetry(
             exit_code=0,

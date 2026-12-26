@@ -599,7 +599,8 @@ def check_finding_exclusions(
                                 f"webContract.allowedPathPrefixes includes dev-server-only route {prefix!r}",
                             )
 
-        if str(spec_dict.get("kind") or "") == "web-contract":
+        ingress_kind = str((spec_dict.get("ingress") or {}).get("kind") or "")
+        if str(spec_dict.get("kind") or "") == "web-contract" or ingress_kind == "http-server":
             for hit in _check_web_witness_exclusions(witness_bytes):
                 _add_reason(reasons, seen, RejectionCode(hit["code"]), hit["detail"])
 

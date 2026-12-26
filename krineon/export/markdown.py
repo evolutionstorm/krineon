@@ -120,6 +120,11 @@ def render_markdown(
                 f"- **Receipt Blob SHA-256:** `{verdict['receiptBlobSha256']}`",
                 f"- **Patch Verification:** {patch_summary}",
             ]
+            reproduction = (receipt.get("differentialMatrix") or {}).get("reproduction")
+            if isinstance(reproduction, dict):
+                section.append(
+                    f"- **Reproduction:** triggered in {reproduction.get('violations')} of {reproduction.get('runs')} runs"
+                )
             witness_runs = (receipt.get("differentialMatrix") or {}).get("witnessRuns") or []
             if witness_runs and isinstance(witness_runs[0], dict):
                 run_details = witness_runs[0].get("details") or {}

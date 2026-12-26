@@ -67,7 +67,8 @@ def _abnormal_termination(telemetry: RawTelemetry) -> bool:
         return True
     if telemetry.exit_code is not None and telemetry.exit_code != 0:
         return True
-    return False
+    # A forking server outlives the worker that died, and the Kernel stops it afterwards.
+    return telemetry.exit_code is None and telemetry.web_observations.get("serverSession") is True
 
 
 def _eval_asan_fault(telemetry: RawTelemetry) -> OracleEvaluation:
@@ -544,6 +545,74 @@ def _eval_native_command_exec(telemetry: RawTelemetry) -> OracleEvaluation:
     )
 
 
+def _eval_web_server_rce(telemetry: RawTelemetry) -> OracleEvaluation:
+    web = telemetry.web_observations
+    if web.get("serverSession") is not True:
+        return OracleEvaluation(False, "web-server-rce requires a verifier-started http-server target")
+    result = _eval_native_command_exec(telemetry)
+    if not result.violated:
+        return result
+    return OracleEvaluation(
+        True, "web-server-rce", {**result.details, "source": "http-server-exec-canary", "stepStatuses": web.get("stepStatuses")}
+    )
+
+
+def _check(telemetry: RawTelemetry, key: str) -> dict[str, Any] | None:
+    web = telemetry.web_observations
+    section = web.get(key)
+    return section if web.get("brokerOwned") is True and isinstance(section, dict) else None
+
+
+def _eval_web_dos(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "dosCheck")
+    if obs is None or telemetry.web_observations.get("serverSession") is not True:
+        return OracleEvaluation(False, "web-dos requires dosCheck on a verifier-started http-server target")
+    if obs.get("healthyBefore") is not True:
+        return OracleEvaluation(False, "server was not healthy before the attack")
+    if obs.get("recovered") is not False:
+        return OracleEvaluation(False, "server kept answering or recovered within the observation window")
+    return OracleEvaluation(True, "web-dos", {"source": "http-server-health", **obs})
+
+
+def _eval_web_cache_poisoning(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "cacheCheck")
+    if obs is None:
+        return OracleEvaluation(False, "web-cache-poisoning requires cacheCheck observations")
+    if int(obs.get("victimHits") or 0) < 2:
+        return OracleEvaluation(False, "clean victim requests did not repeatedly receive the poisoned canary")
+    if obs.get("otherKeyHit") is not False:
+        return OracleEvaluation(False, "canary is also served under an unrelated cache key: stored content, not a cache")
+    return OracleEvaluation(True, "web-cache-poisoning", {"source": "web-cache-victim", **obs})
+
+
+def _eval_web_request_smuggling(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "smuggleCheck")
+    if obs is None:
+        return OracleEvaluation(False, "web-request-smuggling requires smuggleCheck observations")
+    if int(obs.get("victimHits") or 0) < 1:
+        return OracleEvaluation(False, "no victim connection received the smuggled canary")
+    if obs.get("transient") is not True:
+        return OracleEvaluation(False, "canary persists across responses: stored content, not a smuggled request")
+    return OracleEvaluation(True, "web-request-smuggling", {"source": "web-victim-connection", **obs})
+
+
+def _eval_web_sql_injection(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "sqlCheck")
+    if obs is None:
+        return OracleEvaluation(False, "web-sql-injection requires sqlCheck observations")
+    trials = int(obs.get("trials") or 0)
+    if trials < 10 or obs.get("answered") != trials or obs.get("matched") != trials:
+        return OracleEvaluation(False, f"responses tracked {obs.get('matched')} of {trials} random SQL conditions")
+    return OracleEvaluation(True, "web-sql-injection", {"source": "web-sql-boolean-inference", **obs})
+
+
+def _eval_web_xss(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "xssCheck")
+    if obs is None or obs.get("executed") is not True:
+        return OracleEvaluation(False, "payload script did not execute in the verifier's browser")
+    return OracleEvaluation(True, "web-xss", {"source": "headless-browser", **obs})
+
+
 _DISPATCH = {
     OracleId.ASAN_FAULT: _eval_asan_fault,
     OracleId.UBSAN_FAULT: _eval_ubsan_fault,
@@ -556,6 +625,12 @@ _DISPATCH = {
     OracleId.WEB_CROSS_TENANT_READ: _eval_web_cross_tenant_read,
     OracleId.WEB_AUTHZ_MUTATION: _eval_web_authz_mutation,
     OracleId.WEB_SSRF_OOB: _eval_web_ssrf_oob,
+    OracleId.WEB_SERVER_RCE: _eval_web_server_rce,
+    OracleId.WEB_DOS: _eval_web_dos,
+    OracleId.WEB_CACHE_POISONING: _eval_web_cache_poisoning,
+    OracleId.WEB_REQUEST_SMUGGLING: _eval_web_request_smuggling,
+    OracleId.WEB_SQL_INJECTION: _eval_web_sql_injection,
+    OracleId.WEB_XSS: _eval_web_xss,
 }
 
 

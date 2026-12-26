@@ -31,6 +31,12 @@ _ORACLE_RULE_DESCRIPTIONS: dict[str, str] = {
     "web-cross-tenant-read": "Cross-tenant record disclosure verified with verifier-generated canary.",
     "web-authz-mutation": "Unauthorized cross-tenant state mutation verified across isolated sessions.",
     "web-ssrf-oob": "Out-of-band server callback verified with fresh verifier nonce.",
+    "web-server-rce": "HTTP request made a disposable server execute a verifier-owned canary command.",
+    "web-dos": "A few requests stopped a healthy disposable server from answering its pinned health check.",
+    "web-cache-poisoning": "Clean victim requests repeatedly received a verifier canary cached from another request.",
+    "web-request-smuggling": "A verifier canary smuggled on one connection appeared in a victim's response on another.",
+    "web-sql-injection": "Responses tracked a random sequence of conditions that only an SQL engine can evaluate.",
+    "web-xss": "Payload script computed a run-time value inside the verifier's headless browser.",
 }
 
 

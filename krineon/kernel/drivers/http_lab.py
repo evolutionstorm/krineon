@@ -1,0 +1,604 @@
+"""Verifier-owned HTTP client, server sessions and web checks (Proof Kernel).
+
+``ingress.kind == "http-server"`` targets are started by the Kernel, attacked with a
+pure-data JSON plan, and torn down after every run, so server-side effects (command
+execution, file writes, sanitizer faults, loss of service) are observed on a
+disposable instance instead of being inferred from responses.
+
+Plan format::
+
+    {"steps": [{"method": "POST", "path": "/run", "headers": {}, "json": {}}],
+     "dosCheck": {...}, "cacheCheck": {...}, "smuggleCheck": {...},
+     "sqlCheck": {...}, "xssCheck": {...}}
+
+A step body is one of ``json``, ``body`` or ``bodyBase64``. Tokens such as ``{nonce}``,
+``{verifierCanary}`` and ``{krineonCanaryBin}`` are replaced per run, percent-encoded
+inside paths and form bodies. Zero imports from legacy ``scripts/``.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import http.server
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from krineon.kernel.drivers.base import SandboxUnavailableError
+from krineon.kernel.spec import KernelError
+
+Connector = Callable[[float], socket.socket]
+CHECK_KEYS = ("dosCheck", "cacheCheck", "smuggleCheck", "sqlCheck", "xssCheck")
+_BODY_LIMIT = 256 * 1024
+_HOP_HEADERS = frozenset(
+    {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "te", "upgrade"}
+)
+_XSS_MARK_RE = re.compile(r'<html\b[^>]*\bdata-krineon="(\d+)"', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class HttpReply:
+    """One response, or the transport error that replaced it (status 0)."""
+
+    status: int = 0
+    headers: tuple[tuple[str, str], ...] = ()
+    body: str = ""
+    error: str = ""
+
+    def contains(self, needle: str) -> bool:
+        return needle in self.body or any(needle in value for _, value in self.headers)
+
+
+Send = Callable[[dict[str, Any], str], HttpReply]
+
+
+def tcp_connector(host: str, port: int, *, tls: bool = False) -> Connector:
+    def _connect(timeout: float) -> socket.socket:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        return ssl.create_default_context().wrap_socket(sock, server_hostname=host) if tls else sock
+
+    return _connect
+
+
+def unix_connector(path: Path) -> Connector:
+    def _connect(timeout: float) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(str(path))
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    return _connect
+
+
+def substitute(value: Any, tokens: dict[str, str], *, encode: Callable[[str], str] | None = None) -> Any:
+    """Replace tokens in strings nested anywhere inside ``value``."""
+    if isinstance(value, str):
+        for key, raw in tokens.items():
+            value = value.replace(key, encode(raw) if encode else raw)
+        return value
+    if isinstance(value, dict):
+        return {str(k): substitute(v, tokens, encode=encode) for k, v in value.items()}
+    if isinstance(value, list):
+        return [substitute(v, tokens, encode=encode) for v in value]
+    return value
+
+
+def build_request(
+    step: dict[str, Any], tokens: dict[str, str], *, host: str, extra_headers: dict[str, str] | None = None
+) -> tuple[str, str, bytes]:
+    """Serialize one declarative step into ``(method, path, raw HTTP/1.1 request)``."""
+    if not isinstance(step, dict):
+        raise KernelError("http step must be a JSON object")
+    method = str(step.get("method") or "GET").upper()
+    path = substitute(str(step.get("path") or "/"), tokens, encode=lambda v: urllib.parse.quote(v, safe=""))
+    if not method.isalpha() or not path.startswith("/") or re.search(r"[\s\x00-\x1f]", path):
+        raise KernelError(f"invalid http step request line: {method} {path!r}")
+    headers = {"Host": host, "Connection": "close", "Accept-Encoding": "identity"}
+    raw_headers = step.get("headers") if isinstance(step.get("headers"), dict) else {}
+    headers.update({str(k): str(v) for k, v in substitute(raw_headers, tokens).items()})
+    headers.update(extra_headers or {})
+    body = b""
+    if step.get("json") is not None:
+        body = json.dumps(substitute(step["json"], tokens), separators=(",", ":")).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    elif step.get("body") is not None:
+        form = "x-www-form-urlencoded" in " ".join(headers.values()).lower()
+        body = substitute(str(step["body"]), tokens, encode=urllib.parse.quote_plus if form else None).encode("utf-8")
+    elif step.get("bodyBase64") is not None:
+        try:
+            body = base64.b64decode(str(step["bodyBase64"]), validate=True)
+        except ValueError as exc:
+            raise KernelError(f"invalid bodyBase64 in http step: {exc}") from exc
+        for key, raw in tokens.items():
+            body = body.replace(key.encode(), raw.encode())
+    if body or method in {"POST", "PUT", "PATCH"}:
+        headers["Content-Length"] = str(len(body))
+    for name, value in headers.items():
+        if re.search(r"[\r\n]", name + value):
+            raise KernelError("http step headers may not contain CR or LF")
+    head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    return method, path, f"{method} {path} HTTP/1.1\r\n{head}\r\n".encode("utf-8", "surrogateescape") + body
+
+
+def exchange(connect: Connector, raw: bytes, *, method: str, timeout: float) -> HttpReply:
+    """Send raw bytes on a fresh connection and parse one response without following redirects."""
+    try:
+        sock = connect(timeout)
+    except OSError as exc:
+        return HttpReply(error=f"connect: {type(exc).__name__}")
+    try:
+        sock.settimeout(timeout)
+        try:
+            sock.sendall(raw)
+        except OSError:
+            pass  # an early error response may still be readable
+        response = http.client.HTTPResponse(sock, method=method)
+        response.begin()
+        body = response.read(_BODY_LIMIT)
+        return HttpReply(response.status, tuple(response.getheaders()), body.decode("utf-8", "replace"))
+    except (OSError, http.client.HTTPException) as exc:
+        return HttpReply(error=f"response: {type(exc).__name__}")
+    finally:
+        sock.close()
+
+
+# ---------------------------------------------------------------------------
+# Web checks. Each returns plain observations; the predicates live in oracles.py
+# ---------------------------------------------------------------------------
+
+
+def _section(plan: dict[str, Any], key: str, *fields: str) -> dict[str, Any]:
+    section = plan[key]
+    if not isinstance(section, dict) or any(not section.get(f) for f in fields):
+        raise KernelError(f"{key} requires {', '.join(fields)}")
+    return section
+
+
+def _carries_canary(step: Any) -> bool:
+    return "{verifierCanary}" in json.dumps(step)
+
+
+def _cache_check(plan: dict[str, Any], send: Send, canary: str, *, lab: bool) -> dict[str, Any]:
+    cfg = _section(plan, "cacheCheck", "poisonStep", "victimStep")
+    poison, victim = cfg["poisonStep"], cfg["victimStep"]
+    if _carries_canary(victim) or not _carries_canary(poison):
+        raise KernelError("cacheCheck: only poisonStep may carry {verifierCanary}")
+    paths = [str(s.get("path") or "/") for s in (poison, victim)]
+    methods = {str(s.get("method") or "GET").upper() for s in (poison, victim)}
+    if methods != {"GET"} or paths[0].split("?")[0] != paths[1].split("?")[0]:
+        raise KernelError("cacheCheck: poisonStep and victimStep must be GET requests for the same path")
+    if not lab and any("{nonce}" not in p for p in paths):
+        # Never poison an entry that a real visitor of a shared deployment could receive.
+        raise KernelError("cacheCheck on a web-contract requires {nonce} in both paths to isolate the cache key")
+    send(poison, "")
+    seen = [send(victim, "") for _ in range(3)]
+    other_key = dict(victim, path=f"{paths[1]}{'&' if '?' in paths[1] else '?'}krineon-key={secrets.token_hex(6)}")
+    return {
+        "victimHits": sum(r.contains(canary) for r in seen),
+        "victimRequests": len(seen),
+        "victimStatus": seen[-1].status,
+        "otherKeyHit": send(other_key, "").contains(canary),
+    }
+
+
+def _smuggle_check(
+    plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[str, str], connect: Connector | None
+) -> dict[str, Any]:
+    cfg = _section(plan, "smuggleCheck", "attackRaw", "victimStep")
+    if connect is None:
+        raise KernelError("smuggleCheck desynchronizes shared connections: it only runs on an http-server lab target")
+    if _carries_canary(cfg["victimStep"]) or not _carries_canary(cfg["attackRaw"]):
+        raise KernelError("smuggleCheck: only attackRaw may carry {verifierCanary}")
+    raw = substitute(str(cfg["attackRaw"]), tokens).encode("utf-8")
+    hits = attempts = 0
+    while attempts < 8 and not hits:
+        attempts += 1
+        try:
+            attacker = connect(2.0)
+        except OSError:
+            break
+        try:
+            attacker.settimeout(1.0)
+            attacker.sendall(raw)
+            try:
+                attacker.recv(65536)
+            except OSError:
+                pass
+            hits = sum(send(cfg["victimStep"], "").contains(canary) for _ in range(2))
+        except OSError:
+            pass
+        finally:
+            attacker.close()
+    # A smuggled prefix is consumed once. A canary that stays visible is stored content.
+    later = [send(cfg["victimStep"], "") for _ in range(4)] if hits else []
+    return {
+        "victimHits": hits,
+        "attempts": attempts,
+        "transient": bool(later) and all(r.status and not r.contains(canary) for r in later[-2:]),
+    }
+
+
+def _sql_check(plan: dict[str, Any], send: Send) -> dict[str, Any]:
+    """Boolean inference on conditions that only an SQL engine can evaluate."""
+    cfg = _section(plan, "sqlCheck", "step", "trueMarker")
+    if "{sqlCond}" not in json.dumps(cfg["step"]):
+        raise KernelError("sqlCheck.step must contain {sqlCond}")
+    marker, principal = str(cfg["trueMarker"]), str(cfg.get("principal") or "")
+    truths = [True] * 5 + [False] * 5
+    random.SystemRandom().shuffle(truths)
+    observed: list[bool] = []
+    answered = 0
+    for truth in truths:
+        rows = secrets.randbelow(5) + 2
+        union = " UNION ALL ".join(f"SELECT {secrets.randbelow(9000) + 1000} AS k" for _ in range(rows))
+        claimed = rows if truth else rows + secrets.randbelow(3) + 1
+        condition = f"(SELECT COUNT(*) FROM ({union}) krq)={claimed}"
+        if marker in condition:
+            raise KernelError("sqlCheck.trueMarker must not occur inside the generated condition")
+        reply = send({**cfg["step"], "__tokens__": {"{sqlCond}": condition}}, principal)
+        answered += bool(reply.status)
+        observed.append(reply.contains(marker))
+    return {"trials": len(truths), "answered": answered, "matched": sum(a == b for a, b in zip(truths, observed))}
+
+
+def _xss_check(plan: dict[str, Any], send: Send, render: Callable[[str, str], str] | None) -> dict[str, Any]:
+    """Prove script execution: only running JavaScript can compute the product of two run-time numbers."""
+    cfg = _section(plan, "xssCheck", "visitPath")
+    if render is None:
+        raise SandboxUnavailableError("xssCheck requires a headless Chromium (set KRINEON_CHROME)")
+    if "{xssPayload}" not in json.dumps(cfg):
+        raise KernelError("xssCheck must place {xssPayload} in visitPath or storeSteps")
+    actor, victim = str(cfg.get("actorPrincipal") or ""), str(cfg.get("victimPrincipal") or "")
+    if cfg.get("storeSteps") and actor and actor == victim:
+        raise KernelError("xssCheck: storing and visiting as the same principal is self-XSS")
+    left, right = secrets.randbelow(90000) + 10000, secrets.randbelow(90000) + 10000
+    tokens = {"{xssPayload}": f"document.documentElement.dataset.krineon={left}*{right}"}
+    for step in cfg.get("storeSteps") or []:
+        send({**step, "__tokens__": tokens}, actor)
+    path = substitute(str(cfg["visitPath"]), tokens, encode=lambda v: urllib.parse.quote(v, safe=""))
+    mark = _XSS_MARK_RE.search(render(path, victim))
+    return {"executed": bool(mark) and int(mark.group(1)) == left * right, "victimPrincipal": victim}
+
+
+def _dos_check(plan: dict[str, Any], send: Send, alive: Callable[[], bool] | None, health: str) -> dict[str, Any]:
+    cfg = _section(plan, "dosCheck", "attackSteps")
+    if alive is None:
+        raise KernelError("dosCheck only runs on a disposable http-server lab target")
+    attack = cfg["attackSteps"]
+    if not isinstance(attack, list) or len(attack) > 10:
+        raise KernelError("dosCheck.attackSteps must hold 1 to 10 requests: volume floods are not findings")
+
+    def healthy() -> bool:
+        return 0 < send({"method": "GET", "path": health, "__timeout__": 1.0}, "").status < 500
+
+    before = all(healthy() for _ in range(3))
+    for step in attack:
+        send({**step, "__timeout__": 2.0}, "")
+    window = 6.0
+    deadline = time.monotonic() + window
+    recovered = False
+    while time.monotonic() < deadline and alive() and not recovered:
+        recovered = healthy()
+        if not recovered:
+            time.sleep(0.25)
+    return {
+        "healthyBefore": before,
+        "recovered": recovered,
+        "processExited": not alive(),
+        "attackRequests": len(attack),
+        "windowSeconds": window,
+    }
+
+
+def run_checks(
+    plan: dict[str, Any],
+    send: Send,
+    *,
+    canary: str,
+    tokens: dict[str, str],
+    lab_connect: Connector | None = None,
+    alive: Callable[[], bool] | None = None,
+    render: Callable[[str, str], str] | None = None,
+    health_path: str = "/",
+) -> dict[str, Any]:
+    """Run every check named by the plan and return its observations."""
+    out: dict[str, Any] = {}
+    if plan.get("cacheCheck"):
+        out["cacheCheck"] = _cache_check(plan, send, canary, lab=lab_connect is not None)
+    if plan.get("smuggleCheck"):
+        out["smuggleCheck"] = _smuggle_check(plan, send, canary, tokens=tokens, connect=lab_connect)
+    if plan.get("sqlCheck"):
+        out["sqlCheck"] = _sql_check(plan, send)
+    if plan.get("xssCheck"):
+        out["xssCheck"] = _xss_check(plan, send, render)
+    if plan.get("dosCheck"):
+        out["dosCheck"] = _dos_check(plan, send, alive, health_path)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Headless browser behind a loopback proxy
+# ---------------------------------------------------------------------------
+
+
+def find_chromium() -> str | None:
+    configured = os.environ.get("KRINEON_CHROME")
+    if configured:
+        return configured if Path(configured).is_file() else None
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome-headless-shell"):
+        found = shutil.which(name)
+        if found:
+            return found
+    cache = Path.home() / ".cache" / "ms-playwright"
+    names = ("chrome-headless-shell", "headless_shell", "chrome")
+    builds = [p for name in names for p in cache.glob(f"chromium*/*/{name}") if os.access(p, os.X_OK)]
+    return str(builds[0]) if builds else None
+
+
+def browser_renderer(send: Send) -> Callable[[str, str], str] | None:
+    """Return ``render(path, principal) -> DOM`` or None when no Chromium is installed.
+
+    Chromium only ever talks to a loopback proxy; ``send`` adds the victim's credentials
+    and enforces scope, and every other host name fails to resolve.
+    """
+    chromium = find_chromium()
+    if chromium is None:
+        return None
+
+    def _render(path: str, principal: str) -> str:
+        class _Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                forwarded = {k: v for k, v in self.headers.items() if k.lower() in {"accept", "user-agent"}}
+                try:
+                    reply = send({"method": "GET", "path": self.path, "headers": forwarded}, principal)
+                except KernelError:
+                    reply = HttpReply(403)
+                body = reply.body.encode("utf-8")
+                self.send_response(reply.status or 502)
+                for name, value in reply.headers:
+                    if name.lower() not in _HOP_HEADERS:
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Proxy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="krineon-chrome-", ignore_cleanup_errors=True) as profile:
+                cmd = [
+                    chromium,
+                    "--headless",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    f"--user-data-dir={profile}",
+                    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+                    "--virtual-time-budget=4000",
+                    "--timeout=10000",
+                    "--dump-dom",
+                    f"http://127.0.0.1:{server.server_port}{path}",
+                ]
+                if os.environ.get("KRINEON_CHROME_NO_SANDBOX") == "1":
+                    cmd.insert(1, "--no-sandbox")
+                env = {"PATH": os.defpath, "HOME": profile, "TMPDIR": profile, "LANG": "C.UTF-8"}
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, check=False, timeout=40, env=env)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise SandboxUnavailableError(f"headless Chromium failed: {type(exc).__name__}") from exc
+        finally:
+            server.shutdown()
+            server.server_close()
+        if proc.returncode != 0 or not proc.stdout.strip():
+            detail = " ".join(proc.stderr.decode("utf-8", "replace").split())[-300:]
+            raise SandboxUnavailableError(f"headless Chromium failed (rc={proc.returncode}): {detail}")
+        return proc.stdout.decode("utf-8", "replace")
+
+    return _render
+
+
+# ---------------------------------------------------------------------------
+# Disposable server sessions
+# ---------------------------------------------------------------------------
+
+
+def parse_plan(witness: bytes) -> dict[str, Any]:
+    try:
+        plan = json.loads(witness.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise KernelError(f"http witness must be a UTF-8 JSON plan: {exc}") from exc
+    if not isinstance(plan, dict) or not (plan.get("steps") or any(plan.get(k) for k in CHECK_KEYS)):
+        raise KernelError(f"http witness requires steps or one of {', '.join(CHECK_KEYS)}")
+    if not isinstance(plan.get("steps", []), list) or len(plan.get("steps", [])) > 64:
+        raise KernelError("http witness steps must be a list of at most 64 requests")
+    return plan
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def run_server_session(
+    *,
+    connect: Connector,
+    alive: Callable[[], bool],
+    witness: bytes,
+    nonce_hex: str,
+    boundary_tokens: dict[str, str],
+    metadata: dict[str, Any],
+    timeout: float,
+    exec_receipt: Path | None = None,
+    server_log: Callable[[], str] = lambda: "",
+) -> dict[str, Any]:
+    """Wait for readiness, execute the plan against a running server, return web observations."""
+    plan = parse_plan(witness)
+    http_cfg = metadata.get("http") if isinstance(metadata.get("http"), dict) else {}
+    canary = f"KRINEON-CANARY-{nonce_hex}"
+    tokens = {"{nonce}": nonce_hex, "{verifierCanary}": canary, **boundary_tokens}
+
+    def send(step: dict[str, Any], _principal: str = "") -> HttpReply:
+        merged = {**tokens, **(step.get("__tokens__") or {})}
+        method, _, raw = build_request(step, merged, host="127.0.0.1")
+        return exchange(connect, raw, method=method, timeout=float(step.get("__timeout__") or timeout))
+
+    health_path = str(http_cfg.get("readyPath") or "/")
+    ready_step = {"method": "GET", "path": health_path, "__timeout__": 2.0}
+    deadline = time.monotonic() + float(http_cfg.get("startupSeconds") or 30)
+    while not send(ready_step).status:
+        if not alive() or time.monotonic() > deadline:
+            state = "did not become ready" if alive() else "exited during startup"
+            raise SandboxUnavailableError(f"http-server target {state}: {' '.join(server_log().split())[-300:]}")
+        time.sleep(0.1)
+
+    replies = [send(step) for step in plan.get("steps") or []]
+    checks = run_checks(
+        plan,
+        send,
+        canary=canary,
+        tokens=tokens,
+        lab_connect=connect,
+        alive=alive,
+        render=browser_renderer(send) if plan.get("xssCheck") else None,
+        health_path=health_path,
+    )
+    if exec_receipt is not None:
+        settle = time.monotonic() + 2.0  # the canary may outlive the response that started it
+        while time.monotonic() < settle and not (exec_receipt.is_file() and exec_receipt.stat().st_size):
+            time.sleep(0.05)
+    elif replies:
+        time.sleep(0.2)  # let a crashing worker finish its sanitizer report
+    last = replies[-1] if replies else HttpReply()
+    return {
+        "serverSession": True,
+        "brokerOwned": True,
+        "verifierCanary": canary,
+        "stepStatuses": [r.status for r in replies],
+        "stepErrors": [r.error for r in replies if r.error],
+        "actorHttpStatus": last.status,
+        "actorResponseBody": last.body[:65536],
+        "serverAlive": alive(),
+        **checks,
+    }
+
+
+RELAY_SOURCE = r"""
+/* Bridges a unix socket on a bind mount to 127.0.0.1:PORT inside a network-less container. */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int copy(int from, int to) {
+    char buf[65536];
+    ssize_t n = read(from, buf, sizeof buf);
+    if (n <= 0) return 0;
+    for (ssize_t off = 0; off < n;) {
+        ssize_t w = write(to, buf + off, (size_t)(n - off));
+        if (w <= 0) return 0;
+        off += w;
+    }
+    return 1;
+}
+
+static void pump(int client, int port) {
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((unsigned short)port)};
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0 || connect(server, (struct sockaddr *)&addr, sizeof addr) != 0) _exit(0);
+    struct pollfd fds[2] = {{client, POLLIN, 0}, {server, POLLIN, 0}};
+    while (poll(fds, 2, -1) > 0) {
+        for (int i = 0; i < 2; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            if (copy(fds[i].fd, fds[1 - i].fd)) continue;
+            if (i == 1) _exit(0);
+            shutdown(server, SHUT_WR);
+            fds[0].fd = -1;
+        }
+    }
+    _exit(0);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 5) return 2;
+    signal(SIGPIPE, SIG_IGN);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    strncpy(addr.sun_path, argv[1], sizeof addr.sun_path - 1);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof addr) != 0) return 3;
+    chmod(argv[1], 0777);
+    listen(listener, 64);
+    pid_t target = fork();
+    if (target == 0) {
+        close(listener);
+        signal(SIGPIPE, SIG_DFL);
+        execvp(argv[4], argv + 4);
+        _exit(127);
+    }
+    for (;;) {
+        int status;
+        pid_t done;
+        while ((done = waitpid(-1, &status, WNOHANG)) > 0)
+            if (done == target) return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+        struct pollfd fd = {listener, POLLIN, 0};
+        if (poll(&fd, 1, 50) <= 0) continue;
+        int client = accept(listener, 0, 0);
+        if (client < 0) continue;
+        if (fork() == 0) {
+            close(listener);
+            pump(client, atoi(argv[2]));
+        }
+        close(client);
+    }
+}
+"""
+
+
+def build_relay(dest_dir: Path) -> Path:
+    """Compile the static relay that keeps ``--network=none`` while the Kernel speaks HTTP to the target."""
+    compiler = shutil.which("clang") or shutil.which("cc")
+    if not compiler:
+        raise SandboxUnavailableError("a C compiler is required to build the container HTTP relay")
+    source, binary = dest_dir / "relay.c", dest_dir / "krineon-relay"
+    source.write_text(RELAY_SOURCE, encoding="utf-8")
+    proc = subprocess.run(
+        [compiler, "-std=gnu11", "-O1", "-static", str(source), "-o", str(binary)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise SandboxUnavailableError(f"container HTTP relay did not compile: {' '.join(proc.stderr.split())[-300:]}")
+    binary.chmod(0o555)
+    return binary

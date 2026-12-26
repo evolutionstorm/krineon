@@ -37,6 +37,7 @@ from krineon.kernel.drivers.base import (
     seed_protected_boundary,
     signal_name_from_returncode,
 )
+from krineon.kernel.drivers.server import ContainerLimits, execute_http_server
 from krineon.kernel.oracles import RawTelemetry
 from krineon.kernel.spec import KernelError, TargetKind
 
@@ -356,6 +357,14 @@ class ContainerDriver(Driver):
         spec = request.target_spec
         if spec.kind not in {TargetKind.GIT_BUILD, TargetKind.OCI_IMAGE}:
             raise KernelError(f"ContainerDriver does not support target kind {spec.kind.value!r}")
+        if spec.ingress.kind == "http-server":
+            docker = self._which("docker")
+            if not docker:
+                raise SandboxUnavailableError("docker is required for isolated http-server targets")
+            return execute_http_server(
+                request,
+                limits=ContainerLimits(docker, self.default_image, self.memory_limit, self.pids_limit, self.cpus_limit),
+            )
         if spec.ingress.kind not in {"stdin", "file", "protocol"}:
             raise KernelError(f"ContainerDriver supports stdin/file/protocol ingress; got {spec.ingress.kind!r}")
 

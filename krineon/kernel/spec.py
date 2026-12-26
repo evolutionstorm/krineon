@@ -61,9 +61,15 @@ class OracleId(str, Enum):
     WEB_CROSS_TENANT_READ = "web-cross-tenant-read"
     WEB_AUTHZ_MUTATION = "web-authz-mutation"
     WEB_SSRF_OOB = "web-ssrf-oob"
+    WEB_SERVER_RCE = "web-server-rce"
+    WEB_DOS = "web-dos"
+    WEB_CACHE_POISONING = "web-cache-poisoning"
+    WEB_REQUEST_SMUGGLING = "web-request-smuggling"
+    WEB_SQL_INJECTION = "web-sql-injection"
+    WEB_XSS = "web-xss"
 
 
-VALID_INGRESS_KINDS = frozenset({"stdin", "file", "protocol", "syz-prog", "http-steps"})
+VALID_INGRESS_KINDS = frozenset({"stdin", "file", "protocol", "syz-prog", "http-steps", "http-server"})
 
 # Strict allowlist for TargetSpec.metadata.buildEnv (offline caches & pinned toolchains).
 # Blocks linker/runtime injection or sanitizer-override variables (LD_PRELOAD, ASAN_OPTIONS, etc.).
@@ -347,6 +353,9 @@ class TargetSpec:
         )
 
 
+MAX_INTERMITTENT_RUNS = 100
+
+
 @dataclass(frozen=True)
 class Derivation:
     """Content-addressed pure-data proof derivation submitted to the Kernel."""
@@ -356,6 +365,7 @@ class Derivation:
     witness_bytes: bytes
     patch_diff: bytes | None = None
     repetitions: int = 2
+    min_violations: int | None = None  # None: every run must violate the oracle
 
     def __post_init__(self) -> None:
         if not isinstance(self.oracle_id, OracleId):
@@ -369,8 +379,13 @@ class Derivation:
                 raise KernelError("patch_diff must be non-empty UTF-8 unified diff bytes when supplied")
             if len(self.patch_diff) > MAX_PATCH_BYTES:
                 raise KernelError(f"patch_diff exceeds {MAX_PATCH_BYTES} byte limit")
-        if not isinstance(self.repetitions, int) or not 1 <= self.repetitions <= 20:
-            raise KernelError("repetitions must be an integer between 1 and 20")
+        limit = 20 if self.min_violations is None else MAX_INTERMITTENT_RUNS
+        if not isinstance(self.repetitions, int) or not 1 <= self.repetitions <= limit:
+            raise KernelError(f"repetitions must be an integer between 1 and {limit}")
+        if self.min_violations is not None and (
+            not isinstance(self.min_violations, int) or not 2 <= self.min_violations <= self.repetitions
+        ):
+            raise KernelError("min_violations must be an integer between 2 and repetitions")
 
     def witness_sha256(self) -> str:
         return sha256_bytes(self.witness_bytes)
@@ -385,6 +400,8 @@ class Derivation:
             "witnessSha256": self.witness_sha256(),
             "patchSha256": self.patch_sha256(),
         }
+        if self.min_violations is not None:  # an N-of-M proof is a different claim than an every-run proof
+            payload["reproduction"] = {"minViolations": self.min_violations, "runs": self.repetitions}
         return sha256_bytes(canonical_json_bytes(payload))
 
 

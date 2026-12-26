@@ -59,6 +59,7 @@ _MAX_TRIAGE_PER_ROUND = 256
 _TRIAGE_WORKERS = 4
 _MAX_SUBMISSIONS_PER_ROUND = 8
 _MIN_USEFUL_EXECUTIONS = 100
+_INTERMITTENT_RUNS = 20
 _ASCII_TOKEN_RE = re.compile(rb'"([A-Za-z0-9_:/.-]{3,20})"')
 _SEED_SOURCE_SUFFIXES = frozenset(
     {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts"}
@@ -522,12 +523,20 @@ def run_budgeted_hunt(
                     blob_sha256=w_sha,
                 )
                 receipt = kernel.verify(
-                    spec_id,
-                    oracle_id,
-                    raw,
-                    repetitions=2,
-                    require_sandbox=require_sandbox,
+                    spec_id, oracle_id, raw, repetitions=2, require_sandbox=require_sandbox
                 ).to_dict()
+                if receipt.get("status") == VerdictStatus.REFUTED.value and (
+                    receipt.get("differentialMatrix") or {}
+                ).get("witnessRuns"):
+                    # The fuzzer saw this input crash: it may be a race rather than a false alarm.
+                    receipt = kernel.verify(
+                        spec_id,
+                        oracle_id,
+                        raw,
+                        repetitions=_INTERMITTENT_RUNS,
+                        min_violations=2,
+                        require_sandbox=require_sandbox,
+                    ).to_dict()
                 verdict_row = store.record_receipt(receipt)
                 if receipt.get("status") == VerdictStatus.CONFIRMED.value:
                     round_confirmed += 1
@@ -540,6 +549,7 @@ def run_budgeted_hunt(
                             "crashSignature": signature,
                             "proofTier": receipt.get("proofTier"),
                             "derivationSha256": receipt.get("derivationSha256"),
+                            "reproduction": (receipt.get("differentialMatrix") or {}).get("reproduction"),
                         }
                     )
                 else:

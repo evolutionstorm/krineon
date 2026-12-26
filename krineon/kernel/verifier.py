@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 import secrets
 import shutil
@@ -40,6 +41,7 @@ from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_orac
 from krineon.kernel.patch import PatchError, apply_confined_diff
 from krineon.kernel.spec import (
     ALLOWED_BUILD_ENV_KEYS,
+    MAX_INTERMITTENT_RUNS,
     Derivation,
     KernelError,
     OracleId,
@@ -62,6 +64,11 @@ class VerdictStatus(str, Enum):
 class TrustBoundary(str, Enum):
     ISOLATED_VERIFIER = "isolated-verifier"
     LOCAL_UNISOLATED = "local-unisolated"
+
+
+def runs_to_exclude(rate: float, *, residual: float = 0.01) -> int:
+    """Clean runs needed before a bug firing at ``rate`` is absent with probability 1 - residual."""
+    return 1 if rate >= 1.0 else math.ceil(math.log(residual) / math.log(1.0 - rate))
 
 
 def _utc_now() -> str:
@@ -554,6 +561,7 @@ class ProofKernel:
         *,
         patch_diff: bytes | None = None,
         repetitions: int = 2,
+        min_violations: int | None = None,
         expected_spec_sha256: str | None = None,
         require_sandbox: bool | None = None,
         trust_boundary_override: TrustBoundary | None = None,
@@ -561,7 +569,13 @@ class ProofKernel:
         dev_server_only: bool = False,
         notes: str = "",
     ) -> VerdictReceipt:
-        """Execute a pure-data Derivation and return an authoritative VerdictReceipt."""
+        """Execute a pure-data Derivation and return an authoritative VerdictReceipt.
+
+        With ``min_violations=N`` an intermittent bug is confirmed when at least N of
+        ``repetitions`` runs violate the oracle. The benign baseline is then run equally
+        often and must never violate it, and a patch must survive enough runs to exclude
+        the observed rate.
+        """
         spec = self.registry.get(spec_id, expected_sha256=expected_spec_sha256)
         derivation = Derivation(
             target_spec=spec,
@@ -569,6 +583,7 @@ class ProofKernel:
             witness_bytes=witness_bytes,
             patch_diff=patch_diff,
             repetitions=repetitions,
+            min_violations=min_violations,
         )
 
         exclusions = check_finding_exclusions(
@@ -665,102 +680,92 @@ class ProofKernel:
                 OracleId.NATIVE_PATH_ESCAPE,
                 OracleId.NATIVE_INTEGRITY_BYPASS,
                 OracleId.NATIVE_COMMAND_EXEC,
+                OracleId.WEB_SERVER_RCE,
             }
-            observe_command_exec = oracle_id == OracleId.NATIVE_COMMAND_EXEC
+            observe_command_exec = oracle_id in {OracleId.NATIVE_COMMAND_EXEC, OracleId.WEB_SERVER_RCE}
 
-            # 1. Counterfactual Baseline: benign baseline MUST NOT violate oracle
-            baseline_nonce = self._generate_nonce(oracle_id)
-            try:
-                base_tel = driver.execute(
+            def _run(witness: bytes, work_dir: Path, binary: Path | None) -> tuple[RawTelemetry, OracleEvaluation]:
+                telemetry = driver.execute(
                     ExecutionRequest(
                         target_spec=spec,
-                        work_dir=src_dir,
-                        binary_path=binary_path,
-                        witness_bytes=spec.benign_baseline,
-                        nonce_hex=baseline_nonce,
+                        work_dir=work_dir,
+                        binary_path=binary,
+                        witness_bytes=witness,
+                        nonce_hex=self._generate_nonce(oracle_id),
                         timeout_seconds=self.timeout_seconds,
                         observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
                         observe_boundary=observe_boundary,
                         observe_command_exec=observe_command_exec,
                     )
                 )
-            except SandboxUnavailableError as exc:
+                return telemetry, evaluate_oracle(oracle_id, telemetry)
+
+            def _emit(status: VerdictStatus, reason: str) -> VerdictReceipt:
                 return self._emit_receipt(
                     derivation=derivation,
-                    status=VerdictStatus.NOT_VERIFIED,
-                    reason=f"sandbox-unavailable: {exc}",
+                    status=status,
+                    reason=reason,
                     differential_matrix=matrix,
                     telemetry_blobs=blobs,
                     trust_boundary_override=trust_boundary_override,
                 )
 
-            base_eval: OracleEvaluation = evaluate_oracle(oracle_id, base_tel)
-            matrix["baseline"] = {
-                "violated": base_eval.violated,
-                "reason": base_eval.reason,
-                "details": base_eval.details,
-            }
-            blobs["baseline"] = self._retain_telemetry(base_tel)
-            if base_eval.violated:
-                return self._emit_receipt(
-                    derivation=derivation,
-                    status=VerdictStatus.REFUTED,
-                    reason=f"benign baseline already violated oracle: {base_eval.reason}",
-                    differential_matrix=matrix,
-                    telemetry_blobs=blobs,
-                    trust_boundary_override=trust_boundary_override,
-                )
-
-            # 2. Witness Runs × N with fresh independent nonces & fresh sandboxes
-            seen_pids: set[int] = set()
-            if base_tel.target_pid > 0:
-                seen_pids.add(base_tel.target_pid)
-            for idx in range(derivation.repetitions):
-                run_nonce = self._generate_nonce(oracle_id)
-                try:
-                    run_tel = driver.execute(
-                        ExecutionRequest(
-                            target_spec=spec,
-                            work_dir=src_dir,
-                            binary_path=binary_path,
-                            witness_bytes=witness_bytes,
-                            nonce_hex=run_nonce,
-                            timeout_seconds=self.timeout_seconds,
-                            observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
-                            observe_boundary=observe_boundary,
-                            observe_command_exec=observe_command_exec,
+            runs, required = derivation.repetitions, derivation.min_violations
+            violations = 0
+            try:
+                # 1. Counterfactual Baseline: benign baseline MUST NOT violate oracle
+                for idx in range(1 if required is None else runs):
+                    base_tel, base_eval = _run(spec.benign_baseline, src_dir, binary_path)
+                    if idx == 0 or base_eval.violated:
+                        matrix["baseline"] = {
+                            "violated": base_eval.violated,
+                            "reason": base_eval.reason,
+                            "details": base_eval.details,
+                            "runs": idx + 1,
+                        }
+                        blobs["baseline"] = self._retain_telemetry(base_tel)
+                    if base_eval.violated:
+                        return _emit(
+                            VerdictStatus.REFUTED, f"benign baseline already violated oracle: {base_eval.reason}"
                         )
-                    )
-                except SandboxUnavailableError as exc:
-                    return self._emit_receipt(
-                        derivation=derivation,
-                        status=VerdictStatus.NOT_VERIFIED,
-                        reason=f"sandbox-unavailable: {exc}",
-                        differential_matrix=matrix,
-                        telemetry_blobs=blobs,
-                        trust_boundary_override=trust_boundary_override,
-                    )
+                    matrix["baseline"]["runs"] = idx + 1
 
-                run_eval = evaluate_oracle(oracle_id, run_tel)
-                matrix["witnessRuns"].append(
-                    {
-                        "runIndex": idx,
-                        "violated": run_eval.violated,
-                        "reason": run_eval.reason,
-                        "details": run_eval.details,
-                    }
-                )
-                blobs["witnessRuns"].append(self._retain_telemetry(run_tel))
-                if run_tel.target_pid > 0:
-                    seen_pids.add(run_tel.target_pid)
-                if not run_eval.violated:
-                    return self._emit_receipt(
-                        derivation=derivation,
-                        status=VerdictStatus.REFUTED,
-                        reason=f"witness did not trigger oracle on run {idx}: {run_eval.reason}",
-                        differential_matrix=matrix,
-                        telemetry_blobs=blobs,
-                        trust_boundary_override=trust_boundary_override,
+                # 2. Witness Runs × N with fresh independent nonces & fresh sandboxes
+                for idx in range(runs):
+                    run_tel, run_eval = _run(witness_bytes, src_dir, binary_path)
+                    matrix["witnessRuns"].append(
+                        {
+                            "runIndex": idx,
+                            "violated": run_eval.violated,
+                            "reason": run_eval.reason,
+                            "details": run_eval.details,
+                        }
+                    )
+                    blobs["witnessRuns"].append(self._retain_telemetry(run_tel))
+                    violations += run_eval.violated
+                    if run_eval.violated:
+                        continue
+                    if required is None:
+                        hint = f" after {violations} violating run(s): retry with min_violations" if violations else ""
+                        return _emit(
+                            VerdictStatus.REFUTED,
+                            f"witness did not trigger oracle on run {idx}: {run_eval.reason}{hint}",
+                        )
+            except SandboxUnavailableError as exc:
+                return _emit(VerdictStatus.NOT_VERIFIED, f"sandbox-unavailable: {exc}")
+
+            if required is not None:
+                matrix["reproduction"] = {
+                    "violations": violations,
+                    "runs": runs,
+                    "required": required,
+                    "rate": round(violations / runs, 4),
+                    "intermittent": 0 < violations < runs,
+                }
+                if violations < required:
+                    return _emit(
+                        VerdictStatus.REFUTED,
+                        f"witness triggered oracle in {violations} of {runs} runs, {required} required",
                     )
 
             # 3. Optional PatchDiff Counterfactual (confined diff + pinned immutable test suite)
@@ -837,21 +842,18 @@ class ProofKernel:
                         trust_boundary_override=trust_boundary_override,
                     )
 
-                patch_nonce = self._generate_nonce(oracle_id)
-                patched_tel = driver.execute(
-                    ExecutionRequest(
-                        target_spec=spec,
-                        work_dir=patched_src,
-                        binary_path=patched_bin,
-                        witness_bytes=witness_bytes,
-                        nonce_hex=patch_nonce,
-                        timeout_seconds=self.timeout_seconds,
-                        observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
-                        observe_boundary=observe_boundary,
-                        observe_command_exec=observe_command_exec,
+                # One clean run says nothing about an intermittent bug: size the check by its observed rate.
+                rate = violations / runs
+                patch_runs = 1 if required is None else max(runs, runs_to_exclude(rate))
+                if patch_runs > MAX_INTERMITTENT_RUNS:
+                    return _emit(
+                        VerdictStatus.NOT_VERIFIED,
+                        f"patch check needs {patch_runs} runs at a {rate:.0%} trigger rate (limit {MAX_INTERMITTENT_RUNS})",
                     )
-                )
-                patched_eval = evaluate_oracle(oracle_id, patched_tel)
+                for _ in range(patch_runs):
+                    patched_tel, patched_eval = _run(witness_bytes, patched_src, patched_bin)
+                    if patched_eval.violated:
+                        break
                 tests_ok, tests_reason = self._run_pinned_tests(spec, patched_src, patched_out)
                 blobs["patch"] = self._retain_telemetry(patched_tel)
                 matrix["patch"] = {
@@ -859,6 +861,7 @@ class ProofKernel:
                     "touchedFiles": touched,
                     "built": True,
                     "witnessViolatedAfterPatch": patched_eval.violated,
+                    "witnessRunsAfterPatch": patch_runs,
                     "pinnedTestsPassed": tests_ok,
                     "pinnedTestsReason": tests_reason,
                 }
@@ -884,7 +887,11 @@ class ProofKernel:
         return self._emit_receipt(
             derivation=derivation,
             status=VerdictStatus.CONFIRMED,
-            reason="differential verification passed",
+            reason=(
+                "differential verification passed"
+                if required is None
+                else f"differential verification passed: triggered in {violations} of {runs} runs"
+            ),
             differential_matrix=matrix,
             telemetry_blobs=blobs,
             trust_boundary_override=trust_boundary_override,
