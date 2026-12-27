@@ -16,13 +16,14 @@ from typing import Any
 
 from krineon.discovery.cleanroom import list_cleanroom_files
 from krineon.store import CampaignStore, list_nodes, list_verdicts
+from krineon.store.coverage import audit_ledger
 
 _SOURCE_AND_CFG_EXTS = frozenset({
     ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".py",
     ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".rb",
     ".php", ".cs", ".sh", ".service", ".socket", ".timer", ".path", ".conf", ".rules",
 })
-_TEST_PATH_RE = re.compile(
+TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|fixtures?|benches|examples|testdata|mocks?)(?:/|$)|"
     r"(?:_test|\.test|\.spec)\.[A-Za-z0-9]+$",
     re.IGNORECASE,
@@ -82,6 +83,20 @@ def _detect_lockfile_drift(root: Path) -> dict[str, Any]:
         "securityCriticalDriftCount": len(sec_drift),
         "otherMultiVersionCount": other_drift,
     }
+
+
+def _reviewed_files(store: CampaignStore, ledger: dict[str, Any]) -> set[str]:
+    """Files someone verified, patched, wrote a lead about, suppressed or decided in the ledger.
+
+    Pre-pass, compose, invariant and sibling-sweep nodes are pattern matches, not reviews.
+    """
+    reviewed = {c["filePath"] for c in ledger["items"] if c["status"] in {"clean", "vulnerable"}}
+    for node in list_nodes(store.conn):
+        payload = node.get("payload") or {}
+        analyst_lead = node["kind"] == "lead" and payload.get("stage") == "worker-lead"
+        if node["kind"] in {"run", "patch", "suppression"} or analyst_lead:
+            reviewed.update([payload.get("filePath"), *(payload.get("touchedFiles") or [])])
+    return {str(rel).strip() for rel in reviewed if rel}
 
 
 def _collect_store_touched_files(store: CampaignStore) -> tuple[dict[str, set[str]], dict[str, Any]]:
@@ -162,7 +177,7 @@ def _scan_worker_dossiers(campaign_root: Path, known_files: set[str]) -> set[str
     return referenced
 
 
-def _resolve_source_root(store: CampaignStore, source_root: Path | None) -> Path:
+def resolve_source_root(store: CampaignStore, source_root: Path | None) -> Path:
     if source_root is not None:
         resolved = source_root.expanduser().resolve()
         if not resolved.is_dir():
@@ -182,17 +197,19 @@ def run_blindspot_audit(
     max_unexamined_sample: int = 40,
 ) -> dict[str, Any]:
     """Compute file/package coverage diff, oracle asymmetry, and lockfile version drift."""
-    root = _resolve_source_root(store, source_root)
+    root = resolve_source_root(store, source_root)
     all_clean = [rel for rel in (list_cleanroom_files(root).get("files") or []) if Path(rel).suffix.lower() in _SOURCE_AND_CFG_EXTS]
-    prod_files = [rel for rel in all_clean if not _TEST_PATH_RE.search(rel)]
-    test_files = [rel for rel in all_clean if _TEST_PATH_RE.search(rel)]
+    prod_files = [rel for rel in all_clean if not TEST_PATH_RE.search(rel)]
+    test_files = [rel for rel in all_clean if TEST_PATH_RE.search(rel)]
     all_set, prod_set = set(all_clean), set(prod_files)
 
     touched_by_kind, signals = _collect_store_touched_files(store)
     store_touched = set().union(*touched_by_kind.values()) if touched_by_kind else set()
     worker_refs = _scan_worker_dossiers(store.root, prod_set)
 
-    examined_prod = (store_touched | worker_refs) & prod_set
+    ledger = audit_ledger(store, root)
+    reviewed = _reviewed_files(store, ledger)
+    examined_prod = (reviewed | worker_refs) & prod_set
     unexamined_prod = sorted(prod_set - examined_prod)
     stale_paths = sorted(p for p in store_touched if p and p not in all_set and not (root / p).exists())
 
@@ -211,6 +228,10 @@ def run_blindspot_audit(
 
     drift = _detect_lockfile_drift(root)
     blindspots: list[dict[str, Any]] = []
+    untested = ledger["counts"]["untested"]
+    if untested or not ledger["cells"]:
+        gap = f"{untested} of {ledger['cells']} coverage ledger cells are untested." if untested else "There is no coverage ledger; run `coverage seed`."
+        blindspots.append({"lens": "coverage-ledger", "severity": "high", "summary": gap})
     if zero_pkgs:
         top = ", ".join(f"{p['package']} ({p['productionFiles']})" for p in zero_pkgs[:5])
         blindspots.append({"lens": "file-coverage-diff", "severity": "high", "summary": f"{len(zero_pkgs)} top-level package(s) have 0% coverage: {top}."})
@@ -241,6 +262,8 @@ def run_blindspot_audit(
             "totalProductionFiles": len(prod_files),
             "totalTestFiles": len(test_files),
             "storeTouchedFiles": len(store_touched & prod_set),
+            "scannerOnlyFiles": len((store_touched & prod_set) - examined_prod),
+            "reviewedFiles": len(reviewed & prod_set),
             "workerReferencedFiles": len(worker_refs),
             "examinedProductionFiles": len(examined_prod),
             "unexaminedProductionFiles": len(unexamined_prod),
@@ -249,6 +272,7 @@ def run_blindspot_audit(
             "unexaminedSample": unexamined_prod[:max_unexamined_sample],
             "staleStorePaths": stale_paths[:20],
         },
+        "ledger": {key: ledger[key] for key in ("surfaces", "cells", "counts")},
         "asymmetry": signals,
         "versionDrift": drift,
         "blindspots": blindspots,

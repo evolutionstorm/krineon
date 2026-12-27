@@ -1,6 +1,6 @@
 ---
 name: krineon
-description: Run authorized source, native, browser, kernel microVM, and web verification campaigns backed by a clean-room Proof Kernel, single CAS + 4-table DAG store, and SARIF 2.1.0 / Markdown export.
+description: Run authorized source, native, browser, kernel microVM, and web verification campaigns backed by a clean-room Proof Kernel, one CAS + DAG store, and SARIF / Markdown export.
 ---
 
 # Krineon
@@ -26,8 +26,6 @@ The Proof Kernel evaluates every derivation hermetically:
 
 ## Six Core CLI Verbs
 
-Use `scripts/krineon --compact` for single-line JSON across Codex, OpenCode, OMP, and Antigravity:
-
 ```sh
 scripts/krineon --compact --campaign "$C" init --target "$NAME" --confirm-local-lab
 scripts/krineon --compact --campaign "$C" prepass --source "$SRC"
@@ -37,7 +35,9 @@ scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-pat
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
 ```
 
-Helper verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `status`, `client-info`, `setup-clients`.
+Decide entry point x bug class cells with `coverage`; stop only when `finish` exits 0 ([guides](references/bug-classes.md)).
+
+Other verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `status`.
 
 ## Non-Negotiable Rules
 

@@ -23,6 +23,8 @@ scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
 scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" coverage seed --source "$RO_SRC"      # entry point x bug class ledger, see references/bug-classes.md
+scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"      # open cells with their guides and oracles
 scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # check `degraded` and `warnings`
 scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h   # C library APIs
 scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
@@ -37,6 +39,7 @@ scripts/krineon --compact --campaign "$C" repair --spec-id "$SPEC_ID" --oracle "
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGET" --output report.sarif
 scripts/krineon --compact --campaign "$C" export --format markdown --source "$TARGET" --output report.md
 scripts/krineon --compact --campaign "$C" prune                                  # dry-run; add --apply to remove build caches
+scripts/krineon --compact --campaign "$C" finish --source "$RO_SRC"              # exits 1 until every ledger cell is decided
 scripts/krineon --compact benchmark
 ```
 
@@ -49,6 +52,7 @@ scripts/krineon --compact benchmark
 
 ## Invariants
 
+- Report a campaign as complete only after `finish` exits 0. Never waive a cell to make it pass: a waiver states why the class does not apply or what blocks the test.
 - Keep authorization, credentials, browser profiles, `TargetSpec` registration, Burp MCP dispatch, and final Proof Kernel verification in the root coordinator or Verifier daemon.
 - Never promote static leads, SMT models, or single-run crashes without Proof Kernel differential verification (benign baseline + N fresh-nonce runs + enforcing controls).
 - Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (enforced mechanically in `krineon/kernel/exclusions.py`).

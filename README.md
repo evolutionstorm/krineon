@@ -383,6 +383,10 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    (verifies confined patch + pinned regression tests + sibling sweep + SARIF
    2.1.0 & Markdown export), or export reports directly via `export --format
    sarif --source . --output report.sarif` and `export --format markdown`.
+7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
+   point x bug class cell with evidence (guides and oracles in
+   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
+   exits 0.
 ```
 
 ### Codex (`$krineon`)
@@ -434,6 +438,10 @@ Execute the complete Krineon lifecycle:
    --witness "$WITNESS" --patch fix.patch --source .` for confirmed patch
    counterfactual + sibling sweep, and export SARIF 2.1.0 + Markdown via
    `export --format sarif --source . --output report.sarif`.
+7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
+   point x bug class cell with evidence (guides and oracles in
+   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
+   exits 0.
 ```
 
 ### OpenCode (`@krineon`)
@@ -482,6 +490,10 @@ Execute the complete Krineon lifecycle:
    suppressions via `suppress`, run `repair` for patch verification + sibling
    sweep, prune build caches via `prune --apply`, and export SARIF 2.1.0 +
    Markdown via `export`.
+7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
+   point x bug class cell with evidence (guides and oracles in
+   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
+   exits 0.
 ```
 
 ### OMP (`/skill:krineon`)
@@ -530,6 +542,10 @@ Execute the complete Krineon lifecycle:
    suppressions via `suppress`, run `repair` for patch verification + sibling
    sweep, prune build caches via `prune --apply`, and export SARIF 2.1.0 +
    Markdown via `export`.
+7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
+   point x bug class cell with evidence (guides and oracles in
+   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
+   exits 0.
 ```
 
 > **Tip (other target profiles):** Swap `references/profile-native.md` for the

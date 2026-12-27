@@ -60,6 +60,9 @@ VALID_NODE_KINDS = frozenset(
         "lifecycle_event",
         "review_attestation",
         "execution_trace",
+        "coverage_surface",
+        "coverage_cell",
+        "campaign_closure",
     }
 )
 

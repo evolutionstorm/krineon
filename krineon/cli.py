@@ -21,11 +21,13 @@ from krineon.discovery import (
     SUPPORTED_ECOSYSTEMS,
     cleanroom_search,
     explore_flow,
+    finish_campaign,
     generate_library_targets,
     ingest_artifact,
     write_interface_inventory,
     hydrate_dependencies,
     isolate_checkout,
+    ledger_report,
     list_cleanroom_files,
     load_hydrated_build_env,
     mine_invariants,
@@ -36,6 +38,7 @@ from krineon.discovery import (
     run_differential,
     run_prepass,
     run_repair_bundle,
+    seed_ledger,
     verify_isolated_checkout,
 )
 from krineon.export import export_markdown, export_sarif, retract_export
@@ -60,6 +63,7 @@ from krineon.store import (
     record_review,
     transition_lifecycle,
 )
+from krineon.store.coverage import BUG_CLASSES, SURFACE_KINDS, add_surface, coverage_status, mark_cells
 
 _MANIFEST_FILENAMES = frozenset(
     {
@@ -216,7 +220,7 @@ def _record_spec(store: CampaignStore, spec: TargetSpec, spec_sha: str) -> None:
         spec_node_id,
         "target_spec",
         fingerprint=spec_sha,
-        payload={"specId": spec.spec_id, "kind": spec.kind.value, "proofTier": spec.compute_proof_tier().value},
+        payload={"specId": spec.spec_id, "kind": spec.kind.value, "ingress": spec.ingress.kind, "proofTier": spec.compute_proof_tier().value},
         blob_sha256=blob_sha,
     )
     for chk in store.conn.execute("SELECT id FROM nodes WHERE kind = 'isolated_checkout'").fetchall():
@@ -379,6 +383,49 @@ def _cmd_blindspots(args: argparse.Namespace) -> int:
         )
     _emit(summary, compact=args.compact)
     return 0
+
+
+def _cmd_coverage(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.action == "seed":
+            seeded = seed_ledger(store, source)
+            report = ledger_report(store, source, max_items=0)
+            result: dict[str, Any] = {**seeded, **{k: report[k] for k in ("surfaces", "cells", "counts")}}
+        elif args.action == "add":
+            result = add_surface(
+                store,
+                kind=args.kind,
+                name=args.name,
+                file_path=args.file_path,
+                spec_id=args.spec_id,
+                extra_classes=args.bug_class,
+            )
+        elif args.action == "mark":
+            blobs = [store.put_blob(path.read_bytes()) for path in args.evidence_file]
+            changed = mark_cells(
+                store,
+                surfaces=args.surface,
+                bug_classes=args.bug_class,
+                status=args.status,
+                actor=args.actor,
+                notes=args.notes,
+                evidence=[*args.evidence, *blobs],
+                source_root=source,
+            )
+            result = {"changed": len(changed), "cells": changed}
+        else:
+            result = ledger_report(store, source, max_items=args.max_items)
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_finish(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        result = finish_campaign(store, source, max_items=args.max_items)
+    _emit(result, compact=args.compact)
+    return 0 if result["finished"] else 1
 
 
 def _cmd_prune(args: argparse.Namespace) -> int:
@@ -691,7 +738,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     with CampaignStore(campaign) as store:
-        summary = store.summary()
+        summary = {**store.summary(), "coverage": coverage_status(store)}
     _emit(summary, compact=args.compact)
     return 0
 
@@ -1245,6 +1292,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_bld.add_argument("--source", type=Path)
     p_bld.add_argument("--max-sample", type=int, default=40)
     p_bld.set_defaults(func=_cmd_blindspots)
+
+    p_cov = sub.add_parser("coverage", help="track every entry point x bug class as untested, clean, vulnerable or waived")
+    cov = p_cov.add_subparsers(dest="action", required=True)
+    cov_seed = cov.add_parser("seed", help="add discovered routes, Next.js entry points and registered targets")
+    cov_add = cov.add_parser("add", help="add one entry point by hand")
+    cov_add.add_argument("--kind", required=True, choices=SURFACE_KINDS)
+    cov_add.add_argument("--name", required=True)
+    cov_add.add_argument("--file-path", default="")
+    cov_add.add_argument("--spec-id", default="")
+    cov_add.add_argument("--bug-class", action="append", default=[], choices=tuple(BUG_CLASSES), help="extra class to track")
+    cov_mark = cov.add_parser("mark", help="decide one or more cells, with evidence")
+    cov_mark.add_argument("--surface", action="append", required=True, help="surface ID, or 'all' when waiving")
+    cov_mark.add_argument("--bug-class", action="append", required=True, choices=(*BUG_CLASSES, "all"))
+    cov_mark.add_argument("--status", required=True, choices=("untested", "clean", "vulnerable", "waived"))
+    cov_mark.add_argument("--actor", required=True)
+    cov_mark.add_argument("--notes", required=True, help="what was tested, or why the cell is waived")
+    cov_mark.add_argument("--evidence", action="append", default=[], help="verdict ID, node ID or blob SHA-256")
+    cov_mark.add_argument("--evidence-file", action="append", default=[], type=Path)
+    cov_show = cov.add_parser("show", help="list open cells with their guides and oracles")
+    p_fin = sub.add_parser("finish", help="close the campaign; exits 1 while the ledger is missing, incomplete or open")
+    for parser in (cov_show, p_fin):
+        parser.add_argument("--max-items", type=int, default=40)
+    for parser in (cov_seed, cov_add, cov_mark, cov_show, p_fin):
+        parser.add_argument("--source", type=Path)
+        parser.set_defaults(func=_cmd_finish if parser is p_fin else _cmd_coverage)
 
     p_prn = sub.add_parser("prune", help="preview or remove intermediate build caches and empty worker dirs")
     p_prn.add_argument("--apply", action="store_true")

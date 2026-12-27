@@ -11,6 +11,7 @@ from typing import Any, Iterable
 from krineon.export.common import select_verdicts
 from krineon.export.retraction import atomic_export
 from krineon.kernel.exclusions import check_finding_exclusions
+from krineon.store.coverage import coverage_status
 from krineon.store.dag import (
     CampaignStore,
     find_active_suppression,
@@ -52,6 +53,11 @@ def render_markdown(
         else []
     )
 
+    coverage = coverage_status(store)
+    counts = ", ".join(f"{count} {status}" for status, count in coverage["counts"].items())
+    coverage_line = (
+        f"{counts} ({'finished' if coverage['finished'] else 'not finished'})" if coverage["cells"] else "no coverage ledger"
+    )
     lines: list[str] = [
         "# Krineon Verification Report",
         "",
@@ -59,6 +65,7 @@ def render_markdown(
         f"- **Verdicts included:** {len(verdict_entries)}",
         f"- **Suppressions:** {active_sup_count} active, {stale_sup_count} stale (re-opened)",
         f"- **Recorded leads (unverified):** {len(worker_leads)}",
+        f"- **Coverage:** {coverage_line}",
         "",
     ]
 

@@ -53,6 +53,7 @@ from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.semantic import explore_flow, mine_invariants, run_differential
+from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
 from krineon.discovery.websocket import (
     WebSocketDiscoveryError,
     decode_ws_frame,
@@ -74,6 +75,7 @@ __all__ = [
     "cleanroom_search",
     "decode_ws_frame",
     "discover_c_functions",
+    "discover_surfaces",
     "encode_ws_frame",
     "exchange_frames",
     "extract_seed_tokens",
@@ -81,6 +83,7 @@ __all__ = [
     "extract_artifact",
     "extract_semantic_flags",
     "find_compile_entry",
+    "finish_campaign",
     "find_sibling_patterns",
     "function_distances",
     "generate_library_targets",
@@ -91,6 +94,7 @@ __all__ = [
     "is_cleanroom_excluded",
     "is_cleanroom_excluded_dir",
     "isolate_checkout",
+    "ledger_report",
     "list_cleanroom_files",
     "load_compile_database",
     "load_hydrated_build_env",
@@ -107,6 +111,7 @@ __all__ = [
     "run_prepass",
     "run_repair_bundle",
     "restore_sources",
+    "seed_ledger",
     "sweep_sibling_variants",
     "verify_isolated_checkout",
     "write_interface_inventory",

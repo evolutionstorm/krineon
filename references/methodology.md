@@ -74,7 +74,8 @@ aviation-style per-leaf readback, fresh-context anti-anchoring (never
 "verify and tick"), and honest deferral over shallow completion. After
 execution waves, mine worker rejection dossiers for buried near-misses via
 `record-lead`, run `scripts/krineon blindspots --source "$RO_SRC"` to audit
-0%-coverage packages and lockfile version drift, apply three-orientation review
+0%-coverage packages and lockfile version drift, decide every open `coverage` cell
+([bug-classes.md](bug-classes.md)) until `finish` exits 0, apply three-orientation review
 (invalidate / **try to make it worse** / find related bugs), and verify
 `calibrationPassed: true` on `repair` variant sweeps before trusting
 zero-sibling results.
