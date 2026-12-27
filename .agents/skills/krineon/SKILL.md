@@ -9,7 +9,7 @@ description: >-
 # Krineon Antigravity Adapter
 
 Read [SKILL.md](../../../SKILL.md) and [references/antigravity.md](../../../references/antigravity.md)
-for the canonical 4-tuple contract `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+for the canonical 4-tuple contract `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
 
 ## Fast Start in Antigravity
 

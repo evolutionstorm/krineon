@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,9 @@ class ExecutionRequest:
     observe_pc: bool = False
     observe_boundary: bool = False
     observe_command_exec: bool = False
+    captures: tuple[Any, ...] = ()  # HTTP capture rules of a chain step
+    bindings: dict[str, bytes] = field(default_factory=dict, repr=False)  # chain token -> captured value
+    session: Any = None  # SharedSession: state that outlives this step
 
 
 class Driver(ABC):
@@ -454,7 +457,8 @@ class LocalNativeDriver(Driver):
             san_dir.mkdir(mode=0o700)
             san_prefix = san_dir / "sanitizer.log"
 
-            observe_boundary = bool(request.observe_boundary or request.observe_command_exec)
+            session = request.session
+            observe_boundary = bool(request.observe_boundary or request.observe_command_exec or session)
             boundary_cfg = dict(request.target_spec.metadata.get("boundary") or {})
             protected_dir: Path | None = None
             before_snapshot: dict[str, dict[str, Any]] = {}
@@ -466,17 +470,24 @@ class LocalNativeDriver(Driver):
             effective_ingress_argv = list(ingress.argv)
 
             if observe_boundary:
-                allowed_dir = run_root / "allowed"
-                protected_dir = run_root / "protected"
-                allowed_dir.mkdir(mode=0o700)
-                protected_dir.mkdir(mode=0o700)
+                if session is not None:
+                    allowed_dir, protected_dir = session.allowed, session.protected
+                    before_snapshot = session.begin_step()
+                else:
+                    allowed_dir = run_root / "allowed"
+                    protected_dir = run_root / "protected"
+                    allowed_dir.mkdir(mode=0o700)
+                    protected_dir.mkdir(mode=0o700)
+                    before_snapshot = seed_protected_boundary(
+                        protected_dir,
+                        nonce_hex=request.nonce_hex,
+                        boundary_cfg=boundary_cfg,
+                    )
                 exec_cwd = allowed_dir
-                before_snapshot = seed_protected_boundary(
-                    protected_dir,
-                    nonce_hex=request.nonce_hex,
-                    boundary_cfg=boundary_cfg,
-                )
-                if request.observe_command_exec:
+                if request.observe_command_exec and session is not None:
+                    canary_script, exec_secret, exec_receipt_file = session.canary(san_dir, guest=False)
+                    canary_bin_str = str(canary_script)
+                elif request.observe_command_exec:
                     canary_dir = run_root / f"canary-{secrets.token_hex(4)}"
                     exec_receipt_file = san_dir / f"exec-canary.{secrets.token_hex(6)}.json"
                     canary_script, exec_secret = create_exec_canary(
@@ -586,6 +597,8 @@ class LocalNativeDriver(Driver):
                     exec_receipt_file=exec_receipt_file,
                     exec_expected_secret=exec_secret,
                 )
+                if session is not None:
+                    session.settle()
                 if peer is not None:
                     boundary_obs["protocolPeer"] = {
                         "baseUrl": peer_url,

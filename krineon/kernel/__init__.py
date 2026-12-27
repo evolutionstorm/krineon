@@ -35,6 +35,8 @@ from krineon.kernel.patch import PatchError, apply_confined_diff, validate_confi
 from krineon.kernel.policy import PolicySignOff, VALID_SEVERITIES, evaluate_promotion
 from krineon.kernel.spec import (
     ALLOWED_BUILD_ENV_KEYS,
+    CapabilityId,
+    ChainDerivation,
     Derivation,
     IngressSpec,
     KernelError,
@@ -55,6 +57,8 @@ from krineon.kernel.verifier import (
 
 __all__ = [
     "ALLOWED_BUILD_ENV_KEYS",
+    "CapabilityId",
+    "ChainDerivation",
     "ContainerDriver",
     "CryptoError",
     "DEV_SERVER_PATH_PREFIXES",

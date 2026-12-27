@@ -3,7 +3,7 @@
 Replaces the retired blind SigningBroker. Workers can NEVER request a raw
 signature on caller-chosen files and can NEVER register or mutate pinned
 TargetSpecs over the socket. The daemon ONLY accepts pure-data derivation
-requests (`verify`), executes them inside the ProofKernel, and signs only the
+requests (`verify`, `verify_chain`), executes them inside the ProofKernel, and signs only the
 receipt it itself just computed (when running across a real privilege boundary).
 """
 
@@ -131,6 +131,18 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                     "ok": True,
                     "receipt": receipt.to_dict(),
                 }
+            elif op == "verify_chain":
+                chain = req.get("chain")
+                if not isinstance(chain, dict):
+                    raise ValueError("chain must be a JSON object")
+                sandbox = req.get("requireSandbox")
+                receipt = server.kernel.verify_chain(
+                    chain,
+                    require_sandbox=None if sandbox is None else bool(sandbox),
+                    trust_boundary_override=self._effective_trust_boundary(peer_uid),
+                    notes=str(req.get("notes") or ""),
+                )
+                response = {"ok": True, "receipt": receipt.to_dict()}
             elif op in {"sign", "freeze", "register_target"}:
                 raise PermissionError(
                     f"operation {op!r} is forbidden over the Verify-and-Attest RPC"
@@ -150,12 +162,12 @@ class VerifyAttestClient:
         self.socket_path = Path(socket_path)
         self.timeout_seconds = timeout_seconds
 
-    def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _request(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
         if len(encoded) > MAX_RPC_BYTES:
             raise KernelError("RPC request exceeds maximum frame size")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(self.timeout_seconds)
+            client.settimeout(timeout or self.timeout_seconds)
             client.connect(str(self.socket_path))
             client.sendall(encoded)
             chunks = bytearray()
@@ -180,6 +192,11 @@ class VerifyAttestClient:
 
     def list_targets(self) -> list[dict[str, Any]]:
         return list(self._request({"operation": "list_targets"})["targets"])
+
+    def verify_chain(self, document: dict[str, Any], *, notes: str = "") -> dict[str, Any]:
+        """A chain takes many runs, so the client waits up to an hour for its receipt."""
+        request = {"operation": "verify_chain", "chain": document, "notes": notes}
+        return dict(self._request(request, timeout=max(self.timeout_seconds, 3600.0))["receipt"])
 
     def verify(
         self,

@@ -36,6 +36,8 @@ scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary ".
 
 # Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
 scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch] [--repetitions 20 --min-violations 3]
+scripts/krineon --compact --campaign "$C" chain plan --output plans/             # which recorded bugs could feed each other
+scripts/krineon --compact --campaign "$C" chain verify --chain plans/CHAIN-X.json   # proves every link necessary, see references/chains.md
 scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-path "$REL" --source "$TARGET" --start-line 10 --end-line 25 --justification "..."
 scripts/krineon --compact --campaign "$C" repair --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" --patch fix.patch --source "$TARGET"
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGET" --output report.sarif
@@ -47,7 +49,7 @@ scripts/krineon --compact benchmark
 
 ## Runtime Adapter Routing
 
-- **Codex** (`$krineon`): read `references/codex.md`. Spawn isolated stateless children with `spawn_agent(fork_turns="none")`; workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+- **Codex** (`$krineon`): read `references/codex.md`. Spawn isolated stateless children with `spawn_agent(fork_turns="none")`; workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
 - **OpenCode** (`@krineon`): read `references/opencode.md`. Dispatch `krineon-researcher` / `krineon-verifier` (or `explore` for read-only work) returning pure-data 4-tuples to the coordinator.
 - **OMP** (`skill://krineon`): read `references/omp.md`. Dispatch `task` batches with shared `context`; children stay stateless and return pure-data 4-tuples.
 - **Antigravity** (`krineon` via `~/.gemini/config/skills/krineon` or `.agents/skills/krineon/`): read `references/antigravity.md`. Keep builds/probes in Standard Sandbox Mode (`BypassSandbox: false`), dispatch isolated workers with `invoke_subagent` (`TypeName="self"`, `Workspace="share"`, or `TypeName="research"` for read-only work) or `run_workflow` for parallel fan-outs.
@@ -57,6 +59,7 @@ scripts/krineon --compact benchmark
 - Report a campaign as complete only after `finish` exits 0. Never waive a cell to make it pass: a waiver states why the class does not apply or what blocks the test.
 - Keep authorization, credentials, browser profiles, `TargetSpec` registration, Burp MCP dispatch, and final Proof Kernel verification in the root coordinator or Verifier daemon.
 - Never promote static leads, SMT models, or single-run crashes without Proof Kernel differential verification (benign baseline + N fresh-nonce runs + enforcing controls).
+- Give leads `--requires` and `--produces` so that `chain plan` can connect them. A chain verdict proves that each link is necessary, not that each link is a bug: report `defectLinks`, not the number of steps.
 - Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (enforced mechanically in `krineon/kernel/exclusions.py`).
 - Isolate target checkouts read-only via `scripts/krineon isolate-checkout` and run repo searches via `scripts/krineon search` so `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, and `deny.toml` are automatically excluded and the pinned checkout is never mutated.
 - Keep worker prompts narrow: pass absolute paths, read-only isolated checkout paths, and CAS digests, not full chat history.

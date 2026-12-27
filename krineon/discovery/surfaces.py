@@ -9,6 +9,8 @@ from typing import Any
 from krineon.discovery.blindspots import TEST_PATH_RE, resolve_source_root
 from krineon.discovery.cleanroom import list_cleanroom_files
 from krineon.discovery.compose import _ROUTE_PATTERNS
+from krineon.discovery.chains import plan_chains
+from krineon.store.chains import undecided_chains
 from krineon.store import CampaignStore, list_nodes
 from krineon.store.coverage import BUG_CLASSES, add_surface, audit_ledger, record_closure, surface_key
 
@@ -144,6 +146,12 @@ def finish_campaign(store: CampaignStore, source_root: Path | None = None, *, ma
         blockers.append(f"{len(missing)} entry point(s) are not in the ledger: run `coverage seed`")
     if report["openCells"]:
         blockers.append(f"{report['openCells']} of {report['cells']} cells are untested")
+    plan_chains(store)
+    undecided = undecided_chains(store)
+    if undecided:
+        blockers.append(
+            f"{len(undecided)} possible chain(s) of confirmed bugs are open: run `chain verify` or `chain dismiss` ({', '.join(undecided[:5])})"
+        )
     if not blockers:
         ledger = audit_ledger(store, root)
         record_closure(store, ledger, root)

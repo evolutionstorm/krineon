@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import deque
 from typing import Any
 
@@ -33,6 +34,14 @@ _PROGRESS = {
 
 def lifecycle_node_id(finding_id: str) -> str:
     return f"LIFE-{finding_id.strip()}"
+
+
+def store_node_id(finding_id: str) -> str:
+    """The node behind a finding. A verdict is a table row, and its run node carries the edges."""
+    text = finding_id.strip()
+    if text.startswith("VRD-"):
+        return "DRV-" + text[4:]
+    return f"DRV-{text[:16]}" if re.fullmatch(r"[0-9a-f]{64}", text) else text
 
 
 def current_lifecycle(store: CampaignStore, finding_id: str) -> dict[str, Any] | None:
@@ -94,8 +103,10 @@ def transition_lifecycle(
         seen = {finding_id}
         while queue:
             invalid = queue.popleft()
-            for edge in list_edges(store.conn, dst_id=invalid, relation="depends_on"):
-                dependent = edge["srcId"]
+            for edge in list_edges(store.conn, dst_id=store_node_id(invalid), relation="depends_on"):
+                source = edge["srcId"]
+                # Exports and the coverage ledger look up a verdict by its own ID.
+                dependent = f"VRD-{source[4:]}" if source.startswith("DRV-") else source
                 if dependent in seen:
                     continue
                 seen.add(dependent)

@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
-from krineon.export.common import select_verdicts
+from krineon.export.common import chain_links, select_verdicts
 from krineon.export.retraction import atomic_export
 from krineon.store.dag import (
     CampaignStore,
@@ -38,6 +38,27 @@ _ORACLE_RULE_DESCRIPTIONS: dict[str, str] = {
     "web-sql-injection": "Responses tracked a random sequence of conditions that only an SQL engine can evaluate.",
     "web-xss": "Payload script computed a run-time value inside the verifier's headless browser.",
 }
+
+
+def _chain_flow(links: list[dict[str, Any]]) -> dict[str, Any]:
+    """SARIF ``codeFlows`` and ``relatedLocations``: one entry per link, in attack order."""
+    steps: list[dict[str, Any]] = []
+    related: list[dict[str, Any]] = []
+    # A service is part of the environment, so it is related to the flow but not a step of it.
+    for number, link in enumerate(links, 1):
+        location: dict[str, Any] = {
+            "id": number,
+            "logicalLocations": [{"name": link["stepId"], "fullyQualifiedName": f"{link['targetSpecId']}::{link['stepId']}"}],
+            "message": {"text": f"{link['stepId']}: {link['targetSpecId']} (evidence: {link['evidence'] or 'none'})"},
+        }
+        if link.get("filePath"):
+            location["physicalLocation"] = {"artifactLocation": {"uri": link["filePath"]}}
+            if isinstance(link.get("startLine"), int) and link["startLine"] >= 1:
+                location["physicalLocation"]["region"] = {"startLine": link["startLine"]}
+        related.append(location)
+        if not link.get("service"):
+            steps.append({"executionOrder": number, "importance": "essential", "location": location})
+    return {"codeFlows": [{"threadFlows": [{"locations": steps}]}], "relatedLocations": related}
 
 
 def build_sarif(
@@ -125,6 +146,12 @@ def build_sarif(
             },
             "properties": props,
         }
+
+        links = chain_links(store, receipt)
+        if links:
+            result_entry.update(_chain_flow(links))
+            summary = receipt["differentialMatrix"]["chain"]
+            props["chain"] = {key: summary[key] for key in ("sharedTopology", "necessaryLinks", "defectLinks", "warnings")}
 
         if file_path:
             phys: dict[str, Any] = {"artifactLocation": {"uri": file_path}}

@@ -11,6 +11,8 @@ Plan format::
      "dosCheck": {...}, "cacheCheck": {...}, "smuggleCheck": {...},
      "sqlCheck": {...}, "xssCheck": {...}}
 
+A step with ``"capture": {"csrf": "name=.csrf. value=.([^\"]+)"}`` makes ``{csrf}`` available to later
+steps (rules: ``krineon/kernel/captures.py``).
 ``{"parallel": [step, ...]}`` inside ``steps`` sends 2 to 32 requests at the same time.
 A step body is one of ``json``, ``body`` or ``bodyBase64``. Tokens such as ``{nonce}``,
 ``{verifierCanary}`` and ``{krineonCanaryBin}`` are replaced per run, percent-encoded
@@ -40,6 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+from krineon.kernel.captures import CaptureRule, capture_from_replies, plan_captures, plan_tokens
 from krineon.kernel.drivers.base import SandboxUnavailableError
 from krineon.kernel.spec import KernelError
 
@@ -92,11 +95,19 @@ def unix_connector(path: Path) -> Connector:
 
 
 def substitute(value: Any, tokens: dict[str, str], *, encode: Callable[[str], str] | None = None) -> Any:
-    """Replace tokens in strings nested anywhere inside ``value``."""
+    """Replace tokens in strings nested anywhere inside ``value``.
+
+    Every token is replaced once: a value the target sent is never expanded again.
+    """
     if isinstance(value, str):
-        for key, raw in tokens.items():
-            value = value.replace(key, encode(raw) if encode else raw)
-        return value
+        if not tokens or "{" not in value:
+            return value
+
+        def _value(match: re.Match[str]) -> str:
+            raw = tokens[match[0]]
+            return encode(raw) if encode and not match[0].endswith(":raw}") else raw
+
+        return re.sub("|".join(re.escape(k) for k in sorted(tokens, key=len, reverse=True)), _value, value)
     if isinstance(value, dict):
         return {str(k): substitute(v, tokens, encode=encode) for k, v in value.items()}
     if isinstance(value, list):
@@ -132,6 +143,14 @@ def send_group(group: list[dict[str, Any]], send: Callable[[dict[str, Any]], _T]
         return list(pool.map(_released, group))
 
 
+def _quote(value: str) -> str:
+    return urllib.parse.quote(value, safe="", errors="surrogateescape")
+
+
+def _quote_form(value: str) -> str:
+    return urllib.parse.quote_plus(value, errors="surrogateescape")
+
+
 def build_request(
     step: dict[str, Any], tokens: dict[str, str], *, host: str, extra_headers: dict[str, str] | None = None
 ) -> tuple[str, str, bytes]:
@@ -141,7 +160,7 @@ def build_request(
     if "parallel" in step:
         raise KernelError("parallel groups are only allowed in steps and actorSteps")
     method = str(step.get("method") or "GET").upper()
-    path = substitute(str(step.get("path") or "/"), tokens, encode=lambda v: urllib.parse.quote(v, safe=""))
+    path = substitute(str(step.get("path") or "/"), tokens, encode=_quote)
     if not method.isalpha() or not path.startswith("/") or re.search(r"[\s\x00-\x1f]", path):
         raise KernelError(f"invalid http step request line: {method} {path!r}")
     headers = {"Host": host, "Connection": "close", "Accept-Encoding": "identity"}
@@ -154,14 +173,15 @@ def build_request(
         headers.setdefault("Content-Type", "application/json")
     elif step.get("body") is not None:
         form = "x-www-form-urlencoded" in " ".join(headers.values()).lower()
-        body = substitute(str(step["body"]), tokens, encode=urllib.parse.quote_plus if form else None).encode("utf-8")
+        text = substitute(str(step["body"]), tokens, encode=_quote_form if form else None)
+        body = text.encode("utf-8", "surrogateescape")
     elif step.get("bodyBase64") is not None:
         try:
             body = base64.b64decode(str(step["bodyBase64"]), validate=True)
         except ValueError as exc:
             raise KernelError(f"invalid bodyBase64 in http step: {exc}") from exc
         for key, raw in tokens.items():
-            body = body.replace(key.encode(), raw.encode())
+            body = body.replace(key.encode(), raw.encode("utf-8", "surrogateescape"))
     if body or method in {"POST", "PUT", "PATCH"}:
         headers["Content-Length"] = str(len(body))
     for name, value in headers.items():
@@ -306,7 +326,7 @@ def _xss_check(plan: dict[str, Any], send: Send, render: Callable[[str, str], st
     tokens = {"{xssPayload}": f"document.documentElement.dataset.krineon={left}*{right}"}
     for step in cfg.get("storeSteps") or []:
         send({**step, "__tokens__": tokens}, actor)
-    path = substitute(str(cfg["visitPath"]), tokens, encode=lambda v: urllib.parse.quote(v, safe=""))
+    path = substitute(str(cfg["visitPath"]), tokens, encode=_quote)
     mark = _XSS_MARK_RE.search(render(path, victim))
     return {"executed": bool(mark) and int(mark.group(1)) == left * right, "victimPrincipal": victim}
 
@@ -487,12 +507,20 @@ def run_server_session(
     timeout: float,
     exec_receipt: Path | None = None,
     server_log: Callable[[], str] = lambda: "",
+    bindings: dict[str, bytes] | None = None,
+    captures: tuple[CaptureRule, ...] = (),
+    captured: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
-    """Wait for readiness, execute the plan against a running server, return web observations."""
+    """Wait for readiness, execute the plan against a running server, return web observations.
+
+    ``bindings`` are values from earlier chain steps. Values that ``captures`` select for later
+    ones are put into ``captured``, not into the observations, because those are stored.
+    """
     plan = parse_plan(witness)
     http_cfg = metadata.get("http") if isinstance(metadata.get("http"), dict) else {}
     canary = f"KRINEON-CANARY-{nonce_hex}"
-    tokens = {"{nonce}": nonce_hex, "{verifierCanary}": canary, **boundary_tokens}
+    bound = {token: value.decode("utf-8", "surrogateescape") for token, value in (bindings or {}).items()}
+    tokens = {**bound, "{nonce}": nonce_hex, "{verifierCanary}": canary, **boundary_tokens}
 
     def send(step: dict[str, Any], _principal: str = "") -> HttpReply:
         merged = {**tokens, **(step.get("__tokens__") or {})}
@@ -508,7 +536,13 @@ def run_server_session(
             raise SandboxUnavailableError(f"http-server target {state}: {' '.join(server_log().split())[-300:]}")
         time.sleep(0.1)
 
-    replies = [reply for step in plan.get("steps") or [] for reply in send_group(expand_step(step), send)]
+    replies: list[HttpReply] = []
+    for step in plan.get("steps") or []:
+        rules = plan_captures(step)
+        replies += send_group(expand_step(step), send)
+        tokens.update(plan_tokens(capture_from_replies(rules, replies[-1:])))
+    if captured is not None:
+        captured.update(capture_from_replies(captures, replies))
     checks = run_checks(
         plan,
         send,

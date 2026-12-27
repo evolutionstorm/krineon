@@ -157,10 +157,10 @@ def add_surface(
     return {"surfaceId": surface_id, "created": created, "bugClasses": classes}
 
 
-def _valid_verdicts(store: CampaignStore) -> dict[str, str]:
-    """Confirmed verdicts that still stand, as ``verdict id -> oracle id``."""
+def standing_verdicts(store: CampaignStore) -> dict[str, dict[str, Any]]:
+    """Receipts of confirmed verdicts that were not withdrawn, refuted or rejected, by verdict id."""
     lifecycles = lifecycle_index(store)
-    valid: dict[str, str] = {}
+    valid: dict[str, dict[str, Any]] = {}
     for verdict in list_verdicts(store.conn):
         ids = (str(verdict["id"]), str(verdict["derivationId"]))
         if verdict["status"] != "confirmed" or any(lifecycles.get(i) in INVALIDATING_STATES for i in ids):
@@ -168,8 +168,12 @@ def _valid_verdicts(store: CampaignStore) -> dict[str, str]:
         receipt = json.loads(store.get_blob(str(verdict["receiptBlobSha256"])))
         if (receipt.get("differentialMatrix") or {}).get("rejected") or check_finding_exclusions(receipt=receipt):
             continue
-        valid[ids[0]] = str(receipt.get("oracleId") or "")
+        valid[ids[0]] = receipt
     return valid
+
+
+def _valid_verdicts(store: CampaignStore) -> dict[str, str]:
+    return {verdict_id: str(receipt.get("oracleId") or "") for verdict_id, receipt in standing_verdicts(store).items()}
 
 
 def _proving(evidence: Iterable[str], class_id: str, valid: dict[str, str]) -> list[str]:

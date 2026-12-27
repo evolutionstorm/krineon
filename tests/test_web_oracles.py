@@ -154,6 +154,19 @@ int main(int argc, char **argv) {
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "disposable server targets are tested on Linux")
+def containers() -> set[str]:
+    return set(subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True, check=False).stdout.split())
+
+
+def leaked(before: set[str]) -> set[str]:
+    """New containers that stay. Those of tests running at the same time go away by themselves."""
+    left, deadline = containers() - before, time.monotonic() + 30
+    while left and time.monotonic() < deadline:
+        time.sleep(0.2)
+        left &= containers()
+    return left
+
+
 class WebOracleTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -287,10 +300,6 @@ class WebOracleTests(unittest.TestCase):
             ingress=IngressSpec(kind="http-server", argv=("{port}",)),
             metadata={"containerImage": image},
         )
-        def containers() -> set[str]:
-            listing = subprocess.run([docker, "ps", "-aq"], capture_output=True, text=True, check=False)
-            return set(listing.stdout.split())
-
         before = containers()
         plan = {"steps": [{"method": "POST", "path": "/run", "body": "{krineonCanaryBin}"}]}
         receipt = self.verdict(OracleId.WEB_SERVER_RCE, plan, require_sandbox=True)
@@ -298,7 +307,7 @@ class WebOracleTests(unittest.TestCase):
         self.assertEqual(receipt["telemetryBlobs"]["witnessRuns"][0]["sandboxKind"], "container-docker")
         plan["steps"][0]["body"] = "true"
         self.assertStatus(self.verdict(OracleId.WEB_SERVER_RCE, plan, require_sandbox=True), "refuted")
-        self.assertEqual(containers() - before, set())
+        self.assertEqual(leaked(before), set())
 
     def test_server_rce_in_a_pinned_oci_image(self) -> None:
         """The image starts as its own user (root without capabilities), not as the user running the Kernel."""

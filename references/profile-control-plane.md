@@ -33,7 +33,8 @@ Validate candidate chains incrementally and retain exact transcripts:
 4. Prove the writable artifact alone does not execute (`inertWriteOnly`).
 5. Prove the lifecycle transition activates it (`lifecycleActivates`).
 6. Use a harmless numeric privilege oracle via `native-command-exec` (`childUid`/`childEuid` in verifier canary receipt; optionally enforce `metadata.boundary.expectedUid: 0` or `requirePrivilegeGain: true`).
-7. Replay the full chain across `N` fresh runs (`--repetitions 3+`).
+7. Prove the whole chain, with every link removed in turn: `chain verify --chain FILE --hypothesis HYP-CHAIN-...`
+   ([chains](chains.md)). This is what settles a complete `compose` chain.
 
 ## Promotion & Fact-vs-Assumption Discipline
 

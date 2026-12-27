@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable
 
-from krineon.export.common import select_verdicts
+from krineon.export.common import chain_links, select_verdicts
 from krineon.export.retraction import atomic_export
 from krineon.kernel.exclusions import check_finding_exclusions
 from krineon.store.coverage import coverage_status
@@ -16,6 +16,36 @@ from krineon.store.dag import (
     CampaignStore,
     find_active_suppression,
 )
+
+
+_LINK_EVIDENCE = {
+    "patch": "a patch of this link alone stops the chain",
+    "oracle": "an oracle shows the boundary it crosses",
+    "capability": "it gives the attacker something the control does not",
+    "necessary-only": "needed, but not shown to be a bug by itself",
+    "environment": "part of the setup",
+}
+
+
+def _chain_section(links: list[dict[str, Any]], summary: dict[str, Any]) -> list[str]:
+    """The causal matrix: what happens to the final effect when one link is taken away."""
+    rows = [
+        f"- **Chain:** {summary['necessaryLinks']} necessary links, {summary['defectLinks']} of them proven defects "
+        f"(`{summary['sharedTopology']}`)",
+        "",
+        "| # | Link | Target | Location | Final effect without it | With it patched | Evidence |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for number, link in enumerate(links, 1):
+        ablation, patch = link.get("ablation"), link.get("patch") or {}
+        location = f"`{link['filePath']}{':' + str(link['startLine']) if link.get('startLine') else ''}`" if link.get("filePath") else "-"
+        without = f"{'still there' if ablation['terminalViolated'] else 'gone'} ({ablation['runs']} runs)" if ablation else "not run"
+        fixed = {True: "still there", False: "gone"}.get(patch.get("terminalViolatedAfterPatch"), "not run")
+        rows.append(
+            f"| {number} | `{link['stepId']}` | `{link['targetSpecId']}` | {location} | {without} | {fixed} | "
+            f"{_LINK_EVIDENCE.get(link.get('evidence') or '', 'not reached')} |"
+        )
+    return [*rows, "", *(f"- **Warning:** {text}" for text in summary["warnings"])]
 
 
 def render_markdown(
@@ -155,6 +185,9 @@ def render_markdown(
                 section.append(
                     f"- **Suppression:** `{sup['nodeId']}` — {sup.get('justification', '')}"
                 )
+            links = chain_links(store, receipt)
+            if links:
+                section.extend(_chain_section(links, receipt["differentialMatrix"]["chain"]))
             section.append("")
             sections.extend(section)
 

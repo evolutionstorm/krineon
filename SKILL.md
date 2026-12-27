@@ -5,8 +5,7 @@ description: Run authorized source, native, browser, kernel microVM, and web ver
 
 # Krineon
 
-Use Krineon only on a pinned source checkout, an owned local lab, or an
-explicitly authorized environment. Scope never expands implicitly.
+Use Krineon only on a pinned checkout, an owned lab or an authorized environment. Scope never expands implicitly.
 
 ## Architecture Contract
 
@@ -15,14 +14,15 @@ Krineon separates untrusted discovery from a minimal Trusted Computing Base
 
 ```text
 Derivation = (TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)
+Chain = ordered links + one terminal OracleId (references/chains.md)
 ```
 
 The Proof Kernel evaluates every derivation hermetically:
 1. Resolves immutable `TargetSpec` strictly inside the Verifier registry.
 2. Runs benign baseline on stock ingress (must PASS).
 3. Runs `WitnessBlob` across `N` isolated fresh-nonce runs (must trigger `OracleId` identically).
-4. If `PatchBlob` is supplied: applies path-confined diff (rejecting traversal or pinned test edits), rebuilds, verifies `WitnessBlob` now PASSES, and verifies pinned upstream regression tests PASS.
-5. Computes `ProofTier` mechanically (`stock-ingress` | `library-api` | `harness-only` | `non-default-config`) and signs verdicts only inside an isolated verifier boundary (`local-unisolated` stays unsigned).
+4. If `PatchBlob` is supplied: applies the path-confined diff (no traversal or pinned test edits), rebuilds, and requires `WitnessBlob` and pinned upstream tests to PASS.
+5. Computes `ProofTier` (`stock-ingress` | `library-api` | `harness-only` | `non-default-config`) and signs verdicts only inside an isolated verifier boundary (`local-unisolated` stays unsigned).
 
 ## Six Core CLI Verbs
 
@@ -37,7 +37,7 @@ scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" 
 
 Decide entry point x bug class cells with `coverage`; stop only when `finish` exits 0 ([guides](references/bug-classes.md)).
 
-Other verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `variants`, `status`.
+Other verbs: `chain`, `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `variants`, `status`.
 
 ## Non-Negotiable Rules
 

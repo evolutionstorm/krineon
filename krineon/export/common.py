@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from krineon.kernel.exclusions import check_finding_exclusions
-from krineon.store.dag import CampaignStore, list_nodes, list_verdicts
+from krineon.store.dag import CampaignStore, get_node, list_nodes, list_verdicts
 from krineon.store.lifecycle import INVALIDATING_STATES, lifecycle_index
 
 
@@ -78,7 +78,26 @@ def extract_sandbox_kind(receipt: dict[str, Any]) -> str:
     return ",".join(kinds)
 
 
+def chain_links(store: CampaignStore, receipt: dict[str, Any]) -> list[dict[str, Any]]:
+    """The links of a chain verdict, with the source location the campaign has for each."""
+    summary = (receipt.get("differentialMatrix") or {}).get("chain") or {}
+    links = [dict(link) for link in summary.get("steps") or []]
+    if links:
+        for node in list_nodes(store.conn, kind="chain"):
+            if node["payload"].get("derivationSha256") == receipt.get("derivationSha256"):
+                known = {step["stepId"]: step for step in node["payload"]["steps"]}
+                for link in links:
+                    step = known.get(link["stepId"]) or {}
+                    primitive = get_node(store.conn, str(step.get("primitiveId") or "")) or {"payload": {}}
+                    for key in ("filePath", "startLine"):
+                        link[key] = step.get(key) or primitive["payload"].get(key)
+    return links
+
+
 def is_patch_verified(receipt: dict[str, Any]) -> bool:
+    chain = (receipt.get("differentialMatrix") or {}).get("chain")
+    if chain and receipt.get("status") == "confirmed":
+        return any(link.get("evidence") == "patch" for link in chain["steps"])
     patch_info = (receipt.get("differentialMatrix") or {}).get("patch")
     return bool(
         isinstance(patch_info, dict)
@@ -93,6 +112,8 @@ def _dedup_key(receipt: dict[str, Any], meta: dict[str, Any]) -> tuple[str, str,
     oracle_id = str(receipt.get("oracleId") or "unknown")
     telemetry = receipt.get("telemetryBlobs")
     witness_sha = ""
+    if isinstance(telemetry, dict) and telemetry.get("chainSha256"):
+        return (target_id, oracle_id, f"chain:{telemetry['chainSha256']}")
     if isinstance(telemetry, dict):
         witness_sha = str(telemetry.get("witnessSha256") or "").strip().lower()
     if witness_sha:

@@ -67,7 +67,7 @@ shell backgrounding or polling loops:
 Pass every worker a narrow stateless brief: absolute skill, campaign, and
 read-only isolated checkout paths (`isolate-checkout`), exact revision,
 redacted scope and stop conditions, the 4-tuple contract `(TargetSpecRef,
-OracleId, WitnessBlob, PatchBlob?)`, and explicit prohibition on direct
+OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`), and explicit prohibition on direct
 authenticated target traffic.
 
 ## Immutable identity binding and steering

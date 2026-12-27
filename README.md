@@ -281,7 +281,7 @@ scripts/krineon --compact client-info
 In all four clients, the top-level session remains the coordinator—retaining
 authorization, literal credentials, browser state, MCP dispatch, `TargetSpec`
 registration, cleanup, and final Proof Kernel verification—while isolated
-workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`
+workers return pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`)
 stored in `store/krineon.db`.
 
 ### Load the skill in Codex
@@ -365,7 +365,7 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    workers via `invoke_subagent` (`TypeName="self"`, `Workspace="share"` for
    isolated code/harness discovery; `TypeName="research"` for read-only
    analysis) or `run_workflow` for multi-module fan-outs. Workers return only
-   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
 6. Hermetic verification, repair bundle & SARIF export: never promote static
    leads or unverified crashes, and unconditionally reject any finding that
    requires a user to clone/download untrusted code or that impacts only a
@@ -427,7 +427,7 @@ Execute the complete Krineon lifecycle:
    `list_agents`, and spawn isolated stateless workers via
    `spawn_agent(fork_turns="none")` (steer with `send_message`; cancel
    superseded work with `interrupt_agent`). Workers return only pure-data
-   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
 6. Hermetic verification, repair bundle & SARIF export: never promote static
    leads or unverified crashes, and unconditionally reject any finding that
    requires a user to clone/download untrusted code or that impacts only a
@@ -480,7 +480,7 @@ Execute the complete Krineon lifecycle:
 5. Multi-agent isolation: remain primary coordinator and dispatch bounded
    parallel `task` workers (`krineon-researcher` for isolated source/fuzzing
    discovery, `explore` for read-only analysis). Workers return only pure-data
-   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
 6. Hermetic verification, repair bundle, hygiene & SARIF export: unconditionally
    reject any finding that requires a user to clone/download untrusted code or
    that impacts only a dev server. Verify every candidate via `verify --spec-id
@@ -532,7 +532,7 @@ Execute the complete Krineon lifecycle:
    conditional/non-Critical leads via `record-lead`.
 5. Multi-agent isolation: remain top-level coordinator and dispatch parallel
    `task` batches with shared `context`. Workers stay stateless and return only
-   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
 6. Hermetic verification, repair bundle, hygiene & SARIF export: unconditionally
    reject any finding that requires a user to clone/download untrusted code or
    that impacts only a dev server. Verify every candidate via `verify --spec-id
@@ -567,6 +567,9 @@ Execute the complete Krineon lifecycle:
 >   correlating routes, systemd/proxy/D-Bus configs, list-based subprocess option
 >   injection, IPC authority switches, persistent writers, lifecycle triggers,
 >   numeric UID canary oracle, and fact-vs-assumption separation).
+> - **Bug chains:** `references/chains.md` (`krineon chain` plans multi-step
+>   chains from what each bug needs and gives, then proves every link necessary
+>   by removing them one at a time).
 > - **Protocol, cryptography & deep logic audits:**
 >   `references/profile-protocol-audit.md` (four cognitive postures, hostile-
 >   committer backdoor framing, aviation-style per-leaf readback, three-

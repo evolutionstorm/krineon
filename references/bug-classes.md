@@ -23,7 +23,7 @@ Rules enforced in code:
   not both, and they never overwrite a decided cell.
 - A cell reopens when its verdict is retracted or when the reviewed file changes.
 - `finish` refuses when the ledger is missing or empty, when a discovered entry point is not in it,
-  or when any cell is untested. A finished campaign reopens as soon as a decision changes.
+  when any cell is untested, or when a possible [chain](chains.md) of confirmed bugs is undecided. A finished campaign reopens as soon as a decision changes.
 
 Entry-point discovery reads route patterns and file conventions. It skips static pages that read no request
 input, and it misses custom routers, queue consumers and library APIs. A framework or library checkout may

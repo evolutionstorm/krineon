@@ -43,6 +43,7 @@ from krineon.kernel.patch import PatchError, apply_confined_diff
 from krineon.kernel.spec import (
     ALLOWED_BUILD_ENV_KEYS,
     MAX_INTERMITTENT_RUNS,
+    ChainDerivation,
     Derivation,
     KernelError,
     OracleId,
@@ -350,7 +351,7 @@ class ProofKernel:
     def _emit_receipt(
         self,
         *,
-        derivation: Derivation,
+        derivation: Derivation | ChainDerivation,
         status: VerdictStatus,
         reason: str,
         differential_matrix: dict[str, Any],
@@ -365,7 +366,7 @@ class ProofKernel:
             target_spec_id=derivation.target_spec.spec_id,
             target_spec_sha256=derivation.target_spec.canonical_sha256(),
             oracle_id=derivation.oracle_id,
-            proof_tier=derivation.target_spec.compute_proof_tier(),
+            proof_tier=derivation.proof_tier(),
             trust_boundary=effective_boundary,
             differential_matrix=differential_matrix,
             telemetry_blobs=telemetry_blobs,
@@ -553,6 +554,12 @@ class ProofKernel:
                     else f"benign baseline failed (timedOut={tel.timed_out}, signal={tel.signal_name}, asan={asan_eval.violated}, ubsan={ubsan_eval.violated}, pathEscape={bool(escape_eval and escape_eval.violated)})"
                 ),
             }
+
+    def verify_chain(self, document: dict[str, Any], **options: Any) -> VerdictReceipt:
+        """Verify that several links together, and only together, violate one oracle."""
+        from krineon.kernel.chain import verify_chain  # imports the drivers and this module
+
+        return verify_chain(self, document, **options)
 
     def verify(
         self,

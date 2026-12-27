@@ -51,6 +51,7 @@ class RawTelemetry:
     boundary_observations: dict[str, Any] = field(default_factory=dict)
     sandbox_kind: str = "local-process"
     nonce_hex: str = ""
+    captured: dict[str, bytes] = field(default_factory=dict, repr=False)  # for later chain steps, never stored
 
 
 @dataclass(frozen=True)

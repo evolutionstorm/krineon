@@ -95,4 +95,4 @@ scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID" --o
 
 Put shared non-secret campaign metadata in the batch's `context` (or a read-only
 `local://` file) once rather than repeating it in every task prompt. Workers
-return only pure-data candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)`.
+return only pure-data candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).

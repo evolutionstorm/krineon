@@ -68,6 +68,7 @@ class RunningServer:
     exec_receipt: Path | None
     exec_secret: str
     stop: Callable[[], None]
+    base_url: str = ""  # only a local process is reachable from other targets
 
     def alive(self) -> bool:
         return self.process.poll() is None
@@ -77,9 +78,12 @@ class RunningServer:
             handle.seek(max(0, os.fstat(handle.fileno()).st_size - _LOG_TAIL))
             return handle.read()
 
-    def sanitizer_report(self) -> tuple[bytes, int]:
-        """First private sanitizer log: the faulting process may be a worker, not the server parent."""
-        for path in sorted((self.root / "san").glob("sanitizer.log.*")):
+    def sanitizer_logs(self) -> set[Path]:
+        return set((self.root / "san").glob("sanitizer.log.*"))
+
+    def sanitizer_report(self, seen: set[Path]) -> tuple[bytes, int]:
+        """First new private sanitizer log: the faulting process may be a worker, not the server parent."""
+        for path in sorted(self.sanitizer_logs() - seen):
             suffix = path.name.rsplit(".", 1)[-1]
             if path.is_file() and not path.is_symlink() and suffix.isdigit():
                 return path.read_bytes(), int(suffix)
@@ -87,7 +91,7 @@ class RunningServer:
 
 
 def _container_command(
-    request: ExecutionRequest, limits: ContainerLimits, *, root: Path, name: str, argv: list[str], env: dict[str, str]
+    request: ExecutionRequest, limits: ContainerLimits, *, dirs: dict[str, Path], name: str, argv: list[str], env: dict[str, str]
 ) -> list[str]:
     spec = request.target_spec
     image = spec.revision if spec.kind == TargetKind.OCI_IMAGE else (
@@ -113,10 +117,10 @@ def _container_command(
         f"--cpus={limits.cpus}",
     ]
     mounts = ["san:rw", "allowed:rw", "protected:rw", "sock:rw", "relay:ro"]
-    if (root / "canary").is_dir():
+    if "canary" in dirs:
         mounts.append("canary:ro")
     for mount in mounts:
-        cmd += ["-v", f"{root / mount.split(':')[0]}:/krineon-{mount}"]
+        cmd += ["-v", f"{dirs[mount.split(':')[0]]}:/krineon-{mount}"]
     for key, value in env.items():
         cmd += ["-e", f"{key}={value}"]
     if spec.kind == TargetKind.GIT_BUILD:
@@ -142,17 +146,29 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
     with tempfile.TemporaryDirectory(prefix="krineon-srv-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)  # mode 0700: the world-writable children below are unreachable for other host users
         shared = 0o777 if limits is not None else 0o700
-        for name in ("san", "allowed", "protected", "sock", "relay", "tmp", "home"):
-            (root / name).mkdir()
-            (root / name).chmod(shared)
-        before = seed_protected_boundary(root / "protected", nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg)
+        session = request.session
+        dirs = {name: root / name for name in ("san", "allowed", "protected", "sock", "relay", "tmp", "home")}
+        for path in dirs.values():
+            path.mkdir()
+            path.chmod(shared)
+        if session is not None:
+            dirs.update(allowed=session.allowed, protected=session.protected)
+            before = session.begin_step()
+        else:
+            before = seed_protected_boundary(dirs["protected"], nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg)
 
         def _guest(path: str) -> str:
-            return f"/krineon-{path}" if limits is not None else str(root / path)
+            top, _, rest = path.partition("/")
+            return f"/krineon-{path}" if limits is not None else str(dirs[top] / rest)
 
         allowed, protected, canary, secret = _guest("allowed"), _guest("protected"), "", ""
         receipt: Path | None = None
-        if request.observe_command_exec:
+        if request.observe_command_exec and session is not None:
+            script, secret, receipt = session.canary(dirs["san"], guest=limits is not None)
+            dirs["canary"] = script.parent
+            canary = _guest("canary/trigger")
+        elif request.observe_command_exec:
+            dirs["canary"] = root / "canary"
             receipt = root / "san" / f"exec-canary.{secrets.token_hex(6)}.json"
             _, secret = create_exec_canary(
                 root / "canary",
@@ -179,7 +195,7 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
         name = f"krineon-{secrets.token_hex(8)}"
         if limits is not None:
             build_relay(root / "relay")
-            cmd = _container_command(request, limits, root=root, name=name, argv=argv, env=env)
+            cmd = _container_command(request, limits, dirs=dirs, name=name, argv=argv, env=env)
             proc_env, cwd = None, root
             connect = unix_connector(root / "sock" / "s")
         else:
@@ -187,7 +203,7 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
                 raise KernelError(f"target binary is absent: {request.binary_path}")
             cmd = [str(request.binary_path.resolve()), *argv]
             proc_env = {"PATH": os.defpath, "TMPDIR": str(root / "tmp"), "HOME": str(root / "home"), **env}
-            cwd = root / "allowed"
+            cwd = dirs["allowed"]
             connect = tcp_connector("127.0.0.1", port)
 
         with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
@@ -207,7 +223,7 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
                 process=process,
                 connect=connect,
                 root=root,
-                protected_dir=root / "protected",
+                protected_dir=dirs["protected"],
                 before=before,
                 tokens={
                     "{krineonAllowedDir}": allowed,
@@ -220,15 +236,28 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
                 exec_receipt=receipt,
                 exec_secret=secret,
                 stop=_stop,
+                base_url=f"http://127.0.0.1:{port}" if limits is None else "",
             )
         finally:
             _stop()
 
 
+def session_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> RunningServer:
+    """The server of this target for the current chain run, started on first use."""
+    return request.session.server(request.target_spec.spec_id, lambda: running_server(request, limits))
+
+
 def execute_http_server(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:
-    """Run one witness plan against a fresh server and collect out-of-band telemetry."""
-    spec = request.target_spec
-    with running_server(request, limits) as server:
+    """Run one witness plan against a server and collect out-of-band telemetry.
+
+    The server is fresh, except in a chain that shares its workspace: there it stays up between steps.
+    """
+    spec, session = request.target_spec, request.session
+    with contextlib.nullcontext(session_server(request, limits)) if session else running_server(request, limits) as server:
+        if session:
+            server.before = session.begin_step()
+        known_logs = server.sanitizer_logs() if session else set()
+        captured: dict[str, bytes] = {}
         web = run_server_session(
             connect=server.connect,
             alive=server.alive,
@@ -237,14 +266,18 @@ def execute_http_server(request: ExecutionRequest, *, limits: ContainerLimits | 
             boundary_tokens=server.tokens,
             metadata=spec.metadata,
             timeout=request.timeout_seconds,
-            exec_receipt=server.exec_receipt,
+            exec_receipt=server.exec_receipt if not session or session.step_waits_for_canary else None,
             server_log=lambda: server.log().decode("utf-8", "replace"),
+            bindings=request.bindings,
+            captures=request.captures,
+            captured=captured,
         )
         own_exit = server.process.poll()  # None: the Kernel stopped a server that was still running
-        server.stop()
-        report, san_pid = server.sanitizer_report()
+        if not session:
+            server.stop()
+        report, san_pid = server.sanitizer_report(known_logs)
         boundary: dict[str, Any] = {}
-        if request.observe_boundary or request.observe_command_exec:
+        if request.observe_boundary or request.observe_command_exec or session:
             boundary = collect_boundary_observations(
                 server.protected_dir,
                 server.before,
@@ -255,6 +288,8 @@ def execute_http_server(request: ExecutionRequest, *, limits: ContainerLimits | 
                 exec_receipt_file=server.exec_receipt,
                 exec_expected_secret=server.exec_secret,
             )
+        if session:
+            session.settle()
         # PIDs inside a container are not comparable with the docker client's PID.
         target_pid = san_pid or (server.process.pid if limits is None else 0)
         return RawTelemetry(
@@ -270,4 +305,5 @@ def execute_http_server(request: ExecutionRequest, *, limits: ContainerLimits | 
             boundary_observations=boundary,
             sandbox_kind="container-docker" if limits is not None else "local-process",
             nonce_hex=request.nonce_hex,
+            captured=captured,
         )

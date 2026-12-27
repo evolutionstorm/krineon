@@ -36,6 +36,7 @@ from typing import Any
 from krineon.discovery.budgeted_hunt import _load_corpus, extract_seed_tokens
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.kernel import ExecutionRequest, KernelError, ProofKernel, TargetKind, TargetSpec
+from krineon.kernel.captures import capture_from_replies, plan_captures, plan_tokens
 from krineon.kernel.drivers.http_lab import HttpReply, build_request, exchange
 from krineon.kernel.drivers.server import running_server
 from krineon.store import CampaignStore
@@ -414,7 +415,8 @@ def explore_flow(
 ) -> dict[str, Any]:
     """Learn which steps of an HTTP flow are enforced by replaying altered flows on fresh servers.
 
-    ``flow`` is ``{"steps": [{"name", "method", "path", "json" | "body", "capture": {"token": regex}}]}``.
+    ``flow`` is ``{"steps": [{"name", "method", "path", "json" | "body", "capture": {"token": rule}}]}``
+    with the capture rules of ``krineon/kernel/captures.py``, so a flow can become a witness unchanged.
     The last step is the goal. Captured values are available to later steps as ``{token}``.
     """
     spec = kernel.registry.get(spec_id)
@@ -424,6 +426,7 @@ def explore_flow(
     if not isinstance(steps, list) or not 2 <= len(steps) <= 10 or any(not isinstance(s, dict) for s in steps):
         raise KernelError("flow.steps must list 2 to 10 requests, ending with the goal")
     names = [str(s.get("name") or f"step{idx}") for idx, s in enumerate(steps)]
+    rules = [plan_captures(s) for s in steps]
     goal = len(steps) - 1
     health = str((spec.metadata.get("http") or {}).get("readyPath") or "/")
 
@@ -457,10 +460,7 @@ def explore_flow(
                         if name.lower() == "set-cookie" and "=" in value:
                             key, _, rest = value.partition("=")
                             cookies[key.strip()] = rest.split(";", 1)[0]
-                    for token, pattern in (steps[idx].get("capture") or {}).items():
-                        match = re.search(str(pattern), reply.body)
-                        if match:
-                            tokens[f"{{{token}}}"] = match.group(1) if match.groups() else match.group(0)
+                    tokens.update(plan_tokens(capture_from_replies(rules[idx], [reply])))
                 return seen
 
         full = tuple(range(len(steps)))

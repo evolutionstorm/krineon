@@ -393,6 +393,9 @@ class Derivation:
     def patch_sha256(self) -> str | None:
         return sha256_bytes(self.patch_diff) if self.patch_diff is not None else None
 
+    def proof_tier(self) -> ProofTier:
+        return self.target_spec.compute_proof_tier()
+
     def derivation_sha256(self) -> str:
         payload = {
             "targetSpecSha256": self.target_spec.canonical_sha256(),
@@ -486,3 +489,247 @@ class TargetSpecRegistry:
                 }
             )
         return entries
+
+
+class CapabilityId(str, Enum):
+    """Postconditions a chain step can show. None of them is a finding on its own."""
+
+    SECRET_DISCLOSURE = "secret-disclosure"  # a captured value holds the Verifier's planted secret
+    GUARD_BYPASS = "guard-bypass"  # the same final request is denied with the control and served with the witness
+    STAGED_WRITE = "staged-write"  # the step wrote the run nonce into the shared workspace
+    ACQUIRED_VALUE = "acquired-value"  # a value that changes per run and is absent with the control
+
+
+_STEP_ID_RE = re.compile(r"[A-Za-z][\w-]{0,31}")
+_DEFAULT_HTTP_CONTROL = b'{"steps":[{"method":"GET","path":"/"}]}'
+_TIER_STRENGTH = (ProofTier.HARNESS_ONLY, ProofTier.LIBRARY_API, ProofTier.NON_DEFAULT_CONFIG, ProofTier.STOCK_INGRESS)
+CHAIN_TOPOLOGIES = ("isolated", "workspace")
+
+
+@dataclass(frozen=True)
+class ChainStep:
+    """One link: a witness, the harmless input that replaces it, and what later steps may use."""
+
+    step_id: str
+    target_spec: TargetSpec
+    witness_bytes: bytes
+    control_bytes: bytes
+    control_source: str = "pinned-baseline"
+    captures: tuple[Any, ...] = ()  # CaptureRule
+    postcondition: OracleId | CapabilityId | None = None
+    patch_diff: bytes | None = None
+
+    def principals(self) -> tuple[set[str], set[str]]:
+        """``(attacker, victim)`` principals named by the witness and the control of a web-contract step."""
+        attackers: set[str] = set()
+        victims: set[str] = set()
+        if self.target_spec.kind != TargetKind.WEB_CONTRACT:
+            return attackers, victims
+        meta = self.target_spec.metadata
+        for raw in (self.witness_bytes, self.control_bytes):
+            try:
+                plan = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                plan = None
+            if not isinstance(plan, dict):
+                raise KernelError(f"step {self.step_id!r}: a web witness must be a JSON object")
+            xss = plan.get("xssCheck") if isinstance(plan.get("xssCheck"), dict) else {}
+            sql = plan.get("sqlCheck") if isinstance(plan.get("sqlCheck"), dict) else {}
+            attackers |= {plan.get("actorPrincipal") or meta.get("actorPrincipal"), xss.get("actorPrincipal"), sql.get("principal")}
+            victims |= {plan.get("ownerPrincipal") or meta.get("ownerPrincipal"), xss.get("victimPrincipal")}
+        return {str(p) for p in attackers if p}, {str(p) for p in victims if p}
+
+
+@dataclass(frozen=True)
+class ChainService:
+    """A server that runs beside the steps and is only reached through them."""
+
+    service_id: str
+    target_spec: TargetSpec
+    patch_diff: bytes | None = None
+
+
+def _decode_blob(value: Any, label: str) -> bytes | None:
+    if value is None:
+        return None
+    try:
+        return base64.b64decode(str(value).encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise KernelError(f"{label} must be base64") from exc
+
+
+@dataclass(frozen=True)
+class ChainDerivation:
+    """Ordered links that together, and only together, violate one terminal oracle."""
+
+    steps: tuple[ChainStep, ...]
+    oracle_id: OracleId
+    topology: str = "isolated"
+    services: tuple[ChainService, ...] = ()
+    repetitions: int = 2
+
+    def __post_init__(self) -> None:
+        from krineon.kernel.captures import chain_references  # captures imports this module
+
+        ids = [s.step_id for s in self.steps] + [s.service_id for s in self.services]
+        if any(not _STEP_ID_RE.fullmatch(i) for i in ids) or len(set(ids)) != len(ids):
+            raise KernelError("chain step and service ids must be unique identifiers of at most 32 characters")
+        if not isinstance(self.oracle_id, OracleId):
+            raise KernelError(f"invalid terminal oracle: {self.oracle_id!r}")
+        if self.topology not in CHAIN_TOPOLOGIES:
+            raise KernelError(f"sharedTopology must be one of {', '.join(CHAIN_TOPOLOGIES)}")
+        if not isinstance(self.repetitions, int) or not 2 <= self.repetitions <= 10:
+            raise KernelError("chain repetitions must be between 2 and 10")
+        if not 1 <= len(self.steps) <= 8 or len(self.services) > 4:
+            raise KernelError("a chain has 1 to 8 steps and at most 4 services")
+        if len(self.steps) + sum(s.patch_diff is not None for s in self.services) < 2:
+            raise KernelError("a chain needs at least two links: steps, or services with a patch")
+        if self.services and self.topology != "workspace":
+            raise KernelError("services require sharedTopology 'workspace'")
+        servers = {i for i, spec in self._targets() if spec.ingress.kind == "http-server"}
+        if any(s.service_id not in servers for s in self.services):
+            raise KernelError("a chain service must be a target with http-server ingress")
+        known: dict[str, set[str]] = {s.service_id: set() for s in self.services}
+        for step in self.steps:
+            for data, label in ((step.witness_bytes, "witness"), (step.control_bytes, "control")):
+                if not data or len(data) > MAX_WITNESS_BYTES:
+                    raise KernelError(f"step {step.step_id!r}: the {label} is empty or too large")
+                for ref, name, _ in chain_references(data):
+                    if name == "baseUrl" and ref in servers:
+                        if self.topology != "workspace":
+                            raise KernelError(f"{{{ref}.baseUrl}} requires sharedTopology 'workspace'")
+                    elif ref in ids and name not in known.get(ref, set()):
+                        raise KernelError(f"step {step.step_id!r} uses {{{ref}.{name}}}, which no earlier step captures")
+            if step.witness_bytes == step.control_bytes:
+                raise KernelError(f"step {step.step_id!r}: the control equals the witness")
+            if self.topology != "workspace" and (
+                step.postcondition is CapabilityId.STAGED_WRITE or any(r.source == "file" for r in step.captures)
+            ):
+                raise KernelError(f"step {step.step_id!r}: files are only shared with sharedTopology 'workspace'")
+            if step.postcondition in {CapabilityId.SECRET_DISCLOSURE, CapabilityId.ACQUIRED_VALUE} and not step.captures:
+                raise KernelError(f"step {step.step_id!r}: {step.postcondition.value} needs a capture")
+            known[step.step_id] = {rule.name for rule in step.captures}
+        for link_id, spec, patch in self.patched_links():
+            if spec.kind != TargetKind.GIT_BUILD or not spec.test_command:
+                raise KernelError(f"link {link_id!r}: a patch needs a git-build target with a pinned test command")
+            if not patch.strip() or len(patch) > MAX_PATCH_BYTES:
+                raise KernelError(f"link {link_id!r}: the patch is empty or too large")
+        attackers, victims = set[str](), set[str]()
+        for step in self.steps:
+            step_attackers, step_victims = step.principals()
+            attackers |= step_attackers
+            victims |= step_victims
+        if attackers & victims:
+            # Otherwise a step could read the victim's token as the victim and hand it to the attacker.
+            raise KernelError(f"principals act as both attacker and victim in this chain: {', '.join(sorted(attackers & victims))}")
+
+    def _targets(self) -> list[tuple[str, TargetSpec]]:
+        return [(s.step_id, s.target_spec) for s in self.steps] + [(s.service_id, s.target_spec) for s in self.services]
+
+    def patched_links(self) -> list[tuple[str, TargetSpec, bytes]]:
+        links = [(s.step_id, s.target_spec, s.patch_diff) for s in self.steps]
+        links += [(s.service_id, s.target_spec, s.patch_diff) for s in self.services]
+        return [(i, spec, patch) for i, spec, patch in links if patch is not None]
+
+    def specs(self) -> dict[str, TargetSpec]:
+        return {spec.spec_id: spec for _, spec in self._targets()}
+
+    @property
+    def target_spec(self) -> TargetSpec:
+        return self.steps[-1].target_spec
+
+    def proof_tier(self) -> ProofTier:
+        """The weakest tier of any link: a harness in the middle is never hidden by a stock entry."""
+        return min((spec.compute_proof_tier() for spec in self.specs().values()), key=_TIER_STRENGTH.index)
+
+    def to_dict(self) -> dict[str, Any]:
+        def _patch(patch: bytes | None) -> str | None:
+            return sha256_bytes(patch) if patch is not None else None
+
+        return {
+            "kind": "chain",
+            "terminalOracle": self.oracle_id.value,
+            "sharedTopology": self.topology,
+            "steps": [
+                {
+                    "stepId": s.step_id,
+                    "targetSpecSha256": s.target_spec.canonical_sha256(),
+                    "witnessSha256": sha256_bytes(s.witness_bytes),
+                    "controlSha256": sha256_bytes(s.control_bytes),
+                    "captures": {rule.name: rule.to_dict() for rule in s.captures},
+                    "postcondition": s.postcondition.value if s.postcondition else None,
+                    "patchSha256": _patch(s.patch_diff),
+                }
+                for s in self.steps
+            ],
+            "services": [
+                {
+                    "serviceId": s.service_id,
+                    "targetSpecSha256": s.target_spec.canonical_sha256(),
+                    "patchSha256": _patch(s.patch_diff),
+                }
+                for s in self.services
+            ],
+        }
+
+    def derivation_sha256(self) -> str:
+        return sha256_bytes(canonical_json_bytes(self.to_dict()))
+
+    @classmethod
+    def from_dict(cls, data: Any, registry: TargetSpecRegistry) -> ChainDerivation:
+        """Build a chain from pure data. Targets are looked up in the Verifier's registry by id."""
+        from krineon.kernel.captures import HTTP_SOURCES, NATIVE_SOURCES, parse_captures
+
+        def _items(key: str) -> list[dict[str, Any]]:
+            raw = data.get(key) or []
+            if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+                raise KernelError(f"chain {key} must be a list of objects")
+            return raw
+
+        if not isinstance(data, dict):
+            raise KernelError("a chain must be a JSON object")
+        steps: list[ChainStep] = []
+        for item in _items("steps"):
+            step_id = str(item.get("stepId") or "")
+            spec = registry.get(str(item.get("specId") or ""), expected_sha256=item.get("expectedSpecSha256"))
+            control = _decode_blob(item.get("controlBase64"), f"step {step_id!r} controlBase64")
+            http = spec.ingress.kind in {"http-server", "http-steps"}
+            postcondition: OracleId | CapabilityId | None = None
+            if item.get("postcondition"):
+                wanted = str(item["postcondition"])
+                options = {member.value: member for enum in (OracleId, CapabilityId) for member in enum}
+                if wanted not in options:
+                    raise KernelError(f"step {step_id!r}: unknown postcondition {wanted!r}")
+                postcondition = options[wanted]
+            default = spec.benign_baseline or (_DEFAULT_HTTP_CONTROL if spec.ingress.kind == "http-server" else b"")
+            steps.append(
+                ChainStep(
+                    step_id=step_id,
+                    target_spec=spec,
+                    witness_bytes=_decode_blob(item.get("witnessBase64"), f"step {step_id!r} witnessBase64") or b"",
+                    control_bytes=control if control is not None else default,
+                    control_source="supplied" if control is not None else "pinned-baseline",
+                    captures=parse_captures(item.get("captures"), allowed=HTTP_SOURCES if http else NATIVE_SOURCES),
+                    postcondition=postcondition,
+                    patch_diff=_decode_blob(item.get("patchDiffBase64"), f"step {step_id!r} patchDiffBase64"),
+                )
+            )
+        services = [
+            ChainService(
+                service_id=str(item.get("serviceId") or ""),
+                target_spec=registry.get(str(item.get("specId") or ""), expected_sha256=item.get("expectedSpecSha256")),
+                patch_diff=_decode_blob(item.get("patchDiffBase64"), "service patchDiffBase64"),
+            )
+            for item in _items("services")
+        ]
+        try:
+            oracle = OracleId(str(data.get("terminalOracle") or ""))
+        except ValueError as exc:
+            raise KernelError(f"unknown terminalOracle: {data.get('terminalOracle')!r}") from exc
+        return cls(
+            steps=tuple(steps),
+            oracle_id=oracle,
+            topology=str(data.get("sharedTopology") or "isolated"),
+            services=tuple(services),
+            repetitions=int(data.get("repetitions", 2)),
+        )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -63,7 +64,9 @@ from krineon.store import (
     record_review,
     transition_lifecycle,
 )
+from krineon.discovery.chains import load_chain_file, plan_chains
 from krineon.discovery.variants import PATTERNS, run_variants
+from krineon.store.chains import dismiss_chain, record_chain_receipt, record_primitive, standing_chains, undecided_chains
 from krineon.store.coverage import BUG_CLASSES, SURFACE_KINDS, add_surface, coverage_status, mark_cells
 
 _MANIFEST_FILENAMES = frozenset(
@@ -355,6 +358,9 @@ def _cmd_record_lead(args: argparse.Namespace) -> int:
             demonstrated_facts=list(args.fact or []),
             deployment_assumptions=list(args.assumption or []),
             matched_controls=_parse_kv_pairs(args.control),
+            requires=args.requires,
+            produces=args.produces,
+            depends_on=args.depends_on,
         )
     _emit(node, compact=args.compact)
     return 0
@@ -611,19 +617,79 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0 if (summary["casesFailed"] == 0 and summary["falsePromotions"] == 0) else 1
 
 
+def _verifier_socket(args: argparse.Namespace) -> Path | None:
+    raw = args.socket or os.environ.get("KRINEON_VERIFIER_SOCKET")
+    return Path(raw) if raw else None
+
+
+def _cmd_chain(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    with CampaignStore(campaign) as store:
+        if args.action == "record":
+            result = record_primitive(
+                store,
+                args.verdict,
+                requires=args.requires,
+                produces=args.produces,
+                surface=args.surface,
+                principal=args.principal,
+                controlled_fields=args.controlled_field,
+                notes=args.notes,
+            )
+        elif args.action == "plan":
+            result = plan_chains(
+                store,
+                goals=args.goal,
+                assume=args.assume,
+                observations=args.include_observations,
+                max_hops=args.max_hops,
+                max_chains=args.max_chains,
+            )
+            if args.output:
+                args.output.mkdir(parents=True, exist_ok=True)
+                for number, chain in enumerate(result["chains"], 1):
+                    path = args.output / f"{chain.get('chainId') or f'idea-{number}'}.json"
+                    path.write_text(json.dumps(chain["template"], indent=2) + "\n", encoding="utf-8")
+                    chain["file"] = str(path)
+        elif args.action == "dismiss":
+            result = dismiss_chain(store, args.chain_id, actor=args.actor, reason=args.reason)
+        else:
+            result = {"chains": standing_chains(store), "undecided": undecided_chains(store)}
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_chain_verify(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    kernel = ProofKernel(_kernel_state_dir(args, campaign), timeout_seconds=float(args.timeout))
+    with CampaignStore(campaign) as store:
+
+        def _read_blob(digest: str) -> bytes:
+            for source in (kernel.blobs.get, store.get_blob):
+                with contextlib.suppress(Exception):
+                    return source(digest)
+            raise ValueError(f"no stored blob {digest}: use a file for this witness")
+
+        document, steps, chain_id = load_chain_file(args.chain, _read_blob)
+        socket_path = _verifier_socket(args)
+        if socket_path is not None:
+            receipt = VerifyAttestClient(socket_path).verify_chain(document, notes=args.policy_notes)
+        else:
+            receipt = kernel.verify_chain(document, notes=args.policy_notes).to_dict()
+        stored = record_chain_receipt(store, receipt, steps, chain_id=chain_id, hypothesis=args.hypothesis)
+    _emit({**receipt, "verdictId": stored["verdict"]["id"], "chainId": stored["chain"]["id"]}, compact=args.compact)
+    return 0 if receipt.get("status") == VerdictStatus.CONFIRMED.value else 1
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     oracle = OracleId(args.oracle)
     witness_bytes = Path(args.witness).read_bytes()
     patch_bytes = Path(args.patch).read_bytes() if args.patch else None
-    socket_path = args.socket or (
-        Path(os.environ["KRINEON_VERIFIER_SOCKET"])
-        if os.environ.get("KRINEON_VERIFIER_SOCKET")
-        else None
-    )
+    socket_path = _verifier_socket(args)
 
     if socket_path is not None:
-        client = VerifyAttestClient(Path(socket_path))
+        client = VerifyAttestClient(socket_path)
         receipt = client.verify(
             args.spec_id,
             oracle,
@@ -1195,6 +1261,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--policy-assumption", action="append", default=[])
     p_ver.set_defaults(func=_cmd_verify)
 
+    p_chn = sub.add_parser("chain", help="plan and verify bug chains: record | plan | verify | show | dismiss")
+    chn = p_chn.add_subparsers(dest="action", required=True)
+    chn_rec = chn.add_parser("record", help="say what a confirmed bug needs and gives, as CLASS[@BOUNDARY][:SUBJECT]")
+    chn_rec.add_argument("--verdict", required=True, help="confirmed verdict ID (VRD-...)")
+    chn_rec.add_argument("--surface", default="", help="entry point the attacker uses")
+    chn_rec.add_argument("--principal", default="", help="who the attacker is at this point")
+    chn_rec.add_argument("--controlled-field", action="append", default=[])
+    chn_rec.add_argument("--notes", default="")
+    chn_plan = chn.add_parser("plan", help="match what recorded bugs give with what others need")
+    chn_plan.add_argument("--goal", action="append", default=[], help="final capability, such as code-exec")
+    chn_plan.add_argument("--assume", action="append", default=[], help="capability the attacker already has")
+    chn_plan.add_argument("--include-observations", action="store_true", help="also use untested `compose` matches")
+    chn_plan.add_argument("--max-hops", type=int, default=6)
+    chn_plan.add_argument("--max-chains", type=int, default=25)
+    chn_plan.add_argument("--output", type=Path, help="directory for one template per chain")
+    chn_ver = chn.add_parser("verify", help="prove a chain, and that every link is needed (references/chains.md)")
+    chn_ver.add_argument("--chain", required=True, type=Path, help="chain file")
+    chn_ver.add_argument("--hypothesis", default="", help="compose hypothesis this chain settles (HYP-CHAIN-...)")
+    chn_ver.add_argument("--state-dir", type=Path)
+    chn_ver.add_argument("--socket", type=Path)
+    chn_ver.add_argument("--timeout", type=float, default=15.0)
+    chn_ver.add_argument("--policy-notes", default="")
+    chn_show = chn.add_parser("show", help="list chains and the ones still to decide")
+    chn_dis = chn.add_parser("dismiss", help="close a candidate that cannot work, with a reason")
+    chn_dis.add_argument("--chain-id", required=True)
+    chn_dis.add_argument("--actor", required=True)
+    chn_dis.add_argument("--reason", required=True)
+    for parser in (chn_rec, chn_plan, chn_ver, chn_show, chn_dis):
+        parser.set_defaults(func=_cmd_chain_verify if parser is chn_ver else _cmd_chain)
+
     p_sup = sub.add_parser("suppress", help="record or inspect snippet-hashed cross-campaign suppressions")
     p_sup.add_argument("--list", dest="list_only", action="store_true")
     p_sup.add_argument("--oracle")
@@ -1307,6 +1403,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_lead.add_argument("--fact", action="append", default=[])
     p_lead.add_argument("--assumption", action="append", default=[])
     p_lead.add_argument("--control", action="append", default=[])
+    p_lead.add_argument("--depends-on", action="append", default=[], help="verdict or node ID this lead stands on")
+    for parser in (p_lead, chn_rec):
+        parser.add_argument("--requires", action="append", default=[], help="capability the attacker needs first")
+        parser.add_argument("--produces", action="append", default=[], help="capability the bug gives")
     p_lead.set_defaults(func=_cmd_record_lead)
 
     p_cmp = sub.add_parser("compose", help="build compositional control-plane attack graph (ingress, argv options, IPC, writers, systemd/configs)")

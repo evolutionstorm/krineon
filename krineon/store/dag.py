@@ -50,6 +50,8 @@ VALID_NODE_KINDS = frozenset(
         "suppression",
         "observation",
         "hypothesis",
+        "primitive",
+        "chain",
         "dependency_cache",
         "isolated_checkout",
         "artifact_inventory",
@@ -792,6 +794,9 @@ class CampaignStore:
         demonstrated_facts: list[str] | None = None,
         deployment_assumptions: list[str] | None = None,
         matched_controls: dict[str, Any] | None = None,
+        requires: list[str] | None = None,
+        produces: list[str] | None = None,
+        depends_on: list[str] | None = None,
     ) -> dict[str, Any]:
         """Persist a structured unverified/conditional security lead in the DAG store."""
         if not title.strip() or not summary.strip():
@@ -802,6 +807,9 @@ class CampaignStore:
         valid_conf = {"source-backed", "conditional", "partial-repro"}
         if confidence not in valid_conf:
             raise ValueError(f"lead confidence must be one of {sorted(valid_conf)}")
+        from krineon.store.chains import capability_list, link_dependencies  # chains builds on this module
+
+        needs, gives = capability_list(requires), capability_list(produces)
 
         facts = [str(f).strip() for f in (demonstrated_facts or []) if str(f).strip()]
         assumptions = [str(a).strip() for a in (deployment_assumptions or []) if str(a).strip()]
@@ -833,6 +841,8 @@ class CampaignStore:
             "demonstratedFacts": facts,
             "deploymentAssumptions": assumptions,
             "matchedControls": controls,
+            "requires": needs,
+            "produces": gives,
         }
         blob_sha = self.put_blob(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -845,6 +855,7 @@ class CampaignStore:
             payload=payload,
             blob_sha256=blob_sha,
         )
+        link_dependencies(self, node_id, depends_on or [])
         if spec_id.strip():
             self.link_if_exists(node_id, f"SPEC-{spec_id.strip()}", "targets")
         if file_path.strip():

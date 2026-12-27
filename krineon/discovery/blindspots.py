@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from krineon.discovery.cleanroom import list_cleanroom_files
+from krineon.store.chains import confirmed_hypotheses
 from krineon.store import CampaignStore, list_nodes, list_verdicts
 from krineon.store.coverage import audit_ledger
 
@@ -103,6 +104,7 @@ def _collect_store_touched_files(store: CampaignStore) -> tuple[dict[str, set[st
     touched: dict[str, set[str]] = defaultdict(set)
     assumptions_count = 0
     unverified_chains: list[dict[str, Any]] = []
+    settled = confirmed_hypotheses(store)
     oracle_counts: Counter[str] = Counter()
     tier_counts: Counter[str] = Counter()
 
@@ -120,7 +122,7 @@ def _collect_store_touched_files(store: CampaignStore) -> tuple[dict[str, set[st
             for lnk in payload.get("writeConsumeLinks") or []:
                 if isinstance(lnk, dict) and str(lnk.get("writer") or "").strip():
                     touched[kind].add(str(lnk["writer"]).split(":", 1)[0].strip())
-            if payload.get("complete") and not payload.get("promotable"):
+            if payload.get("complete") and node["id"] not in settled:
                 unverified_chains.append({"chainId": node["id"], "tool": payload.get("tool"), "filePath": fp, "line": payload.get("line")})
         if payload.get("deploymentAssumptions"):
             assumptions_count += len(payload["deploymentAssumptions"])

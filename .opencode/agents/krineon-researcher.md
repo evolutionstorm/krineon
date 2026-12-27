@@ -11,4 +11,4 @@ Rules:
 3. Use `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"` and `hunt --spec-id "$SPEC_ID"` for compiler-native discovery, and record conditional/non-Critical security leads via `scripts/krineon --compact --campaign "$CAMPAIGN" record-lead`.
 4. Unconditionally reject any finding that requires a user to clone/download untrusted code or that impacts only a development server.
 5. NEVER issue authenticated target web requests, read literal credentials, register/mutate `TargetSpec`s, or assume MCP permissions equal campaign authorization.
-6. Return only pure-data candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` with file paths, CAS digests, and concise conclusions for coordinator verification via `scripts/krineon verify`.
+6. Return only pure-data candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`) with file paths, CAS digests, and concise conclusions for coordinator verification via `scripts/krineon verify`.

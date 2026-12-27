@@ -21,8 +21,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
+from krineon.kernel.captures import capture_from_replies, encode_captured, plan_captures, plan_tokens
 from krineon.kernel.drivers.base import Driver, ExecutionRequest, SandboxUnavailableError
 from krineon.kernel.drivers.http_lab import (
     CHECK_KEYS,
@@ -33,6 +34,7 @@ from krineon.kernel.drivers.http_lab import (
     expand_step,
     run_checks,
     send_group,
+    substitute,
     tcp_connector,
 )
 from krineon.kernel.oracles import RawTelemetry
@@ -243,19 +245,6 @@ class _LoopbackOOBListener:
         self._thread.join(timeout=2)
 
 
-def _substitute(value: Any, replacements: dict[str, str]) -> Any:
-    if isinstance(value, str):
-        out = value
-        for k, v in replacements.items():
-            out = out.replace(k, v)
-        return out
-    if isinstance(value, dict):
-        return {str(k): _substitute(v, replacements) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_substitute(v, replacements) for v in value]
-    return value
-
-
 class WebBrokerDriver(Driver):
     """Out-of-band isolated-session HTTP broker for Web targets."""
 
@@ -294,11 +283,16 @@ class WebBrokerDriver(Driver):
         step: dict[str, Any],
         replacements: dict[str, str],
         timeout: float,
-    ) -> tuple[int, str]:
+        captured: dict[str, str] | None = None,
+    ) -> HttpReply:
         if not isinstance(step, dict):
             raise KernelError("web witness step must be a JSON object")
         method = str(step.get("method") or "GET").upper()
-        raw_path = str(_substitute(step.get("path") or "/", replacements))
+        captured = captured or {}
+        raw_path = str(substitute(step.get("path") or "/", {**replacements, **encode_captured(captured)}))
+        if re.search(r"[\s\x00-\x1f]", raw_path):
+            raise KernelError("web witness path may not contain whitespace or control characters")
+        everywhere = {**captured, **replacements}
         url = urllib.parse.urljoin(base_origin.rstrip("/") + "/", raw_path.lstrip("/"))
         scope.validate_request(method, url)
 
@@ -306,28 +300,34 @@ class WebBrokerDriver(Driver):
         step_headers = step.get("headers")
         if isinstance(step_headers, dict):
             for k, v in step_headers.items():
-                # Witnesses may never override broker-injected auth/cookie headers
                 if str(k).lower() in {"authorization", "cookie"}:
-                    continue
-                headers[str(k)] = str(_substitute(v, replacements))
+                    # Witnesses may never override broker-injected auth/cookie headers, except
+                    # with a credential the attacker obtained from the target in this run.
+                    if not any(token in str(v) for token in captured):
+                        continue
+                    headers = {name: old for name, old in headers.items() if name.lower() != str(k).lower()}
+                headers[str(k)] = str(substitute(v, everywhere))
+                if re.search(r"[\r\n]", headers[str(k)]):
+                    raise KernelError("web witness headers may not contain CR or LF")
 
         body_bytes: bytes | None = None
         if "json" in step and step["json"] is not None:
-            payload = _substitute(step["json"], replacements)
+            payload = substitute(step["json"], everywhere)
             body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             headers.setdefault("Content-Type", "application/json")
         elif "body" in step and step["body"] is not None:
-            body_bytes = str(_substitute(step["body"], replacements)).encode("utf-8")
+            form = "x-www-form-urlencoded" in " ".join(headers.values()).lower()
+            values = {**(encode_captured(captured, form=True) if form else captured), **replacements}
+            body_bytes = str(substitute(str(step["body"]), values)).encode("utf-8", "surrogateescape")
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
         try:
             with opener.open(req, timeout=timeout) as resp:
-                status = int(resp.status)
                 raw_body = resp.read(256 * 1024).decode("utf-8", "replace")
-                return status, raw_body
+                return HttpReply(int(resp.status), tuple(resp.headers.items()), raw_body)
         except urllib.error.HTTPError as err:
             raw_body = err.read(256 * 1024).decode("utf-8", "replace") if err.fp else ""
-            return int(err.code), raw_body
+            return HttpReply(int(err.code), tuple(err.headers.items()) if err.headers else (), raw_body)
         except urllib.error.URLError as err:
             raise SandboxUnavailableError(f"web target unreachable: {err.reason}") from err
 
@@ -358,6 +358,13 @@ class WebBrokerDriver(Driver):
         verifier_canary = f"KRINEON-CANARY-{request.nonce_hex}"
         base_origin = spec.source_uri
         all_secrets = self.vault.all_secret_values()
+        captured_tokens = {t: v.decode("utf-8", "surrogateescape") for t, v in request.bindings.items()}
+
+        def _hide(values: Iterable[str]) -> None:
+            # A stolen credential is a secret too. The run nonce must stay visible to the oracles.
+            all_secrets.extend(v for v in values if len(v) >= 8 and request.nonce_hex not in v)
+
+        _hide(captured_tokens.values())
 
         # Brand-new completely isolated HTTP sessions & cookie jars per principal per run
         owner_opener, owner_headers = self._build_session(scope, owner_creds)
@@ -376,7 +383,8 @@ class WebBrokerDriver(Driver):
         owner_state_before = ""
         owner_state_after = ""
         actor_last_status = 0
-        actor_last_body = ""
+        actor_last_raw = actor_last_body = ""
+        captured: dict[str, bytes] = {}
         oob_receipts: list[dict[str, str]] = []
 
         needs_oob = b"{oobUrl}" in request.witness_bytes
@@ -410,7 +418,7 @@ class WebBrokerDriver(Driver):
             state_check = plan.get("ownerStateCheckStep") or spec.metadata.get("ownerStateCheckStep")
             if isinstance(state_check, dict):
                 _budget_check()
-                _, raw_before = self._dispatch_step(
+                raw_before = self._dispatch_step(
                     opener=owner_opener,
                     base_headers=owner_headers,
                     base_origin=base_origin,
@@ -418,7 +426,7 @@ class WebBrokerDriver(Driver):
                     step=state_check,
                     replacements=replacements,
                     timeout=request.timeout_seconds,
-                )
+                ).body
                 owner_state_before = redact_secrets(raw_before, all_secrets)
 
             has_checks = any(plan.get(key) for key in CHECK_KEYS)
@@ -426,7 +434,7 @@ class WebBrokerDriver(Driver):
             if not isinstance(actor_steps, list) or not (actor_steps or has_checks):
                 raise KernelError("web witness requires non-empty actorSteps list")
 
-            def _send_as_actor(step: dict[str, Any]) -> tuple[int, str]:
+            def _send_as_actor(step: dict[str, Any]) -> HttpReply:
                 return self._dispatch_step(
                     opener=actor_opener,
                     base_headers=actor_headers,
@@ -435,22 +443,32 @@ class WebBrokerDriver(Driver):
                     step=step,
                     replacements=replacements,
                     timeout=request.timeout_seconds,
+                    captured=captured_tokens,
                 )
 
+            all_replies: list[HttpReply] = []
+            echoes_nonce = False
             for step in actor_steps:
-                group = expand_step(step)
+                group, rules = expand_step(step), plan_captures(step)
+                echoes_nonce |= any(request.nonce_hex in v and t in json.dumps(step) for t, v in captured_tokens.items())
                 for _ in group:
                     _budget_check()
                 replies = send_group(group, _send_as_actor)
                 # In a race any member may win: report the reply that disclosed the canary.
-                won = [r for r in replies if 200 <= r[0] < 300 and verifier_canary in r[1]]
-                status, raw_body = won[0] if won else replies[-1]
-                actor_last_status = status
-                actor_last_body = redact_secrets(raw_body, all_secrets)
+                won = [r for r in replies if 200 <= r.status < 300 and verifier_canary in r.body]
+                last = won[0] if won else replies[-1]
+                all_replies += replies
+                fresh = plan_tokens(capture_from_replies(rules, [last]))
+                captured_tokens.update(fresh)
+                _hide(fresh.values())
+                actor_last_status, actor_last_raw = last.status, last.body
+            captured = capture_from_replies(request.captures, all_replies)
+            _hide(v.decode("utf-8", "surrogateescape") for v in captured.values())
+            actor_last_body = redact_secrets(actor_last_raw, all_secrets)
 
             if isinstance(state_check, dict):
                 _budget_check()
-                _, raw_after = self._dispatch_step(
+                raw_after = self._dispatch_step(
                     opener=owner_opener,
                     base_headers=owner_headers,
                     base_origin=base_origin,
@@ -458,7 +476,7 @@ class WebBrokerDriver(Driver):
                     step=state_check,
                     replacements=replacements,
                     timeout=request.timeout_seconds,
-                )
+                ).body
                 owner_state_after = redact_secrets(raw_after, all_secrets)
 
             checks: dict[str, Any] = {}
@@ -475,7 +493,7 @@ class WebBrokerDriver(Driver):
                     creds = self._build_session(scope, self.vault.get(principal))[1] if principal else {}
                     method, path, raw = build_request(
                         {**step, "headers": kept},
-                        {**replacements, **(step.get("__tokens__") or {})},
+                        {**captured_tokens, **replacements, **(step.get("__tokens__") or {})},
                         host=origin.netloc,
                         extra_headers=creds,
                     )
@@ -489,7 +507,7 @@ class WebBrokerDriver(Driver):
                     plan,
                     _send,
                     canary=verifier_canary,
-                    tokens=replacements,
+                    tokens={**captured_tokens, **replacements},
                     render=browser_renderer(_send) if plan.get("xssCheck") else None,
                 )
 
@@ -508,7 +526,8 @@ class WebBrokerDriver(Driver):
             "ownerPrincipal": owner_id,
             "actorPrincipal": actor_id,
             "verifierCanary": verifier_canary,
-            "actorSentCanary": any(t in json.dumps(actor_steps) for t in ("{verifierCanary}", "{nonce}")),
+            "actorSentCanary": echoes_nonce
+            or any(t in json.dumps(actor_steps) for t in ("{verifierCanary}", "{nonce}")),
             "actorHttpStatus": actor_last_status,
             "actorResponseBody": actor_last_body,
             "ownerStateBefore": owner_state_before,
@@ -528,4 +547,5 @@ class WebBrokerDriver(Driver):
             web_observations=web_obs,
             sandbox_kind=self.sandbox_kind,
             nonce_hex=request.nonce_hex,
+            captured=captured,
         )

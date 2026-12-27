@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from krineon.discovery.chains import plan_chains
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.kernel.exclusions import is_dev_server_only_path
 from krineon.store import CampaignStore
@@ -579,4 +580,5 @@ def run_composition_analysis(
             "candidateChains": len(chains), "completeChains": sum(1 for c in chains if c["complete"]),
         },
         "chains": chains, "policies": policies,
+        "capabilityChains": plan_chains(store, observations=True, max_chains=10),
     }

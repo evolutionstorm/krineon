@@ -375,9 +375,13 @@ class ContainerDriver(Driver):
             san_dir = tmp_root / "san-private"
             exec_tmp = tmp_root / "exec-tmp"
             san_dir.mkdir(mode=0o700)
+            # A pinned image runs as its own user, who must be able to write here. tmp_root stays private.
+            shared = 0o777 if spec.kind == TargetKind.OCI_IMAGE else 0o700
+            san_dir.chmod(shared)
             exec_tmp.mkdir(mode=0o700)
 
-            observe_boundary = bool(request.observe_boundary or request.observe_command_exec)
+            session = request.session
+            observe_boundary = bool(request.observe_boundary or request.observe_command_exec or session)
             boundary_cfg = dict(spec.metadata.get("boundary") or {})
             allowed_dir: Path | None = None
             protected_dir: Path | None = None
@@ -391,19 +395,29 @@ class ContainerDriver(Driver):
             protected_label = ""
 
             if observe_boundary:
-                allowed_dir = tmp_root / "allowed"
-                protected_dir = tmp_root / "protected"
-                allowed_dir.mkdir(mode=0o777 if backend_name == "docker" else 0o700)
-                protected_dir.mkdir(mode=0o777 if backend_name == "docker" else 0o700)
-                before_snapshot = seed_protected_boundary(
-                    protected_dir,
-                    nonce_hex=request.nonce_hex,
-                    boundary_cfg=boundary_cfg,
-                )
+                if session is not None:
+                    allowed_dir, protected_dir = session.allowed, session.protected
+                    before_snapshot = session.begin_step()
+                else:
+                    allowed_dir = tmp_root / "allowed"
+                    protected_dir = tmp_root / "protected"
+                    allowed_dir.mkdir()
+                    protected_dir.mkdir()
+                    allowed_dir.chmod(0o777 if backend_name == "docker" else 0o700)  # mkdir would apply the umask
+                    protected_dir.chmod(0o777 if backend_name == "docker" else 0o700)
+                    before_snapshot = seed_protected_boundary(
+                        protected_dir,
+                        nonce_hex=request.nonce_hex,
+                        boundary_cfg=boundary_cfg,
+                    )
                 allowed_label = "/krineon-allowed" if backend_name == "docker" else str(allowed_dir)
                 protected_label = "/krineon-protected" if backend_name == "docker" else str(protected_dir)
                 canary_bin_label = ""
-                if request.observe_command_exec:
+                if request.observe_command_exec and session is not None:
+                    canary_script, exec_secret, exec_receipt_file = session.canary(san_dir, guest=backend_name == "docker")
+                    canary_dir = canary_script.parent
+                    canary_bin_label = "/krineon-canary/trigger" if backend_name == "docker" else str(canary_script)
+                elif request.observe_command_exec:
                     canary_dir = tmp_root / "canary"
                     receipt_name = f"exec-canary.{secrets.token_hex(6)}.json"
                     exec_receipt_file = san_dir / receipt_name
@@ -509,6 +523,8 @@ class ContainerDriver(Driver):
                     exec_receipt_file=exec_receipt_file,
                     exec_expected_secret=exec_secret,
                 )
+                if session is not None:
+                    session.settle()
                 peer_log = san_dir / "peer-requests.json"
                 if peer_log.is_file() and not peer_log.is_symlink():
                     try:
