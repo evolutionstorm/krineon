@@ -49,9 +49,17 @@ Server-side effects can only be proven on a server the Kernel starts itself. Use
 ## Custody & Verification (`WebBrokerDriver`)
 
 - **Out-of-band credentials:** Principal tokens/cookies stay inside `PrincipalVault`; witnesses only reference principal IDs and cannot override `Authorization` or `Cookie` headers.
+- **Loading principals:** write `principals.json` in the Verifier state directory (`$C/store/verifier/` by default), owned by the coordinator with mode `600`. Workers never read it:
+
+  ```json
+  {"alice": {"tenant": "alpha", "headers": {"Authorization": "Bearer ..."}}, "bob": {"tenant": "beta", "cookies": {"sid": "..."}}}
+  ```
+
+- **Concurrent requests:** `{"parallel": [step, step]}` inside `steps` or `actorSteps` sends 2 to 32 requests together. Each one counts toward `maxRequestsPerRun`.
 - **Isolated sessions:** Each run creates fresh per-principal `CookieJar` openers and enforces scope on redirects.
 - **Fresh canaries & redaction:** `{verifierCanary}`, `{nonce}`, and `{oobUrl}` are generated per run; vault secrets are automatically scrubbed from all retained blobs.
 - **Oracles:** `web-cross-tenant-read`, `web-authz-mutation`, `web-ssrf-oob`, and the checks not marked lab only above.
+- **Self-planted canaries:** `web-cross-tenant-read` is refused when `actorSteps` contain `{verifierCanary}` or `{nonce}`. Only the owner may plant the secret that the actor reads.
 - **Mandatory rejections:** Unconditionally reject findings impacting only a dev server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/@vite/`, `/__open-in-editor`, `/__webpack_hmr`) or requiring a user to clone/download untrusted code.
 
 ## Workflow

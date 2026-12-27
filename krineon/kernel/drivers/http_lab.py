@@ -11,6 +11,7 @@ Plan format::
      "dosCheck": {...}, "cacheCheck": {...}, "smuggleCheck": {...},
      "sqlCheck": {...}, "xssCheck": {...}}
 
+``{"parallel": [step, ...]}`` inside ``steps`` sends 2 to 32 requests at the same time.
 A step body is one of ``json``, ``body`` or ``bodyBase64``. Tokens such as ``{nonce}``,
 ``{verifierCanary}`` and ``{krineonCanaryBin}`` are replaced per run, percent-encoded
 inside paths and form bodies. Zero imports from legacy ``scripts/``.
@@ -34,14 +35,16 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from krineon.kernel.drivers.base import SandboxUnavailableError
 from krineon.kernel.spec import KernelError
 
 Connector = Callable[[float], socket.socket]
+_T = TypeVar("_T")
 CHECK_KEYS = ("dosCheck", "cacheCheck", "smuggleCheck", "sqlCheck", "xssCheck")
 _BODY_LIMIT = 256 * 1024
 _HOP_HEADERS = frozenset(
@@ -101,12 +104,42 @@ def substitute(value: Any, tokens: dict[str, str], *, encode: Callable[[str], st
     return value
 
 
+def expand_step(step: Any) -> list[dict[str, Any]]:
+    """Return the requests of one step: itself, or the members of its ``parallel`` group."""
+    if not isinstance(step, dict):
+        raise KernelError("http step must be a JSON object")
+    if "parallel" not in step:
+        return [step]
+    group = step["parallel"]
+    if len(step) != 1 or not isinstance(group, list) or not 2 <= len(group) <= 32:
+        raise KernelError("a parallel step holds only a list of 2 to 32 requests")
+    if any(not isinstance(item, dict) or "parallel" in item for item in group):
+        raise KernelError("parallel requests must be JSON objects and cannot be nested")
+    return group
+
+
+def send_group(group: list[dict[str, Any]], send: Callable[[dict[str, Any]], _T]) -> list[_T]:
+    """Send requests together, so that they overlap inside the target, and keep their order."""
+    if len(group) == 1:
+        return [send(group[0])]
+    barrier = threading.Barrier(len(group))
+
+    def _released(step: dict[str, Any]) -> _T:
+        barrier.wait(timeout=10)
+        return send(step)
+
+    with ThreadPoolExecutor(max_workers=len(group)) as pool:
+        return list(pool.map(_released, group))
+
+
 def build_request(
     step: dict[str, Any], tokens: dict[str, str], *, host: str, extra_headers: dict[str, str] | None = None
 ) -> tuple[str, str, bytes]:
     """Serialize one declarative step into ``(method, path, raw HTTP/1.1 request)``."""
     if not isinstance(step, dict):
         raise KernelError("http step must be a JSON object")
+    if "parallel" in step:
+        raise KernelError("parallel groups are only allowed in steps and actorSteps")
     method = str(step.get("method") or "GET").upper()
     path = substitute(str(step.get("path") or "/"), tokens, encode=lambda v: urllib.parse.quote(v, safe=""))
     if not method.isalpha() or not path.startswith("/") or re.search(r"[\s\x00-\x1f]", path):
@@ -431,7 +464,8 @@ def parse_plan(witness: bytes) -> dict[str, Any]:
         raise KernelError(f"http witness must be a UTF-8 JSON plan: {exc}") from exc
     if not isinstance(plan, dict) or not (plan.get("steps") or any(plan.get(k) for k in CHECK_KEYS)):
         raise KernelError(f"http witness requires steps or one of {', '.join(CHECK_KEYS)}")
-    if not isinstance(plan.get("steps", []), list) or len(plan.get("steps", [])) > 64:
+    steps = plan.get("steps") or []
+    if not isinstance(steps, list) or sum(len(expand_step(step)) for step in steps) > 64:
         raise KernelError("http witness steps must be a list of at most 64 requests")
     return plan
 
@@ -474,7 +508,7 @@ def run_server_session(
             raise SandboxUnavailableError(f"http-server target {state}: {' '.join(server_log().split())[-300:]}")
         time.sleep(0.1)
 
-    replies = [send(step) for step in plan.get("steps") or []]
+    replies = [reply for step in plan.get("steps") or [] for reply in send_group(expand_step(step), send)]
     checks = run_checks(
         plan,
         send,

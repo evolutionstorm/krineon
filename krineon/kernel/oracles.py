@@ -263,6 +263,11 @@ def _eval_web_cross_tenant_read(telemetry: RawTelemetry) -> OracleEvaluation:
             violated=False,
             reason="cross-tenant read requires distinct owner and actor principals",
         )
+    if obs.get("actorSentCanary") is True:
+        return OracleEvaluation(
+            violated=False,
+            reason="actor requests carry the run canary themselves, so its return proves no disclosure",
+        )
     actor_body = str(obs.get("actorResponseBody") or "")
     actor_status = obs.get("actorHttpStatus")
     if canary in actor_body and isinstance(actor_status, int) and 200 <= actor_status < 300:

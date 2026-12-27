@@ -12,12 +12,15 @@ from __future__ import annotations
 import http.cookiejar
 import http.server
 import json
+import os
 import re
+import stat
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from krineon.kernel.drivers.base import Driver, ExecutionRequest, SandboxUnavailableError
@@ -27,7 +30,9 @@ from krineon.kernel.drivers.http_lab import (
     browser_renderer,
     build_request,
     exchange,
+    expand_step,
     run_checks,
+    send_group,
     tcp_connector,
 )
 from krineon.kernel.oracles import RawTelemetry
@@ -70,6 +75,30 @@ class PrincipalVault:
 
     def __init__(self, principals: dict[str, PrincipalCredentials] | None = None) -> None:
         self._principals: dict[str, PrincipalCredentials] = dict(principals or {})
+
+    @classmethod
+    def from_file(cls, path: Path) -> PrincipalVault:
+        """Load ``{"alice": {"tenant", "headers", "cookies"}}`` from a private Verifier file, if present."""
+        if not path.is_file():
+            return cls()
+        if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) & 0o077:
+            raise KernelError(f"{path} holds credentials: run chmod 600 on it")
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            return cls(
+                {
+                    str(name): PrincipalCredentials(
+                        principal_id=str(name),
+                        tenant=str(entry.get("tenant") or name),
+                        headers={str(k): str(v) for k, v in (entry.get("headers") or {}).items()},
+                        cookies={str(k): str(v) for k, v in (entry.get("cookies") or {}).items()},
+                    )
+                    for name, entry in doc.items()
+                }
+            )
+        except (AttributeError, ValueError):
+            # Never chain the cause: a parser message could quote a credential.
+            raise KernelError(f"{path} must map principal names to tenant, headers and cookies") from None
 
     def register(self, creds: PrincipalCredentials) -> None:
         self._principals[creds.principal_id] = creds
@@ -396,9 +425,9 @@ class WebBrokerDriver(Driver):
             actor_steps = plan.get("actorSteps") or ([] if has_checks else None)
             if not isinstance(actor_steps, list) or not (actor_steps or has_checks):
                 raise KernelError("web witness requires non-empty actorSteps list")
-            for step in actor_steps:
-                _budget_check()
-                status, raw_body = self._dispatch_step(
+
+            def _send_as_actor(step: dict[str, Any]) -> tuple[int, str]:
+                return self._dispatch_step(
                     opener=actor_opener,
                     base_headers=actor_headers,
                     base_origin=base_origin,
@@ -407,6 +436,15 @@ class WebBrokerDriver(Driver):
                     replacements=replacements,
                     timeout=request.timeout_seconds,
                 )
+
+            for step in actor_steps:
+                group = expand_step(step)
+                for _ in group:
+                    _budget_check()
+                replies = send_group(group, _send_as_actor)
+                # In a race any member may win: report the reply that disclosed the canary.
+                won = [r for r in replies if 200 <= r[0] < 300 and verifier_canary in r[1]]
+                status, raw_body = won[0] if won else replies[-1]
                 actor_last_status = status
                 actor_last_body = redact_secrets(raw_body, all_secrets)
 
@@ -470,6 +508,7 @@ class WebBrokerDriver(Driver):
             "ownerPrincipal": owner_id,
             "actorPrincipal": actor_id,
             "verifierCanary": verifier_canary,
+            "actorSentCanary": any(t in json.dumps(actor_steps) for t in ("{verifierCanary}", "{nonce}")),
             "actorHttpStatus": actor_last_status,
             "actorResponseBody": actor_last_body,
             "ownerStateBefore": owner_state_before,

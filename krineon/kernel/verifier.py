@@ -34,6 +34,7 @@ from krineon.kernel.drivers import (
     LocalNativeDriver,
     MicroVMDriver,
     SandboxUnavailableError,
+    PrincipalVault,
     WebBrokerDriver,
 )
 from krineon.kernel.exclusions import check_finding_exclusions, format_rejection_summary
@@ -168,7 +169,7 @@ class ProofKernel:
             TargetKind.GIT_BUILD: LocalNativeDriver(),
             TargetKind.OCI_IMAGE: ContainerDriver(backend="docker"),
             TargetKind.KERNEL_IMAGE: MicroVMDriver(),
-            TargetKind.WEB_CONTRACT: WebBrokerDriver(),
+            TargetKind.WEB_CONTRACT: WebBrokerDriver(PrincipalVault.from_file(self.state_dir / "principals.json")),
         }
         self._custom_driver_kinds: set[TargetKind] = set(drivers.keys()) if drivers else set()
         if drivers:
