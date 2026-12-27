@@ -63,6 +63,7 @@ def discover_surfaces(store: CampaignStore, source_root: Path | None) -> dict[st
     found: list[dict[str, str]] = []
     skipped: list[str] = []
     if source_root is not None:
+        found.append({"kind": "codebase", "name": "whole codebase", "filePath": "", "specId": ""})
         listing = list_cleanroom_files(source_root)
         if listing.get("truncated"):
             skipped.append("the file listing was truncated")
@@ -135,6 +136,8 @@ def finish_campaign(store: CampaignStore, source_root: Path | None = None, *, ma
     blockers: list[str] = []
     if not report["cells"]:
         blockers.append("there is no coverage ledger: run `coverage seed`, then decide every cell")
+    elif all((node.get("payload") or {}).get("kind") == "codebase" for node in list_nodes(store.conn, kind="coverage_surface")):
+        blockers.append("the ledger has no entry point: add them with `coverage add`")
     if root is None and not black_box:
         blockers.append("the source could not be checked for missing entry points: pass --source")
     if missing:

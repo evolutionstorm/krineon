@@ -1,0 +1,811 @@
+"""Variant analysis: look for places where a known root cause could recur (`krineon variants`).
+
+  - ``scan_patterns``: 15 root-cause patterns. A signal is reported only when its control
+    is missing from the same function, so each lead names the check that was not found.
+  - ``compare_paths``: walks every call path into a sensitive function and reports the
+    paths that skip a check the other paths make.
+  - ``find_variants``: takes one known location and lists the functions most like it.
+
+Everything here is a lead for review. Matches are textual, so a control in a gateway, a
+framework default or a differently named helper is not seen. Only the Proof Kernel confirms.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import multiprocessing
+import re
+import subprocess
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+from krineon.discovery.blindspots import TEST_PATH_RE
+from krineon.discovery.cleanroom import list_cleanroom_files
+from krineon.discovery.semantic import _GUARD_RE, _TEST_RE, _Function, _record_lead, source_functions
+from krineon.store import CampaignStore
+from krineon.store.dag import get_node, list_nodes
+
+GUIDE = "references/variant-patterns.md"
+_MAX_FILE_BYTES = 600_000
+_PARALLEL_FILES = 400
+_WORKERS = 4
+_JS, _PY, _GO, _JVM = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}, {".py"}, {".go"}, {".java", ".kt"}
+_C, _YAML = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}, {".yml", ".yaml"}
+_WEB = _JS | _PY | _GO | _JVM | {".rb", ".php"}
+_CODE = _WEB | _C | {".rs", ".cs"}
+_CI_RE = re.compile(r"^\.github/(?:workflows/[^/]+|actions/.+/action)\.ya?ml$")
+_COMMENT_RE = re.compile(r"^\s*(?://|#(?!!?\[|\s*(?:if|define|include))|\*|/\*|<!--)")
+# Data a remote caller controls. Rules with ``needs_input`` fire only in functions that read some.
+_INPUT_RE = re.compile(
+    r"\b(?:req|request|ctx)\.(?:params|query|body|url|args|form|json|values|files|GET|POST|data|headers|param|Param|Query|FormValue|"
+    r"PathValue|URL|nextUrl|formData|getParameter)\b|\bc\.(?:Param|Query|PostForm|BodyParser|req)\b|"
+    r"\bevent\.(?:body|queryStringParameters|pathParameters)\b|\b(?:searchParams|formData)\.get\(|"
+    r"@(?:RequestParam|PathVariable|RequestBody|QueryParam)|\$_(?:GET|POST|REQUEST|COOKIE)|\bparams\[:"
+)
+
+
+@dataclass(frozen=True)
+class Pattern:
+    """One root cause. ``classes`` are its ledger bug classes; none means no oracle can prove it yet."""
+
+    name: str
+    classes: tuple[str, ...]
+    applies: str = ""  # when set, a pattern without hits is not applicable unless this matches somewhere
+
+
+PATTERNS: dict[str, Pattern] = {
+    "P1": Pattern("Missing or inconsistent authorization", ("access-control",)),
+    "P2": Pattern("Exposed management, debug and storage surfaces", ("exposed-management",)),
+    "P3": Pattern("Confused deputy and service identity abuse", ("confused-deputy",)),
+    "P4": Pattern("OAuth, session and identity binding", ("oauth", "jwt"), r"(?i)oauth|openid|redirect_?uri|password|session|jwt"),
+    "P5": Pattern("Sandbox, container and tenant isolation", ("sandbox-escape",)),
+    "P6": Pattern("Parser differentials and canonicalization", ("parser-differential", "request-smuggling", "path-traversal")),
+    "P7": Pattern("Server-side request forgery", ("ssrf",)),
+    "P8": Pattern("Cross-origin, framing and message trust", ("browser-trust", "xss"), r"(?i)<html|document\.|window\.|text/html|cookie"),
+    "P9": Pattern(
+        "AI assistant and LLM data flow",
+        ("llm-trust",),
+        r"(?i)\b(?:openai|anthropic|@ai-sdk|langchain|llama_?index|litellm|generativeai|@google/genai|ollama|bedrock-runtime|modelcontextprotocol)\b",
+    ),
+    "P10": Pattern("Sensitive data exposure and inference", ("data-exposure",)),
+    "P11": Pattern("Injection into commands, templates and files", ("command-injection", "template-injection", "path-traversal")),
+    "P12": Pattern("CI/CD, build and supply chain", (), r"(?m)^\s*(?:runs-on|uses|FROM)\b|index-url"),
+    "P13": Pattern("Mobile, desktop and device boundary", (), r"<manifest|\bBrowserWindow\b|\"manifest_version\"|\bIntent\b"),
+    "P14": Pattern("Memory safety in native parsers", ("memory-safety",)),
+    "P15": Pattern("Abuse controls and resource exhaustion", ("denial-of-service",)),
+}
+
+
+@dataclass(frozen=True)
+class _Signal:
+    pattern: str
+    rule: str
+    files: frozenset[str]
+    match: re.Pattern[str]
+    question: str
+    control: re.Pattern[str] | None = None  # present in the same function: no lead
+    needs_input: bool = False
+    whole_file: bool = False  # look for the control in the file, not only in the function
+    context: re.Pattern[str] | None = None  # the file must mention this
+
+
+def _sig(pattern: str, rule: str, files: Iterable[str], match: str, question: str, control: str = "", **flags: Any) -> _Signal:
+    guard = re.compile(control, re.IGNORECASE) if control else None
+    return _Signal(pattern, rule, frozenset(files), re.compile(match, re.MULTILINE), question, guard, **flags)
+
+
+_LLM = re.compile(r"(?i)\bassistant\b|\bcompletions?\b|\bllm\b|\bchat|openai|anthropic|langchain|gemini|\bmcp\b|\bagent")
+_OWNER = (
+    r"owner|tenant|org(?:anization)?_?id|current_?user|user\.id|user_?id|session|auth|permission|policy|\bcan[A-Z_]\w*\(|"
+    r"\brole|member|forbidden|\b403\b"
+)
+_REQ = r"(?:req|request|ctx|c|event)\.(?:params|query|body|args|json|GET|POST|param\b|Param|Query|PathValue|FormValue)|\bparams(?:\.|\[)"
+_FETCH = (
+    r"\b(?:fetch|got|axios|needle|urlopen|httpx\.\w+|aiohttp\.\w+|axios\.\w+|http\.(?:Get|Post|NewRequest)|https?\.(?:get|request)|"
+    r"requests\.(?:get|post|put|request|head)|curl_init|RestTemplate|HttpClient)\("
+)
+
+SIGNALS: tuple[_Signal, ...] = (
+    # P1
+    _sig(
+        "P1", "object-by-request-id", _WEB,
+        r"\b(?:find(?:_by_id|ById|One|Unique|First|_by|AndUpdate|ByIdAndUpdate|ByIdAndDelete|OneAndUpdate|OneAndDelete)?|"
+        r"get_object_or_404|objects\.get|delete(?:One|Many|ById)?|destroy|update(?:One|Many)?|get(?:ById|Doc)?|doc|First)\(.*" + f"(?:{_REQ})",
+        "An object is loaded or changed by an ID from the request. Does anything compare it to the caller?",
+        _OWNER, needs_input=True,
+    ),
+    _sig(
+        "P1", "client-chosen-authority", _WEB,
+        r"(?i)\b(?:req(?:uest)?|ctx)\.(?:body|query|args|json|form)(?:\.|\[['\"]|\.get\(['\"])(?:role|roles|is_?admin|tenant_?id|org_?id|owner_?id|user_?id|account_?id|plan)\b",
+        "The client names its own role, tenant or account. Is the value checked against the session?",
+        r"session\.|current_user|req\.user|request\.user|ctx\.(?:user|auth)|authorize|has_?permission|\bcan[A-Z_]\w*\(|assert\w*(?:member|role|access)",
+    ),
+    # P2
+    _sig(
+        "P2", "public-storage", _CODE | _YAML | {".tf", ".json"},
+        r"\ballUsers\b|\ballAuthenticatedUsers\b|['\"]public-read(?:-write)?['\"]|allow read(?:, write)?:\s*if true",
+        "Storage or a service is open to everyone. Is that intended for this data?",
+    ),
+    _sig(
+        "P2", "management-route", _WEB,
+        r"(?:@\w+\.(?:route|get|post)|\b(?:app|router|server|mux|r)\.(?:get|post|use|all|HandleFunc|Handle|GET|POST)|\bHandleFunc)\(\s*"
+        r"['\"][^'\"]*/(?:admin|debug|internal|actuator|console|pprof|trace|_status|env)\b",
+        "A management or debug route has no visible authentication. Can an untrusted caller reach it?",
+        r"auth|admin_?required|require_?(?:admin|role|login)|permission|token|localhost|127\.0\.0\.1",
+    ),
+    _sig(
+        "P2", "debug-listener", _CODE | _YAML | {".sh"},
+        r"--inspect(?:-brk)?=0\.0\.0\.0|jmxremote\.authenticate=false|_ \"net/http/pprof\"|\.run\([^)]*debug\s*=\s*True|^\s*DEBUG\s*=\s*True",
+        "A debugger or profiler is enabled. Does a supported deployment expose it?",
+    ),
+    # P3
+    _sig(
+        "P3", "caller-picks-identity", _CODE,
+        r"(?i)\b(?:service_?account(?:_?email)?|role_?arn|impersonat\w*|run_?as(?:_?user)?|act_?as)\b\s*[:=]\s*[^=].*"
+        r"\b(?:req|request|body|input|params|payload|spec|args|options|opts)\b",
+        "The caller chooses which identity does the work. Must they prove they may use it?",
+        r"iam\.serviceAccounts\.actAs|PassRole|testIamPermissions|can_?impersonate|can_?act_?as|external_?id|authorize|allowed_?(?:roles|accounts)",
+    ),
+    _sig(
+        "P3", "credential-to-caller-url", _WEB,
+        r"(?i)['\"]?authorization['\"]?\s*[\]:=,]+\s*.*(?:token|secret|api_?key|bearer)",
+        "A service credential is attached to an outbound request in a function that reads caller input. Can the caller pick the destination?",
+        r"allow(?:ed)?_?(?:list|hosts?|origins?)|same_?origin|req(?:uest)?\.headers", needs_input=True,
+    ),
+    # P4
+    _sig(
+        "P4", "loose-redirect-check", _WEB,
+        r"(?i)(?:redirect_?ur[il]|callback_?url|return_?(?:to|url)|next_?url)\w*(?:\)|\.)*\.(?:startsWith|includes|indexOf|match|contains|endsWith)\(|"
+        r"\bHas(?:Prefix|Suffix)\(\s*\w*(?:redirect|callback|returnTo)|re\.(?:match|search)\([^)]*(?:redirect|callback|return_to)",
+        "A redirect target is checked by substring, prefix or regex. Is it compared to the exact registered value?",
+    ),
+    _sig(
+        "P4", "code-exchange-without-state", _WEB,
+        r"(?i)\b(?:exchange_?code(?:_?for_?\w+)?|fetch_token|getTokenFromCode|exchangeAuthorizationCode)\(|grant_type['\"]?\s*[:=]\s*['\"]authorization_code",
+        "An authorization code is exchanged with no visible state, nonce or PKCE check. Can a login be forced on someone?",
+        r"\bstate\b|nonce|code_?verifier|pkce", whole_file=True,
+    ),
+    _sig(
+        "P4", "session-survives-password-change", _WEB,
+        r"\b(?:def|function|func|fun|void|const)\s+(?:\(\w+ \*?\w+\)\s*)?(?i:\w*(?:reset|change|update)_?password\w*)\s*[(=]",
+        "A password change does not visibly revoke sessions or tokens. Do old ones keep working?",
+        r"revoke|invalidat|log_?out|token_?version|session_?epoch|update_session_auth_hash|(?:delete|destroy|clear|remove)\w*(?:session|token)|sessions?\.(?:delete|destroy|clear)",
+    ),
+    # P5
+    _sig(
+        "P5", "in-process-sandbox", _JS | _PY | _JVM,
+        r"\bvm\.(?:runIn(?:New|This)?Context|createContext|Script|compileFunction)\b|\bnew (?:VM|NodeVM)\(|RestrictedPython|ScriptEngineManager|"
+        r"\bexec\([^)]*(?:globals|__builtins__)|org\.mozilla\.javascript",
+        "Untrusted code may run in an in-process sandbox. Which host objects, callbacks or errors reach it?",
+    ),
+    _sig(
+        "P5", "privileged-container", _YAML | _CODE | {".sh", ".tf"},
+        r"\bprivileged:\s*true|\bhostPath:|\bhostNetwork:\s*true|\bhostPID:\s*true|docker\.sock|--privileged\b|\bSYS_ADMIN\b",
+        "A container gets host-level access. Can a tenant's workload run in it or reach it?",
+    ),
+    # P6
+    _sig(
+        "P6", "url-check-by-string", _WEB,
+        r"(?i)\b\w*(?:url|uri|origin|host|hostname|referr?er|domain)\w*\)?\.(?:(?:startsWith|startswith)\(\s*['\"`](?:https?:)?//\w|(?:includes|indexOf|contains|endsWith|endswith)\(\s*['\"`](?:https?://)?[\w-]+\.\w)|"
+        r"\bHas(?:Prefix|Suffix)\(\s*\w*(?:url|uri|origin|host)\w*,\s*\"(?:https?://\w|[\w-]+\.\w)",
+        "A host or URL is judged by string matching. Does the code that uses it parse it the same way?",
+        r"new URL\(|urlparse|urlsplit|url\.Parse|\bURI\.create",
+    ),
+    _sig(
+        "P6", "unverified-token-claims", _WEB,
+        r"\bjwt\.decode\((?!.*(?:algorithms\s*=|key\b|secret))|verify_signature['\"]?\s*:\s*False|\bjwtDecode\(|\bdecodeJwt\(|ParseUnverified\(",
+        "Token claims are read without checking the signature. Does any decision depend on them?",
+        r"\bjwt\.verify\(|jwtVerify\(|verify_?(?:token|jwt|signature)\(",
+    ),
+    _sig(
+        "P6", "spoofable-client-address", _WEB,
+        r"(?i)^(?!.*\.(?:set|append)\().*(?:x-forwarded-(?:for|host|proto)|x-real-ip|x-original-(?:url|host))",
+        "A forwarding header is trusted. Which proxy sets it, and can a client send its own copy?",
+        r"trust(?:ed)?_?prox",
+    ),
+    _sig(
+        "P6", "identifier-in-path", _WEB,
+        r"(?i)(?:f['\"]|`)[^'\"`]*/(?:b|o|buckets?|objects?|projects|repos|blobs)/\$?\{(?!encodeURIComponent|quote)[^}]*(?:name|key|path|bucket|object|repo)[^}]*\}",
+        "An identifier is placed in a path without escaping. Can it contain '/', '..' or '?'?",
+        r"encodeURIComponent|\bquote\(|PathEscape|url_?encode",
+    ),
+    # P7
+    _sig(
+        "P7", "fetch-of-caller-url", _WEB,
+        _FETCH + r"[^)]*(?i:\b\w*(?:url|uri|endpoint|webhook|callback|target|host|dest\w*|href|link|src)\b|req(?:uest)?\.)",
+        "The server fetches a destination that may come from the caller. Is every resolved address and redirect hop checked?",
+        r"is_?(?:private|internal|global|loopback)|ssrf|allow(?:ed)?_?(?:list|hosts?|domains?)|ipaddress|dns\.|validate_?(?:url|host)|assert_?(?:safe|public)\w*url",
+        needs_input=True,
+    ),
+    # P8
+    _sig(
+        "P8", "message-without-origin-check", _JS | {".html"},
+        r"(?:^|[\s;(]|\b(?:window|globalThis|self)\.)addEventListener\(\s*['\"]message['\"]|\bwindow\.onmessage\s*=",
+        "A message handler does not check the sender. What can another site make it do?",
+        r"\.origin\b|\.source\b|isTrustedOrigin",
+    ),
+    _sig(
+        "P8", "message-to-any-origin", _JS | {".html"},
+        r"\bpostMessage\(.*,\s*['\"]\*['\"]",
+        "A message is sent to any origin. Does it carry anything private?",
+    ),
+    _sig(
+        "P8", "raw-html", _JS | _PY | {".html", ".vue", ".svelte"},
+        r"dangerouslySetInnerHTML\s*[=:]\s*\{|\.innerHTML\s*=(?!\s*['\"`][^$]*['\"`]\s*;?\s*$)|insertAdjacentHTML\(|\bv-html=|\{@html\b|\bmark_safe\(|\bMarkup\(",
+        "HTML is inserted without escaping. Can another user influence it?",
+        r"sanitiz|dompurify|escape_?html|bleach|JSON\.stringify|trustedTypes",
+    ),
+    _sig(
+        "P8", "parent-domain-cookie", _WEB,
+        r"(?i)\bdomain\s*[:=]\s*['\"]\.[a-z0-9-]+\.",
+        "A cookie is shared with every subdomain. Are all of them equally trusted?",
+    ),
+    # P9
+    _sig(
+        "P9", "model-output-rendered", _JS | _PY,
+        r"<(?:ReactMarkdown|Markdown|Streamdown)\b|\bmarked(?:\.parse)?\(|markdown-?it\(|dangerouslySetInnerHTML\s*[=:]\s*\{",
+        "Model output may be rendered with live images or links. Can injected text send private data to another site?",
+        r"allowed_?(?:elements|image|link|hosts)|disallowedElements|url_?transform|sanitiz|components=\{\{[^}]*\bimg\b",
+        context=_LLM,
+    ),
+    _sig(
+        "P9", "untrusted-text-in-instructions", _JS | _PY,
+        r"(?i)(?:\bsystem(?:_?prompt|_?instruction)?\b['\"]?\s*[:=]\s*(?:f['\"]|`[^`]*\$\{|.*\.format\(|.*['\"]\s*\+))",
+        "Data is placed inside the system instructions. Can someone else author that text?", context=_LLM,
+    ),
+    _sig(
+        "P9", "tool-without-confirmation", _JS | _PY,
+        r"(?i)\b(?:execute|handler)\s*[:=]\s*(?:async\b|\().*(?:send|delete|remove|transfer|pay|purchase|deploy|exec|write|email)\w*\(|"
+        r"@(?:tool|function_tool|mcp\.tool|server\.tool)\b",
+        "The model can call this tool. Does an action with side effects need the user's approval?",
+        r"confirm|approv|human_?in_?the_?loop|read_?only_?hint", context=_LLM,
+    ),
+    # P10
+    _sig(
+        "P10", "error-detail-to-client", _WEB,
+        r"\.(?:send|json|end|write)\([^\n]*\b(?:err|error|e|ex)\.stack\b|(?:\breturn\b|Response\(|jsonify\()[^\n]*traceback\.format_exc|"
+        r"\bprintStackTrace\(\s*(?:response|res|out)",
+        "Internal error detail is returned to the caller. What does it reveal?",
+        r"NODE_ENV|isDev|settings\.DEBUG",
+    ),
+    _sig(
+        "P10", "secret-in-log", _CODE,
+        r"(?i)\b(?:log(?:ger|ging)?|console|slog|fmt)\.(?:\w+)\((?=.*[,{%+$]).*(?:[\s.{(,]|\$\{)(?:\w+\.)*(?:password|passwd|secret|api_?key|access_?token|private_?key|client_?secret)\s*[,)}\]]",
+        "A secret value may reach the logs. Who can read them?",
+        r"redact|mask|\*\*\*",
+    ),
+    _sig(
+        "P10", "rewrite-without-truncate", _CODE,
+        r"\bopen\([^)]*['\"]r\+b?['\"]|createWriteStream\([^)]*flags:\s*['\"]r\+",
+        "A file is rewritten in place. If the new content is shorter, does the old tail remain?",
+        r"truncate|O_TRUNC|O_APPEND|flock|lockf|mmap",
+    ),
+    # P11
+    _sig(
+        "P11", "shell-from-string", _CODE,
+        r"\bexec(?:Sync)?\(\s*(?:`[^`]*\$\{|['\"][^'\"]*['\"]\s*\+)|\bos\.(?:system|popen)\((?!\s*['\"][^'\"%{]*['\"]\s*\))|\bshell\s*[=:]\s*[Tt]rue|"
+        r"exec\.Command(?:Context)?\([^)]*\"(?:ba)?sh\",\s*\"-c\",\s*[^\")]|Runtime\.getRuntime\(\)\.exec\([^)]*\+",
+        "A shell command is built from a string. Can any part come from a less trusted source?",
+        r"shlex\.quote|shell_?(?:quote|escape)|escape_?shell",
+    ),
+    _sig(
+        "P11", "template-from-data", _WEB,
+        r"\brender_template_string\((?!\s*['\"][^'\"]*['\"]\s*[,)])|\b(?:Environment\([^)]*\)|env|jinja2?)\.from_string\(|"
+        r"\b(?:ejs|pug|Handlebars|nunjucks|_)\.(?:render|compile|renderString|template)\(\s*(?:req|request|body|input|user)",
+        "Data is used as template source. Can a user write any part of it?",
+        r"SandboxedEnvironment",
+    ),
+    _sig(
+        "P11", "archive-entry-path", _CODE,
+        r"\.extractall\(|\b(?:entry|header|hdr|zipEntry|zf|member)\.(?:getName\(\)|Name\b|path\b|fileName\b|filename\b|entryName\b)",
+        "A path comes from an archive entry. Is it kept inside the target folder, links included?",
+        r"filter\s*=['\"]|realpath|\.resolve\(|is_relative_to|commonpath|commonprefix|filepath\.(?:Rel|IsLocal)|normalize\(|startsWith|HasPrefix|securejoin|\.\.",
+        context=re.compile(r"(?i)\b(?:zip|tar|archive|unzip|jszip|adm-zip|yauzl|untar)"),
+    ),
+    _sig(
+        "P11", "caller-path-to-file-op", _WEB,
+        r"\b(?:rmtree|RemoveAll|unlink(?:Sync)?|rm(?:Sync)?|sendFile|send_file|createReadStream|readFile(?:Sync)?|writeFile(?:Sync)?|open|ReadFile|WriteFile)\("
+        r"[^)]*(?:" + _REQ + r")",
+        "A file operation uses a path from the request. Is the final path checked after links are resolved?",
+        r"realpath|is_relative_to|commonpath|secure_filename|filepath\.(?:Rel|IsLocal)|basename\(|safe_?(?:path|join)",
+        needs_input=True,
+    ),
+    # P12
+    _sig(
+        "P12", "untrusted-text-in-ci-script", _YAML,
+        r"^\s*(?:-\s*)?(?:run:.*|(?!\s*(?:if|name|\w+)\s*:).*)\$\{\{\s*(?:github\.event\.(?:issue|pull_request|comment|review|discussion|head_commit)\.(?:title|body|message|head\.ref|head\.label)|github\.head_ref)\b",
+        "Text written by an outsider is pasted into a CI script. Does the job hold secrets or a write token?",
+    ),
+    _sig(
+        "P12", "privileged-build-of-pr-code", _YAML,
+        r"ref:\s*\$\{\{\s*github\.event\.(?:pull_request\.head\.(?:sha|ref)|workflow_run\.head_(?:sha|branch))|refs/pull/\$\{\{",
+        "A workflow checks out pull request code. If its trigger has secrets, can an outsider run code with them?",
+    ),
+    _sig(
+        "P12", "untrusted-artifact-or-cache", _YAML,
+        r"(?m)^\s*workflow_run\s*:",
+        "A trusted workflow runs after another one. Does it use artifacts or caches an outsider can write?",
+    ),
+    _sig(
+        "P12", "bot-name-check", _YAML,
+        r"github\.(?:actor|triggering_actor)\s*==\s*['\"][\w-]+\[bot\]",
+        "A job trusts the bot's name. Can someone else make the bot the last actor on their pull request?",
+        r"github\.event\.pull_request\.user\.login",
+    ),
+    _sig(
+        "P12", "mutable-action", _YAML,
+        r"^\s*(?:-\s*)?uses:\s*(?!actions/|github/|\./|docker://)[\w.-]+/[\w./-]+@(?![0-9a-f]{40}\b)\S+",
+        "A third-party action is pinned to a tag or branch that its owner can move. What can the job access?",
+    ),
+    _sig(
+        "P12", "extra-package-index", {".txt", ".toml", ".cfg", ".ini", ".sh", ".conf"} | _YAML,
+        r"--extra-index-url|\bextra-index-url\s*=",
+        "Packages may come from more than one index. Can an outsider register an internal name on the public one?",
+    ),
+    # P13
+    _sig(
+        "P13", "exported-component", {".xml"},
+        r"android:exported\s*=\s*\"true\"",
+        "Any app on the device can start this component. Does it check the caller and the lock state?",
+        r"android:permission\s*=|android\.intent\.category\.LAUNCHER",
+    ),
+    _sig(
+        "P13", "intent-redirect", _JVM,
+        r"start(?:Activity|Service)\w*\(.*(?:getParcelableExtra|parcelable)|(?:getParcelableExtra|getParcelable)\w*[<(].*\bIntent\b",
+        "An intent received from another app is launched. Can it reach a private component?",
+        r"resolveActivity|getCallingPackage|IntentSanitizer|setPackage",
+    ),
+    _sig(
+        "P13", "desktop-bridge", _JS,
+        r"\bnodeIntegration\s*:\s*true|\bcontextIsolation\s*:\s*false|\bwebSecurity\s*:\s*false|\bshell\.openExternal\((?!\s*['\"])",
+        "Web content is close to desktop privileges. Can untrusted content load in this window or choose this link?",
+        r"allow(?:ed)?_?(?:list|protocols?|hosts?)|protocol\s*(?:===|!==)|/\^https",
+    ),
+    # P14
+    _sig(
+        "P14", "unchecked-size-arithmetic", _C,
+        r"\b(?:malloc|realloc|kmalloc|kzalloc|alloca|xmalloc)\s*\([^;]*\b(?!sizeof)[a-z_]\w*(?:->\w+|\.\w+)*\s*\*\s*[a-z_]\w*(?:->\w+|\.\w+)*\s*[),+]",
+        "An allocation size is a product of two variables. Can it overflow with parsed values?",
+        r"overflow|SIZE_MAX|UINT\w*_MAX|INT\w*_MAX|array_size|calloc",
+    ),
+    _sig(
+        "P14", "copy-with-parsed-length", _C,
+        r"\bmem(?:cpy|move)\s*\([^;]*,\s*(?:\w+(?:->|\.))+(?:len|length|size|count|sz|nbytes)\s*\)",
+        "A copy length comes from a parsed structure. Is it checked against the destination?",
+        r"if\s*\([^)]*(?:len|length|size|count|sz|nbytes)\b[^)]*[<>]|\bmin\w*\(|ASSERT|sizeof",
+    ),
+    # P15
+    _sig(
+        "P15", "limit-keyed-on-address", _WEB,
+        r"(?i)(?:key(?:_?generator|_?func)|rate_?limit\w*|limiter\w*)\b.*(?:remote_?addr|req(?:uest)?\.ip\b|client_?ip|get_remote_address|x-forwarded-for)",
+        "A limit is keyed only on the network address. Does rotating addresses defeat it?",
+        r"user_?id|account|session",
+    ),
+    _sig(
+        "P15", "unbounded-decompression", _WEB,
+        r"(?<!fun )(?<!def )(?<!func )(?<!function )\b(?:gunzip|inflate|unzip|brotliDecompress)(?:Sync)?\(|\b(?:gzip|zlib|bz2|lzma|zstd)\.decompress\(|\bgzip\.NewReader\(|new GZIPInputStream\(",
+        "Data is decompressed with no visible output limit. How large can the result get?",
+        r"maxOutputLength|max_?(?:length|size|bytes|output)|LimitReader|LimitedReader|MaxBytesReader|limit",
+    ),
+)
+
+
+@dataclass
+class _File:
+    rel: str
+    lines: list[str]
+    functions: list[_Function]
+    hits: list[tuple[int, int, str, bool]] = field(default_factory=list)  # (signal index, line, function, reads input)
+
+    def enclosing(self, line: int) -> _Function | None:
+        inside = [fn for fn in self.functions if fn.line <= line <= fn.end]
+        return min(inside, key=lambda fn: fn.end - fn.line, default=None)
+
+    def scope(self, line: int) -> tuple[str, str]:
+        """Name and text of the enclosing function, or the lines around ``line``."""
+        fn = self.enclosing(line)
+        first, last = (fn.line, fn.end) if fn else (line - 8, line + 8)
+        return fn.name if fn else "", "\n".join(self.lines[max(0, first - 1) : last])
+
+
+def _docstring_lines(text: str) -> set[int]:
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set()
+    strings = [n for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)]
+    return {line for node in strings for line in range(node.lineno, (node.end_lineno or node.lineno) + 1)}
+
+
+def _match_signals(file: _File) -> None:
+    suffix, text = Path(file.rel).suffix.lower(), "\n".join(file.lines)
+    in_ci = file.rel.startswith(".github/")
+    prose: set[int] | None = None
+    for index, signal in enumerate(SIGNALS):
+        if suffix not in signal.files or (in_ci and signal.pattern != "P12"):
+            continue
+        if not signal.match.search(text) or (signal.context and not signal.context.search(text)):
+            continue
+        if prose is None:
+            prose = _docstring_lines(text) if suffix == ".py" else set()
+        seen: set[str] = set()
+        for number, line in enumerate(file.lines, 1):
+            if number in prose or len(line) > 1000 or _COMMENT_RE.match(line) or not signal.match.search(line):
+                continue
+            name, scope = file.scope(number)
+            reads_input = bool(_INPUT_RE.search(scope))
+            if (name and name in seen) or (signal.needs_input and not reads_input):
+                continue
+            if signal.control and signal.control.search(text if signal.whole_file else scope):
+                continue
+            seen.add(name)
+            file.hits.append((index, number, name, reads_input))
+
+
+def _analyze(path: Path, rel: str) -> _File | str:
+    """Parse one file and match every signal. A string is the reason the file was skipped."""
+    if path.stat().st_size > _MAX_FILE_BYTES:
+        return f"{rel} (too large)"
+    return _analyze_text(rel, path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _analyze_text(rel: str, text: str) -> _File | str:
+    lines = text.splitlines()
+    if len(text) > 20_000 and len(text) > 250 * len(lines):
+        return f"{rel} (minified)"
+    file = _File(rel, lines, source_functions(rel, text))
+    _match_signals(file)
+    return file
+
+
+def _workflow_files(store: CampaignStore, root: Path) -> list[tuple[str, str]]:
+    """CI workflow and action files, as (path, text).
+
+    The clean room hides ``.github`` because of its history and templates, and ``isolate-checkout``
+    drops it. Workflow files are build configuration of the pinned revision, so only they are read,
+    from the original repository at that revision when the checkout does not have them.
+    """
+    local = [p for p in (*root.glob(".github/workflows/*"), *root.glob(".github/actions/**/*")) if p.is_file() and not p.is_symlink()]
+    found = {rel: p.read_text(encoding="utf-8", errors="replace") for p in local if _CI_RE.match(rel := p.relative_to(root).as_posix())}
+    for node in [] if (root / ".github").is_dir() else list_nodes(store.conn, kind="isolated_checkout"):
+        payload = node.get("payload") or {}
+        if Path(str(payload.get("isolatedPath") or "/nonexistent")).resolve() != root:
+            continue
+        git, revision = ["git", "-C", str(payload["source"])], str(payload["revision"])
+        listed = subprocess.run([*git, "ls-tree", "-r", "--name-only", revision, "--", ".github"], capture_output=True, text=True, timeout=30)
+        for rel in filter(_CI_RE.match, listed.stdout.splitlines()):
+            blob = subprocess.run([*git, "cat-file", "blob", f"{revision}:{rel}"], capture_output=True, timeout=30)
+            if blob.returncode == 0:
+                found[rel] = blob.stdout.decode("utf-8", errors="replace")
+    return sorted(found.items())
+
+
+def _load(store: CampaignStore, root: Path) -> tuple[list[_File], list[str]]:
+    listing = list_cleanroom_files(root)
+    skipped = ["the file listing was truncated"] if listing["truncated"] else []
+    names = [rel for rel in listing["files"] if not any(part.startswith(".") for part in rel.split("/")[:-1])]
+    wanted = frozenset().union(*(signal.files for signal in SIGNALS)) | {".json", ".html", ".xml"}
+    names = [
+        rel
+        for rel in names
+        if Path(rel).suffix.lower() in wanted
+        and not (TEST_PATH_RE.search(rel) or _TEST_RE.search(rel))
+        and not rel.endswith((".min.js", "-lock.json", "-lock.yaml", ".d.ts"))
+    ]
+    paths = [root / rel for rel in names]
+    if len(names) < _PARALLEL_FILES:
+        results = list(map(_analyze, paths, names))
+    else:
+        with ProcessPoolExecutor(_WORKERS, mp_context=multiprocessing.get_context("fork")) as pool:
+            results = list(pool.map(_analyze, paths, names, chunksize=32))
+    results += [_analyze_text(rel, text) for rel, text in _workflow_files(store, root)]
+    skipped += [item for item in results if isinstance(item, str)]
+    unique: dict[tuple[str, tuple[str, ...]], _File] = {}  # vendored and copied duplicates count once
+    for item in results:
+        if isinstance(item, _File):
+            unique.setdefault((Path(item.rel).suffix, tuple(item.lines)), item)
+    return list(unique.values()), skipped
+
+
+def _lead(store: CampaignStore, rule: str, pattern: str, item: dict[str, Any], key: str) -> dict[str, Any]:
+    info = PATTERNS.get(pattern)
+    lead = {
+        "ruleId": rule,
+        **({"pattern": pattern, "patternName": info.name, "bugClasses": list(info.classes)} if info else {}),
+        "guide": GUIDE,
+        **item,
+    }
+    return {**lead, "nodeId": _record_lead(store, rule, key, lead)}
+
+
+def scan_patterns(
+    store: CampaignStore, files: list[_File], *, patterns: Iterable[str] = (), max_per_pattern: int = 15
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the leads and one summary row per pattern, so patterns without a hit stay visible."""
+    wanted = list(patterns) or list(PATTERNS)
+    for name in wanted:
+        if name not in PATTERNS:
+            raise ValueError(f"unknown pattern {name!r}; expected one of {', '.join(PATTERNS)}")
+    hits: dict[str, list[tuple[bool, _Signal, _File, int, str]]] = defaultdict(list)
+    for file in files:
+        for index, number, function, reads_input in file.hits:
+            hits[SIGNALS[index].pattern].append((reads_input, SIGNALS[index], file, number, function))
+
+    leads: list[dict[str, Any]] = []
+    summary: list[dict[str, Any]] = []
+    for name in wanted:
+        info, rules = PATTERNS[name], [s for s in SIGNALS if s.pattern == name]
+        suffixes = frozenset().union(*(s.files for s in rules))
+        relevant = [f for f in files if Path(f.rel).suffix.lower() in suffixes]
+        found = hits[name]
+        applies = bool(found) or (bool(relevant) and (not info.applies or any(re.search(info.applies, "\n".join(f.lines)) for f in files)))
+        # Take the best hit of every rule before the second of any, so one noisy rule cannot fill the budget.
+        ranked: list[tuple[int, bool, str, int, tuple[Any, ...]]] = []
+        for rule in rules:
+            own = sorted((h for h in found if h[1] is rule), key=lambda h: (not h[0], h[2].rel, h[3]))
+            ranked += [(rank, not hit[0], hit[2].rel, hit[3], hit) for rank, hit in enumerate(own)]
+        ranked.sort(key=lambda item: item[:4])
+        for *_, (reads_input, signal, file, number, function) in ranked[:max_per_pattern]:
+            item = {
+                "filePath": file.rel,
+                "startLine": number,
+                "function": function,
+                "snippet": file.lines[number - 1].strip()[:200],
+                "summary": signal.question,
+                "readsCallerInput": reads_input,
+                "priority": 70 if reads_input else 50,
+            }
+            leads.append(_lead(store, signal.rule, name, item, f"{file.rel}:{function}:{item['snippet']}"))
+        summary.append(
+            {
+                "pattern": name,
+                "name": info.name,
+                "status": "not-applicable" if not applies else "signals" if found else "no-signal",
+                "filesChecked": len(relevant),
+                "signals": len(found),
+                "leadsDropped": max(0, len(found) - max_per_pattern),
+                "bugClasses": list(info.classes),
+            }
+        )
+    return leads, summary
+
+
+# ---------------------------------------------------------------------------
+# Path comparison
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_RE = re.compile(
+    r"^_*(?:do|handle|perform|run)?_?(?:delete|remove|destroy|drop|purge|update|set|save|write|create|insert|grant|revoke|assign|transfer|send|"
+    r"publish|deploy|exec|execute|invite|promote|charge|refund|withdraw|reset|export|download|load|fetch|read|get)(?=[A-Z_])",
+    re.IGNORECASE,
+)
+_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_CHECK_VERBS = frozenset("require requires ensure assert check verify validate enforce is has must needs".split())
+_IDENTITY_WORDS = frozenset(
+    "auth authenticated authorized authorization login logged admin owner owns ownership role roles permission permissions permitted csrf acl allowed".split()
+)
+_IDENTITY_LAST = frozenset("user session access member membership tenant token scope scopes policy principal credentials".split())
+_CAN_WORDS = frozenset("access read view write edit update delete create manage administer use".split())
+_CHECK_WORDS = frozenset("authorize authorise authenticate authenticated authorized forbid".split())
+_NOT_CHECK_FIRST = frozenset("get handle create build make new no on set render".split())
+_NOT_CHECK_LAST = frozenset("error errors exception code route response params type".split())
+_READ_RE = re.compile(r"^_*(?:get|load|read|fetch)", re.IGNORECASE)
+
+
+def _is_check(name: str) -> bool:
+    """True for names that say who may continue: requireAuth, check_permission, canEdit, login_required."""
+    words = [word.lower() for word in _WORD_RE.findall(name)]
+    if not words or words[0] in _NOT_CHECK_FIRST or words[-1] in _NOT_CHECK_LAST:
+        return False
+    rest = set(words[1:])
+    return (
+        bool(_CHECK_WORDS & set(words))
+        or (words[0] in _CHECK_VERBS and (bool(rest & _IDENTITY_WORDS) or words[-1] in _IDENTITY_LAST))
+        or (words[0] == "can" and bool(rest & _CAN_WORDS))
+        or (words[-1] == "required" and bool((_IDENTITY_WORDS | _IDENTITY_LAST) & set(words)))
+        or words == ["auth"]
+    )
+
+
+_MAX_PATHS = 200
+_UTILITY_PATHS = 40  # reached from this many places: a helper, not a protected operation
+_MAX_DEPTH = 5
+
+
+def _call_paths(
+    sink: str, callers: dict[str, list[tuple[_Function, frozenset[str], int]]], defined: Counter[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """Every chain from a function nobody calls down to ``sink``, with the checks made on the way."""
+    paths: list[dict[str, Any]] = []
+    stack = [(fn, checks, line, (sink,)) for fn, checks, line in callers.get(sink, [])]
+    while stack and len(paths) < _MAX_PATHS:
+        fn, checks, line, below = stack.pop()
+        chain = (fn.name, *below)
+        # A name defined more than once cannot be followed: its callers may mean another function.
+        above = callers.get(fn.name, []) if defined[fn.name] == 1 and fn.name not in below else []
+        if above and len(chain) <= _MAX_DEPTH:
+            stack += [(up, checks | more, at, chain) for up, more, at in above if up.name not in chain]
+        else:
+            paths.append({"entry": fn.name, "filePath": fn.file, "line": line, "chain": list(chain), "checks": sorted(checks)})
+    return paths, bool(stack)
+
+
+def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", max_leads: int = 25) -> dict[str, Any]:
+    """Report call paths into a sensitive function that skip a check its other paths make."""
+    functions = [fn for file in files for fn in file.functions]
+    defined = Counter(fn.name for fn in functions)
+    by_name = {fn.name: fn for fn in functions}
+    file_checks: dict[str, set[str]] = {}
+    for file in files:  # router.use(requireAuth) covers the whole file
+        used = re.findall(r"\.use\(([^)\n]*)", "\n".join(file.lines))
+        file_checks[file.rel] = {name for args in used for name in re.findall(r"[A-Za-z_$][\w$]*", args) if _is_check(name)}
+    callers: dict[str, list[tuple[_Function, frozenset[str], int]]] = defaultdict(list)
+    for fn in functions:
+        before = {name for name in fn.markers if _is_check(name)} | file_checks[fn.file]
+        seen: set[str] = set()
+        for callee, line, _ in fn.calls:
+            if callee not in seen and callee != fn.name:
+                callers[callee].append((fn, frozenset(before), line))
+                seen.add(callee)
+            if _is_check(callee):
+                before.add(callee)
+
+    def checked_below(name: str, depth: int = 3) -> bool:
+        """The operation, or one it delegates to, makes the check itself."""
+        callees = {callee for callee, _, _ in by_name[name].calls}
+        return any(_is_check(callee) for callee in callees) or (
+            depth > 0 and any(checked_below(c, depth - 1) for c in callees if c != name and defined[c] == 1 and _SENSITIVE_RE.match(c))
+        )
+
+    if sink:
+        if sink not in callers:
+            raise ValueError(f"no function in this source calls {sink!r}")
+        sinks = [sink]
+    else:
+        sinks = [
+            name
+            for name in sorted(callers)
+            if defined[name] == 1
+            and _SENSITIVE_RE.match(name)
+            and not _is_check(name)
+            and not checked_below(name)
+        ]
+    leads: list[dict[str, Any]] = []
+    report: dict[str, Any] = {"sinksCompared": 0}
+    for name in sinks:
+        paths, truncated = _call_paths(name, callers, defined)
+        if sink:
+            report["paths"], report["pathsTruncated"] = paths, truncated
+        if len(paths) < 2 or (not sink and len(paths) > _UTILITY_PATHS):
+            continue
+        report["sinksCompared"] += 1
+        common = Counter(check for path in paths for check in path["checks"])
+        bare = [path for path in paths if not path["checks"]]
+        if not bare or not common:
+            continue
+        check, support = common.most_common(1)[0]
+        if not sink and _READ_RE.match(name) and 2 * len(bare) > len(paths):
+            continue  # reading is often fine for everyone: the check must be the usual case
+        for path in bare:
+            leads.append(
+                {
+                    "filePath": path["filePath"],
+                    "startLine": path["line"],
+                    "function": path["entry"],
+                    "sink": name,
+                    "chain": path["chain"],
+                    "rule": check,
+                    "checkedPaths": [p["chain"] for p in paths if p["checks"]][:5],
+                    "summary": f"{path['entry']} reaches {name}() with no check; {support} of {len(paths)} paths call {check}() first",
+                    "priority": 75 + min(15, int(20 * support / len(paths))),
+                }
+            )
+    # An entry point that skips a check skips it for everything below: keep its shortest, strongest path.
+    leads.sort(key=lambda item: (len(item["chain"]), -item["priority"]))
+    first: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in leads:
+        key = f"{item['function']}:{item['startLine']}" if item["function"] == "<anonymous>" else item["function"]
+        first.setdefault((item["filePath"], key, item["rule"]), item)
+    leads = sorted(first.values(), key=lambda item: (-item["priority"], item["filePath"], item["startLine"]))
+    kept = [_lead(store, "unchecked-path", "P1", item, f"{item['filePath']}:{'>'.join(item['chain'])}") for item in leads[:max_leads]]
+    return {**report, "leads": kept, "leadsDropped": len(leads) - len(kept)}
+
+
+# ---------------------------------------------------------------------------
+# Variants of a known location
+# ---------------------------------------------------------------------------
+
+
+def _seed_location(store: CampaignStore, like: str) -> tuple[str, int]:
+    node = get_node(store.conn, like)
+    if node is not None:
+        payload = node.get("payload") or {}
+        if not payload.get("filePath") or not payload.get("startLine"):
+            raise ValueError(f"{like} has no file and line to start from")
+        return str(payload["filePath"]), int(payload["startLine"])
+    rel, _, line = like.rpartition(":")
+    if not rel or not line.isdigit():
+        raise ValueError("--like takes FILE:LINE or the ID of a lead that has a location")
+    return rel.removeprefix("./"), int(line)
+
+
+def find_variants(store: CampaignStore, files: list[_File], like: str, *, max_leads: int = 25) -> dict[str, Any]:
+    """Rank functions by the distinctive calls they share with the function at ``like``."""
+    rel, line = _seed_location(store, like)
+    file = next((f for f in files if f.rel == rel), None)
+    if file is None:
+        raise ValueError(f"{rel} is not a source file in this scan")
+    seed = file.enclosing(line)
+    if seed is None:
+        raise ValueError(f"{rel}:{line} is not inside a function Krineon can parse")
+    functions = [fn for f in files for fn in f.functions]
+    frequency = Counter(name for fn in functions for name in {c for c, _, _ in fn.calls})
+    weight = {name: math.log((1 + len(functions)) / count) for name, count in frequency.items()}
+    wanted = {name for name, _, _ in seed.calls}
+    on_line = {name for name, at, _ in seed.calls if at == line}
+    total = sum(weight[name] for name in wanted) or 1.0
+    ranked: list[tuple[float, _Function, set[str]]] = []
+    for fn in functions:
+        shared = wanted & {name for name, _, _ in fn.calls}
+        score = sum(weight[name] for name in shared) / total
+        # Sharing the call on the reported line is the strongest sign. Otherwise most of the function must match.
+        if fn is not seed and ((on_line & shared) or score >= 0.5):
+            ranked.append((score + (1.0 if on_line & shared else 0.0), fn, shared))
+    ranked.sort(key=lambda item: (-item[0], item[1].file, item[1].line))
+    leads: list[dict[str, Any]] = []
+    for score, fn, shared in ranked[:max_leads]:
+        checks = sorted({name for name, _, _ in fn.calls if _GUARD_RE.search(name)})
+        at = next((at for name, at, _ in fn.calls if name in (on_line & shared or shared)), fn.line)
+        item = {
+            "filePath": fn.file,
+            "startLine": at,
+            "function": fn.name,
+            "variantOf": f"{rel}:{line}",
+            "sharedCalls": sorted(shared, key=lambda name: -weight[name])[:8],
+            "checks": checks,
+            "similarity": round(score, 2),
+            "summary": f"{fn.name} shares {len(shared)} call(s) with {seed.name}; "
+            + (f"it calls {', '.join(checks[:3])}" if checks else "no check was found in it"),
+            "priority": 60 if checks else 75,
+        }
+        leads.append(_lead(store, "variant-of", "", item, f"{rel}:{seed.name}:{fn.file}:{fn.name}:{fn.line}"))
+    return {
+        "seed": {"filePath": rel, "line": line, "function": seed.name, "calls": sorted(wanted)},
+        "leads": leads,
+        "leadsDropped": max(0, len(ranked) - max_leads),
+    }
+
+
+def run_variants(
+    store: CampaignStore,
+    source_root: Path,
+    *,
+    patterns: Iterable[str] = (),
+    sink: str = "",
+    like: str = "",
+    max_per_pattern: int = 15,
+    max_leads: int = 25,
+) -> dict[str, Any]:
+    root = source_root.expanduser().resolve()
+    files, skipped = _load(store, root)
+    base = {
+        "stage": "variants",
+        "filesScanned": len(files),
+        "functions": sum(len(f.functions) for f in files),
+        "filesSkipped": len(skipped),
+        "skippedFiles": skipped[:40],
+    }
+    if like:
+        return {**base, **find_variants(store, files, like, max_leads=max_leads)}
+    if sink:
+        return {**base, **compare_paths(store, files, sink=sink, max_leads=max_leads)}
+    chosen = list(patterns)
+    leads, summary = scan_patterns(store, files, patterns=chosen, max_per_pattern=max_per_pattern)
+    result = {**base, "patterns": summary, "leads": leads}
+    if not chosen or "P1" in chosen:
+        result["pathComparison"] = compare_paths(store, files, max_leads=max_leads)
+    return result

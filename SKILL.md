@@ -37,7 +37,7 @@ scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" 
 
 Decide entry point x bug class cells with `coverage`; stop only when `finish` exits 0 ([guides](references/bug-classes.md)).
 
-Other verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `status`.
+Other verbs: `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `variants`, `status`.
 
 ## Non-Negotiable Rules
 

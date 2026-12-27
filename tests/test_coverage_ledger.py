@@ -82,7 +82,7 @@ class LedgerCase(unittest.TestCase):
 class LedgerTests(LedgerCase):
     def test_entry_points_are_found_and_seeding_keeps_decisions(self) -> None:
         self.write(NEXT_APP)
-        found = {(s["filePath"], s["name"]) for s in discover_surfaces(self.store, self.src)["surfaces"]}
+        found = {(s["filePath"], s["name"]) for s in discover_surfaces(self.store, self.src)["surfaces"] if s["kind"] != "codebase"}
         self.assertEqual(
             found,
             {
@@ -98,7 +98,7 @@ class LedgerTests(LedgerCase):
                 ("server.js", "route /health"),
             },
         )
-        self.assertEqual(seed_ledger(self.store, self.src)["created"], 10)
+        self.assertEqual(seed_ledger(self.store, self.src)["created"], 11)  # and one row for the whole codebase
         first = audit_ledger(self.store)["items"][0]
         self.mark(first["surfaceId"], first["bugClass"], "waived")
         self.assertEqual(seed_ledger(self.store, self.src)["created"], 0)
@@ -155,11 +155,13 @@ class LedgerTests(LedgerCase):
         self.assertEqual(len(blockers), 2, blockers)
 
         seed_ledger(self.store, self.src)
-        surface = audit_ledger(self.store)["items"][0]["surfaceId"]
+        surface, codebase = (next(c["surfaceId"] for c in audit_ledger(self.store)["items"] if c["surface"] == n) for n in ("route /a", "whole codebase"))
         self.mark(surface, "all", "waived")
         note = self.store.put_blob(b"traced every query")
         self.mark(surface, "sql-injection", "untested")
-        self.assertEqual(finish_campaign(self.store, self.src)["blockers"], ["1 of 16 cells are untested"])
+        self.assertEqual(finish_campaign(self.store, self.src)["blockers"], ["8 of 23 cells are untested"])
+        self.mark(codebase, "all", "waived")
+        self.assertEqual(finish_campaign(self.store, self.src)["blockers"], ["1 of 23 cells are untested"])
         self.mark(surface, "sql-injection", "clean", evidence=[note], source_root=self.src)
         self.assertTrue(finish_campaign(self.store, self.src)["finished"])
         self.assertTrue(coverage_status(self.store)["finished"])
@@ -169,13 +171,13 @@ class LedgerTests(LedgerCase):
         self.assertFalse(coverage_status(self.store)["finished"])
         result = finish_campaign(self.store, self.src)
         self.assertEqual([s["name"] for s in result["missingSurfaces"]], ["route /b"])
-        self.assertIn("1 of 16 cells are untested", result["blockers"])
+        self.assertIn("1 of 23 cells are untested", result["blockers"])
 
     def test_cli_round_trip(self) -> None:
         self.write({"server.js": "app.get('/a', h)\n"})
         source = ("--source", str(self.src))
         self.assertEqual(self.cli("finish", *source)[0], 1)
-        self.assertEqual(self.cli("coverage", "seed", *source)[1]["created"], 1)
+        self.assertEqual(self.cli("coverage", "seed", *source)[1]["created"], 2)
         shown = self.cli("coverage", "show", *source)[1]
         self.assertEqual(shown["bugClasses"]["xxe"]["guide"], "references/bug-classes/xxe.md")
         note = self.root / "notes.md"
@@ -188,11 +190,15 @@ class LedgerTests(LedgerCase):
         waive = ("--surface", shown["open"][0]["surfaceId"], "--bug-class", "all", "--status", "waived", "--actor", "alice", "--notes", "demo")
         self.assertEqual(self.cli("coverage", "mark", *waive)[1]["changed"], 15)
         code, result, _ = self.cli("finish", *source)
+        self.assertEqual((code, result["blockers"]), (1, ["7 of 23 cells are untested"]))
+        codebase = result["open"][0]["surfaceId"]
+        self.assertEqual(self.cli("coverage", "mark", "--surface", codebase, *waive[2:])[1]["changed"], 7)
+        code, result, _ = self.cli("finish", *source)
         self.assertEqual((code, result["finished"]), (0, True), result)
         self.assertTrue(self.cli("status")[1]["coverage"]["finished"])
         report = self.root / "report.md"
         self.cli("export", "--format", "markdown", "--output", str(report))
-        self.assertIn("- **Coverage:** 0 untested, 1 clean, 0 vulnerable, 15 waived (finished)", report.read_text(encoding="utf-8"))
+        self.assertIn("- **Coverage:** 0 untested, 1 clean, 0 vulnerable, 22 waived (finished)", report.read_text(encoding="utf-8"))
 
     def test_scans_do_not_count_as_examined(self) -> None:
         self.write(

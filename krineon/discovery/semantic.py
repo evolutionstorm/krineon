@@ -67,6 +67,7 @@ _KEYWORDS = frozenset(
 )
 _CALL_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
 _IDENT_RE = re.compile(r"\b[A-Za-z_$][\w$]*\b")
+_ASSIGNED_RE = re.compile(r"\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\b[^=]*=")
 _NOISE_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""", re.DOTALL)
 _TEST_RE = re.compile(r"(?:^|/)(?:tests?|specs?|__tests__|benchmarks?|examples?)/|(?:^|/)test_|[._](?:test|spec)\.", re.IGNORECASE)
 _GUARD_RE = re.compile(
@@ -82,6 +83,8 @@ class _Function:
     line: int
     calls: list[tuple[str, int, bool]] = field(default_factory=list)  # (callee, line, result ignored)
     methods: set[str] = field(default_factory=set)  # callees reached through an object
+    markers: set[str] = field(default_factory=set)  # decorators, middleware and injected dependencies
+    end: int = 0
 
 
 def _python_functions(rel: str, text: str) -> list[_Function]:
@@ -98,8 +101,10 @@ def _python_functions(rel: str, text: str) -> list[_Function]:
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        fn = _Function(node.name, rel, node.lineno)
+        fn = _Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno)
         fn.calls = [(_name(d), node.lineno, False) for d in node.decorator_list if _name(d)]
+        injected = [n for d in (*node.args.defaults, *node.args.kw_defaults) if d for n in ast.walk(d)]
+        fn.markers = {c[0] for c in fn.calls} | {_name(n) for n in injected if isinstance(n, (ast.Name, ast.Attribute))}
         ignored = {id(s.value) for s in ast.walk(node) if isinstance(s, ast.Expr)}
         calls = [c for s in node.body for c in ast.walk(s) if isinstance(c, ast.Call) and _name(c)]
         calls.sort(key=lambda c: (c.lineno, c.col_offset))
@@ -127,10 +132,13 @@ def _brace_functions(rel: str, text: str) -> list[_Function]:
             end += 1
         names = [n for n in _CALL_RE.findall(head) if n not in _KEYWORDS]
         line = bisect.bisect_left(newlines, head_start + len(head) - len(head.lstrip())) + 1
-        fn = _Function(names[0] if names else "<anonymous>", rel, line)
+        assigned = _ASSIGNED_RE.match(head) if "=>" in head else None  # const save = async (req) => {
+        name = assigned.group(1) if assigned else names[0] if names else "<anonymous>"
+        fn = _Function(name, rel, line, end=bisect.bisect_left(newlines, end - 1) + 1)
         if "=>" in head or re.search(r"\bfunction\b", head):  # router.post(path, requireAuth, (req, res) => {
             middleware = head[head.find("(") + 1 : head.rfind("(")]
             fn.calls = [(n, line, False) for n in _IDENT_RE.findall(middleware) if n not in _KEYWORDS]
+            fn.markers = {n for n, _, _ in fn.calls}
         for match in _CALL_RE.finditer(clean, start, end):
             if match.group(1) in _KEYWORDS:
                 continue
@@ -142,6 +150,13 @@ def _brace_functions(rel: str, text: str) -> list[_Function]:
         found.append(fn)
         pos = end
     return found
+
+
+def source_functions(rel: str, text: str) -> list[_Function]:
+    suffix = Path(rel).suffix.lower()
+    if suffix == ".py":
+        return _python_functions(rel, text)
+    return _brace_functions(rel, text) if suffix in _BRACE_SUFFIXES else []
 
 
 def mine_invariants(
@@ -156,10 +171,8 @@ def mine_invariants(
             continue
         if _TEST_RE.search(rel.as_posix()):
             continue
-        if path.suffix == ".py":
-            functions += _python_functions(rel.as_posix(), path.read_text(encoding="utf-8", errors="replace"))
-        elif path.suffix.lower() in _BRACE_SUFFIXES:
-            functions += _brace_functions(rel.as_posix(), path.read_text(encoding="utf-8", errors="replace"))
+        if path.suffix == ".py" or path.suffix.lower() in _BRACE_SUFFIXES:
+            functions += source_functions(rel.as_posix(), path.read_text(encoding="utf-8", errors="replace"))
 
     callers: dict[str, list[tuple[_Function, set[str], int]]] = defaultdict(list)  # callee -> (fn, calls before, line)
     presence: Counter[str] = Counter()

@@ -28,6 +28,8 @@ scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"      
 scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # check `degraded` and `warnings`
 scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h   # C library APIs
 scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"           # 15 root-cause patterns and unchecked call paths, see references/variant-patterns.md
+scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC" --like "$LEAD_ID"   # siblings of a finding (or FILE:LINE)
 scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B"
 scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" --flow flow.json
 scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true

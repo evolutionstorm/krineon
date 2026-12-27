@@ -63,6 +63,7 @@ from krineon.store import (
     record_review,
     transition_lifecycle,
 )
+from krineon.discovery.variants import PATTERNS, run_variants
 from krineon.store.coverage import BUG_CLASSES, SURFACE_KINDS, add_surface, coverage_status, mark_cells
 
 _MANIFEST_FILENAMES = frozenset(
@@ -530,6 +531,21 @@ def _cmd_mine_invariants(args: argparse.Namespace) -> int:
     with CampaignStore(_campaign_dir(args)) as store:
         result = mine_invariants(
             store, args.source, min_support=args.min_support, min_confidence=args.min_confidence, max_leads=args.max_leads
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_variants(args: argparse.Namespace) -> int:
+    with CampaignStore(_campaign_dir(args)) as store:
+        result = run_variants(
+            store,
+            args.source,
+            patterns=args.pattern,
+            sink=args.sink,
+            like=args.like,
+            max_per_pattern=args.max_per_pattern,
+            max_leads=args.max_leads,
         )
     _emit(result, compact=args.compact)
     return 0
@@ -1108,6 +1124,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_inv.add_argument("--min-confidence", type=float, default=0.75)
     p_inv.add_argument("--max-leads", type=int, default=50)
     p_inv.set_defaults(func=_cmd_mine_invariants)
+
+    p_var = sub.add_parser("variants", help="look for known root causes, unchecked call paths, or siblings of a known bug")
+    p_var.add_argument("--source", required=True, type=Path)
+    var_mode = p_var.add_mutually_exclusive_group()
+    var_mode.add_argument("--pattern", action="append", default=[], choices=list(PATTERNS), help="scan only this pattern; repeatable")
+    var_mode.add_argument("--sink", default="", help="list every call path into this function with the checks on each")
+    var_mode.add_argument("--like", default="", metavar="FILE:LINE|LEAD", help="find functions similar to a known location")
+    p_var.add_argument("--max-per-pattern", type=int, default=15)
+    p_var.add_argument("--max-leads", type=int, default=25)
+    p_var.set_defaults(func=_cmd_variants)
 
     p_dif = sub.add_parser("differential", help="search for inputs on which targets that should agree do not")
     p_dif.add_argument("--spec-id", action="append", required=True)

@@ -826,6 +826,8 @@ Krineon includes focused support for these targets and techniques:
   PhASAR, Pysa, Infer, Go call-graph, Z3, and cppcheck analysis
 - Tree-sitter-assisted structural analysis
 - AFL++, libFuzzer, and Fuzzilli campaigns
+- Variant analysis over 15 root-cause patterns, unchecked call paths, and
+  siblings of a confirmed finding ([guide](references/variant-patterns.md))
 - Generated harnesses for C library APIs, majority-rule invariant mining,
   differential testing, and HTTP flow exploration
   ([discovery card](references/profile-discovery.md))

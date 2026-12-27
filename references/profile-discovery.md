@@ -26,6 +26,7 @@
 | Command | Finds | Limits |
 |---|---|---|
 | `K mine-invariants --source SRC` | Functions that skip a guard most callers run first, or ignore a result most callers check | Name-based and per function: a check inside a caller or framework looks missing |
+| `K variants --source SRC [--pattern P7] [--sink FN] [--like FILE:LINE]` | Places where one of 15 known root causes could recur, call paths that skip an identity check, siblings of a known bug ([guide](variant-patterns.md)) | Text-based: a renamed helper or a control outside the repository looks missing |
 | `K differential --spec-id A --spec-id B [--compare status] [--seed-file F]` | Minimized inputs on which targets that should agree do not | A disagreement matters only if two components in one deployment disagree |
 | `K explore-flow --spec-id SHOP --flow flow.json` | HTTP flow steps that can be skipped, reordered or repeated | Needs a `git-build` target with `http-server` ingress ([web](profile-web.md)) |
 

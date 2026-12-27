@@ -19,7 +19,7 @@ from krineon.store.dag import CampaignStore, get_node, hash_source_snippet, list
 from krineon.store.lifecycle import INVALIDATING_STATES, lifecycle_index
 
 CELL_STATUSES = ("untested", "clean", "vulnerable", "waived")
-SURFACE_KINDS = ("web", "parser", "native", "kernel")
+SURFACE_KINDS = ("web", "parser", "native", "kernel", "codebase")  # codebase: one row for design-wide classes
 _REVIEWED_KINDS = frozenset({"run", "witness", "review_attestation"})
 _CLOSURE_ID = "CLOSE-CAMPAIGN"
 
@@ -34,14 +34,18 @@ class BugClass:
     guide: str
 
 
+_PATTERNS = "references/variant-patterns.md"
 BUG_CLASSES: dict[str, BugClass] = {
     item.class_id: item
     for item in (
         BugClass("access-control", ("web",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION), "references/profile-web.md"),
+        BugClass("browser-trust", ("codebase",), (O.WEB_XSS, O.WEB_AUTHZ_MUTATION), _PATTERNS),
         BugClass("cache-poisoning", ("web",), (O.WEB_CACHE_POISONING,), "references/profile-web.md"),
         BugClass(
             "command-injection", ("web", "native"), (O.WEB_SERVER_RCE, O.NATIVE_COMMAND_EXEC), "references/profile-control-plane.md"
         ),
+        BugClass("confused-deputy", ("codebase",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION, O.WEB_SSRF_OOB), _PATTERNS),
+        BugClass("data-exposure", ("codebase",), (O.WEB_CROSS_TENANT_READ,), _PATTERNS),
         BugClass("denial-of-service", ("web", "parser"), (O.WEB_DOS,), "references/profile-web.md"),
         BugClass(
             "deserialization",
@@ -49,7 +53,9 @@ BUG_CLASSES: dict[str, BugClass] = {
             (O.WEB_SERVER_RCE, O.NATIVE_COMMAND_EXEC, O.NATIVE_PATH_ESCAPE, O.WEB_DOS),
             "references/bug-classes/deserialization.md",
         ),
+        BugClass("exposed-management", ("codebase",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION, O.WEB_SERVER_RCE), _PATTERNS),
         BugClass("jwt", ("web",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION), "references/bug-classes/jwt.md"),
+        BugClass("llm-trust", ("codebase",), (O.WEB_SSRF_OOB, O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION), _PATTERNS),
         BugClass(
             "memory-safety",
             ("native", "kernel"),
@@ -57,6 +63,12 @@ BUG_CLASSES: dict[str, BugClass] = {
             "references/profile-native.md",
         ),
         BugClass("oauth", ("web",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION), "references/bug-classes/oauth.md"),
+        BugClass(
+            "parser-differential",
+            ("codebase",),
+            (O.WEB_AUTHZ_MUTATION, O.WEB_CROSS_TENANT_READ, O.WEB_SSRF_OOB, O.NATIVE_INTEGRITY_BYPASS),
+            _PATTERNS,
+        ),
         BugClass(
             "path-traversal",
             ("web", "parser", "native"),
@@ -76,6 +88,7 @@ BUG_CLASSES: dict[str, BugClass] = {
             "references/bug-classes/race-condition.md",
         ),
         BugClass("request-smuggling", ("web",), (O.WEB_REQUEST_SMUGGLING,), "references/http-protocol-harness.md"),
+        BugClass("sandbox-escape", ("codebase",), (O.WEB_SERVER_RCE, O.NATIVE_COMMAND_EXEC, O.NATIVE_PATH_ESCAPE), _PATTERNS),
         BugClass("sql-injection", ("web",), (O.WEB_SQL_INJECTION,), "references/profile-web.md"),
         BugClass("ssrf", ("web",), (O.WEB_SSRF_OOB,), "references/profile-web.md"),
         BugClass(
