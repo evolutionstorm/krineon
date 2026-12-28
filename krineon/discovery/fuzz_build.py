@@ -86,12 +86,91 @@ struct KrCovMod { uint8_t *start; size_t len; uint8_t *shm; };
 static KrCovMod kr_cov_mods[128];
 static size_t kr_cov_nmods = 0;
 
+struct KrCmpRec { uint8_t kind; uint8_t slot; uint64_t a; uint64_t b; };
+struct KrMemRec { uint8_t kind; uint8_t len; int res; void *pc; uint8_t a[32]; uint8_t b[32]; };
+struct KrCmpShm {
+    volatile uint32_t n_cmp;
+    volatile uint32_t n_mem;
+    KrCmpRec cmps[2048];
+    KrMemRec mems[256];
+};
+static KrCmpShm *kr_cmp_shm = NULL;
+static volatile int kr_in_fork_child = 0;
+
+static void kr_cmp_shm_init(void) {
+    if (kr_cmp_shm) return;
+    void *p = mmap(NULL, sizeof(KrCmpShm), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) kr_cmp_shm = (KrCmpShm *)p;
+}
+
+static inline void kr_record_cmp(uint8_t kind, void *pc, uint64_t a, uint64_t b) {
+    if (!kr_in_fork_child || !kr_cmp_shm) return;
+    uint32_t idx = __atomic_fetch_add(&kr_cmp_shm->n_cmp, 1, __ATOMIC_RELAXED);
+    if (idx < 2048) {
+        kr_cmp_shm->cmps[idx].kind = kind;
+        kr_cmp_shm->cmps[idx].slot = (uint8_t)((((uintptr_t)pc >> 2) ^ ((uintptr_t)pc >> 9)) & 7);
+        kr_cmp_shm->cmps[idx].a = a;
+        kr_cmp_shm->cmps[idx].b = b;
+    }
+}
+
+static inline void kr_record_mem(uint8_t kind, void *pc, const void *s1, const void *s2, size_t n, int res) {
+    if (!kr_in_fork_child || !kr_cmp_shm || !s1 || !s2 || n == 0) return;
+    uint32_t idx = __atomic_fetch_add(&kr_cmp_shm->n_mem, 1, __ATOMIC_RELAXED);
+    if (idx < 256) {
+        size_t len = n > 32 ? 32 : n;
+        kr_cmp_shm->mems[idx].kind = kind;
+        kr_cmp_shm->mems[idx].len = (uint8_t)len;
+        kr_cmp_shm->mems[idx].res = res;
+        kr_cmp_shm->mems[idx].pc = pc;
+        const uint8_t *p1 = (const uint8_t *)s1;
+        const uint8_t *p2 = (const uint8_t *)s2;
+        for (size_t i = 0; i < len; i++) {
+            kr_cmp_shm->mems[idx].a[i] = p1[i];
+            kr_cmp_shm->mems[idx].b[i] = p2[i];
+        }
+    }
+}
+
 static void kr_cov_flush_child(void) {
     if (getpid() == kr_pid) return;
     for (size_t m = 0; m < kr_cov_nmods; m++) {
         if (kr_cov_mods[m].shm && kr_cov_mods[m].start) {
             memcpy(kr_cov_mods[m].shm, kr_cov_mods[m].start, kr_cov_mods[m].len);
         }
+    }
+}
+
+extern "C" {
+void __real___sanitizer_cov_trace_cmp1(uint8_t, uint8_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_cmp2(uint16_t, uint16_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_cmp4(uint32_t, uint32_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_cmp8(uint64_t, uint64_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_const_cmp1(uint8_t, uint8_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_const_cmp2(uint16_t, uint16_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_const_cmp4(uint32_t, uint32_t) __attribute__((weak));
+void __real___sanitizer_cov_trace_const_cmp8(uint64_t, uint64_t) __attribute__((weak));
+void __real___sanitizer_weak_hook_memcmp(void *, const void *, const void *, size_t, int) __attribute__((weak));
+void __real___sanitizer_weak_hook_strncmp(void *, const char *, const char *, size_t, int) __attribute__((weak));
+void __real___sanitizer_weak_hook_strcmp(void *, const char *, const char *, int) __attribute__((weak));
+int __real_memcmp(const void *, const void *, size_t);
+int __real_bcmp(const void *, const void *, size_t) __attribute__((weak));
+int __real_strncmp(const char *, const char *, size_t);
+int __real_strcmp(const char *, const char *);
+}
+
+template <int Slot>
+__attribute__((noinline)) static void kr_replay_cmp_slot(const KrCmpRec &r) {
+    switch (r.kind) {
+        case 1: if (__real___sanitizer_cov_trace_cmp1) __real___sanitizer_cov_trace_cmp1((uint8_t)r.a, (uint8_t)r.b); break;
+        case 2: if (__real___sanitizer_cov_trace_cmp2) __real___sanitizer_cov_trace_cmp2((uint16_t)r.a, (uint16_t)r.b); break;
+        case 4: if (__real___sanitizer_cov_trace_cmp4) __real___sanitizer_cov_trace_cmp4((uint32_t)r.a, (uint32_t)r.b); break;
+        case 8: if (__real___sanitizer_cov_trace_cmp8) __real___sanitizer_cov_trace_cmp8(r.a, r.b); break;
+        case 11: if (__real___sanitizer_cov_trace_const_cmp1) __real___sanitizer_cov_trace_const_cmp1((uint8_t)r.a, (uint8_t)r.b); break;
+        case 12: if (__real___sanitizer_cov_trace_const_cmp2) __real___sanitizer_cov_trace_const_cmp2((uint16_t)r.a, (uint16_t)r.b); break;
+        case 14: if (__real___sanitizer_cov_trace_const_cmp4) __real___sanitizer_cov_trace_const_cmp4((uint32_t)r.a, (uint32_t)r.b); break;
+        case 18: if (__real___sanitizer_cov_trace_const_cmp8) __real___sanitizer_cov_trace_const_cmp8(r.a, r.b); break;
+        default: break;
     }
 }
 
@@ -107,8 +186,44 @@ static void kr_cov_merge_parent(void) {
             }
         }
     }
+    if (kr_cmp_shm) {
+        uint32_t nc = kr_cmp_shm->n_cmp;
+        if (nc > 2048) nc = 2048;
+        for (uint32_t i = 0; i < nc; i++) {
+            const KrCmpRec &r = kr_cmp_shm->cmps[i];
+            switch (r.slot & 7) {
+                case 0: kr_replay_cmp_slot<0>(r); break;
+                case 1: kr_replay_cmp_slot<1>(r); break;
+                case 2: kr_replay_cmp_slot<2>(r); break;
+                case 3: kr_replay_cmp_slot<3>(r); break;
+                case 4: kr_replay_cmp_slot<4>(r); break;
+                case 5: kr_replay_cmp_slot<5>(r); break;
+                case 6: kr_replay_cmp_slot<6>(r); break;
+                default: kr_replay_cmp_slot<7>(r); break;
+            }
+        }
+        uint32_t nm = kr_cmp_shm->n_mem;
+        if (nm > 256) nm = 256;
+        for (uint32_t i = 0; i < nm; i++) {
+            const KrMemRec &r = kr_cmp_shm->mems[i];
+            if (r.kind == 1 && __real___sanitizer_weak_hook_memcmp) {
+                __real___sanitizer_weak_hook_memcmp(r.pc, r.a, r.b, r.len, r.res);
+            } else if (r.kind == 2 && __real___sanitizer_weak_hook_strncmp) {
+                char sa[33], sb[33];
+                memcpy(sa, r.a, r.len); sa[r.len] = '\0';
+                memcpy(sb, r.b, r.len); sb[r.len] = '\0';
+                __real___sanitizer_weak_hook_strncmp(r.pc, sa, sb, r.len, r.res);
+            } else if (r.kind == 3 && __real___sanitizer_weak_hook_strcmp) {
+                char sa[33], sb[33];
+                memcpy(sa, r.a, r.len); sa[r.len] = '\0';
+                memcpy(sb, r.b, r.len); sb[r.len] = '\0';
+                __real___sanitizer_weak_hook_strcmp(r.pc, sa, sb, r.res);
+            }
+        }
+    }
 }
 #else
+static void kr_cmp_shm_init(void) {}
 static void kr_cov_flush_child(void) {}
 static void kr_cov_merge_parent(void) {}
 #endif
@@ -143,6 +258,84 @@ void __wrap___sanitizer_cov_8bit_counters_init(uint8_t *start, uint8_t *stop) {
 #endif
     if (__real___sanitizer_cov_8bit_counters_init) __real___sanitizer_cov_8bit_counters_init(start, stop);
 }
+#ifdef __linux__
+void __wrap___sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) {
+    kr_record_cmp(1, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_cmp1) __real___sanitizer_cov_trace_cmp1(a, b);
+}
+void __wrap___sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) {
+    kr_record_cmp(2, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_cmp2) __real___sanitizer_cov_trace_cmp2(a, b);
+}
+void __wrap___sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) {
+    kr_record_cmp(4, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_cmp4) __real___sanitizer_cov_trace_cmp4(a, b);
+}
+void __wrap___sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) {
+    kr_record_cmp(8, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_cmp8) __real___sanitizer_cov_trace_cmp8(a, b);
+}
+void __wrap___sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) {
+    kr_record_cmp(11, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_const_cmp1) __real___sanitizer_cov_trace_const_cmp1(a, b);
+}
+void __wrap___sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) {
+    kr_record_cmp(12, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_const_cmp2) __real___sanitizer_cov_trace_const_cmp2(a, b);
+}
+void __wrap___sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) {
+    kr_record_cmp(14, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_const_cmp4) __real___sanitizer_cov_trace_const_cmp4(a, b);
+}
+void __wrap___sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) {
+    kr_record_cmp(18, __builtin_return_address(0), a, b);
+    if (__real___sanitizer_cov_trace_const_cmp8) __real___sanitizer_cov_trace_const_cmp8(a, b);
+}
+void __wrap___sanitizer_weak_hook_memcmp(void *pc, const void *s1, const void *s2, size_t n, int res) {
+    kr_record_mem(1, pc, s1, s2, n, res);
+    if (__real___sanitizer_weak_hook_memcmp) __real___sanitizer_weak_hook_memcmp(pc, s1, s2, n, res);
+}
+void __wrap___sanitizer_weak_hook_strncmp(void *pc, const char *s1, const char *s2, size_t n, int res) {
+    size_t l1 = s1 ? strnlen(s1, n > 32 ? 32 : n) : 0;
+    size_t l2 = s2 ? strnlen(s2, n > 32 ? 32 : n) : 0;
+    kr_record_mem(2, pc, s1, s2, l1 > l2 ? l1 : l2, res);
+    if (__real___sanitizer_weak_hook_strncmp) __real___sanitizer_weak_hook_strncmp(pc, s1, s2, n, res);
+}
+void __wrap___sanitizer_weak_hook_strcmp(void *pc, const char *s1, const char *s2, int res) {
+    size_t l1 = s1 ? strnlen(s1, 32) : 0;
+    size_t l2 = s2 ? strnlen(s2, 32) : 0;
+    kr_record_mem(3, pc, s1, s2, l1 > l2 ? l1 : l2, res);
+    if (__real___sanitizer_weak_hook_strcmp) __real___sanitizer_weak_hook_strcmp(pc, s1, s2, res);
+}
+int __wrap_memcmp(const void *s1, const void *s2, size_t n) {
+    int res = __real_memcmp(s1, s2, n);
+    if (kr_in_fork_child) kr_record_mem(1, __builtin_return_address(0), s1, s2, n, res);
+    return res;
+}
+int __wrap_bcmp(const void *s1, const void *s2, size_t n) {
+    int res = __real_bcmp ? __real_bcmp(s1, s2, n) : __real_memcmp(s1, s2, n);
+    if (kr_in_fork_child) kr_record_mem(1, __builtin_return_address(0), s1, s2, n, res);
+    return res;
+}
+int __wrap_strncmp(const char *s1, const char *s2, size_t n) {
+    int res = __real_strncmp(s1, s2, n);
+    if (kr_in_fork_child) {
+        size_t l1 = s1 ? strnlen(s1, n > 32 ? 32 : n) : 0;
+        size_t l2 = s2 ? strnlen(s2, n > 32 ? 32 : n) : 0;
+        kr_record_mem(2, __builtin_return_address(0), s1, s2, l1 > l2 ? l1 : l2, res);
+    }
+    return res;
+}
+int __wrap_strcmp(const char *s1, const char *s2) {
+    int res = __real_strcmp(s1, s2);
+    if (kr_in_fork_child) {
+        size_t l1 = s1 ? strnlen(s1, 32) : 0;
+        size_t l2 = s2 ? strnlen(s2, 32) : 0;
+        kr_record_mem(3, __builtin_return_address(0), s1, s2, l1 > l2 ? l1 : l2, res);
+    }
+    return res;
+}
+#endif
 int LLVMFuzzerRunDriver(int *, char ***, int (*)(const uint8_t *, size_t));
 [[noreturn]] void __wrap_exit(int code) { kr_cov_flush_child(); kr_unwind(); __real_exit(code); }
 [[noreturn]] void __wrap__exit(int code) { kr_cov_flush_child(); kr_unwind(); __real__exit(code); }
@@ -172,6 +365,7 @@ static void kr_write_all(int fd, const uint8_t *data, size_t size) {
 static void kr_setup(void) {
     kr_pid = getpid();
     kr_thread = pthread_self();
+    kr_cmp_shm_init();
     unsetenv("KRINEON_FUZZ");
     if (KR_FILE_INGRESS) {
         const char *tmp = getenv("TMPDIR");
@@ -269,10 +463,12 @@ static int kr_one_input(const uint8_t *data, size_t size) {
         for (size_t m = 0; m < kr_cov_nmods; m++) {
             if (kr_cov_mods[m].shm) memset(kr_cov_mods[m].shm, 0, kr_cov_mods[m].len);
         }
+        if (kr_cmp_shm) { kr_cmp_shm->n_cmp = 0; kr_cmp_shm->n_mem = 0; }
 #endif
         pid_t child = fork();
         if (child == 0) {
 #if defined(KRINEON_WRAP) && defined(__linux__)
+            kr_in_fork_child = 1;
             for (size_t m = 0; m < kr_cov_nmods; m++) {
                 if (kr_cov_mods[m].start) memset(kr_cov_mods[m].start, 0, kr_cov_mods[m].len);
             }
@@ -516,7 +712,14 @@ def _write_shims(work_dir: Path, *, cc: str, cxx: str, driver: Path, runtime: Pa
             "-Wno-unused-command-line-argument",
         ],
         "link": [
-            "-Wl,--wrap=main,--wrap=exit,--wrap=_exit,--wrap=abort,--wrap=__assert_fail,--wrap=__sanitizer_cov_8bit_counters_init",
+            "-Wl,--wrap=main,--wrap=exit,--wrap=_exit,--wrap=abort,--wrap=__assert_fail"
+            ",--wrap=__sanitizer_cov_8bit_counters_init"
+            ",--wrap=__sanitizer_cov_trace_cmp1,--wrap=__sanitizer_cov_trace_cmp2"
+            ",--wrap=__sanitizer_cov_trace_cmp4,--wrap=__sanitizer_cov_trace_cmp8"
+            ",--wrap=__sanitizer_cov_trace_const_cmp1,--wrap=__sanitizer_cov_trace_const_cmp2"
+            ",--wrap=__sanitizer_cov_trace_const_cmp4,--wrap=__sanitizer_cov_trace_const_cmp8"
+            ",--wrap=__sanitizer_weak_hook_memcmp,--wrap=__sanitizer_weak_hook_strncmp,--wrap=__sanitizer_weak_hook_strcmp"
+            ",--wrap=memcmp,--wrap=bcmp,--wrap=strncmp,--wrap=strcmp",
             str(runtime),
             "-lstdc++",
             "-lm",

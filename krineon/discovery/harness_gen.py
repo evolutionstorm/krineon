@@ -564,6 +564,7 @@ const char *__asan_default_options(void) { return "allocator_may_return_null=1";
 _FAULT_WRAPPER = """const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "allocator_may_return_null=1:alloc_dealloc_mismatch=0:new_delete_type_mismatch=0"; }
 #ifdef KRINEON_FAULT_INJECT
+#include <errno.h>
 #ifdef __cplusplus
 #include <new>
 extern "C" {
@@ -571,6 +572,9 @@ extern "C" {
 extern void *__real_malloc(size_t);
 extern void *__real_calloc(size_t, size_t);
 extern void *__real_realloc(void *, size_t);
+extern int __real_posix_memalign(void **, size_t, size_t);
+extern void *__real_aligned_alloc(size_t, size_t);
+extern void *__real_valloc(size_t);
 static int kr_fault_armed = 0;
 static int kr_fail_at = 0;
 static unsigned char kr_fail_mask = 1;
@@ -603,6 +607,18 @@ static int kr_should_fail(void) {
 void *__wrap_malloc(size_t n) { return kr_should_fail() ? NULL : __real_malloc(n); }
 void *__wrap_calloc(size_t c, size_t n) { return kr_should_fail() ? NULL : __real_calloc(c, n); }
 void *__wrap_realloc(void *p, size_t n) { return kr_should_fail() ? NULL : __real_realloc(p, n); }
+int __wrap_posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (kr_should_fail()) return ENOMEM;
+    return __real_posix_memalign(memptr, alignment, size);
+}
+void *__wrap_aligned_alloc(size_t alignment, size_t size) {
+    if (kr_should_fail()) { errno = ENOMEM; return NULL; }
+    return __real_aligned_alloc(alignment, size);
+}
+void *__wrap_valloc(size_t size) {
+    if (kr_should_fail()) { errno = ENOMEM; return NULL; }
+    return __real_valloc(size);
+}
 #ifdef __cplusplus
 }
 void *operator new(std::size_t n) {
@@ -626,7 +642,7 @@ static void *kr_aligned_alloc(std::size_t n, std::align_val_t al) noexcept {
     std::size_t a = static_cast<std::size_t>(al);
     if (a < sizeof(void *)) a = sizeof(void *);
     void *p = nullptr;
-    if (posix_memalign(&p, a, n ? n : 1) != 0) return nullptr;
+    if (__real_posix_memalign(&p, a, n ? n : 1) != 0) return nullptr;
     return p;
 }
 void *operator new(std::size_t n, std::align_val_t al) {
@@ -1914,6 +1930,9 @@ def generate_library_targets(
         "-Wl,--wrap=malloc",
         "-Wl,--wrap=calloc",
         "-Wl,--wrap=realloc",
+        "-Wl,--wrap=posix_memalign",
+        "-Wl,--wrap=aligned_alloc",
+        "-Wl,--wrap=valloc",
     ]
 
     registered: list[dict[str, Any]] = []

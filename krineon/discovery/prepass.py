@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -187,19 +190,80 @@ def _run_optional_semgrep(source_root: Path, timeout: float = 3.0) -> list[dict[
     return leads
 
 
-def _run_optional_external_cpg(root: Path, cpg_dir: Path, *, timeout: float = 2.0) -> tuple[dict[str, Any] | None, str]:
-    """Invoke installed Joern or SVF binaries (bounded) to enrich the unified prepass CPG."""
+def _query_warm_joern(endpoint: str, *, timeout: float = 2.0) -> dict[str, Any] | None:
+    """Query a warm ``joern --server`` HTTP endpoint (``POST /query-sync``) with zero JVM startup cost."""
+    url = endpoint.rstrip("/") + "/query-sync"
+    expression = (
+        'println("{\\"edges\\":[" + '
+        'cpg.call.take(500).map(c => "[\\"" + c.method.name + "\\",\\"" + c.name + "\\"]").l.distinct.mkString(",") '
+        '+ "]}")'
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"query": expression}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.5, timeout)) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(payload, dict):
+        if isinstance(payload.get("edges"), list):
+            return payload
+        stdout_text = str(payload.get("stdout") or payload.get("result") or "")
+        for line in reversed(stdout_text.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and '"edges"' in s:
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("edges"), list):
+                        return parsed
+                except ValueError:
+                    continue
+    return None
+
+
+def _run_optional_external_cpg(
+    root: Path,
+    cpg_dir: Path,
+    *,
+    timeout: float = 2.0,
+    joern_endpoint: str | None = None,
+    cold_timeout: float | None = None,
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Query a warm Joern server or invoke bounded Joern/SVF binaries to enrich the unified prepass CPG."""
+    note = ""
+    endpoint = (joern_endpoint or os.environ.get("KRINEON_JOERN_ENDPOINT") or "").strip()
+    if endpoint:
+        warm_doc = _query_warm_joern(endpoint, timeout=min(max(1.0, timeout), 3.0))
+        if warm_doc is not None:
+            return warm_doc, "joern-server", ""
+        note = f"warm joern endpoint {endpoint} unreachable or returned no edges"
+
     joern_parse = shutil.which("joern-parse")
     joern_bin = shutil.which("joern")
     if joern_parse and joern_bin:
         cpg_bin = cpg_dir / "joern.cpg.bin"
+        env_to = os.environ.get("KRINEON_EXTERNAL_CPG_TIMEOUT", "").strip()
+        try:
+            env_timeout = float(env_to) if env_to else 0.0
+        except ValueError:
+            env_timeout = 0.0
+        eff_timeout = cold_timeout if cold_timeout is not None else (env_timeout if env_timeout > 0 else timeout)
+        eff_timeout = max(1.0, float(eff_timeout))
         try:
             p1 = subprocess.run(
                 [joern_parse, str(root), "-o", str(cpg_bin)],
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=max(1.0, timeout),
+                timeout=eff_timeout,
             )
             if p1.returncode == 0 and cpg_bin.is_file():
                 script = (
@@ -212,12 +276,17 @@ def _run_optional_external_cpg(root: Path, cpg_dir: Path, *, timeout: float = 2.
                     capture_output=True,
                     text=True,
                     check=False,
-                    timeout=max(1.0, timeout),
+                    timeout=eff_timeout,
                 )
                 for line in reversed(p2.stdout.splitlines()):
                     if line.strip().startswith("{") and '"edges"' in line:
-                        return json.loads(line.strip()), "joern"
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+                        return json.loads(line.strip()), "joern", ""
+        except subprocess.TimeoutExpired:
+            note = (
+                f"cold joern timed out after {eff_timeout:.1f}s (JVM startup typically takes 4-8s); "
+                "pass --joern-endpoint / KRINEON_JOERN_ENDPOINT for a warm joern --server or raise --external-cpg-timeout"
+            )
+        except (OSError, ValueError):
             pass
     wpa = shutil.which("wpa")
     if wpa:
@@ -242,10 +311,10 @@ def _run_optional_external_cpg(root: Path, cpg_dir: Path, *, timeout: float = 2.
                         if src in labels and dst in labels and labels[src] != labels[dst]
                     ]
                     if edges:
-                        return {"edges": edges[:500]}, "svf-wpa"
+                        return {"edges": edges[:500]}, "svf-wpa", ""
             except (OSError, subprocess.TimeoutExpired):
                 pass
-    return None, ""
+    return None, "", note
 
 
 def _build_unified_cpg_artifact(
@@ -256,8 +325,10 @@ def _build_unified_cpg_artifact(
     priority_rels: set[str] | None = None,
     enable_external: bool = False,
     budget_seconds: float = 1.8,
+    joern_endpoint: str | None = None,
+    external_cpg_timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Build a unified Tree-sitter + CallGraph (+ optional Joern/SVF) CPG export directly inside prepass."""
+    """Build a unified Tree-sitter + CallGraph (+ optional warm Joern / SVF) CPG export directly inside prepass."""
     deadline = time.monotonic() + budget_seconds
     pri = priority_rels or set()
     ordered = sorted(indexed_sources, key=lambda item: (item[0] not in pri, item[0]))
@@ -279,8 +350,15 @@ def _build_unified_cpg_artifact(
         except (OSError, ValueError):
             pass
     ext_tool = ""
-    if enable_external:
-        ext_doc, ext_tool = _run_optional_external_cpg(root, cpg_dir, timeout=max(1.0, min(2.0, deadline - time.monotonic() + 1.0)))
+    ext_note = ""
+    if enable_external or joern_endpoint or os.environ.get("KRINEON_JOERN_ENDPOINT"):
+        ext_doc, ext_tool, ext_note = _run_optional_external_cpg(
+            root,
+            cpg_dir,
+            timeout=max(1.0, min(2.0, deadline - time.monotonic() + 1.0)),
+            joern_endpoint=joern_endpoint,
+            cold_timeout=external_cpg_timeout,
+        )
         if ext_doc:
             graph.inject_cpg(ext_doc)
 
@@ -341,6 +419,7 @@ def _build_unified_cpg_artifact(
         "pointsToSymbols": len(cpg_payload["pointsTo"]),
         "dataflowSlices": len(cpg_payload["dataflowSlices"]),
         "externalCpgTool": ext_tool or None,
+        **({"externalCpgNote": ext_note} if ext_note else {}),
     }
 
 
@@ -379,6 +458,8 @@ def run_prepass(
     *,
     enable_external_scanners: bool = True,
     max_files: int = 2000,
+    joern_endpoint: str | None = None,
+    external_cpg_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Execute a fast (<5s) polyglot manifest, unified Tree-sitter/CPG, and structural pre-pass into the DAG store."""
     started = time.monotonic()
@@ -454,6 +535,8 @@ def run_prepass(
         priority_rels=priority_rels,
         enable_external=enable_external_scanners,
         budget_seconds=max(0.4, min(2.0, 3.2 - (time.monotonic() - started))),
+        joern_endpoint=joern_endpoint,
+        external_cpg_timeout=external_cpg_timeout,
     )
     structural_hits.extend(_ingest_sarif_leads(root))
     external_analyzers = {

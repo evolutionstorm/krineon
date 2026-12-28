@@ -459,6 +459,8 @@ def _cmd_prepass(args: argparse.Namespace) -> int:
             store,
             source_root,
             enable_external_scanners=not bool(args.offline_only),
+            joern_endpoint=args.joern_endpoint,
+            external_cpg_timeout=args.external_cpg_timeout,
         )
     _emit(summary, compact=args.compact)
     return 0
@@ -1250,6 +1252,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("prepass", help="run fast Stage-0 (<5s) manifest + structural pre-pass into the DAG")
     p_pre.add_argument("--source", required=True, type=Path)
     p_pre.add_argument("--offline-only", action="store_true")
+    p_pre.add_argument("--joern-endpoint", default="", help="warm joern --server HTTP base URL (avoids cold JVM startup)")
+    p_pre.add_argument("--external-cpg-timeout", type=float, default=None, help="timeout in seconds for cold external CPG binaries")
     p_pre.set_defaults(func=_cmd_prepass)
 
     p_hunt = sub.add_parser("hunt", help="run stateless compiler-native budgeted discovery")

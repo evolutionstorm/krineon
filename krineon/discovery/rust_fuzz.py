@@ -17,6 +17,7 @@ Nothing is downloaded: crates come from the local cargo cache. Zero imports from
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -66,6 +67,25 @@ _C_BUILD_RE = re.compile(r"(?:^|[/\s])(?:clang|gcc|cc|g\+\+|c\+\+|clang\+\+)(?:-
 _FUZZ_DIR = "krineon-fuzz"
 _MAX_REPLAYS = 40
 _MAX_REPAIRS = 4
+
+_RUST_HARNESS_BUILD_SCRIPT = (
+    'set -e\n'
+    'SRC="$1"; OUT="$2"; FUZZ_REL="$3"; TARGET="$4"; RS_B64="$5"; TOML_B64="$6"; SAN="$7"; CARGO="$8"; TOOLCHAIN="$9"\n'
+    'FDIR="$SRC/$FUZZ_REL"\n'
+    'mkdir -p "$FDIR/fuzz_targets"\n'
+    'if [ -n "$RS_B64" ]; then printf "%s" "$RS_B64" | base64 -d > "$FDIR/fuzz_targets/$TARGET.rs"; fi\n'
+    'if [ -n "$TOML_B64" ]; then printf "%s" "$TOML_B64" | base64 -d > "$FDIR/Cargo.toml"; fi\n'
+    'if [ ! -f "$FDIR/Cargo.lock" ] && [ -f "$SRC/Cargo.lock" ]; then cp "$SRC/Cargo.lock" "$FDIR/Cargo.lock"; fi\n'
+    'export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0\n'
+    'if [ -n "$TOOLCHAIN" ]; then export RUSTUP_TOOLCHAIN="$TOOLCHAIN"; fi\n'
+    'if [ -n "$SAN" ]; then\n'
+    '  "$CARGO" fuzz build --sanitizer="$SAN" --fuzz-dir "$FDIR" --target-dir "$OUT/cargo-target" "$TARGET"\n'
+    'else\n'
+    '  "$CARGO" fuzz build --fuzz-dir "$FDIR" --target-dir "$OUT/cargo-target" "$TARGET"\n'
+    'fi\n'
+    'BIN=$(find "$OUT/cargo-target" -path "*/release/$TARGET" -type f | head -n 1)\n'
+    'test -n "$BIN" && cp "$BIN" "$OUT/target" && chmod +x "$OUT/target"\n'
+)
 
 
 @dataclass(frozen=True)
@@ -958,6 +978,7 @@ class RustHunt:
         self.targets = prepare_rust_targets(self.root)
         self.broken: dict[str, str] = {}
         self.binaries: dict[str, Path] = {}
+        self.sanitizers: dict[str, str] = {}
         self.digests: dict[str, dict[str, str]] = {}
         self.replayed: set[Path] = set()
         self.known: set[str] = set()
@@ -1097,7 +1118,7 @@ class RustHunt:
         is_threaded = target.name.endswith("threaded_methods")
         # For 2-thread concurrency targets, try ThreadSanitizer first so non-crashing Sync/UnsafeCell races are caught!
         san_modes = (["--sanitizer=thread"], []) if is_threaded else ([],)
-        code, log, built = 1, "", None
+        code, log, built, used_san = 1, "", None, ""
         for san_args in san_modes:
             for _ in range(_MAX_REPAIRS):
                 code, log = run_group(
@@ -1121,6 +1142,7 @@ class RustHunt:
                     break
             built = next((p for p in self.out.glob(f"*/release/{target.name}") if p.is_file()), None)
             if code == 0 and built is not None:
+                used_san = "thread" if san_args else ""
                 break
         if code != 0 or built is None:
             errors = re.findall(r"^error(?:\[E\d+\])?: .*$", log, re.MULTILINE)
@@ -1133,6 +1155,7 @@ class RustHunt:
         kept.parent.mkdir(parents=True)
         shutil.copy2(built, kept)  # two fuzz crates may use the same name
         self.binaries[target.key] = kept
+        self.sanitizers[target.key] = used_san
         folder_corpus = kept.parent / "corpus"
         write_corpus(folder_corpus, [b"0", *load_corpus(self.store, f"{self.spec.spec_id}:{target.key}")])
         (kept.parent / "crashes").mkdir()
@@ -1241,25 +1264,39 @@ class RustHunt:
         self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
         return {"leadId": node_id, "summary": payload["summary"], "filePath": file_path, "startLine": line, "inputSha256": blob}
 
-    def _promote_memory_fault(
+    def build_rust_harness_spec(
         self,
         target: RustTarget,
-        message: str,
-        raw: bytes,
         *,
         harness_binary: Path | None = None,
-    ) -> dict[str, Any] | None:
-        """Promote a genuine Rust ASan/TSan/MSan fault to a ProofKernel verdict.
+        force_source_build: bool = False,
+    ) -> TargetSpec | None:
+        """Build a durable, post-hunt verifiable ``harness-only`` TargetSpec for a Rust fuzz target.
 
-        Verifies against the compiled cargo-fuzz harness binary as a ``harness-only`` TargetSpec
-        (handling library crates and ``Unstructured`` targets accurately) and falls back to the
-        stock target spec if no harness binary was provided.
+        When the generated ``fuzz_targets/<target>.rs`` + ``Cargo.toml`` exist and ``cargo-fuzz``
+        is available (or ``force_source_build=True``), embeds the harness sources in ``build_command``
+        and compiles from ``{src}`` via ``cargo fuzz build`` so post-hunt ``krineon verify`` and
+        ``krineon repair --patch`` recompile patched Rust code cleanly. Otherwise persists a durable
+        copy of ``harness_binary`` inside ``kernel.state_dir/harnesses`` rather than referencing
+        an ephemeral ``/tmp`` hunt directory.
         """
-        verify_spec_id = self.spec.spec_id
-        if harness_binary is not None and harness_binary.is_file():
-            safe_name = re.sub(r"[^A-Za-z0-9_-]+", "-", target.name).strip("-")[:40] or "fuzz"
-            verify_spec_id = f"{self.spec.spec_id}-rust-{safe_name}"
-            harness_spec = TargetSpec(
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "-", target.name).strip("-")[:40] or "fuzz"
+        verify_spec_id = f"{self.spec.spec_id}-rust-{safe_name}"
+        fuzz_folder = self.root / target.fuzz_dir
+        target_rs = fuzz_folder / "fuzz_targets" / f"{target.name}.rs"
+        fuzz_toml = fuzz_folder / "Cargo.toml"
+        has_sources = target_rs.is_file() and fuzz_toml.is_file()
+        can_source_build = has_sources and (force_source_build or bool(self.tools.path))
+        san_name = self.sanitizers.get(target.key, "")
+
+        base_meta: dict[str, Any] = {}
+        if isinstance(self.spec.metadata.get("buildEnv"), dict):
+            base_meta["buildEnv"] = dict(self.spec.metadata["buildEnv"])
+
+        if can_source_build:
+            rs_b64 = base64.b64encode(target_rs.read_bytes()).decode("ascii")
+            toml_b64 = base64.b64encode(fuzz_toml.read_bytes()).decode("ascii")
+            return TargetSpec(
                 spec_id=verify_spec_id,
                 kind=TargetKind.GIT_BUILD,
                 source_uri=self.spec.source_uri,
@@ -1270,10 +1307,94 @@ class RustHunt:
                     custom_harness=True,
                     library_entrypoint=True,
                 ),
-                build_command=("sh", "-c", "cp \"$1\" \"$2/target\" && chmod +x \"$2/target\"", "krineon-rust-harness", str(harness_binary.resolve()), "{out}"),
+                build_command=(
+                    "sh",
+                    "-c",
+                    _RUST_HARNESS_BUILD_SCRIPT,
+                    "krineon-rust-harness",
+                    "{src}",
+                    "{out}",
+                    target.fuzz_dir,
+                    target.name,
+                    rs_b64,
+                    toml_b64,
+                    san_name,
+                    self.tools.cargo,
+                    self.tools.toolchain,
+                ),
                 benign_baseline=b"",
-                metadata={"harness": {"language": "rust", "target": target.name, "tests": target.tests}},
+                metadata={
+                    **base_meta,
+                    "buildTimeoutSeconds": max(600.0, float(self.spec.metadata.get("buildTimeoutSeconds") or 0.0)),
+                    "harness": {
+                        "language": "rust",
+                        "target": target.name,
+                        "tests": target.tests,
+                        "fuzzDir": target.fuzz_dir,
+                        "rebuildsFromSource": True,
+                        "sanitizer": san_name or "address",
+                    },
+                },
             )
+
+        if harness_binary is not None and harness_binary.is_file():
+            durable_dir = self.kernel.state_dir / "harnesses"
+            durable_dir.mkdir(parents=True, exist_ok=True)
+            durable_bin = durable_dir / f"{verify_spec_id}.bin"
+            shutil.copy2(harness_binary.resolve(), durable_bin)
+            return TargetSpec(
+                spec_id=verify_spec_id,
+                kind=TargetKind.GIT_BUILD,
+                source_uri=self.spec.source_uri,
+                revision=self.spec.revision,
+                ingress=IngressSpec(
+                    kind="file",
+                    argv=("-detect_leaks=0",),
+                    custom_harness=True,
+                    library_entrypoint=True,
+                ),
+                build_command=(
+                    "sh",
+                    "-c",
+                    'cp "$1" "$2/target" && chmod +x "$2/target"',
+                    "krineon-rust-harness",
+                    str(durable_bin.resolve()),
+                    "{out}",
+                ),
+                benign_baseline=b"",
+                metadata={
+                    **base_meta,
+                    "harness": {
+                        "language": "rust",
+                        "target": target.name,
+                        "tests": target.tests,
+                        "rebuildsFromSource": False,
+                        "durableBinary": str(durable_bin.resolve()),
+                    },
+                },
+            )
+        return None
+
+    def _promote_memory_fault(
+        self,
+        target: RustTarget,
+        message: str,
+        raw: bytes,
+        *,
+        harness_binary: Path | None = None,
+    ) -> dict[str, Any] | None:
+        """Promote a genuine Rust ASan/TSan/MSan fault to a ProofKernel verdict.
+
+        Registers a durable ``harness-only`` TargetSpec (embedding the Rust fuzz target and
+        recompiling via ``cargo fuzz build`` whenever ``cargo-fuzz`` is available, so post-hunt
+        ``krineon verify`` and ``krineon repair --patch`` survive temporary directory cleanup and
+        rebuild patched Rust code). Falls back to a durable binary copy in ``kernel.state_dir``
+        or the stock spec when ``cargo-fuzz`` is absent.
+        """
+        verify_spec_id = self.spec.spec_id
+        harness_spec = self.build_rust_harness_spec(target, harness_binary=harness_binary)
+        if harness_spec is not None:
+            verify_spec_id = harness_spec.spec_id
             try:
                 self.kernel.registry.register(harness_spec)
             except Exception:
