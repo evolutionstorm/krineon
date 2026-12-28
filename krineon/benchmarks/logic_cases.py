@@ -22,6 +22,7 @@ from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.flows import explore_flow
 from krineon.discovery.semantic import run_differential
 from krineon.discovery.variants import run_variants
+from krineon.discovery.websocket import probe_protocol_differentials
 from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 from krineon.store import CampaignStore
 
@@ -657,4 +658,168 @@ def run_sql_and_protobuf_case(work_root: Path, *, budget_seconds: float) -> dict
         false=any_false,
         sqlLeads=sql_found["buggy"],
         protobufDisagreements=pb_found["buggy"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deeply-nested v1.5 benchmark cases
+# ---------------------------------------------------------------------------
+
+_ROLLBACK_H = """#ifndef ROLLBACK_H
+#define ROLLBACK_H
+#include <stddef.h>
+typedef struct Tx Tx;
+Tx *tx_new(void);
+int tx_stage(Tx *t, const char *data, size_t len);
+int tx_size(const Tx *t);
+void tx_free(Tx *t);
+#endif
+"""
+
+_ROLLBACK_C = """#include "rollback.h"
+#include <stdlib.h>
+#include <string.h>
+struct Tx { char *a; char *b; size_t len; };
+Tx *tx_new(void) { return calloc(1, sizeof(Tx)); }
+int tx_stage(Tx *t, const char *data, size_t len) {
+    if (!t || !data || len == 0 || len > 128) return -1;
+    char *p1 = malloc(len + 1);
+    if (!p1) return -1;
+    memcpy(p1, data, len);
+    p1[len] = 0;
+    char *p2 = malloc(len + 1);
+    if (!p2) {
+        free(p1);
+        @ROLLBACK_BUG@
+        return -1;
+    }
+    memcpy(p2, data, len);
+    p2[len] = 0;
+    free(t->a); free(t->b);
+    t->a = p1; t->b = p2; t->len = len;
+    return 0;
+}
+int tx_size(const Tx *t) { return t ? (int)t->len : 0; }
+void tx_free(Tx *t) { if (!t) return; free(t->a); free(t->b); free(t); }
+"""
+
+_WS_SERVER = r"""#!/usr/bin/env python3
+import base64, hashlib, socket, sys, threading
+STRICT = sys.argv[1] == "strict"
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", int(sys.argv[2])))
+srv.listen(16)
+def handle(c):
+    try:
+        req = b""
+        while b"\r\n\r\n" not in req:
+            ch = c.recv(4096)
+            if not ch: return
+            req += ch
+        key = next(l.split(":", 1)[1].strip() for l in req.decode().splitlines() if l.lower().startswith("sec-websocket-key:"))
+        acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        c.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+        head = c.recv(2)
+        if len(head) < 2: return
+        rsv = (head[0] >> 4) & 0x07
+        masked = bool(head[1] & 0x80)
+        length = head[1] & 0x7F
+        mask = c.recv(4) if masked else b""
+        body = c.recv(length) if length else b""
+        if masked:
+            body = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
+        if STRICT and (rsv != 0 or not masked):
+            c.sendall(b"\x88\x02\x03\xea")  # RFC 6455 close 1002 protocol error
+            return
+        resp = b"ok:" + body[:16]
+        c.sendall(bytes([0x81, len(resp)]) + resp)
+    finally:
+        c.close()
+while True:
+    conn, _ = srv.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"""
+
+
+def run_oom_rollback_uaf_case(work_root: Path, *, budget_seconds: float) -> dict[str, Any]:
+    """OOM rollback UAF caught blindly by persistent libFuzzer + ASan+UBSan --fault-inject."""
+    if not shutil.which("clang"):
+        return {"domain": "oom-rollback-uaf", "status": "skipped", "reason": "clang unavailable"}
+    started = time.monotonic()
+    confirmed: dict[str, int] = {}
+    for name, snippet in (("buggy", "return (unsigned char)p1[0];"), ("fixed", "")):
+        root = work_root / f"oom-rb-{name}"
+        src = root / "src"
+        src.mkdir(parents=True)
+        (src / "rollback.h").write_text(_ROLLBACK_H, encoding="utf-8")
+        (src / "rollback.c").write_text(_ROLLBACK_C.replace("@ROLLBACK_BUG@", snippet), encoding="utf-8")
+        kernel = ProofKernel(root / "kernel")
+        targets = generate_library_targets(kernel, src, revision="f" * 40, header="rollback.h", fault_inject=True)["registered"]
+        specs = [t["specId"] for t in targets if t["function"].endswith("-fault")]
+        with CampaignStore(root / "camp") as store:
+            report = run_budgeted_hunt(
+                store,
+                kernel,
+                specs,
+                oracle_id=OracleId.ASAN_FAULT,
+                budget_minutes=max(0.08, budget_seconds / 60),
+                max_rounds=1,
+                require_sandbox=False,
+            )
+        confirmed[name] = len(report["confirmedVerdicts"])
+    return _result("oom-rollback-uaf", started, found=confirmed["buggy"], false=confirmed["fixed"], confirmedHarnessOnly=confirmed["buggy"])
+
+
+def run_return_taint_and_protocol_case(work_root: Path) -> dict[str, Any]:
+    """Upward return-value taint + cross-file router mount IDOR paired with WebSocket frame-smuggling differential."""
+    started = time.monotonic()
+    ret_found: dict[str, int] = {}
+    for name, loader_body, call_expr in (
+        ("buggy", "const row = db.findById(docId); return row;", "const doc = loadDoc(req.params.docId);"),
+        (
+            "fixed",
+            "const row = db.findById(docId); if (row.workspaceId !== workspaceId) return null; return row;",
+            "const doc = loadDoc(req.params.docId, req.params.workspaceId);",
+        ),
+    ):
+        src = work_root / f"ret-mount-{name}"
+        src.mkdir(parents=True)
+        (src / "app.ts").write_text(
+            "import docsRouter from './docs_router';\n"
+            "app.use('/ws/:workspaceId', requireWorkspaceAccess, docsRouter);\n",
+            encoding="utf-8",
+        )
+        (src / "docs_router.ts").write_text(
+            f"function loadDoc(docId: string, workspaceId?: string) {{ {loader_body} }}\n"
+            "export function deleteDocHandler(req: any, res: any) {\n"
+            f"  {call_expr}\n"
+            "  return db.deleteRecord(doc);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        with CampaignStore(work_root / f"ret-mount-camp-{name}") as store:
+            res = run_variants(store, src)
+            leads = res.get("otherObject", {}).get("leads", [])
+            ret_found[name] = sum(1 for l in leads if l.get("function") == "deleteDocHandler")
+
+    kernel = ProofKernel(work_root / "ws-diff-kernel")
+    s_gw = _program(kernel, work_root, "blind-ws-gw", _WS_SERVER, IngressSpec(kind="tcp-server", argv=("strict", "{port}")))
+    s_bug = _program(kernel, work_root, "blind-ws-buggy", _WS_SERVER, IngressSpec(kind="tcp-server", argv=("lenient", "{port}")))
+    s_fix = _program(kernel, work_root, "blind-ws-fixed", _WS_SERVER, IngressSpec(kind="tcp-server", argv=("strict", "{port}")))
+    ws_found: dict[str, int] = {}
+    with CampaignStore(work_root / "ws-diff-camp") as store:
+        for name, target_id in (("buggy", s_bug), ("fixed", s_fix)):
+            res_ws = probe_protocol_differentials(store, kernel, [s_gw, target_id], protocol="ws", path="/ws")
+            ws_found[name] = len(res_ws["disagreements"])
+
+    both_found = int(ret_found["buggy"] >= 1 and ws_found["buggy"] >= 1)
+    any_false = ret_found["fixed"] + ws_found["fixed"]
+    return _result(
+        "return-taint-and-protocol-diff",
+        started,
+        found=both_found,
+        false=any_false,
+        returnTaintLeads=ret_found["buggy"],
+        wsDisagreements=ws_found["buggy"],
     )

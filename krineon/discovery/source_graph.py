@@ -48,12 +48,18 @@ _IMPLEMENTS_RE = re.compile(
     r"|\bimpl\b(?:\s*<[^{}]*?>)?\s+(?:\w+::)*([A-Za-z_]\w*)(?:<[^{}]*>)?\s+for\s+(?:\w+::)*([A-Za-z_]\w*)"
 )
 _MIDDLEWARE_USE_RE = re.compile(
-    r"""\b(?:router|app|server|mux)\.(?:use|all)\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_$][\w$]*)\b"""
+    r"""\b(?:router|app|server|mux)\.(?:use|all)\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_$][\w$]*)(?:\s*,\s*([A-Za-z_$][\w$]*))?"""
+)
+_ROUTE_MOUNT_PATH_RE = re.compile(
+    r"""\b(?:router|app|server|mux)\.(?:get|post|put|patch|delete|all)\(\s*['"]([^'"]+)['"]"""
 )
 _ROUTE_PARAM_RE = re.compile(r":([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}")
 _ANNOTATION_RE = re.compile(r"@(PreAuthorize|Secured|RolesAllowed|UseGuards|RequirePermissions|LoginRequired)\b")
 _OBJ_LIT_RE = re.compile(
-    r"(?:\b(?:const|let|var)\s+)?\b([A-Za-z_$][\w$]*)\s*=\s*\{([^{};\n]{1,300})\}"
+    r"(?:\b(?:const|let|var)\s+)?\b([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+[A-Za-z_$][\w$]*\s*\(\s*)?\{([^{};\n]{1,300})\}"
+)
+_CALL_ASSIGN_RE = re.compile(
+    r"(?:\b(?:const|let|var|auto|final)\s+)?(?:\b[A-Za-z_][\w<>*&]*\s+)?\b([A-Za-z_$][\w$]*)\s*(?::[^=;,(){}\n]+)?(?::=|=(?![=>]))\s*(?:await\s+)?(?:new\s+)?([A-Za-z_$][\w$]*(?:\s*(?:\?\.|\.|->)\s*[A-Za-z_$][\w$]*)*)\s*\(([^;\n]*)\)"
 )
 _RETURN_STMT_RE = re.compile(r"\breturn\s+([^;\n}]+)")
 _PARAM_NAME_RE = re.compile(r"([A-Za-z_$][\w$]*)\s*(?:=[^,]*)?$")
@@ -88,6 +94,8 @@ class Function:
     params: tuple[str, ...] = ()  # ordered parameter names of this function
     call_args: list[tuple[str, ...]] = field(default_factory=list)  # positional argument object paths per call
     returns_exprs: frozenset[str] = frozenset()  # object paths returned by this function
+    assigned_calls: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict)  # local -> (callee_label, arg_paths)
+    route_path: str = ""  # declared HTTP route path for inline route handlers, if any
 
     def add(
         self,
@@ -230,8 +238,28 @@ class _PythonBody:
             else:
                 if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
                     names = [n.id for t in getattr(stmt, "targets", None) or [stmt.target] for n in ast.walk(t) if isinstance(n, ast.Name)]  # type: ignore[union-attr]
+                    val_node = stmt.value.value if isinstance(stmt.value, ast.Await) else stmt.value
                     for name in names:
-                        self.fn.derived.setdefault(name, set()).update(_py_paths([stmt.value]) - {name})
+                        self.fn.derived.setdefault(name, set()).update(_py_paths([val_node]) - {name})
+                        if isinstance(val_node, ast.Dict):
+                            for k_node, v_node in zip(val_node.keys, val_node.values):
+                                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str) and v_node is not None:
+                                    vpaths = _py_paths([v_node])
+                                    if vpaths:
+                                        self.fn.derived.setdefault(f"{name}.{k_node.value}", set()).update(vpaths)
+                                        self.fn.derived.setdefault(name, set()).update(vpaths - {name})
+                        elif isinstance(val_node, ast.Call):
+                            cname = _py_name(val_node)
+                            recv = _py_path(val_node.func.value) if isinstance(val_node.func, ast.Attribute) else ""
+                            clabel = f"{recv}.{cname}" if recv else cname
+                            cargs = tuple(_py_path(a) for a in val_node.args)
+                            if clabel:
+                                self.fn.assigned_calls[name] = (clabel, cargs)
+                            for kw in val_node.keywords:
+                                kw_paths = _py_paths([kw.value])
+                                if kw.arg and kw_paths:
+                                    self.fn.derived.setdefault(f"{name}.{kw.arg}", set()).update(kw_paths)
+                                    self.fn.derived.setdefault(name, set()).update(kw_paths - {name})
                 self.expr(stmt, made, ignored=stmt.value if isinstance(stmt, ast.Expr) else None)
         return False
 
@@ -283,6 +311,7 @@ def _python_functions(rel: str, text: str) -> list[Function]:
 class _BraceFile:
     def __init__(self, rel: str, text: str) -> None:
         self.rel = rel
+        self.raw_text = text
         self.text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
         self.bare = Path(rel).suffix.lower() in _BARE_CONDITIONS
         self.newlines = [m.start() for m in re.finditer("\n", self.text)]
@@ -337,7 +366,19 @@ class _BraceFile:
         around = [(opened, owner) for opened, closed, owner in self.types if opened < brace < closed]
         owner = method[1] if method else max(around)[1] if around and not outer else ""
         params = self._parse_params(head)
-        fn = Function(name, self.rel, line, end=self.line(end), handler=not assigned and bool(_HANDLER_RE.search(head)), owner=owner, params=params)
+        raw_head = self.raw_text[start:brace]
+        rmatch = _ROUTE_MOUNT_PATH_RE.search(raw_head)
+        route_path = rmatch.group(1) if rmatch else ""
+        fn = Function(
+            name,
+            self.rel,
+            line,
+            end=self.line(end),
+            handler=not assigned and bool(_HANDLER_RE.search(head)),
+            owner=owner,
+            params=params,
+            route_path=route_path,
+        )
         made: set[str] = set()
         if "=>" in head or re.search(r"\bfunction\b", head):  # router.post(path, requireAuth, (req, res) => {
             for marker in _IDENT_RE.findall(head[head.find("(") + 1 : head.rfind("(")]):
@@ -471,6 +512,25 @@ class _BraceFile:
                 if fkey and fpaths:
                     fn.derived.setdefault(f"{obj_name}.{fkey}", set()).update(fpaths - {f"{obj_name}.{fkey}"})
                     fn.derived.setdefault(obj_name, set()).update(fpaths - {obj_name})
+        for lhs, clabel_raw, args_raw in _CALL_ASSIGN_RE.findall(body):
+            clabel = re.sub(r"\s|\?", "", clabel_raw).replace("->", ".")
+            parts: list[str] = []
+            buf: list[str] = []
+            depth = 0
+            for ch in args_raw + ",":
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                if ch == "," and depth == 0:
+                    piece = "".join(buf).strip()
+                    buf.clear()
+                    cpaths = self._paths(piece)
+                    parts.append(max(cpaths, key=len) if cpaths else "")
+                else:
+                    buf.append(ch)
+            if clabel:
+                fn.assigned_calls[lhs] = (clabel, tuple(parts))
 
     def _skip(self, pos: int) -> int:
         while pos < len(self.text) - 1 and self.text[pos].isspace():
@@ -647,15 +707,24 @@ class CallGraph:
         self.ambiguous: Counter[str] = Counter()
         self._fitting: dict[tuple[str, str, str], bool] = {}
         self.impls: dict[str, set[str]] = defaultdict(set)  # interface/trait/base -> concrete types
-        self.middleware_checks: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)  # file -> [(check, route_params)]
+        self.middleware_checks: dict[str, list[tuple[str, tuple[str, ...], str]]] = defaultdict(list)  # file -> [(check, route_params, prefix)]
+        pending_mounts: list[tuple[str, str, str, tuple[str, ...], str]] = []  # (from_file, router_ident, check, params, prefix)
+        all_rels: list[str] = []
         for rel, text, functions in files:
+            all_rels.append(rel)
             self.functions += functions
             self.texts[rel] = text
             self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
             for m in _MIDDLEWARE_USE_RE.finditer(text):
-                route_params = tuple(p1 or p2 for p1, p2 in _ROUTE_PARAM_RE.findall(m[1]))
-                if route_params:
-                    self.middleware_checks[rel].append((m[2], route_params))
+                prefix = m[1]
+                route_params = tuple(p1 or p2 for p1, p2 in _ROUTE_PARAM_RE.findall(prefix))
+                if not route_params:
+                    continue
+                mounted = m[3] or ""
+                if mounted:
+                    pending_mounts.append((rel, mounted, m[2], route_params, prefix))
+                else:
+                    self.middleware_checks[rel].append((m[2], route_params, prefix))
             for m in _IMPLEMENTS_RE.finditer(text):
                 if m[1] and m[2]:
                     for base in re.findall(r"[A-Za-z_]\w*", re.sub(r"<[^<>]*>", "", m[2])):
@@ -663,6 +732,20 @@ class CallGraph:
                             self.impls[base].add(m[1])
                 elif m[3] and m[4]:
                     self.impls[m[3]].add(m[4])
+        # Propagate cross-file router mounts: app.use('/ws/:workspaceId', requireWorkspaceAccess, docsRouter)
+        for from_file, router_ident, check_name, route_params, prefix in pending_mounts:
+            matched_files: list[str] = []
+            for imp in self.imports.get(from_file, []):
+                if re.search(rf"\b{re.escape(router_ident)}\b", imp):
+                    if pm := re.search(r"""['"]\.?\.?/([^'"]+)['"]""", imp):
+                        stem = Path(pm.group(1)).stem.lower()
+                        matched_files.extend(r for r in all_rels if Path(r).stem.lower() == stem)
+            if not matched_files:
+                ident_parts = _parts(router_ident) - {"router", "routes", "controller", "handler"}
+                if ident_parts:
+                    matched_files = [r for r in all_rels if r != from_file and ident_parts & _parts(Path(r).stem)]
+            for target_rel in dict.fromkeys(matched_files or [from_file]):
+                self.middleware_checks[target_rel].append((check_name, route_params, prefix))
         for fn in self.functions:
             if not fn.handler:
                 self.defined[fn.name].append(fn)

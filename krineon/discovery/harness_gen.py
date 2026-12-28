@@ -100,6 +100,7 @@ class CppMethod:
     returns: str
     params: tuple[tuple[str, str], ...]
     const_method: bool = False
+    is_static: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,8 @@ class CppClass:
     qualified_name: str
     constructors: tuple[tuple[tuple[str, str], ...], ...]
     methods: tuple[CppMethod, ...]
+    static_factories: tuple[CppMethod, ...] = ()
+    bases: tuple[str, ...] = ()
 
 
 @dataclass
@@ -280,6 +283,14 @@ def read_api(header: Path, cflags: list[str]) -> _Api:
             access = "public" if node.get("tagUsed") == "struct" else "private"
             ctors: list[tuple[tuple[str, str], ...]] = []
             methods: list[CppMethod] = []
+            static_factories: list[CppMethod] = []
+            bases: list[str] = []
+            for base in node.get("bases") or []:
+                if str(base.get("access") or "public") == "public":
+                    bty = _normalize(str((base.get("type") or {}).get("qualType") or ""))
+                    bty = re.sub(r"^(?:class|struct)\s+", "", bty).strip()
+                    if bty:
+                        bases.append(bty)
             saw_user_ctor = False
             for child in node.get("inner") or []:
                 ckind = child.get("kind")
@@ -303,7 +314,6 @@ def read_api(header: Path, cflags: list[str]) -> _Api:
                     if (
                         access != "public"
                         or child.get("isDeleted")
-                        or child.get("storageClass") == "static"
                         or child.get("pure")
                         or not cname
                         or cname.startswith("operator")
@@ -316,11 +326,38 @@ def read_api(header: Path, cflags: list[str]) -> _Api:
                     )
                     mqual = str((child.get("type") or {}).get("qualType") or "")
                     mret = _normalize(mqual.split("(", 1)[0])
+                    if child.get("storageClass") == "static":
+                        if re.search(rf"\b{re.escape(name)}\b", mret) and not _RESOURCE_FN_RE.search(cname):
+                            static_factories.append(CppMethod(cname, mret, mparams, is_static=True))
+                        continue
                     methods.append(CppMethod(cname, mret, mparams, const_method=mqual.rstrip().endswith("const")))
             if not ctors and not saw_user_ctor:
                 ctors.append(())
-            if ctors and methods:
-                cpp_classes[qual_name] = CppClass(name, qual_name, tuple(ctors), tuple(methods))
+            if (ctors or static_factories) and (methods or bases):
+                cpp_classes[qual_name] = CppClass(name, qual_name, tuple(ctors), tuple(methods), tuple(static_factories), tuple(bases))
+    # Inherit public methods from parsed base classes
+    for qual_name, cls in list(cpp_classes.items()):
+        if not cls.bases:
+            continue
+        merged = list(cls.methods)
+        seen_sigs = {(m.name, tuple(t for t, _ in m.params)) for m in merged}
+        queue = list(cls.bases)
+        visited_bases: set[str] = {qual_name}
+        while queue:
+            bname = queue.pop(0)
+            base_cls = cpp_classes.get(bname) or next((c for c in cpp_classes.values() if c.name == bname.rsplit("::", 1)[-1]), None)
+            if base_cls is None or base_cls.qualified_name in visited_bases:
+                continue
+            visited_bases.add(base_cls.qualified_name)
+            for bm in base_cls.methods:
+                sig = (bm.name, tuple(t for t, _ in bm.params))
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
+                    merged.append(bm)
+            queue.extend(base_cls.bases)
+        if len(merged) != len(cls.methods):
+            cpp_classes[qual_name] = CppClass(cls.name, cls.qualified_name, cls.constructors, tuple(merged), cls.static_factories, cls.bases)
+    cpp_classes = {k: v for k, v in cpp_classes.items() if v.methods}
     return _Api(functions, typedefs, cpp_classes)
 
 
@@ -495,7 +532,9 @@ int main(void) {
     const unsigned char *cur = raw;
 @DECLARE@
     (void)kr_take; (void)kr_int;
+@CB_BIND@
 #ifdef KRINEON_FAULT_INJECT
+    kr_alloc_seq = 0; kr_fail_at = 0; kr_fault_armed = 0;
     if (left) { kr_fail_at = (int)cur[0]; cur++; left--; }
     kr_fault_armed = 1;
 #endif
@@ -523,13 +562,19 @@ _WIDE_OPTIONS = """const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "allocator_may_return_null=1"; }
 """
 
-_FAULT_WRAPPER = """#ifdef KRINEON_FAULT_INJECT
+_FAULT_WRAPPER = """const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "allocator_may_return_null=1"; }
+#ifdef KRINEON_FAULT_INJECT
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern void *__real_malloc(size_t);
 extern void *__real_calloc(size_t, size_t);
 extern void *__real_realloc(void *, size_t);
 static int kr_fault_armed = 0;
 static int kr_fail_at = 0;
 static int kr_alloc_seq = 0;
+void krineon_disarm_faults(void) { kr_fault_armed = 0; kr_alloc_seq = 0; kr_fail_at = 0; }
 static int kr_should_fail(void) {
     if (!kr_fault_armed || kr_fail_at <= 0) return 0;
     return ++kr_alloc_seq == kr_fail_at;
@@ -537,6 +582,9 @@ static int kr_should_fail(void) {
 void *__wrap_malloc(size_t n) { return kr_should_fail() ? NULL : __real_malloc(n); }
 void *__wrap_calloc(size_t c, size_t n) { return kr_should_fail() ? NULL : __real_calloc(c, n); }
 void *__wrap_realloc(void *p, size_t n) { return kr_should_fail() ? NULL : __real_realloc(p, n); }
+#ifdef __cplusplus
+}
+#endif
 #endif
 """
 
@@ -563,64 +611,91 @@ def _callback_sig(api: _Api, ctype: str) -> tuple[str, list[str]] | None:
     return ret, params
 
 
-def _reentrant_stmt(api: _Api, handle: str, exclude: set[str]) -> str:
-    """Pick a safe re-entrant call on ``kr_cb_handle`` to invoke inside synthesized callbacks."""
+def _reentrant_stmts(api: _Api, handle: str, exclude: set[str], hvar: str) -> list[str]:
+    """Collect up to 4 fuzzer-driven re-entrant mutator blocks on ``hvar`` for synthesized callbacks."""
+    stmts: list[str] = []
     for fn in api.functions.values():
+        if len(stmts) >= 4:
+            break
         if fn.variadic or fn.name in exclude or _INIT_RE.search(fn.name):
             continue
         if _DESTROY_RE.search(fn.name) and not api.ends_part(fn, handle):
             continue
         if sum(t.removeprefix("const ") == handle for t, _ in fn.params) != 1:
             continue
+        setup: list[str] = []
         args: list[str] = []
         ok = True
         idx = 0
         while idx < len(fn.params):
             ctype, name = fn.params[idx]
-            resolved = api.resolve(ctype)
+            resolved, var = api.resolve(ctype), f"cb_{idx}"
             following, next_name = fn.params[idx + 1] if idx + 1 < len(fn.params) else ("", "")
             if ctype.removeprefix("const ") == handle:
-                args.append("kr_cb_handle")
+                args.append(hvar)
             elif api.is_bytes(ctype) and resolved.startswith("const "):
                 sized = bool(following) and api.is_size(following, next_name)
                 if not sized and resolved != "const char *":
                     ok = False
                     break
-                args.append('(const void *)"kr"')
+                terminate = int(not sized or (resolved == "const char *" and not next_name))
+                setup.append(
+                    f"size_t {var}_sz = 0; unsigned char *{var} = (kr_cb_curp && kr_cb_leftp) "
+                    f"? kr_take(kr_cb_curp, kr_cb_leftp, {terminate}, &{var}_sz) : kr_copy((const unsigned char *)\"kr\", 2, 1);"
+                )
+                args.append(f"(const void *){var}")
                 if sized:
-                    args.append(f"({following})2")
+                    args.append(f"({following}){var}_sz")
                     idx += 1
             elif api.is_int(ctype):
-                args.append("0")
+                setup.append(
+                    f"{ctype.replace('const ', '')} {var} = (kr_cb_curp && kr_cb_leftp) "
+                    f"? ({ctype.replace('const ', '')})kr_int(kr_cb_curp, kr_cb_leftp) : 0;"
+                )
+                args.append(var)
             else:
                 ok = False
                 break
             idx += 1
         if ok:
             call = f"{fn.name}({', '.join(args)});"
-            return call if fn.returns == "void" else f"(void){call}"
-    return ""
+            stmts.append(" ".join([*setup, call if fn.returns == "void" else f"(void){call}"]))
+    return stmts
 
 
-def _render_callbacks(
-    handle: str, callbacks: list[tuple[str, str, list[str]]], reentrant: str
+def _render_callbacks_groups(
+    groups: list[tuple[str, str, list[tuple[str, str, list[str]]], list[str]]]
 ) -> str:
-    if not callbacks:
+    """Render fuzzer-driven re-entrant callbacks across one or more handle tiers.
+
+    Each group is ``(prefix, handle_type, [(cb_name, ret, params), ...], [reentrant_stmt, ...])``.
+    """
+    active = [g for g in groups if g[2]]
+    if not active:
         return ""
     lines = [
-        f"static {handle} kr_cb_handle = NULL;",
+        "static const unsigned char **kr_cb_curp = NULL;",
+        "static size_t *kr_cb_leftp = NULL;",
         "static int kr_cb_depth = 0;",
     ]
-    for cb_name, ret, params in callbacks:
-        sig_params = ", ".join(f"{ptype} p{i}" for i, ptype in enumerate(params)) or "void"
-        voids = " ".join(f"(void)p{i};" for i in range(len(params)))
-        body_reent = (
-            f"if (kr_cb_handle && kr_cb_depth < 2) {{ kr_cb_depth++; {reentrant} kr_cb_depth--; }}"
-            if reentrant
-            else ""
-        )
-        ret_stmt = "" if ret == "void" else " return 0;"
-        lines.append(f"static {ret} {cb_name}({sig_params}) {{ {voids} {body_reent}{ret_stmt} }}")
+    for prefix, handle, callbacks, stmts in active:
+        hvar = f"kr_cb_{prefix}_handle"
+        lines.append(f"static {handle} {hvar} = NULL;")
+        for cb_name, ret, params in callbacks:
+            sig_params = ", ".join(f"{ptype} p{i}" for i, ptype in enumerate(params)) or "void"
+            voids = " ".join(f"(void)p{i};" for i in range(len(params)))
+            if stmts:
+                sw_cases = " ".join(f"case {i}: {{ {st} break; }}" for i, st in enumerate(stmts))
+                body_reent = (
+                    f"if ({hvar} && kr_cb_depth < 2) {{ kr_cb_depth++; "
+                    f"unsigned cb_op = (kr_cb_curp && kr_cb_leftp && *kr_cb_leftp) ? ((*kr_cb_curp)[0] % {len(stmts)}) : 0; "
+                    f"if (kr_cb_curp && kr_cb_leftp && *kr_cb_leftp) {{ ++(*kr_cb_curp); --(*kr_cb_leftp); }} "
+                    f"switch (cb_op) {{ {sw_cases} }} kr_cb_depth--; }}"
+                )
+            else:
+                body_reent = ""
+            ret_stmt = "" if ret == "void" else " return 0;"
+            lines.append(f"static {ret} {cb_name}({sig_params}) {{ {voids} {body_reent}{ret_stmt} }}")
     return "\n".join(lines) + "\n"
 
 
@@ -631,6 +706,7 @@ def _sequence_call(
     wide: bool,
     *,
     callbacks: list[tuple[str, str, list[str]]] | None = None,
+    cb_prefix: str = "p",
 ) -> list[str]:
     """Statements that call ``fn`` on the live object ``h[s]``, or raise for a parameter that is not understood."""
     if fn.variadic:
@@ -667,7 +743,7 @@ def _sequence_call(
                 lines.append(f"{ctype.replace('const ', '')} {var} = {_number(api, ctype, wide)};")
             args.append(var if wide else "0")
         elif callbacks is not None and (cb := _callback_sig(api, ctype)) is not None:
-            cb_name = f"kr_cb_{len(callbacks)}"
+            cb_name = f"kr_cb_{cb_prefix}_{len(callbacks)}" if cb_prefix != "p" else f"kr_cb_{len(callbacks)}"
             callbacks.append((cb_name, cb[0], cb[1]))
             args.append(cb_name)
             used_cb = True
@@ -680,7 +756,8 @@ def _sequence_call(
     call = f"{fn.name}({', '.join(args)});"
     stmt = call if fn.returns == "void" else f"(void){call}"
     if used_cb:
-        return [*lines, "kr_cb_handle = h[s];", stmt, "kr_cb_handle = NULL;"]
+        hvar = f"kr_cb_{cb_prefix}_handle"
+        return [*lines, f"{hvar} = h[s];", stmt, f"{hvar} = NULL;"]
     return [*lines, stmt]
 
 
@@ -750,15 +827,16 @@ def write_sequence_harness(
         raise KernelError("fewer than two calls that can be combined")
     if wide and not differs and not fault_inject:
         raise KernelError(_SAME)
-    reentrant = _reentrant_stmt(api, handle, cb_fns) if callbacks else ""
+    reentrant = _reentrant_stmts(api, handle, cb_fns, "kr_cb_p_handle") if callbacks else []
     if callbacks:
-        assumptions.append("re-entrant callbacks may mutate the active handle during iteration")
+        assumptions.append("fuzzer-driven re-entrant callbacks may mutate the active handle during iteration")
     options = _FAULT_WRAPPER if fault_inject else (_WIDE_OPTIONS if wide else "")
     source = _SEQUENCE
     for key, value in {
         "HANDLE": handle, "HEADER": header_name, "DECLARE": declare, "CREATE": create, "COUNT": str(len(cases)),
         "CASES": "\n".join(cases), "DESTROY": end, "OPTIONS": options,
-        "CALLBACKS": _render_callbacks(handle, callbacks, reentrant),
+        "CALLBACKS": _render_callbacks_groups([("p", handle, callbacks, reentrant)]),
+        "CB_BIND": "    kr_cb_curp = &cur; kr_cb_leftp = &left;" if callbacks else "",
         "OTHER": "cur[1] / SLOTS" if wide else "1",
     }.items():  # fmt: skip
         source = source.replace(f"@{key}@", value)
@@ -839,7 +917,9 @@ int main(void) {
     @CHILD@ ch[SLOTS] = {0}; int clive[SLOTS] = {0}; int cowner[SLOTS] = {-1, -1};
 @GC_DECLARE@
     (void)kr_take; (void)kr_int; (void)ch; (void)clive; (void)cowner;
+@CB_BIND@
 #ifdef KRINEON_FAULT_INJECT
+    kr_alloc_seq = 0; kr_fail_at = 0; kr_fault_armed = 0;
     if (left) { kr_fail_at = (int)cur[0]; cur++; left--; }
     kr_fault_armed = 1;
 #endif
@@ -997,9 +1077,22 @@ def write_graph_harness(
         f"        case 0: {create} break;",
         f"        case 1: if (live[s]) {{ {retire_owned} {end} }} break;",
     ]
+    # Explicit Tier-2 Child destroy op: frees ch[cs] independently while parent (and owned grandchildren) stay active.
+    if child_destroy is not None:
+        if gchild and gc_destroy is not None:
+            # Grandchild has its own destructor (independently owned): keep gclive intact to expose dangling Child->Grandchild UAF!
+            child_self_end = f"{child_destroy.name}(ch[cs]); ch[cs] = NULL; clive[cs] = 0; cowner[cs] = -1;"
+        else:
+            child_self_end = _child_end("cs")
+        cases.append(f"        case {len(cases)}: if (clive[cs]) {{ {child_self_end} }} break;")
+
     used: list[str] = []
-    callbacks: list[tuple[str, str, list[str]]] = []
-    cb_fns: set[str] = set()
+    p_callbacks: list[tuple[str, str, list[str]]] = []
+    c_callbacks: list[tuple[str, str, list[str]]] = []
+    g_callbacks: list[tuple[str, str, list[str]]] = []
+    p_cb_fns: set[str] = set()
+    c_cb_fns: set[str] = set()
+    g_cb_fns: set[str] = set()
 
     # Factory calls: spawn child ch[cs] from parent h[s]
     for fn, is_out in factories:
@@ -1014,24 +1107,24 @@ def write_graph_harness(
     if len(used) < 1:
         raise KernelError(f"no usable factory from {parent} to {child}")
 
-    # Parent mutators / parsers (including error paths and re-entrant callbacks)
+    # Parent mutators / parsers (including error paths and fuzzer-driven re-entrant callbacks)
     for fn in api.functions.values():
         if fn in (made, init, destroy) or any(fn is f for f, _ in factories) or _INIT_RE.search(fn.name):
             continue
         if _DESTROY_RE.search(fn.name) and not api.ends_part(fn, parent):
             continue
         if any(t.removeprefix("const ") == parent for t, _ in fn.params):
-            before_cb = len(callbacks)
+            before_cb = len(p_callbacks)
             try:
-                body = _sequence_call(api, fn, parent, True, callbacks=callbacks)
-                if len(callbacks) > before_cb:
-                    cb_fns.add(fn.name)
+                body = _sequence_call(api, fn, parent, True, callbacks=p_callbacks, cb_prefix="p")
+                if len(p_callbacks) > before_cb:
+                    p_cb_fns.add(fn.name)
                 cases.append(f"        case {len(cases)}: {{ if (!live[s]) break; {' '.join(body)} break; }}")
                 used.append(fn.name)
             except KernelError:
-                del callbacks[before_cb:]
+                del p_callbacks[before_cb:]
 
-    # Child operations / readers (run while parent stays alive and mutates!)
+    # Child operations / readers / Tier-2 callbacks (run while parent stays alive and mutates!)
     child_ops = 0
     for fn in api.functions.values():
         if fn is child_destroy or any(fn is f for f, _ in factories) or any(fn is f for f, _ in gc_factories) or _INIT_RE.search(fn.name):
@@ -1039,16 +1132,19 @@ def write_graph_harness(
         if _DESTROY_RE.search(fn.name) and not api.ends_part(fn, child):
             continue
         if any(t.removeprefix("const ") == child for t, _ in fn.params):
+            before_cb = len(c_callbacks)
             try:
-                body = _sequence_call(api, fn, child, True)
+                body = _sequence_call(api, fn, child, True, callbacks=c_callbacks, cb_prefix="c")
+                if len(c_callbacks) > before_cb:
+                    c_cb_fns.add(fn.name)
                 body = [line.replace("h[s]", "ch[cs]").replace("live[other]", "clive[cs]").replace("h[other]", "ch[cs]") for line in body]
                 cases.append(f"        case {len(cases)}: {{ if (!clive[cs]) break; {' '.join(body)} break; }}")
                 used.append(fn.name)
                 child_ops += 1
             except KernelError:
-                pass
+                del c_callbacks[before_cb:]
 
-    # Optional 3rd tier: Child -> Grandchild factories and operations
+    # Optional 3rd tier: Child -> Grandchild factories, operations, and Tier-3 callbacks
     gc_used = False
     if gchild:
         for fn, is_out in gc_factories:
@@ -1067,18 +1163,26 @@ def write_graph_harness(
                 if _DESTROY_RE.search(fn.name) and not api.ends_part(fn, gchild):
                     continue
                 if any(t.removeprefix("const ") == gchild for t, _ in fn.params):
+                    before_cb = len(g_callbacks)
                     try:
-                        body = _sequence_call(api, fn, gchild, True)
+                        body = _sequence_call(api, fn, gchild, True, callbacks=g_callbacks, cb_prefix="g")
+                        if len(g_callbacks) > before_cb:
+                            g_cb_fns.add(fn.name)
                         body = [line.replace("h[s]", "gc[gs]").replace("live[other]", "gclive[gs]").replace("h[other]", "gc[gs]") for line in body]
                         cases.append(f"        case {len(cases)}: {{ if (!gclive[gs]) break; {' '.join(body)} break; }}")
                         used.append(fn.name)
                     except KernelError:
-                        pass
+                        del g_callbacks[before_cb:]
 
     if child_ops < 1 and not gc_used:
         raise KernelError(f"child handle {child} has no callable operations")
 
-    reentrant = _reentrant_stmt(api, parent, cb_fns) if callbacks else ""
+    cb_groups = [
+        ("p", parent, p_callbacks, _reentrant_stmts(api, parent, p_cb_fns, "kr_cb_p_handle") if p_callbacks else []),
+        ("c", child, c_callbacks, _reentrant_stmts(api, child, c_cb_fns, "kr_cb_c_handle") if c_callbacks else []),
+        ("g", gchild or child, g_callbacks, _reentrant_stmts(api, gchild, g_cb_fns, "kr_cb_g_handle") if (gchild and g_callbacks) else []),
+    ]
+    has_any_cb = bool(p_callbacks or c_callbacks or g_callbacks)
     graph_desc = f"{parent} -> {child} -> {gchild}" if (gchild and gc_used) else f"{parent} -> {child}"
     source = _GRAPH_SEQUENCE
     for key, value in {
@@ -1094,7 +1198,8 @@ def write_graph_harness(
         "CHILD_CLEANUP": child_cleanup,
         "DESTROY": end,
         "OPTIONS": _FAULT_WRAPPER if fault_inject else _WIDE_OPTIONS,
-        "CALLBACKS": _render_callbacks(parent, callbacks, reentrant),
+        "CALLBACKS": _render_callbacks_groups(cb_groups),
+        "CB_BIND": "    kr_cb_curp = &cur; kr_cb_leftp = &left;" if has_any_cb else "",
     }.items():
         source = source.replace(f"@{key}@", value)
     assumptions = [
@@ -1102,9 +1207,9 @@ def write_graph_harness(
         f"combines {', '.join(used)}",
     ]
     if fault_inject:
-        assumptions.append("deterministic allocation failure injection via --wrap=malloc/calloc/realloc")
-    if callbacks:
-        assumptions.append("re-entrant callbacks may mutate the active parent handle")
+        assumptions.append("deterministic ASan+UBSan allocation failure injection via --wrap=malloc/calloc/realloc")
+    if has_any_cb:
+        assumptions.append("fuzzer-driven re-entrant callbacks across handle tiers")
     return Harness(f"{'fault-injected ' if fault_inject else ''}graph {graph_desc}", source, assumptions)
 
 
@@ -1116,9 +1221,11 @@ _CPP_CLASS_SEQUENCE = r"""/* Generated by krineon harness: C++ class sequence on
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include "@HEADER@"
 
+@OPTIONS@
 static std::vector<unsigned char *> kr_ptrs;
 static void kr_free_all(void) {
     for (unsigned char *p : kr_ptrs) std::free(p);
@@ -1126,7 +1233,14 @@ static void kr_free_all(void) {
 }
 
 static unsigned char *kr_copy(const unsigned char *data, size_t size, int terminate) {
+#ifdef KRINEON_FAULT_INJECT
+    int prev_arm = kr_fault_armed;
+    kr_fault_armed = 0;
+#endif
     unsigned char *out = static_cast<unsigned char *>(std::malloc(size + (terminate ? 1 : 0) + (size == 0)));
+#ifdef KRINEON_FAULT_INJECT
+    kr_fault_armed = prev_arm;
+#endif
     if (!out) std::exit(0);
     if (size) std::memcpy(out, data, size);
     if (terminate) out[size] = 0;
@@ -1160,8 +1274,14 @@ int main(void) {
     enum { SLOTS = 2, CALLS = 256 };
     size_t left = std::fread(raw, 1, sizeof raw, stdin);
     const unsigned char *cur = raw;
-    std::unique_ptr<@CLASS@> h[SLOTS];
+    @HOLDER@ h[SLOTS];
+@EXTRA_DECL@
     (void)kr_take; (void)kr_int;
+#ifdef KRINEON_FAULT_INJECT
+    kr_alloc_seq = 0; kr_fail_at = 0; kr_fault_armed = 0;
+    if (left) { kr_fail_at = (int)cur[0]; cur++; left--; }
+    kr_fault_armed = 1;
+#endif
     { int s = 0; @CREATE@ }
     for (int call = 0; call < CALLS && left >= 2; call++) {
         int op = cur[0] % @COUNT@, s = cur[1] % SLOTS;
@@ -1170,6 +1290,9 @@ int main(void) {
 @CASES@
         }
     }
+#ifdef KRINEON_FAULT_INJECT
+    kr_fault_armed = 0;
+#endif
     for (int s = 0; s < SLOTS; s++) h[s].reset();
     kr_free_all();
     return 0;
@@ -1213,21 +1336,61 @@ def _cpp_args(api: _Api, params: tuple[tuple[str, str], ...]) -> tuple[list[str]
     return lines, args
 
 
-def write_cpp_class_harness(api: _Api, cls: CppClass, header_name: str) -> Harness:
-    """Generate a C++17 stateful fuzzing harness for a public C++ class with constructor + methods."""
-    chosen_ctor: tuple[list[str], list[str]] | None = None
+def write_cpp_class_harness(api: _Api, cls: CppClass, header_name: str, *, fault_inject: bool = False) -> Harness:
+    """Generate a C++17 stateful fuzzing harness supporting constructors, static factories, inheritance, and views."""
+    holder = f"std::unique_ptr<{cls.qualified_name}>"
+    create = ""
     for ctor in sorted(cls.constructors, key=len):
         built = _cpp_args(api, ctor)
         if built is not None:
-            chosen_ctor = built
+            clines, cargs = built
+            create = f"if (!h[s]) {{ {' '.join(clines)} h[s] = std::make_unique<{cls.qualified_name}>({', '.join(cargs)}); }}"
             break
-    if chosen_ctor is None:
-        raise KernelError(f"C++ class {cls.qualified_name} has no supported public constructor")
-    ctor_lines, ctor_args = chosen_ctor
-    create = f"if (!h[s]) {{ {' '.join(ctor_lines)} h[s] = std::make_unique<{cls.qualified_name}>({', '.join(ctor_args)}); }}"
+    if not create:
+        for fac in sorted(cls.static_factories, key=lambda m: len(m.params)):
+            built = _cpp_args(api, fac.params)
+            if built is None:
+                continue
+            flines, fargs = built
+            fcall = f"{cls.qualified_name}::{fac.name}({', '.join(fargs)})"
+            if "shared_ptr" in fac.returns:
+                holder = f"std::shared_ptr<{cls.qualified_name}>"
+                create = f"if (!h[s]) {{ {' '.join(flines)} h[s] = {fcall}; }}"
+            elif "unique_ptr" in fac.returns:
+                create = f"if (!h[s]) {{ {' '.join(flines)} h[s] = {fcall}; }}"
+            elif fac.returns.endswith("*"):
+                create = f"if (!h[s]) {{ {' '.join(flines)} h[s].reset({fcall}); }}"
+            elif "optional" in fac.returns:
+                create = f"if (!h[s]) {{ {' '.join(flines)} if (auto tmp = {fcall}) h[s] = std::make_unique<{cls.qualified_name}>(std::move(*tmp)); }}"
+            else:
+                create = f"if (!h[s]) {{ {' '.join(flines)} h[s] = std::make_unique<{cls.qualified_name}>({fcall}); }}"
+            break
+    if not create:
+        raise KernelError(f"C++ class {cls.qualified_name} has no supported public constructor or static factory")
+
+    # Detect returned string_view or child CppClass handles across methods
+    has_view = False
+    child_cls: CppClass | None = None
+    for m in cls.methods:
+        if "string_view" in m.returns:
+            has_view = True
+        for other in api.cpp_classes.values():
+            if other.qualified_name != cls.qualified_name and re.search(rf"\b{re.escape(other.name)}\b", m.returns):
+                child_cls = other
+                break
+
+    extra_decls: list[str] = []
+    retire_parts: list[str] = []
+    if has_view:
+        extra_decls.append("    std::string_view kr_sv; int kr_sv_owner = -1; (void)kr_sv; (void)kr_sv_owner;")
+        retire_parts.append("if (kr_sv_owner == s) { kr_sv = {}; kr_sv_owner = -1; }")
+    if child_cls is not None:
+        extra_decls.append(f"    std::unique_ptr<{child_cls.qualified_name}> kr_ch; int kr_ch_owner = -1; (void)kr_ch_owner;")
+        retire_parts.append("if (kr_ch_owner == s) { kr_ch.reset(); kr_ch_owner = -1; }")
+
     cases = [
         f"        case 0: {create} break;",
-        "        case 1: h[s].reset(); break;",
+        f"        case 1: {{ {' '.join(retire_parts)} h[s].reset(); break; }}",
     ]
     used: list[str] = []
     for method in cls.methods:
@@ -1237,22 +1400,56 @@ def write_cpp_class_harness(api: _Api, cls: CppClass, header_name: str) -> Harne
         if built is None:
             continue
         mlines, margs = built
-        call = f"h[s]->{method.name}({', '.join(margs)});"
-        stmt = call if method.returns == "void" else f"(void){call}"
+        call = f"h[s]->{method.name}({', '.join(margs)})"
+        if has_view and "string_view" in method.returns:
+            stmt = f"kr_sv = {call}; kr_sv_owner = s;"
+        elif child_cls is not None and re.search(rf"\b{re.escape(child_cls.name)}\b", method.returns):
+            if "unique_ptr" in method.returns:
+                stmt = f"kr_ch = {call}; kr_ch_owner = s;"
+            elif method.returns.endswith("*"):
+                stmt = f"kr_ch.reset({call}); kr_ch_owner = s;"
+            else:
+                stmt = f"kr_ch = std::make_unique<{child_cls.qualified_name}>({call}); kr_ch_owner = s;"
+        else:
+            stmt = f"{call};" if method.returns == "void" else f"(void){call};"
         cases.append(f"        case {len(cases)}: {{ if (!h[s]) break; {' '.join(mlines)} {stmt} break; }}")
         used.append(method.name)
+    if has_view:
+        cases.append(
+            f"        case {len(cases)}: {{ if (!kr_sv.empty()) {{ volatile char c = kr_sv[0] ^ kr_sv[kr_sv.size() - 1]; (void)c; }} break; }}"
+        )
+    if child_cls is not None:
+        for cm in child_cls.methods[:8]:
+            if _RESOURCE_FN_RE.search(cm.name):
+                continue
+            built = _cpp_args(api, cm.params)
+            if built is None:
+                continue
+            clines, cargs = built
+            ccall = f"kr_ch->{cm.name}({', '.join(cargs)});"
+            cstmt = ccall if cm.returns == "void" else f"(void){ccall}"
+            cases.append(f"        case {len(cases)}: {{ if (!kr_ch) break; {' '.join(clines)} {cstmt} break; }}")
+            used.append(f"{child_cls.name}::{cm.name}")
     if not used:
         raise KernelError(f"C++ class {cls.qualified_name} has no callable public methods")
     source = _CPP_CLASS_SEQUENCE
     for key, value in {
         "CLASS": cls.qualified_name,
+        "HOLDER": holder,
+        "EXTRA_DECL": "\n".join(extra_decls),
         "HEADER": header_name,
         "CREATE": create,
         "COUNT": str(len(cases)),
         "CASES": "\n".join(cases),
+        "OPTIONS": _FAULT_WRAPPER if fault_inject else "",
     }.items():
         source = source.replace(f"@{key}@", value)
-    return Harness(f"C++ class {cls.qualified_name}", source, [f"combines {', '.join(used)}"])
+    assumptions = [f"combines {', '.join(used)}"]
+    if has_view:
+        assumptions.append("retains returned std::string_view across live-object mutations to expose dangling views")
+    if fault_inject:
+        assumptions.append("deterministic ASan+UBSan allocation failure injection via --wrap=malloc/calloc/realloc")
+    return Harness(f"{'fault-injected ' if fault_inject else ''}C++ class {cls.qualified_name}", source, assumptions)
 
 
 def _library_sources(root: Path) -> list[str]:
@@ -1303,7 +1500,7 @@ def generate_library_targets(
     san = [f"-fsanitize={sanitizer}", *(["-fno-sanitize-recover=undefined"] if sanitizer == "undefined" else [])]
     fault_flags = [
         "-DKRINEON_FAULT_INJECT",
-        "-fsanitize=undefined",
+        "-fsanitize=address,undefined",
         "-fno-sanitize-recover=undefined",
         "-Wl,--wrap=malloc",
         "-Wl,--wrap=calloc",
@@ -1336,11 +1533,13 @@ def generate_library_targets(
                 graphs[gname] = (parent, child, facs, False)
                 if fault_inject:
                     graphs[f"{gname}-fault"] = (parent, child, facs, True)
-    cpp_targets: dict[str, CppClass] = {}
+    cpp_targets: dict[str, tuple[CppClass, bool]] = {}
     if not functions:
         for qual_name, cls in sorted(api.cpp_classes.items()):
             cname = f"cpp-{re.sub(r'[^A-Za-z0-9]+', '-', qual_name).strip('-')}"
-            cpp_targets[cname] = cls
+            cpp_targets[cname] = (cls, False)
+            if fault_inject:
+                cpp_targets[f"{cname}-fault"] = (cls, True)
 
     for name in [*(functions or sorted(api.functions)), *sequences, *graphs, *cpp_targets]:
         is_cpp_target = name in cpp_targets
@@ -1353,7 +1552,8 @@ def generate_library_targets(
                 parent, child, facs, is_fault_target = graphs[name]
                 harness = write_graph_harness(api, parent, child, facs, header_path.name, fault_inject=is_fault_target)
             elif is_cpp_target:
-                harness = write_cpp_class_harness(api, cpp_targets[name], header_path.name)
+                cls_obj, is_fault_target = cpp_targets[name]
+                harness = write_cpp_class_harness(api, cls_obj, header_path.name, fault_inject=is_fault_target)
             else:
                 harness = write_harness(api, api.functions[name], header_path.name)
             encoded = base64.b64encode(harness.source.encode("utf-8")).decode("ascii")

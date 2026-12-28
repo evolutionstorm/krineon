@@ -33,6 +33,7 @@ from krineon.discovery import (
     list_cleanroom_files,
     load_hydrated_build_env,
     mine_invariants,
+    probe_protocol_differentials,
     prune_campaign,
     run_blindspot_audit,
     run_budgeted_hunt,
@@ -594,7 +595,14 @@ def _cmd_differential(args: argparse.Namespace) -> int:
     kernel = ProofKernel(_kernel_state_dir(args, campaign))
     seeds = [path.read_bytes() for path in args.seed_file]
     with CampaignStore(campaign) as store:
-        if getattr(args, "opt_diff", False):
+        if getattr(args, "protocol", ""):
+            result = probe_protocol_differentials(
+                store,
+                kernel,
+                args.spec_id,
+                protocol=args.protocol,
+            )
+        elif getattr(args, "opt_diff", False):
             if len(args.spec_id) != 1:
                 raise ValueError("--opt-diff takes exactly one --spec-id")
             result = run_opt_differential(
@@ -1281,6 +1289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dif = sub.add_parser("differential", help="search for inputs on which targets that should agree do not")
     p_dif.add_argument("--spec-id", action="append", required=True)
     p_dif.add_argument("--opt-diff", action="store_true", help="compare one C/C++ target compiled at -O0 vs -O2")
+    p_dif.add_argument("--protocol", default="", choices=["", "ws", "h2"], help="probe WebSocket or HTTP/2 framing differentials")
     p_dif.add_argument("--seconds", type=float, default=30.0)
     p_dif.add_argument("--compare", default="output", choices=["output", "status"])
     p_dif.add_argument("--seed-file", action="append", default=[], type=Path)

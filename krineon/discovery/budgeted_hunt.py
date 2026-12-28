@@ -167,7 +167,7 @@ class _TargetState:
     signatures: set[str] = field(default_factory=set)
     pending: list[tuple[bytes, str]] = field(default_factory=list)  # triaged, not yet verified
     best_cov: int = 0
-    concolic_ran: bool = False
+    symcc_tried: set[str] = field(default_factory=set)
 
     @property
     def corpus_dir(self) -> Path:
@@ -240,10 +240,40 @@ _GUARD_ARITH_RE = re.compile(
     r"\(?\s*\b([A-Za-z_]\w*)\s*\[\s*(\d{1,3})\s*\]\s*([+\-^])\s*\1\s*\[\s*(\d{1,3})\s*\]\s*\)?\s*(==|!=)\s*(0x[0-9a-fA-F]+|\d+)"
 )
 _GUARD_MEMCMP_OFF_RE = re.compile(
-    r'memcmp\s*\(\s*[A-Za-z_]\w*(?:\s*\+\s*(\d{1,3}))?\s*,\s*"([^"\\]{2,24})"\s*,\s*(\d+)\s*\)\s*(==|!=)\s*0'
+    r'memcmp\s*\(\s*([A-Za-z_]\w*)(?:\s*\+\s*(\d{1,3}))?\s*,\s*"([^"\\]{2,24})"\s*,\s*(\d+)\s*\)\s*(==|!=)\s*0'
+)
+_GUARD_MULTI_INT_RE = re.compile(
+    r"(?:(ntoh[sl]|be(?:16|32)toh|le(?:16|32)toh)\s*\(\s*)?\*\s*\(\s*(?:const\s+)?(u?int(?:16|32)_t|unsigned\s+(?:short|int))\s*\*\s*\)\s*\(?\s*([A-Za-z_]\w*)(?:\s*\+\s*(\d{1,3}))?\s*\)?\s*\)?\s*(==|!=)\s*(0x[0-9a-fA-F]+|\d+)"
+)
+_GUARD_SHIFT16_RE = re.compile(
+    r"\(?\s*\(?\s*(?:\(\s*u?int\d+_t\s*\)\s*)?([A-Za-z_]\w*)\s*\[\s*(\d{1,3})\s*\]\s*<<\s*8\s*\)?\s*\|\s*(?:\(\s*u?int\d+_t\s*\)\s*)?\1\s*\[\s*(\d{1,3})\s*\]\s*\)?\s*(==|!=)\s*(0x[0-9a-fA-F]+|\d+)"
 )
 _GUARD_CRC32_RE = re.compile(r"\b(?:crc32|crc32_calc|calc_crc32|adler32)\b", re.IGNORECASE)
 _EARLY_RETURN_RE = re.compile(r"\)\s*(?:\{\s*)?(?:return\b|goto\s+(?:err|fail|out|done)\b|continue\b)")
+_FN_BLOCK_HEAD_RE = re.compile(
+    r"(?m)^[ \t]*(?:(?:static|inline|extern|const|unsigned|signed|struct|enum|pub|async|export|func|fn|function)\s+)*[A-Za-z_][\w:*&<>\s]{0,60}\([^;{}]{0,240}\)\s*(?:->\s*[^{;]+)?\{"
+)
+
+
+def _split_function_bodies(text: str) -> list[str]:
+    """Extract brace-balanced function bodies so constraints from separate functions never collide."""
+    bodies: list[str] = []
+    for match in _FN_BLOCK_HEAD_RE.finditer(text):
+        open_idx = match.end() - 1
+        depth = 0
+        end = open_idx
+        for pos in range(open_idx, min(len(text), open_idx + 16384)):
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos + 1
+                    break
+        if end > open_idx:
+            bodies.append(text[match.start() : end])
+    return bodies or [text]
 
 
 def _parse_c_atom(char_lit: str | None, num_lit: str | None) -> int | None:
@@ -356,97 +386,157 @@ def solve_guard_seeds(
             text = path.read_text(encoding="utf-8", errors="replace")[:131072]
         except OSError:
             continue
-        eq_bytes: dict[int, int] = {}
-        arith_eqs: list[tuple[int, str, int, int]] = []
-        min_len = 0
-        for m in _GUARD_LEN_RE.finditer(text):
-            val = int(m.group(1), 0)
-            if 1 <= val <= 256:
-                min_len = max(min_len, val + (1 if "<=" in m.group(0) else 0))
-        for m in _GUARD_MEMCMP_OFF_RE.finditer(text):
-            off = int(m.group(1) or "0")
-            lit = m.group(2).encode("latin1")
-            cmp_op = m.group(4)
-            tail = text[m.end() : m.end() + 80]
-            early = bool(_EARLY_RETURN_RE.search(tail))
-            want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
-            if want_eq:
-                for k, byte in enumerate(lit):
-                    eq_bytes[off + k] = byte
-        for m in _GUARD_BYTE_EQ_RE.finditer(text):
-            idx = int(m.group(2))
-            cmp_op = m.group(3)
-            atom = _parse_c_atom(m.group(4), m.group(5))
-            if atom is None:
-                continue
-            tail = text[m.end() : m.end() + 120]
-            early = bool(_EARLY_RETURN_RE.search(tail))
-            want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
-            if want_eq:
-                eq_bytes[idx] = atom
-        for m in _GUARD_ARITH_RE.finditer(text):
-            i, op, j, cmp_op, target = int(m.group(2)), m.group(3), int(m.group(4)), m.group(5), int(m.group(6), 0)
-            tail = text[m.end() : m.end() + 120]
-            early = bool(_EARLY_RETURN_RE.search(tail))
-            want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
-            if want_eq:
-                arith_eqs.append((i, op, j, target))
-        if not eq_bytes and not arith_eqs:
-            continue
-        solved = _solve_byte_constraints(min_len, eq_bytes, arith_eqs)
-        if not solved:
-            continue
-        _add(solved)
-        crc_match = _GUARD_CRC32_RE.search(text)
-        if crc_match:
-            fn_name = crc_match.group(0).lower()
-            is_adler = "adler" in fn_name
-            calc = (lambda b: zlib.adler32(b) & 0xFFFFFFFF) if is_adler else (lambda b: zlib.crc32(b) & 0xFFFFFFFF)
-            # Emit checksum both appended and overwriting final 4 bytes (when min_len already includes trailer)
-            for payload in (solved, solved[:-4] if len(solved) >= 8 else b""):
-                if not payload:
+        for scope_text in _split_function_bodies(text):
+            if len(seeds) >= max_seeds:
+                break
+            by_var_eq: dict[str, dict[int, int]] = {}
+            by_var_arith: dict[str, list[tuple[int, str, int, int]]] = {}
+            by_var_alt_eq: dict[str, list[dict[int, int]]] = {}
+            min_len = 0
+            for m in _GUARD_LEN_RE.finditer(scope_text):
+                val = int(m.group(1), 0)
+                if 1 <= val <= 256:
+                    min_len = max(min_len, val + (1 if "<=" in m.group(0) else 0))
+            for m in _GUARD_MEMCMP_OFF_RE.finditer(scope_text):
+                var = m.group(1)
+                off = int(m.group(2) or "0")
+                lit = m.group(3).encode("latin1")
+                cmp_op = m.group(5)
+                tail = scope_text[m.end() : m.end() + 80]
+                early = bool(_EARLY_RETURN_RE.search(tail))
+                want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+                if want_eq:
+                    eq_map = by_var_eq.setdefault(var, {})
+                    for k, byte in enumerate(lit):
+                        eq_map[off + k] = byte
+            for m in _GUARD_BYTE_EQ_RE.finditer(scope_text):
+                var = m.group(1)
+                idx = int(m.group(2))
+                cmp_op = m.group(3)
+                atom = _parse_c_atom(m.group(4), m.group(5))
+                if atom is None:
                     continue
-                csum = calc(payload)
-                _add(payload + struct.pack(">I", csum))
-                _add(payload + struct.pack("<I", csum))
+                tail = scope_text[m.end() : m.end() + 120]
+                early = bool(_EARLY_RETURN_RE.search(tail))
+                want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+                if want_eq:
+                    by_var_eq.setdefault(var, {})[idx] = atom
+            for m in _GUARD_ARITH_RE.finditer(scope_text):
+                var = m.group(1)
+                i, op, j, cmp_op, target = int(m.group(2)), m.group(3), int(m.group(4)), m.group(5), int(m.group(6), 0)
+                tail = scope_text[m.end() : m.end() + 120]
+                early = bool(_EARLY_RETURN_RE.search(tail))
+                want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+                if want_eq:
+                    by_var_arith.setdefault(var, []).append((i, op, j, target))
+            for m in _GUARD_SHIFT16_RE.finditer(scope_text):
+                var = m.group(1)
+                hi_i, lo_i, cmp_op, target = int(m.group(2)), int(m.group(3)), m.group(4), int(m.group(5), 0)
+                tail = scope_text[m.end() : m.end() + 120]
+                early = bool(_EARLY_RETURN_RE.search(tail))
+                want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+                if want_eq:
+                    eq_map = by_var_eq.setdefault(var, {})
+                    eq_map[hi_i] = (target >> 8) & 0xFF
+                    eq_map[lo_i] = target & 0xFF
+            for m in _GUARD_MULTI_INT_RE.finditer(scope_text):
+                conv, ty, var, off_s, cmp_op, val_s = m.group(1) or "", m.group(2), m.group(3), m.group(4) or "0", m.group(5), m.group(6)
+                tail = scope_text[m.end() : m.end() + 120]
+                early = bool(_EARLY_RETURN_RE.search(tail))
+                want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+                if not want_eq:
+                    continue
+                off = int(off_s)
+                width = 2 if ("16" in ty or "short" in ty) else 4
+                num = int(val_s, 0) & ((1 << (8 * width)) - 1)
+                be_bytes = num.to_bytes(width, "big")
+                le_bytes = num.to_bytes(width, "little")
+                if conv.startswith(("ntoh", "be")):
+                    eq_map = by_var_eq.setdefault(var, {})
+                    for k, byte in enumerate(be_bytes):
+                        eq_map[off + k] = byte
+                elif conv.startswith("le"):
+                    eq_map = by_var_eq.setdefault(var, {})
+                    for k, byte in enumerate(le_bytes):
+                        eq_map[off + k] = byte
+                else:
+                    eq_map = by_var_eq.setdefault(var, {})
+                    for k, byte in enumerate(le_bytes):
+                        eq_map[off + k] = byte
+                    if be_bytes != le_bytes:
+                        by_var_alt_eq.setdefault(var, []).append({off + k: byte for k, byte in enumerate(be_bytes)})
+
+            crc_match = _GUARD_CRC32_RE.search(scope_text)
+            all_vars = sorted(set(by_var_eq) | set(by_var_arith))
+            for var in all_vars:
+                eq_bytes = by_var_eq.get(var, {})
+                arith_eqs = by_var_arith.get(var, [])
+                variants_eq = [eq_bytes, *({**eq_bytes, **alt} for alt in by_var_alt_eq.get(var, ())[:2])]
+                for eq_map in variants_eq:
+                    solved = _solve_byte_constraints(min_len, eq_map, arith_eqs)
+                    if not solved:
+                        continue
+                    _add(solved)
+                    if crc_match:
+                        fn_name = crc_match.group(0).lower()
+                        is_adler = "adler" in fn_name
+                        calc = (lambda b: zlib.adler32(b) & 0xFFFFFFFF) if is_adler else (lambda b: zlib.crc32(b) & 0xFFFFFFFF)
+                        for payload in (solved, solved[:-4] if len(solved) >= 8 else b""):
+                            if not payload:
+                                continue
+                            csum = calc(payload)
+                            _add(payload + struct.pack(">I", csum))
+                            _add(payload + struct.pack("<I", csum))
     return seeds
 
 
 def _symcc_round(state: _TargetState, *, max_seeds: int = 8) -> list[bytes]:
-    """Run SymCC concolic execution on a corpus seed when ``symcc`` is installed on the host."""
+    """Run SymCC concolic execution on untried corpus frontier seeds when ``symcc`` is installed."""
     symcc = shutil.which("symcc")
     if not symcc or state.spec.kind != TargetKind.GIT_BUILD:
         return []
     src_root = Path(state.spec.source_uri)
     if not src_root.is_dir():
         return []
-    seeds = sorted((p for p in state.corpus_dir.iterdir() if p.is_file()), key=lambda p: p.stat().st_size)
-    if not seeds:
+    seeds = sorted((p for p in state.corpus_dir.iterdir() if p.is_file()), key=lambda p: (p.stat().st_size, p.name))
+    untried = [p for p in seeds if p.name not in state.symcc_tried][:3]
+    if not untried:
         return []
     sym_dir = state.work_dir / "symcc"
     out_dir = sym_dir / "out"
     sym_dir.mkdir(exist_ok=True)
     out_dir.mkdir(exist_ok=True)
-    # Only compile single-file C targets cleanly under symcc; skip complex multi-file builds safely.
-    c_files = [p for p in src_root.rglob("*.c") if p.is_file() and not is_cleanroom_excluded(p.relative_to(src_root))]
-    if len(c_files) != 1:
+    c_files = [
+        p
+        for p in sorted(src_root.rglob("*.c"))
+        if p.is_file()
+        and not p.is_symlink()
+        and not is_cleanroom_excluded(p.relative_to(src_root))
+        and not ({"test", "tests", "example", "examples", "fuzz"} & {part.lower() for part in p.relative_to(src_root).parts})
+    ]
+    if not c_files or len(c_files) > 16:
         return []
     sym_bin = sym_dir / "sym_target"
     if not sym_bin.is_file():
-        code, _ = run_group([symcc, str(c_files[0]), "-o", str(sym_bin)], cwd=src_root, timeout=30)
+        includes = [f"-I{src_root / d}" for d in (".", "include", "src") if (src_root / d).is_dir()]
+        code, _ = run_group([symcc, *includes, *(str(p) for p in c_files), "-o", str(sym_bin), "-lm"], cwd=src_root, timeout=45)
         if code != 0 or not sym_bin.is_file():
             return []
-    env = {**os.environ, "SYMCC_OUTPUT_DIR": str(out_dir), "SYMCC_INPUT_FILE": str(seeds[0])}
-    if state.spec.ingress.kind == "file":
-        run_group([str(sym_bin), str(seeds[0])], cwd=sym_dir, env=env, timeout=15)
-    else:
-        run_group(["sh", "-c", f'"{sym_bin}" < "{seeds[0]}"'], cwd=sym_dir, env=env, timeout=15)
     found: list[bytes] = []
-    for cand in sorted(out_dir.iterdir()):
-        if cand.is_file() and len(found) < max_seeds:
-            raw = cand.read_bytes()
-            if raw:
-                found.append(raw)
+    seen_out: set[bytes] = set()
+    for seed in untried:
+        state.symcc_tried.add(seed.name)
+        env = {**os.environ, "SYMCC_OUTPUT_DIR": str(out_dir), "SYMCC_INPUT_FILE": str(seed)}
+        if state.spec.ingress.kind == "file":
+            run_group([str(sym_bin), str(seed)], cwd=sym_dir, env=env, timeout=15)
+        else:
+            run_group([str(sym_bin)], cwd=sym_dir, env=env, timeout=15, log_path=sym_dir / "sym.log", stdin=seed)
+        for cand in sorted(out_dir.iterdir()):
+            if cand.is_file() and len(found) < max_seeds:
+                raw = cand.read_bytes()
+                if raw and raw not in seen_out:
+                    seen_out.add(raw)
+                    found.append(raw)
     return found
 
 
@@ -508,8 +598,17 @@ def _prepare_target(
             state.afl = afl.result() if afl else AflBuild()
     if state.fuzz.binary is not None or state.afl.binary is not None:
         state.costly = CostlyInputs(store, spec.spec_id)
-        barrier = extract_barrier_seeds(source_root, state.tokens, priority_files=state.lead_files) if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir() else []
-        seeds = [spec.benign_baseline or b"ok\n", *barrier, *load_corpus(store, spec.spec_id)]
+        barrier = (
+            extract_barrier_seeds(source_root, state.tokens, priority_files=state.lead_files)
+            if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir()
+            else []
+        )
+        solved_init = (
+            solve_guard_seeds(source_root, priority_files=state.lead_files, max_seeds=12)
+            if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir()
+            else []
+        )
+        seeds = [spec.benign_baseline or b"ok\n", *barrier, *solved_init, *load_corpus(store, spec.spec_id)]
         write_corpus(state.corpus_dir, seeds)
         return state
 
@@ -874,17 +973,11 @@ def run_budgeted_hunt(
             plateau = entry["maxCov"] <= state.best_cov and round_idx > 1
             state.best_cov = max(state.best_cov, entry["maxCov"])
             if (
-                plateau
-                and not state.concolic_ran
+                (plateau or (round_idx == 1 and total_rounds == 1))
                 and (state.fuzz.binary is not None or state.afl.binary is not None)
                 and state.spec.kind == TargetKind.GIT_BUILD
             ):
-                state.concolic_ran = True
-                src_root = Path(state.spec.source_uri)
-                solved_seeds: list[bytes] = []
-                if src_root.is_dir():
-                    solved_seeds.extend(solve_guard_seeds(src_root, priority_files=state.lead_files))
-                solved_seeds.extend(_symcc_round(state))
+                solved_seeds = _symcc_round(state)
                 if solved_seeds:
                     write_corpus(state.corpus_dir, solved_seeds)
                     save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)

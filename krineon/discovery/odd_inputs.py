@@ -131,7 +131,7 @@ def _lines(text: str) -> Iterator[str]:
 
 
 _JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{4,})\.(eyJ[A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]*)(?![A-Za-z0-9_-])")
-_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/_-]{8,4096}={0,2})(?![A-Za-z0-9+/=_-])")
+_B64_RE = re.compile(r"(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{8,4096}={0,2})(?![A-Za-z0-9+/=_-])")
 _PCT_RE = re.compile(r"%[0-9a-fA-F]{2}")
 _BOUNDARY_RE = re.compile(r"(?m)^--([^\r\n]{2,70})\r?$")
 _STRUCT_CHARS = frozenset("{}=/:< ")
@@ -239,9 +239,12 @@ def _nested(text: str, *, _depth: int = 0) -> Iterator[str]:
             continue
         tok = match[1]
         urlsafe = "-" in tok or "_" in tok
-        if not (tok.endswith("=") or len(tok) % 4 == 0 or tok.startswith("eyJ")):
+        # Allow padded base64, multiple-of-4 tokens, AND unpadded base64url tokens (length % 4 in {0, 2, 3}).
+        if len(tok) % 4 == 1:
             continue
-        raw = _b64url_decode(tok) if urlsafe else None
+        if not (tok.endswith("=") or len(tok) % 4 == 0 or urlsafe or tok.startswith(("eyJ", "H4sI", "eJx"))):
+            continue
+        raw = _b64url_decode(tok) if (urlsafe or len(tok) % 4 in {2, 3}) else None
         if raw is None and not urlsafe:
             try:
                 padded = tok + "=" * ((4 - len(tok) % 4) % 4)
@@ -587,24 +590,53 @@ def _cbor_skip(data: bytes, pos: int) -> int | None:
 
 
 def _cbor_variants(data: bytes) -> Iterator[bytes]:
-    if len(data) < 3 or not (0xA1 <= data[0] <= 0xB7):
+    if len(data) < 3 or _cbor_skip(data, 0) != len(data):
         return
-    if _cbor_skip(data, 0) != len(data):
-        return
-    count = data[0] & 0x1F
-    body = data[1:]
-    k_end = _cbor_skip(data, 1)
-    if k_end is None:
-        return
-    first_key = data[1:k_end]
-    # 1. Duplicate first key with conflicting value (COSE / WebAuthn duplicate-key differential)
-    alt_val = b"\x67krineon"
-    if count < 23:
-        yield bytes([0xA0 | (count + 1)]) + body + first_key + alt_val
-    # 2. Indefinite-length CBOR map
-    yield b"\xbf" + body + b"\xff"
-    # 3. Non-canonical 1-byte length header for small map
-    yield bytes([0xB8, count]) + body
+    major, ai = data[0] >> 5, data[0] & 0x1F
+    # CBOR maps: small (0xA1..0xB7) AND 1-byte length maps (0xB8 <count> for >=24 keys)
+    if major == 5 and (1 <= ai <= 23 or ai == 24):
+        if ai <= 23:
+            count, hdr_len = ai, 1
+        else:
+            count, hdr_len = data[1], 2
+        if count < 1 or hdr_len >= len(data):
+            return
+        body = data[hdr_len:]
+        k_end = _cbor_skip(data, hdr_len)
+        if k_end is None:
+            return
+        first_key = data[hdr_len:k_end]
+        alt_val = b"\x67krineon"
+        # 1. Duplicate first key with conflicting value (COSE / WebAuthn duplicate-key differential)
+        if count < 23:
+            yield bytes([0xA0 | (count + 1)]) + body + first_key + alt_val
+        elif count < 255:
+            yield bytes([0xB8, count + 1]) + body + first_key + alt_val
+        # 2. Indefinite-length CBOR map
+        yield b"\xbf" + body + b"\xff"
+        # 3. Non-canonical 1-byte length header for small map
+        if count <= 23:
+            yield bytes([0xB8, count]) + body
+    # CBOR arrays: small (0x81..0x97) AND 1-byte length arrays (0x98 <count>)
+    elif major == 4 and (1 <= ai <= 23 or ai == 24):
+        if ai <= 23:
+            count, hdr_len = ai, 1
+        else:
+            count, hdr_len = data[1], 2
+        if count < 1 or hdr_len >= len(data):
+            return
+        body = data[hdr_len:]
+        el_end = _cbor_skip(data, hdr_len)
+        if el_end is None:
+            return
+        first_el = data[hdr_len:el_end]
+        if count < 23:
+            yield bytes([0x80 | (count + 1)]) + body + first_el
+        elif count < 255:
+            yield bytes([0x98, count + 1]) + body + first_el
+        yield b"\x9f" + body + b"\xff"
+        if count <= 23:
+            yield bytes([0x98, count]) + body
 
 
 def _png_variants(data: bytes) -> Iterator[bytes]:
@@ -692,7 +724,7 @@ def _looks_binary_schema(data: bytes) -> bool:
         parsed = _parse_der_length(data, 1)
         if parsed and parsed[1] + parsed[0] == len(data):
             return True
-    if len(data) >= 3 and 0xA1 <= data[0] <= 0xB7 and _cbor_skip(data, 0) == len(data):
+    if len(data) >= 3 and ((0xA1 <= data[0] <= 0xB8) or (0x81 <= data[0] <= 0x98)) and _cbor_skip(data, 0) == len(data):
         return True
     # Only treat as Protobuf when strict wire parse succeeds AND it has non-printable tag/wire bytes
     if any(b < 0x20 and b not in (9, 10, 13) for b in data) and _parse_protobuf(data) is not None:
@@ -715,7 +747,7 @@ def _binary_variants(data: bytes, *, _depth: int = 0) -> Iterator[bytes]:
         if parsed and parsed[1] + parsed[0] == len(data):
             yield from _asn1_variants(data)
             return
-    if len(data) >= 3 and 0xA1 <= data[0] <= 0xB7 and _cbor_skip(data, 0) == len(data):
+    if len(data) >= 3 and ((0xA1 <= data[0] <= 0xB8) or (0x81 <= data[0] <= 0x98)) and _cbor_skip(data, 0) == len(data):
         yield from _cbor_variants(data)
         return
     if _parse_protobuf(data) is not None:

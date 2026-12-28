@@ -189,25 +189,83 @@ def _norm_route_path(raw: str) -> str:
     return _PARAM_SEG_RE.sub(lambda m: "{" + (m.group(1) or m.group(2) or m.group(3)) + "}", raw)
 
 
-def _extract_openapi_routes(path: Path) -> list[tuple[str, str]]:
-    """Extract ``(METHOD, /path)`` pairs from OpenAPI/Swagger JSON or simple YAML specs."""
+def _resolve_oa_schema(doc: dict[str, Any], schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict):
+        return {}
+    if isinstance(schema.get("$ref"), str) and schema["$ref"].startswith("#/"):
+        cur: Any = doc
+        for part in schema["$ref"][2:].split("/"):
+            cur = cur.get(part) if isinstance(cur, dict) else None
+        if isinstance(cur, dict):
+            return cur
+    return schema
+
+
+def _sample_from_oa_schema(doc: dict[str, Any], schema: Any, depth: int = 0) -> Any:
+    if depth > 2:
+        return "{phase}"
+    sch = _resolve_oa_schema(doc, schema)
+    typ = str(sch.get("type") or "")
+    if typ == "object" or isinstance(sch.get("properties"), dict):
+        props = sch.get("properties") or {}
+        out: dict[str, Any] = {}
+        for k, v in list(props.items())[:8]:
+            vsch = _resolve_oa_schema(doc, v)
+            vtype = str(vsch.get("type") or "string")
+            fmt = str(vsch.get("format") or "")
+            if vtype in {"integer", "number"}:
+                out[k] = 10
+            elif vtype == "boolean":
+                out[k] = True
+            elif vtype == "array":
+                out[k] = ["{phase}"]
+            elif vtype == "object":
+                out[k] = _sample_from_oa_schema(doc, vsch, depth + 1)
+            elif "email" in k.lower() or fmt == "email":
+                out[k] = "{phase}@krineon.test"
+            elif "pass" in k.lower():
+                out[k] = "pw-{phase}"
+            else:
+                out[k] = "{phase}"
+        return out
+    if typ in {"integer", "number"}:
+        return 10
+    if typ == "boolean":
+        return True
+    return "{phase}"
+
+
+def _extract_openapi_routes(path: Path) -> tuple[list[tuple[str, str, dict[str, Any] | None]], bool]:
+    """Extract ``((METHOD, /path, sample_json_body), uses_bearer)`` from OpenAPI/Swagger JSON or YAML."""
     text = path.read_text(encoding="utf-8", errors="replace")[:512 * 1024]
-    routes: list[tuple[str, str]] = []
+    routes: list[tuple[str, str, dict[str, Any] | None]] = []
+    uses_bearer = bool(re.search(r"(?i)\bbearer\b|\bAuthorization\b", text))
     if path.suffix.lower() == ".json":
         try:
             doc = json.loads(text)
         except ValueError:
-            return []
+            return [], False
         paths = doc.get("paths") if isinstance(doc, dict) else None
         if isinstance(paths, dict):
             for rpath, ops in paths.items():
                 if not isinstance(rpath, str) or not isinstance(ops, dict):
                     continue
-                for method in ops:
+                for method, op_obj in ops.items():
                     up = str(method).upper()
-                    if up in _HTTP_METHODS:
-                        routes.append((up, _norm_route_path(rpath)))
-        return routes
+                    if up not in _HTTP_METHODS:
+                        continue
+                    sample: dict[str, Any] | None = None
+                    if isinstance(op_obj, dict):
+                        rb = op_obj.get("requestBody")
+                        if isinstance(rb, dict):
+                            content = rb.get("content") or {}
+                            jmedia = content.get("application/json") if isinstance(content, dict) else None
+                            if isinstance(jmedia, dict) and jmedia.get("schema"):
+                                built = _sample_from_oa_schema(doc, jmedia["schema"])
+                                if isinstance(built, dict) and built:
+                                    sample = built
+                    routes.append((up, _norm_route_path(rpath), sample))
+        return routes, uses_bearer
 
     # Simple line-based OpenAPI YAML extractor (works offline without PyYAML)
     in_paths = False
@@ -235,21 +293,22 @@ def _extract_openapi_routes(path: Path) -> list[tuple[str, str]]:
         elif cur_path and path_indent is not None and indent > path_indent:
             m = re.match(r"^(get|post|put|patch|delete)\s*:", stripped, re.IGNORECASE)
             if m:
-                routes.append((m.group(1).upper(), cur_path))
-    return routes
+                routes.append((m.group(1).upper(), cur_path, None))
+    return routes, uses_bearer
 
 
 def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str, Any]]:
     """Synthesize candidate multi-step HTTP flows automatically from OpenAPI specs or source routes."""
     root = source_root.expanduser().resolve()
-    routes: list[tuple[str, str, str]] = []  # (method, path, origin)
+    routes: list[tuple[str, str, str, dict[str, Any] | None]] = []  # (method, path, origin, sample_body)
     seen_routes: set[tuple[str, str]] = set()
+    uses_bearer = False
 
-    def _add_route(method: str, rpath: str, origin: str) -> None:
+    def _add_route(method: str, rpath: str, origin: str, sample: dict[str, Any] | None = None) -> None:
         key = (method.upper(), _norm_route_path(rpath))
         if key[0] in _HTTP_METHODS and key[1].startswith("/") and key not in seen_routes:
             seen_routes.add(key)
-            routes.append((key[0], key[1], origin))
+            routes.append((key[0], key[1], origin, sample))
 
     for file in sorted(root.rglob("*")):
         if not file.is_file() or file.is_symlink():
@@ -259,8 +318,10 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
             continue
         lname = file.name.lower()
         if lname in {"openapi.json", "swagger.json", "openapi.yaml", "openapi.yml", "swagger.yaml", "swagger.yml"}:
-            for m, p in _extract_openapi_routes(file):
-                _add_route(m, p, rel)
+            oa_routes, oa_bearer = _extract_openapi_routes(file)
+            uses_bearer |= oa_bearer
+            for m, p, sample in oa_routes:
+                _add_route(m, p, rel, sample)
             continue
         if file.suffix.lower() not in {".js", ".ts", ".jsx", ".tsx", ".mjs", ".py", ".go", ".java", ".kt", ".rb", ".rs"}:
             continue
@@ -268,6 +329,8 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
             text = file.read_text(encoding="utf-8", errors="replace")[:262144]
         except OSError:
             continue
+        if re.search(r"(?i)Authorization|Bearer\s", text):
+            uses_bearer = True
         for pat in (_EXPRESS_ROUTE_RE, _PY_ROUTE_RE, _SPRING_ROUTE_RE):
             for match in pat.finditer(text):
                 _add_route(match.group(1), match.group(2), rel)
@@ -278,76 +341,94 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
             meth = match.group(1) or ("POST" if "POST" in match.group(0) else "GET")
             _add_route(meth, match.group(2), rel)
 
-    auth_route = next(((m, p) for m, p, _ in routes if m == "POST" and _AUTH_PATH_RE.search(p)), None)
-    triggers = [
-        {"name": f"trigger {p}", "method": m, "path": p}
-        for m, p, _ in routes
-        if m in {"POST", "PUT"} and _TRIGGER_PATH_RE.search(p) and not _PARAM_SEG_RE.search(p)
-    ][:3]
-    consumers = [
-        {"name": f"consume {p}", "method": "GET", "path": p}
-        for m, p, _ in routes
-        if m == "GET" and _CONSUMER_PATH_RE.search(p) and not _PARAM_SEG_RE.search(p)
-    ][:3]
+    auth_entry = next(((m, p, sample) for m, p, _, sample in routes if m == "POST" and _AUTH_PATH_RE.search(p)), None)
+    auth_route = (auth_entry[0], auth_entry[1]) if auth_entry else None
+    auth_headers = {"Authorization": "Bearer {token}"} if (auth_route is not None or uses_bearer) else {}
+
+    def _route_params(p: str) -> set[str]:
+        return set(re.findall(r"\{([A-Za-z_]\w*)\}", p))
 
     # Group non-auth/non-trigger routes by collection prefix (e.g. /api/docs and /api/docs/{id})
-    groups: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-    for m, p, origin in routes:
+    groups: dict[str, list[tuple[str, str, str, dict[str, Any] | None]]] = defaultdict(list)
+    for m, p, origin, sample in routes:
         if auth_route and (m, p) == auth_route:
             continue
         if _TRIGGER_PATH_RE.search(p) or p in {"/", "/health", "/healthz", "/ready", "/metrics"}:
             continue
         base = re.sub(r"/\{[^}]+\}.*$", "", p) or p
-        groups[base].append((m, p, origin))
+        groups[base].append((m, p, origin, sample))
 
     flows: list[dict[str, Any]] = []
     for base, items in sorted(groups.items()):
         if len(flows) >= max_flows:
             break
         steps: list[dict[str, Any]] = []
-        if auth_route is not None:
+        if auth_entry is not None:
+            auth_body = auth_entry[2] or {"user": "{phase}", "username": "{phase}", "email": "{phase}@krineon.test", "password": "pw-{phase}"}
             steps.append(
                 {
                     "name": "authenticate",
-                    "method": auth_route[0],
-                    "path": auth_route[1],
-                    "json": {"user": "{phase}", "username": "{phase}", "email": "{phase}@krineon.test", "password": "pw-{phase}"},
+                    "method": auth_entry[0],
+                    "path": auth_entry[1],
+                    "json": auth_body,
                     "capture": {"token": r'"(?:token|access_token|jwt)"\s*:\s*"([^"]+)"'},
                 }
             )
-        create = next(((m, p) for m, p, _ in items if m == "POST" and "{" not in p), None)
-        item_read = next(((m, p) for m, p, _ in items if m == "GET" and "{" in p), None)
-        list_read = next(((m, p) for m, p, _ in items if m == "GET" and "{" not in p), None)
-        item_write = next(((m, p) for m, p, _ in items if m in {"PATCH", "PUT", "DELETE"} and "{" in p), None)
+        create = next(((m, p, sample) for m, p, _, sample in items if m == "POST" and "{" not in p), None)
+        item_read = next(((m, p) for m, p, _, _ in items if m == "GET" and "{" in p), None)
+        list_read = next(((m, p) for m, p, _, _ in items if m == "GET" and "{" not in p), None)
+        item_write = next(((m, p, sample) for m, p, _, sample in items if m in {"PATCH", "PUT", "DELETE"} and "{" in p), None)
 
         param_name = "id"
-        for cand in (item_read, item_write):
-            if cand and (pm := re.search(r"\{([A-Za-z_]\w*)\}", cand[1])):
+        for cand_p in (item_read[1] if item_read else "", item_write[1] if item_write else ""):
+            if cand_p and (pm := re.search(r"\{([A-Za-z_]\w*)\}", cand_p)):
                 param_name = pm.group(1)
                 break
 
+        def _with_auth(step: dict[str, Any]) -> dict[str, Any]:
+            if auth_headers:
+                return {**step, "headers": dict(auth_headers)}
+            return step
+
         if create is not None:
+            create_body = create[2] or {"name": "{phase}", "title": "{phase}", "content": "{phase}"}
             steps.append(
-                {
-                    "name": f"create {base.strip('/') or 'item'}",
-                    "method": create[0],
-                    "path": create[1],
-                    "json": {"name": "{phase}", "title": "{phase}", "content": "{phase}"},
-                    "capture": {param_name: rf'"(?:{re.escape(param_name)}|id)"\s*:\s*"?([A-Za-z0-9_-]+)"?'},
-                }
+                _with_auth(
+                    {
+                        "name": f"create {base.strip('/') or 'item'}",
+                        "method": create[0],
+                        "path": create[1],
+                        "json": create_body,
+                        "capture": {param_name: rf'"(?:{re.escape(param_name)}|id)"\s*:\s*"?([A-Za-z0-9_-]+)"?'},
+                    }
+                )
             )
         if item_read is not None and create is not None:
-            steps.append({"name": f"read {base.strip('/') or 'item'}", "method": "GET", "path": item_read[1]})
+            steps.append(_with_auth({"name": f"read {base.strip('/') or 'item'}", "method": "GET", "path": item_read[1]}))
         elif list_read is not None:
-            steps.append({"name": f"list {base.strip('/') or 'items'}", "method": "GET", "path": list_read[1]})
+            steps.append(_with_auth({"name": f"list {base.strip('/') or 'items'}", "method": "GET", "path": list_read[1]}))
         if item_write is not None and create is not None:
-            wstep: dict[str, Any] = {"name": f"{item_write[0].lower()} {base.strip('/') or 'item'}", "method": item_write[0], "path": item_write[1]}
+            wstep: dict[str, Any] = _with_auth(
+                {"name": f"{item_write[0].lower()} {base.strip('/') or 'item'}", "method": item_write[0], "path": item_write[1]}
+            )
             if item_write[0] in {"PATCH", "PUT"}:
-                wstep["json"] = {"name": "{phase}-updated"}
+                wstep["json"] = item_write[2] or {"name": "{phase}-updated"}
             steps.append(wstep)
 
         if len(steps) < 2:
             continue
+        captured_params = {param_name} if create is not None else set()
+        # Include both unparameterized AND captured-parameter triggers/consumers (e.g. /projects/{id}/export)
+        triggers = [
+            _with_auth({"name": f"trigger {p}", "method": m, "path": p})
+            for m, p, _, _ in routes
+            if m in {"POST", "PUT"} and _TRIGGER_PATH_RE.search(p) and _route_params(p) <= captured_params
+        ][:3]
+        consumers = [
+            _with_auth({"name": f"consume {p}", "method": "GET", "path": p})
+            for m, p, _, _ in routes
+            if m == "GET" and _CONSUMER_PATH_RE.search(p) and _route_params(p) <= captured_params
+        ][:3]
         flow_doc: dict[str, Any] = {
             "name": f"auto:{base}",
             "source": items[0][2],
@@ -409,7 +490,13 @@ def explore_flow(
 
         lent: dict[int, bool] = {}  # step -> True to ask with the first visitor's IDs, False with made-up ones
 
-        def _visits(orders: list[Order], swap: tuple[int, str] | None = None, together: str = "", spread: float = 0.0) -> list[_Visit]:
+        def _visits(
+            orders: list[Order],
+            swap: tuple[int, str] | None = None,
+            together: str = "",
+            spread: float = 0.0,
+            pause_between: float = 0.0,
+        ) -> list[_Visit]:
             """Let one visitor after another send ``orders`` to one server. ``swap`` sends a step as another user.
 
             With ``together`` they come at the same moment: "step" keeps them in step, "stagger" one step apart.
@@ -423,6 +510,12 @@ def explore_flow(
 
                     def _send(step: dict[str, Any], tokens: dict[str, str], cookies: dict[str, str]) -> HttpReply:
                         extra = {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())} if cookies else {}
+                        # Drop synthesized auth headers referencing an uncaptured {token} (cookie-only targets).
+                        if isinstance(step.get("headers"), dict) and "{token}" not in tokens:
+                            cleaned_hdrs = {
+                                hk: hv for hk, hv in step["headers"].items() if "{token}" not in str(hv)
+                            }
+                            step = {**step, "headers": cleaned_hdrs}
                         method, _, raw = build_request(step, tokens, host="127.0.0.1", extra_headers=extra)
                         return exchange(server.connect, raw, method=method, timeout=5)
 
@@ -470,7 +563,9 @@ def explore_flow(
                             session.receive(rules[i], actor, reply, seconds)
 
                     if not together:
-                        for session, order in zip(sessions, orders):
+                        for v_pos, (session, order) in enumerate(zip(sessions, orders)):
+                            if pause_between > 0 and v_pos == 1:
+                                time.sleep(pause_between)
                             for item in order:
                                 _round([(session, i) for i in (item if isinstance(item, tuple) else (item,))])
                     else:
@@ -751,8 +846,9 @@ def explore_flow(
                                 detail = [f"HTTP {happy[i].status} -> {reply.status}"] if reply.status != happy[i].status else diffs or ["a different answer"]
                                 seen_corrupt.add(i)
                                 concurrent_corrupt.append((i, detail))
-        # Second-order stored-payload probing: Visitor 1 plants {phase} via Surface A,
-        # optional background triggers run, and another visitor/stranger reads Surface B consumers.
+        # Second-order stored-payload probing with bounded async retry/backoff:
+        # Visitor 1 plants {phase} via Surface A, optional background triggers run, and
+        # another visitor/stranger polls Surface B consumers (supporting async worker settle delays).
         second_order_leaks: list[tuple[dict[str, Any], str, str]] = []  # (consumer_step, who, mark)
         if consumers and sends_phase:
             trig_indices: list[int] = []
@@ -764,8 +860,13 @@ def explore_flow(
             cons_specs: list[tuple[dict[str, Any], int, int]] = []
             for cstep in consumers:
                 clean_c = {k: v for k, v in cstep.items() if k not in {"as", "capture"}}
-                # Stranger copy
-                steps.append(dict(clean_c))
+                # Stranger copy (strip auth headers)
+                stranger_c = dict(clean_c)
+                if isinstance(stranger_c.get("headers"), dict):
+                    stranger_c["headers"] = {
+                        k: v for k, v in stranger_c["headers"].items() if k.lower() not in {"cookie", "authorization"} and not _AUTH_HEADER_RE.search(k)
+                    }
+                steps.append(stranger_c)
                 actors.append("\0stranger")
                 rules.append(())
                 s_idx = len(steps) - 1
@@ -775,6 +876,10 @@ def explore_flow(
                 rules.append(())
                 v_idx = len(steps) - 1
                 cons_specs.append((cstep, s_idx, v_idx))
+                # If consumer references a captured ID (e.g. /projects/{id}/export), lend Visitor 1's IDs!
+                if _names_any(clean_c, given):
+                    lent[s_idx] = True
+                    lent[v_idx] = True
             plant_order = (*full, *trig_indices)
             stranger_order = tuple(s_idx for _, s_idx, _ in cons_specs)
             v2_login = tuple(sorted(login_steps)) if separate else ()
@@ -782,13 +887,93 @@ def explore_flow(
             so_orders: list[tuple[str, Order, int]] = [("a visitor without a login", stranger_order, 0)]
             if separate:
                 so_orders.append(("the next visitor", v2_order, len(v2_login)))
+            settle_sec = max(0.0, min(1.0, float(flow.get("consumerWaitMs") or 0) / 1000.0))
             for who, cons_order, offset in so_orders:
-                one, two, three = _visits([plant_order, cons_order, full])
-                personal = {v for v in one.captured - three.captured if v and len(v) >= _MIN_MARKER}
-                marks = personal | {one.phase}
-                for (cstep, _, _), reply in zip(cons_specs, two.replies[offset:]):
-                    if mark := next((m for m in sorted(marks) if m in reply.text), None):
-                        second_order_leaks.append((cstep, who, mark))
+                # Poll once immediately, then with short backoff if an async background worker settles slowly.
+                found_for_who = False
+                for wait_s in ((settle_sec,) if settle_sec > 0 else (0.0, 0.12, 0.28)):
+                    one, two, three = _visits([plant_order, cons_order, full], pause_between=wait_s)
+                    personal = {v for v in one.captured - three.captured if v and len(v) >= _MIN_MARKER}
+                    marks = personal | {one.phase}
+                    for (cstep, _, _), reply in zip(cons_specs, two.replies[offset:]):
+                        if mark := next((m for m in sorted(marks) if m in reply.text), None):
+                            second_order_leaks.append((cstep, who, mark))
+                            found_for_who = True
+                    if found_for_who:
+                        break
+
+        # Cross-step conservation & non-negative state invariant checks (e.g., sum of balances across concurrent transfers)
+        invariant_violations: list[tuple[str, str, list[str], dict[str, Any] | None]] = []
+        invariants_cfg = flow.get("invariants") or []
+        if isinstance(invariants_cfg, list):
+            for inv in invariants_cfg[:4]:
+                if not isinstance(inv, dict):
+                    continue
+                inv_name = str(inv.get("name") or "conservation")
+                inv_mode = str(inv.get("mode") or "conserved")
+                read_steps = inv.get("reads") or []
+                action_steps = inv.get("concurrent") or []
+                field_pat = str(inv.get("pattern") or r'"(?:balance|credit|amount|total|quantity)"\s*:\s*(-?\d+(?:\.\d+)?)')
+                if not isinstance(read_steps, list) or not read_steps or not isinstance(action_steps, list) or len(action_steps) < 2:
+                    continue
+                # Materialize invariant read & action steps into `steps`
+                inv_read_idx: list[int] = []
+                for rs in read_steps[:4]:
+                    steps.append({k: v for k, v in rs.items() if k not in {"capture"}})
+                    actors.append(str(rs.get("as") or ""))
+                    rules.append(())
+                    inv_read_idx.append(len(steps) - 1)
+                inv_act_idx: list[int] = []
+                for ac in action_steps[:8]:
+                    steps.append({k: v for k, v in ac.items() if k not in {"capture"}})
+                    actors.append(str(ac.get("as") or ""))
+                    rules.append(())
+                    inv_act_idx.append(len(steps) - 1)
+
+                def _extract_nums(visit_replies: list[_Reply]) -> list[float]:
+                    vals: list[float] = []
+                    for rep in visit_replies:
+                        for num_s in re.findall(field_pat, rep.text):
+                            try:
+                                vals.append(float(num_s))
+                            except ValueError:
+                                pass
+                    return vals
+
+                serial_order: Order = (*full, *inv_act_idx, *inv_read_idx)
+                conc_order: Order = (*full, tuple(inv_act_idx), *inv_read_idx)
+                ref_visit = _visits([serial_order])[0]
+                ref_nums = _extract_nums(ref_visit.replies[-len(inv_read_idx) :])
+                if not ref_nums:
+                    continue
+                ref_sum = round(sum(ref_nums), 6)
+                for _ in range(4):
+                    c_visit = _visits([conc_order])[0]
+                    c_nums = _extract_nums(c_visit.replies[-len(inv_read_idx) :])
+                    if not c_nums:
+                        continue
+                    c_sum = round(sum(c_nums), 6)
+                    broken_conserved = inv_mode == "conserved" and abs(c_sum - ref_sum) > 1e-6
+                    broken_nonneg = inv_mode == "non-negative" and any(v < 0 for v in c_nums)
+                    if broken_conserved or broken_nonneg:
+                        detail = (
+                            f"sum drifted from serial {ref_sum} to concurrent {c_sum} ({ref_nums} -> {c_nums})"
+                            if broken_conserved
+                            else f"negative state observed under concurrency: {c_nums}"
+                        )
+                        iw = (
+                            {
+                                "interferenceCheck": {
+                                    "setupSteps": [{k: v for k, v in steps[idx].items() if k not in {"name", "optional"}} for idx in full],
+                                    "concurrentSteps": [{k: v for k, v in ac.items() if k not in {"name", "optional"}} for ac in action_steps[:8]],
+                                    "observeSteps": [{k: v for k, v in rs.items() if k not in {"name", "optional"}} for rs in read_steps[:4]],
+                                }
+                            }
+                            if sends_phase
+                            else None
+                        )
+                        invariant_violations.append((inv_name, detail, [f"serial={ref_sum}", f"concurrent={c_sum}"], iw))
+                        break
 
         parts = ["a stranger"] if any(who.startswith("a visitor") for who, *_ in tests) else []
         parts += ["a second visitor", f"{_VISITORS} visitors at once"] if separate else []
@@ -987,6 +1172,12 @@ def explore_flow(
             oracleId="web-state-leak",
             witness={"leakCheck": {"victimSteps": victim_so, "attackerSteps": att_so, "concurrent": False}},
         )
+    for inv_name, detail, diffs, iw in invariant_violations:
+        summary = f"state invariant '{inv_name}' violated under concurrency ({detail})"
+        _finding("invariant-violated", f"inv:{inv_name}", summary, list(steps[: len(listed)]), list(names[: len(listed)]), 90)
+        findings[-1]["differences"] = diffs
+        if iw is not None:
+            findings[-1].update(oracleId="web-interference", witness=iw)
     return {
         "stage": "explore-flow",
         "specId": spec_id,
@@ -997,6 +1188,7 @@ def explore_flow(
         "raced": {names[i]: count for i, count in accepted.items()},
         "overlapsChecked": min(wanted, len(checks)),
         "secondOrderChecked": len(consumers),
+        "invariantsChecked": len(flow.get("invariants") or []),
         "leakCheck": leak_check,
         "findings": findings,
     }

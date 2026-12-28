@@ -24,10 +24,12 @@ from krineon.benchmarks.logic_cases import (
     run_chain_case,
     run_deep_hierarchy_case,
     run_nested_encoding_case,
+    run_oom_rollback_uaf_case,
     run_parent_child_uaf_case,
     run_parser_case,
     run_passed_parent_idor_case,
     run_race_case,
+    run_return_taint_and_protocol_case,
     run_russian_doll_codec_case,
     run_sequence_case,
     run_sql_and_protobuf_case,
@@ -482,12 +484,14 @@ def run_blind_benchmark(*, budget_seconds: float = 8.0) -> dict[str, Any]:
                 pool.submit(run_passed_parent_idor_case, root),
                 pool.submit(run_russian_doll_codec_case, root, budget_seconds=budget_seconds),
                 pool.submit(run_sql_and_protobuf_case, root, budget_seconds=budget_seconds),
+                pool.submit(run_return_taint_and_protocol_case, root),
             ]
             cases = [job.result() for job in jobs]
         # Fuzzing and race cases run on a quiet machine so short budgets are not starved by sibling fuzzers.
         cases.insert(0, _run_native_multifile_case(root, budget_seconds=budget_seconds))
         cases.append(run_sequence_case(root, budget_seconds=budget_seconds))
         cases.append(run_parent_child_uaf_case(root, budget_seconds=budget_seconds))
+        cases.append(run_oom_rollback_uaf_case(root, budget_seconds=budget_seconds))
         cases.append(run_race_case(root))
 
     total_confirmed = sum(int(c.get("confirmedStockIngress", 0)) for c in cases)

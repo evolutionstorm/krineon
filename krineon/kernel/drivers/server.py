@@ -390,6 +390,19 @@ def _tcp_exchange(
 def execute_tcp_server(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:
     """Run one witness or multi-turn TCP script against a disposable tcp-server target."""
     spec, session = request.target_spec, request.session
+    attempts = 1 if (session is not None or limits is not None) else 4
+    for attempt in range(attempts):
+        try:
+            return _execute_tcp_server_once(request, limits=limits)
+        except SandboxUnavailableError as exc:
+            if "Address already in use" not in str(exc) or attempt + 1 >= attempts:
+                raise
+            time.sleep(0.05)
+    raise AssertionError("unreachable")
+
+
+def _execute_tcp_server_once(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:
+    spec, session = request.target_spec, request.session
     with contextlib.nullcontext(session_server(request, limits)) if session else running_server(request, limits) as server:
         if session:
             server.before = session.begin_step()
@@ -468,6 +481,18 @@ def execute_http_server(request: ExecutionRequest, *, limits: ContainerLimits | 
 
     The server is fresh, except in a chain that shares its workspace: there it stays up between steps.
     """
+    attempts = 1 if (request.session is not None or limits is not None) else 4
+    for attempt in range(attempts):
+        try:
+            return _execute_http_server_once(request, limits=limits)
+        except SandboxUnavailableError as exc:
+            if "Address already in use" not in str(exc) or attempt + 1 >= attempts:
+                raise
+            time.sleep(0.05)
+    raise AssertionError("unreachable")
+
+
+def _execute_http_server_once(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:
     spec, session = request.target_spec, request.session
     with contextlib.nullcontext(session_server(request, limits)) if session else running_server(request, limits) as server:
         if session:

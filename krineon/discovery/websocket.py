@@ -7,16 +7,24 @@ Migrated from ``scripts/web_websocket_broker.py`` with zero imports from legacy
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import socket
 import ssl
 import struct
+import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from krineon.discovery.semantic import _record_lead
+from krineon.kernel import ExecutionRequest, ProofKernel, TargetKind
+from krineon.kernel.drivers.base import SandboxUnavailableError
+from krineon.kernel.drivers.server import running_server
 from krineon.kernel.drivers.web_broker import (
     PrincipalVault,
     WebScopeContract,
@@ -341,4 +349,217 @@ def exchange_concurrent_frames(
         "connections": count,
         "framesPerConnection": len(frames),
         "results": results,
+    }
+
+
+def _ws_probe_raw(connect: Any, path: str, raw_frames: list[bytes], *, timeout: float = 3.0) -> tuple[str, bytes]:
+    """Perform a raw WebSocket upgrade on ``connect()``, send ``raw_frames``, and observe reply."""
+    try:
+        sock = connect(timeout)
+    except OSError:
+        return "reject", b""
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        head_buf = bytearray()
+        while b"\r\n\r\n" not in head_buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return "reject", b""
+            head_buf.extend(chunk)
+        head, rest = bytes(head_buf).split(b"\r\n\r\n", 1)
+        if b"101" not in head.splitlines()[0]:
+            return "reject", head[:128]
+        for frame in raw_frames:
+            try:
+                sock.sendall(frame)
+            except OSError:
+                break
+        pending = bytearray(rest)
+        sock.settimeout(timeout)
+        try:
+            reply_raw = read_frame(sock, 65536, pending)
+            decoded = decode_ws_frame(reply_raw)
+            if decoded["opcode"] == 0x8:
+                return "close", decoded["payload"]
+            return "accept", decoded["payload"]
+        except (WebSocketDiscoveryError, socket.timeout, OSError):
+            return "reject", b""
+    finally:
+        sock.close()
+
+
+def _h2_probe_raw(connect: Any, wire: bytes, *, timeout: float = 3.0) -> tuple[str, bytes]:
+    """Send raw HTTP/2 client preface + frames on ``connect()`` and observe the terminal response frame."""
+    try:
+        sock = connect(timeout)
+    except OSError:
+        return "reject", b""
+    try:
+        sock.sendall(wire)
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        off = 0
+        last_frame: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            while len(buf) - off < 9 and time.monotonic() < deadline:
+                sock.settimeout(max(0.05, deadline - time.monotonic()))
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    chunk = b""
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if len(buf) - off < 9:
+                break
+            f = decode_h2_frame(bytes(buf[off:]))
+            need = off + 9 + f["length"]
+            while len(buf) < need and time.monotonic() < deadline:
+                sock.settimeout(max(0.05, deadline - time.monotonic()))
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    chunk = b""
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if len(buf) < need:
+                break
+            f = decode_h2_frame(bytes(buf[off:]))
+            last_frame = f
+            off = need
+            if f["type"] in {0x1, 0x0, 0x3, 0x7}:  # HEADERS, DATA, RST_STREAM, GOAWAY
+                break
+        if last_frame is None:
+            return "reject", b""
+        if last_frame["type"] in {0x3, 0x7}:  # RST_STREAM / GOAWAY
+            return "reject", last_frame["payload"][:64]
+        return "accept", last_frame["payload"][:256]
+    except OSError:
+        return "reject", b""
+    finally:
+        sock.close()
+
+
+def probe_protocol_differentials(
+    store: Any,
+    kernel: ProofKernel,
+    spec_ids: list[str],
+    *,
+    protocol: str = "ws",
+    path: str = "/ws",
+    payload: bytes = b'{"role":"user"}',
+) -> dict[str, Any]:
+    """Run automated WebSocket or HTTP/2 frame-smuggling differential probes across 2+ server targets."""
+    if protocol not in {"ws", "h2"}:
+        raise KernelError("protocol must be 'ws' or 'h2'")
+    if len(spec_ids) < 2:
+        raise KernelError("protocol differential requires at least two --spec-id targets")
+    specs = [kernel.registry.get(sid) for sid in spec_ids]
+    for s in specs:
+        if s.kind != TargetKind.GIT_BUILD or s.ingress.kind not in {"http-server", "tcp-server"}:
+            raise KernelError(f"{s.spec_id}: protocol differential requires git-build http-server or tcp-server targets")
+
+    if protocol == "ws":
+        mask = b"\x11\x22\x33\x44"
+        cases: list[tuple[str, Any]] = [
+            ("ws-baseline", [encode_ws_frame(payload, mask=mask)]),
+            ("ws-fragmented", encode_ws_fragments(payload, chunk_size=4, mask=mask)),
+            ("ws-interleaved-ping", encode_ws_fragments(payload, chunk_size=4, mask=mask, interleave_ping=b"kr")),
+            ("ws-rsv1-set", [encode_ws_frame(payload, mask=mask, rsv=0x4)]),
+            ("ws-unmasked-client", [encode_ws_frame(payload, mask=None)]),
+        ]
+    else:
+        settings = encode_h2_frame(0x4, b"", flags=0, stream_id=0)
+        # Minimal literal HPACK-like block (GET /) + non-canonical variants
+        base_hdr = b"\x82\x86\x84\x41\x09127.0.0.1"
+        cases = [
+            ("h2-baseline", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x1, base_hdr, flags=0x5, stream_id=1)),
+            ("h2-continuation-split", H2_CLIENT_PREFACE + settings + encode_h2_continuation_split(base_hdr, stream_id=1, chunk_size=4)),
+            ("h2-stream0-headers", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x1, base_hdr, flags=0x5, stream_id=0)),
+            ("h2-unclosed-continuation", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x1, base_hdr[:4], flags=0x0, stream_id=1) + encode_h2_frame(0x9, base_hdr[4:], flags=0x0, stream_id=1)),
+        ]
+
+    disagreements: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="krineon-proto-diff-") as tmp, contextlib.ExitStack() as stack:
+        root = Path(tmp)
+        servers = []
+        for idx, spec in enumerate(specs):
+            src, out = root / f"src{idx}", root / f"out{idx}"
+            kernel._materialize_source(spec, src)
+            binary = kernel._run_build(spec, src, out)
+            req = ExecutionRequest(spec, src, binary, b"{}", hashlib.sha256(spec.spec_id.encode()).hexdigest()[:32])
+            srv = None
+            last_err = ""
+            for attempt in range(4):
+                attempt_stack = contextlib.ExitStack()
+                candidate = attempt_stack.enter_context(running_server(req))
+                deadline = time.monotonic() + 15.0
+                ready = False
+                while time.monotonic() < deadline and candidate.alive():
+                    try:
+                        s = candidate.connect(0.3)
+                        s.close()
+                        ready = True
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                if ready:
+                    stack.push(attempt_stack.pop_all())
+                    srv = candidate
+                    break
+                last_err = candidate.log().decode("utf-8", "replace")[-300:]
+                attempt_stack.close()
+                if "Address already in use" not in last_err or attempt + 1 >= 4:
+                    raise SandboxUnavailableError(f"protocol differential target {spec.spec_id} did not start: {last_err}")
+                time.sleep(0.05)
+            assert srv is not None
+            servers.append(srv)
+
+        for case_name, wire in cases:
+            outcomes = [
+                _ws_probe_raw(srv.connect, path, wire) if protocol == "ws" else _h2_probe_raw(srv.connect, wire)
+                for srv in servers
+            ]
+            statuses = [st for st, _ in outcomes]
+            bodies = [bd for _, bd in outcomes]
+            if len(set(statuses)) > 1 or (len(set(bodies)) > 1 and all(st == "accept" for st in statuses)):
+                rule_id = "ws-frame-differential" if protocol == "ws" else "h2-frame-differential"
+                summary = f"{case_name}: targets disagree ({', '.join(f'{s.spec_id}={st}' for s, st in zip(specs, statuses))})"
+                blob = b"".join(wire) if isinstance(wire, list) else wire
+                node_id = _record_lead(
+                    store,
+                    rule_id,
+                    f"{':'.join(spec_ids)}:{case_name}",
+                    {
+                        "ruleId": rule_id,
+                        "case": case_name,
+                        "protocol": protocol,
+                        "specIds": list(spec_ids),
+                        "outcomes": {s.spec_id: {"status": st, "payload": bd.decode("utf-8", "replace")[:200]} for s, (st, bd) in zip(specs, outcomes)},
+                        "summary": summary,
+                        "priority": 80,
+                    },
+                    blob,
+                )
+                disagreements.append(
+                    {
+                        "nodeId": node_id,
+                        "ruleId": rule_id,
+                        "case": case_name,
+                        "outcomes": {s.spec_id: st for s, st in zip(specs, statuses)},
+                        "summary": summary,
+                    }
+                )
+    return {
+        "stage": "differential",
+        "protocol": protocol,
+        "specIds": list(spec_ids),
+        "casesProbed": len(cases),
+        "disagreements": disagreements,
     }

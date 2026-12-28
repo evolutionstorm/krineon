@@ -266,13 +266,32 @@ class _LiveHttpTarget:
     def _ensure(self) -> RunningServer:
         if self._server is not None and self._server.alive():
             return self._server
-        self._stack.close()
-        self._stack = contextlib.ExitStack()
-        req = ExecutionRequest(self.spec, self.src, self.binary, b"{}", hashlib.sha256(self.spec.spec_id.encode()).hexdigest()[:32])
-        srv = self._stack.enter_context(running_server(req))
-        wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, self.spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
-        self._server = srv
-        return srv
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            self._stack.close()
+            self._stack = contextlib.ExitStack()
+            req = ExecutionRequest(
+                self.spec,
+                self.src,
+                self.binary,
+                b"{}",
+                hashlib.sha256(f"{self.spec.spec_id}:{attempt}:{time.monotonic_ns()}".encode()).hexdigest()[:32],
+            )
+            try:
+                srv = self._stack.enter_context(running_server(req))
+                wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, self.spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
+                self._server = srv
+                return srv
+            except Exception as exc:
+                last_exc = exc
+                self._stack.close()
+                self._stack = contextlib.ExitStack()
+                if attempt < 3 and "Address already in use" in str(exc):
+                    time.sleep(0.05)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def observe(self, data: bytes, *, fresh: bool = False) -> _Outcome:
         method, wire = _to_http_wire(data)

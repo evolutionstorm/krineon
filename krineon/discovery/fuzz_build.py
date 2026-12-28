@@ -86,6 +86,7 @@ static void kr_unwind(void) {
 }
 
 extern "C" {
+void krineon_disarm_faults(void) __attribute__((weak));
 #ifdef KRINEON_WRAP
 int __real_main(int, char **, char **);
 [[noreturn]] void __real_exit(int);
@@ -152,6 +153,7 @@ static int kr_stdin_fd(const uint8_t *data, size_t size) {
 
 /* Undo what the target would normally lose at process exit. */
 static void kr_cleanup(void) {
+    if (krineon_disarm_faults) krineon_disarm_faults();
     int null_fd = open("/dev/null", O_RDONLY);
     if (null_fd >= 0) {
         dup2(null_fd, STDIN_FILENO);
@@ -343,9 +345,11 @@ def _find_fuzzer_runtime(clang: str) -> Path | None:
 
 
 def _sanitizer_flags(spec: TargetSpec, oracle_id: OracleId) -> list[str]:
+    declared = " ".join([*spec.build_command, *map(str, dict(spec.metadata.get("buildEnv") or {}).values())])
+    if "KRINEON_FAULT_INJECT" in declared:
+        return []
     if oracle_id == OracleId.UBSAN_FAULT:
         return ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
-    declared = " ".join([*spec.build_command, *map(str, dict(spec.metadata.get("buildEnv") or {}).values())])
     # ASan cannot be combined with MSan / TSan: honor the sanitizer the target pins.
     if re.search(r"-fsanitize=\S*\b(?:memory|thread)\b", declared):
         return []

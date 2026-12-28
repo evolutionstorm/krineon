@@ -14,6 +14,7 @@ framework default or a differently named helper is not seen. Only the Proof Kern
 from __future__ import annotations
 
 import ast
+import json
 import math
 import multiprocessing
 import re
@@ -697,10 +698,12 @@ def _call_paths(start: list[Caller], sink: str, callers: dict[int, list[Caller]]
     return paths, bool(stack)
 
 
-def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", max_leads: int = 25) -> dict[str, Any]:
+def compare_paths(
+    store: CampaignStore, files: list[_File], *, sink: str = "", max_leads: int = 25, source_root: Path | None = None
+) -> dict[str, Any]:
     """Report call paths into a sensitive function that skip a check its other paths make."""
     graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
-    graph.inject_edges(_cpg_edges_from_store(store))
+    graph.inject_edges(_cpg_edges_from_store(store, source_root))
     file_checks: dict[str, set[str]] = {}
     for file in files:  # router.use(requireAuth) covers the whole file
         used = re.findall(r"\.use\(([^)\n]*)", "\n".join(file.lines))
@@ -830,13 +833,11 @@ class _Checked:
     shown: str  # the object as it came into the function
 
 
-def _cpg_edges_from_store(store: CampaignStore) -> list[tuple[str, str]]:
-    """Extract ``(caller, callee)`` call-graph edges from CPG / static-analysis observations in the store."""
+def _cpg_edges_from_store(store: CampaignStore, source_root: Path | None = None) -> list[tuple[str, str]]:
+    """Extract ``(caller, callee)`` call-graph edges from CPG / static-analysis observations or disk exports."""
     edges: list[tuple[str, str]] = []
-    for node in list_nodes(store.conn, kind="observation"):
-        payload = node.get("payload") or {}
-        if payload.get("category") not in {"cpg_evidence", "static_analysis"}:
-            continue
+
+    def _absorb(payload: dict[str, Any]) -> None:
         for pair in payload.get("edges") or ():
             if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
                 edges.append((str(pair[0]), str(pair[1])))
@@ -844,19 +845,55 @@ def _cpg_edges_from_store(store: CampaignStore) -> list[tuple[str, str]]:
                 edges.append((str(pair["caller"]), str(pair["callee"])))
         if payload.get("caller") and payload.get("callee"):
             edges.append((str(payload["caller"]), str(payload["callee"])))
+
+    for node in list_nodes(store.conn, kind="observation"):
+        payload = node.get("payload") or {}
+        if payload.get("category") in {"cpg_evidence", "static_analysis"}:
+            _absorb(payload)
+
+    # Also auto-ingest offline CPG JSON exports placed in campaign/cpg/*.json or <source>/.krineon-cpg.json.
+    candidates: list[Path] = []
+    cpg_dir = store.root / "cpg"
+    if cpg_dir.is_dir():
+        candidates.extend(sorted(cpg_dir.glob("*.json"))[:16])
+    if source_root is not None and (local_cpg := source_root / ".krineon-cpg.json").is_file():
+        candidates.append(local_cpg)
+    for path in candidates:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict):
+            _absorb(doc)
     return edges
+
+
+def _mw_applies(fn: Function, prefix: str) -> bool:
+    """True when route middleware mounted on ``prefix`` applies to ``fn``."""
+    if not fn.route_path:
+        return True
+    base = re.sub(r"/:[^/]+|/\{[^}]+\}", "", prefix).rstrip("/")
+    if not base:
+        return True
+    # Mounted sub-router routes are relative (e.g. '/:docId') OR prefixed with the same mount base.
+    rpath = fn.route_path.strip()
+    if rpath == base or rpath.startswith(base + "/") or rpath.startswith("/:") or rpath.startswith("/{"):
+        return True
+    return False
 
 
 class _ObjectUse:
     """The objects that one function checks, and what it does with others."""
 
-    def __init__(self, file: _File, fn: Function, middleware_checks: Iterable[tuple[str, tuple[str, ...]]] = ()) -> None:
+    def __init__(self, file: _File, fn: Function, middleware_checks: Iterable[tuple[Any, ...]] = ()) -> None:
         self.file, self.fn = file, fn
         self.checked: list[_Checked] = []
         self.mw_markers: set[str] = set()
-        # Seed parent checks enforced by file-level route middleware (e.g., router.use('/ws/:workspaceId', requireWorkspace)).
-        for check_name, route_params in middleware_checks:
-            if _is_check(check_name):
+        # Seed parent checks enforced by matching route middleware (same-file or cross-file mounted router).
+        for entry in middleware_checks:
+            check_name, route_params = entry[0], entry[1]
+            prefix = str(entry[2]) if len(entry) > 2 else ""
+            if _is_check(check_name) and _mw_applies(fn, prefix):
                 self.mw_markers.add(check_name)
                 for rparam in route_params:
                     rpath = f"req.params.{rparam}"
@@ -958,28 +995,78 @@ class _ObjectUse:
 
 
 def _callee_ties_parent(file: _File | None, fn: Function, child_param: str, parent_param: str) -> bool:
-    """True when ``fn`` compares a loaded child property against ``parent_param`` or passes both to a check/sink."""
+    """True when ``fn`` enforces an ownership check or property comparison tying ``child_param`` to ``parent_param``."""
     if not parent_param:
         return False
     for (cname, _, _), uses in zip(fn.calls, fn.uses):
         has_child = any(child_param in _origins(fn, u) or u == child_param or u.startswith(f"{child_param}.") for u in uses)
         has_parent = any(parent_param in _origins(fn, u) or u == parent_param or u.startswith(f"{parent_param}.") for u in uses)
-        if has_child and has_parent and (_is_check(cname) or _ACTS_RE.match(cname) or _READS_RE.match(cname)):
+        # Only a check call or an actual mutating sink taking both IDs protects the operation;
+        # an incidental read/log/cache lookup (_READS_RE) taking both does NOT protect a later delete(child).
+        if has_child and has_parent and (_is_check(cname) or _ACTS_RE.match(cname)):
             return True
     if file is None:
         return False
     parent_words = {w.lower() for w in _WORD_RE.findall(parent_param) if w.lower() not in _ID_WORDS} | {parent_param.lower()}
-    child_words = {w.lower() for w in _WORD_RE.findall(child_param) if w.lower() not in _ID_WORDS} | {child_param.lower()}
+    words_pat = "|".join(re.escape(w) for w in sorted(parent_words) if len(w) >= 3)
+    if not words_pat:
+        return False
+    # Require an actual loaded-object ownership property check (e.g. doc.workspaceId !== workspaceId),
+    # NOT mere presence checks like `if (docId !== "" && workspaceId !== "")`.
+    owned_re = re.compile(rf"(\w+)\s*[?!]?(?:\.|->|\[['\"])\s*_?(?:{words_pat})", re.IGNORECASE)
     body_lines = file.lines[max(0, fn.line - 1) : fn.end]
     for line in body_lines:
         if not _COMPARES_RE.search(line):
             continue
         low = line.lower()
-        if parent_param.lower() in low and any(w in low for w in child_words if len(w) >= 3):
-            return True
-        if any(f".{pw}" in low for pw in parent_words if len(pw) >= 3) and parent_param.lower() in low:
+        lhs_objs = [m[1].lower() for m in owned_re.finditer(line) if m[1].lower() not in _REQUEST_PARTS]
+        if lhs_objs and parent_param.lower() in low:
             return True
     return False
+
+
+def _callee_returns_param(fn: Function, param_idx: int) -> bool:
+    """True when ``fn.params[param_idx]`` flows into any returned expression of ``fn``."""
+    if param_idx < 0 or param_idx >= len(fn.params) or not fn.returns_exprs:
+        return False
+    pname = fn.params[param_idx]
+    for expr in fn.returns_exprs:
+        if expr == pname or expr.startswith(f"{pname}.") or pname in _origins(fn, expr):
+            return True
+        for orig in _origins(fn, expr):
+            if orig == pname or orig.startswith(f"{pname}."):
+                return True
+    return False
+
+
+def _propagate_return_taint(graph: CallGraph, file_map: dict[str, _File], fn: Function) -> set[str]:
+    """Wire upward return-value dataflow (``returns_exprs``) from assigned helper calls into ``fn.derived``.
+
+    Returns the set of local variable names verified to tie child and parent inside their loader helper.
+    """
+    verified_locals: set[str] = set()
+    for lhs, (clabel, cargs) in fn.assigned_calls.items():
+        callee = graph.callees.get(id(fn), {}).get(clabel)
+        if callee is None:
+            _, _, cname = clabel.rpartition(".")
+            callee = graph.resolve(fn.file, cname, clabel.rpartition(".")[0], fn.owner)
+        if callee is None or callee is fn:
+            continue
+        # If the helper takes 2+ args and ties arg i to arg j via _callee_ties_parent, lhs is parent-verified!
+        if len(cargs) >= 2 and len(callee.params) >= 2:
+            for ci in range(min(len(cargs), len(callee.params))):
+                for pi in range(min(len(cargs), len(callee.params))):
+                    if ci != pi and _callee_ties_parent(file_map.get(callee.file), callee, callee.params[ci], callee.params[pi]):
+                        verified_locals.add(lhs)
+                        break
+        # Upward return-value taint: if callee returns an object derived from param idx, attach caller's arg origins to lhs!
+        for idx, arg in enumerate(cargs):
+            if not arg or idx >= len(callee.params):
+                continue
+            if _callee_returns_param(callee, idx):
+                arg_origins = _origins(fn, arg)
+                fn.derived.setdefault(lhs, set()).update(arg_origins - {lhs})
+    return verified_locals
 
 
 def _interproc_sinks(
@@ -1069,19 +1156,22 @@ def _interproc_sinks(
     return found
 
 
-def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int = 25) -> dict[str, Any]:
-    """Report functions that check one object and then use another (directly or across callees/callbacks/DTOs)."""
+def compare_objects(
+    store: CampaignStore, files: list[_File], *, max_leads: int = 25, source_root: Path | None = None
+) -> dict[str, Any]:
+    """Report functions that check one object and then use another (directly or across callees/callbacks/DTOs/returns)."""
     graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
-    graph.inject_edges(_cpg_edges_from_store(store))
+    graph.inject_edges(_cpg_edges_from_store(store, source_root))
     file_map = {file.rel: file for file in files}
     leads: list[dict[str, Any]] = []
     for file, fn in ((file, fn) for file in files for fn in file.functions if any(fn.uses)):
+        verified_locals = _propagate_return_taint(graph, file_map, fn)
         mw_checks = graph.middleware_checks.get(file.rel, ()) if (fn.handler or not fn.owner) else ()
         objects = _ObjectUse(file, fn, mw_checks)
         if not objects.checked:
             continue
         for at, ((name, line, _), uses, before, label, args) in enumerate(zip(fn.calls, fn.uses, fn.before, fn.labels, fn.call_args)):
-            # Use CFG dominance (`before`, entry markers, or file middleware checks) rather than linear text index alone.
+            # Use CFG dominance (`before`, entry markers, or matching route middleware checks).
             earlier = [
                 one
                 for one in objects.checked
@@ -1093,8 +1183,8 @@ def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int 
             is_direct_sink = reads or _ACTS_RE.match(name)
             if is_direct_sink:
                 for path in sorted(uses):
-                    if "$this$" in path or "_u24" in path:
-                        continue  # a decompiler made this name up
+                    if "$this$" in path or "_u24" in path or path.split(".")[0] in verified_locals:
+                        continue  # a decompiler made this name up, or its loader verified parent ownership
                     origins = _origins(fn, path)
                     # What was read may still be checked afterwards, before it is given to anybody.
                     if any(path in one.made or one.path in origins for one in (objects.checked if reads else earlier)):
@@ -1141,7 +1231,7 @@ def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int 
                     passed_parent_idx = p_idx
                     break
             for cidx, arg in enumerate(args):
-                if not arg or "$this$" in arg or "_u24" in arg:
+                if not arg or "$this$" in arg or "_u24" in arg or arg.split(".")[0] in verified_locals:
                     continue
                 origins = _origins(fn, arg)
                 if any(arg in one.made or one.path in origins for one in earlier):
@@ -1219,6 +1309,10 @@ _AEAD_STATIC_NONCE_RE = re.compile(
 _PADDING_ORACLE_RE = re.compile(
     r"""(?is)(?:AES\.MODE_CBC|aes-\d+-cbc|PKCS5Padding|PKCS7).{0,400}(?:BadPadding|InvalidPadding|padding error|invalid padding).{0,240}(?:return|res\.status|Response|raise\s+HTTP)"""
 )
+_ORM_FILTER_INJ_RE = re.compile(
+    r"""(?is)(?:\bwhere\s*:\s*(?:\{\s*\.\.\.\s*)?(?:req|request)\.(?:body|query|params)\b|\.(?:findOne|findMany|findFirst|find|deleteMany|updateMany)\(\s*(?:req|request)\.(?:body|query)\b|\.filter\(\s*\*\*\s*(?:req|request)\.(?:json|data|args|GET|POST|query_params)\b)"""
+)
+_ORM_FILTER_SAFE_RE = re.compile(r"(?i)\b(?:zod|joi|yup|pydantic|BaseModel|allowlist|allowed_?fields|pick\(|validateFilter)\b")
 
 
 def scan_multiline_semantics(
@@ -1273,6 +1367,14 @@ def scan_multiline_semantics(
             _PADDING_ORACLE_RE,
             re.compile(r"(?i)hmac|encrypt-?then-?mac|compare_digest|timingSafeEqual"),
             "CBC decryption surfaces a distinct padding error to callers without authenticated encryption (padding oracle).",
+            80,
+        ),
+        (
+            "P2",
+            "orm-filter-object-injection",
+            _ORM_FILTER_INJ_RE,
+            _ORM_FILTER_SAFE_RE,
+            "Unvalidated request body/query object is passed directly into an ORM filter/where clause (relation-prefix leak or query operator injection).",
             80,
         ),
     ]
@@ -1395,7 +1497,7 @@ def run_variants(
     if like:
         return {**base, **find_variants(store, files, like, max_leads=max_leads)}
     if sink:
-        return {**base, **compare_paths(store, files, sink=sink, max_leads=max_leads)}
+        return {**base, **compare_paths(store, files, sink=sink, max_leads=max_leads, source_root=root)}
     chosen = list(patterns)
     leads, guarded, summary = scan_patterns(store, files, patterns=chosen, max_per_pattern=max_per_pattern)
     result = {**base, "patterns": summary, "leads": leads, "guardedLeads": guarded}
@@ -1403,6 +1505,6 @@ def run_variants(
     if sem["leads"]:
         result["semanticChecks"] = sem
     if not chosen or "P1" in chosen:
-        result["pathComparison"] = compare_paths(store, files, max_leads=max_leads)
-        result["otherObject"] = compare_objects(store, files, max_leads=max_leads)
+        result["pathComparison"] = compare_paths(store, files, max_leads=max_leads, source_root=root)
+        result["otherObject"] = compare_objects(store, files, max_leads=max_leads, source_root=root)
     return result

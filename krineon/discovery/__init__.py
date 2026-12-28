@@ -68,6 +68,7 @@ from krineon.discovery.websocket import (
     encode_ws_fragments,
     exchange_concurrent_frames,
     exchange_frames,
+    probe_protocol_differentials,
     read_frame,
 )
 
@@ -116,6 +117,7 @@ __all__ = [
     "mine_invariants",
     "plan_dependency_hydration",
     "probe_compiler_backends",
+    "probe_protocol_differentials",
     "prune_campaign",
     "read_frame",
     "remove_isolated_checkout",

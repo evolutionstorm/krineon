@@ -1,3 +1,3 @@
 """Krineon's stable Python package surface."""
 
-__version__ = "1.4"
+__version__ = "1.5"
