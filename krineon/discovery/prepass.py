@@ -190,13 +190,23 @@ def _run_optional_semgrep(source_root: Path, timeout: float = 3.0) -> list[dict[
     return leads
 
 
-def _query_warm_joern(endpoint: str, *, timeout: float = 2.0) -> dict[str, Any] | None:
-    """Query a warm ``joern --server`` HTTP endpoint (``POST /query-sync``) with zero JVM startup cost."""
+def _query_warm_joern(endpoint: str, root: Path, *, timeout: float = 2.0) -> tuple[dict[str, Any] | None, str]:
+    """Query a warm ``joern --server`` HTTP endpoint (``POST /query-sync``) with workspace root verification.
+
+    Extracts ``root`` (``cpg.metaData.root``), call ``edges``, ``pointsTo`` type bindings, and
+    ``dataflowSlices`` (caller argument -> callee parameter) and refuses to merge when the warm
+    Joern server has a different repository loaded.
+    """
     url = endpoint.rstrip("/") + "/query-sync"
     expression = (
-        'println("{\\"edges\\":[" + '
-        'cpg.call.take(500).map(c => "[\\"" + c.method.name + "\\",\\"" + c.name + "\\"]").l.distinct.mkString(",") '
-        '+ "]}")'
+        'def esc(s: String) = s.replace("\\\\","\\\\\\\\").replace("\\"","\\\\\\""); '
+        'val rt = cpg.metaData.root.headOption.getOrElse(""); '
+        'val es = cpg.call.take(500).map(c => "[\\"" + esc(c.method.name) + "\\",\\"" + esc(c.name) + "\\"]").l.distinct; '
+        'val pts = (cpg.local.l ++ cpg.parameter.l).filter(n => n.typeFullName.nonEmpty && n.typeFullName != "ANY").take(400)'
+        '.groupBy(_.name).map { case (k, vs) => "\\"" + esc(k) + "\\":[" + vs.map(v => "\\"" + esc(v.typeFullName) + "\\"").distinct.take(8).mkString(",") + "]" }.toList; '
+        'val sls = cpg.call.take(400).flatMap(c => c.argument.filter(_.isIdentifier).zip(c.callee.parameter.l).map { case (a, p) => '
+        '"{\\"caller\\":\\"" + esc(c.method.name) + "\\",\\"callee\\":\\"" + esc(c.name) + "\\",\\"sourceParam\\":\\"" + esc(a.code) + "\\",\\"targetParam\\":\\"" + esc(p.name) + "\\"}" }).l.distinct.take(400); '
+        'println("{\\"root\\":\\"" + esc(rt) + "\\",\\"edges\\":[" + es.mkString(",") + "],\\"pointsTo\\":{" + pts.mkString(",") + "},\\"dataflowSlices\\":[" + sls.mkString(",") + "]}")'
     )
     req = urllib.request.Request(
         url,
@@ -208,25 +218,44 @@ def _query_warm_joern(endpoint: str, *, timeout: float = 2.0) -> dict[str, Any] 
         with urllib.request.urlopen(req, timeout=max(0.5, timeout)) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except (OSError, urllib.error.URLError, ValueError):
-        return None
+        return None, f"warm joern endpoint {endpoint} unreachable"
     try:
         payload = json.loads(raw)
     except ValueError:
-        return None
+        return None, f"warm joern endpoint {endpoint} returned non-JSON payload"
+
+    parsed: dict[str, Any] | None = None
     if isinstance(payload, dict):
-        if isinstance(payload.get("edges"), list):
-            return payload
-        stdout_text = str(payload.get("stdout") or payload.get("result") or "")
-        for line in reversed(stdout_text.splitlines()):
-            s = line.strip()
-            if s.startswith("{") and '"edges"' in s:
-                try:
-                    parsed = json.loads(s)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("edges"), list):
-                        return parsed
-                except ValueError:
-                    continue
-    return None
+        if any(k in payload for k in ("edges", "pointsTo", "dataflowSlices")):
+            parsed = payload
+        else:
+            stdout_text = str(payload.get("stdout") or payload.get("result") or "")
+            for line in reversed(stdout_text.splitlines()):
+                s = line.strip()
+                if s.startswith("{") and any(k in s for k in ('"edges"', '"pointsTo"', '"dataflowSlices"')):
+                    try:
+                        cand = json.loads(s)
+                        if isinstance(cand, dict) and any(k in cand for k in ("edges", "pointsTo", "dataflowSlices")):
+                            parsed = cand
+                            break
+                    except ValueError:
+                        continue
+    if parsed is None:
+        return None, f"warm joern endpoint {endpoint} returned no CPG data"
+
+    loaded_root = str(parsed.get("root") or "").strip()
+    if loaded_root:
+        try:
+            expected_resolved = root.expanduser().resolve()
+            loaded_resolved = Path(loaded_root).expanduser().resolve()
+        except OSError:
+            expected_resolved, loaded_resolved = root, Path(loaded_root)
+        if loaded_resolved != expected_resolved:
+            return (
+                None,
+                f"warm joern server loaded foreign workspace {loaded_root!r} (expected {str(expected_resolved)!r}); skipping merge",
+            )
+    return parsed, ""
 
 
 def _run_optional_external_cpg(
@@ -241,10 +270,10 @@ def _run_optional_external_cpg(
     note = ""
     endpoint = (joern_endpoint or os.environ.get("KRINEON_JOERN_ENDPOINT") or "").strip()
     if endpoint:
-        warm_doc = _query_warm_joern(endpoint, timeout=min(max(1.0, timeout), 3.0))
+        warm_doc, warm_note = _query_warm_joern(endpoint, root, timeout=min(max(1.0, timeout), 3.0))
         if warm_doc is not None:
             return warm_doc, "joern-server", ""
-        note = f"warm joern endpoint {endpoint} unreachable or returned no edges"
+        note = warm_note or f"warm joern endpoint {endpoint} unreachable or returned no edges"
 
     joern_parse = shutil.which("joern-parse")
     joern_bin = shutil.which("joern")
@@ -391,6 +420,9 @@ def _build_unified_cpg_artifact(
         points_to.setdefault(iface, set()).update(impls)
     for sym, pts in graph.points_to.items():
         points_to.setdefault(sym, set()).update(pts)
+    for sl in graph.cpg_slices:
+        if len(slices) < 600:
+            slices.append(sl)
 
     cpg_payload: dict[str, Any] = {
         "category": "cpg_evidence",

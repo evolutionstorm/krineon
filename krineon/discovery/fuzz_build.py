@@ -65,6 +65,7 @@ _DRIVER_SOURCE = r"""
 #include <sys/wait.h>
 #include <unistd.h>
 #include <iostream>
+#include <utility>
 #ifdef __linux__
 #include <stdio_ext.h>
 #include <sys/mman.h>
@@ -87,7 +88,7 @@ static KrCovMod kr_cov_mods[128];
 static size_t kr_cov_nmods = 0;
 
 struct KrCmpRec { uint8_t kind; uint8_t slot; uint64_t a; uint64_t b; };
-struct KrMemRec { uint8_t kind; uint8_t len; int res; void *pc; uint8_t a[32]; uint8_t b[32]; };
+struct KrMemRec { uint8_t kind; uint8_t len_a; uint8_t len_b; int res; void *pc; uint8_t a[32]; uint8_t b[32]; };
 struct KrCmpShm {
     volatile uint32_t n_cmp;
     volatile uint32_t n_mem;
@@ -108,27 +109,28 @@ static inline void kr_record_cmp(uint8_t kind, void *pc, uint64_t a, uint64_t b)
     uint32_t idx = __atomic_fetch_add(&kr_cmp_shm->n_cmp, 1, __ATOMIC_RELAXED);
     if (idx < 2048) {
         kr_cmp_shm->cmps[idx].kind = kind;
-        kr_cmp_shm->cmps[idx].slot = (uint8_t)((((uintptr_t)pc >> 2) ^ ((uintptr_t)pc >> 9)) & 7);
+        kr_cmp_shm->cmps[idx].slot = (uint8_t)((((uintptr_t)pc >> 2) ^ ((uintptr_t)pc >> 8)) & 63);
         kr_cmp_shm->cmps[idx].a = a;
         kr_cmp_shm->cmps[idx].b = b;
     }
 }
 
-static inline void kr_record_mem(uint8_t kind, void *pc, const void *s1, const void *s2, size_t n, int res) {
-    if (!kr_in_fork_child || !kr_cmp_shm || !s1 || !s2 || n == 0) return;
+static inline void kr_record_mem(uint8_t kind, void *pc, const void *s1, size_t n1, const void *s2, size_t n2, int res) {
+    if (!kr_in_fork_child || !kr_cmp_shm || !s1 || !s2) return;
+    if (n1 == 0 && n2 == 0) return;
     uint32_t idx = __atomic_fetch_add(&kr_cmp_shm->n_mem, 1, __ATOMIC_RELAXED);
     if (idx < 256) {
-        size_t len = n > 32 ? 32 : n;
+        size_t la = n1 > 32 ? 32 : n1;
+        size_t lb = n2 > 32 ? 32 : n2;
         kr_cmp_shm->mems[idx].kind = kind;
-        kr_cmp_shm->mems[idx].len = (uint8_t)len;
+        kr_cmp_shm->mems[idx].len_a = (uint8_t)la;
+        kr_cmp_shm->mems[idx].len_b = (uint8_t)lb;
         kr_cmp_shm->mems[idx].res = res;
         kr_cmp_shm->mems[idx].pc = pc;
         const uint8_t *p1 = (const uint8_t *)s1;
         const uint8_t *p2 = (const uint8_t *)s2;
-        for (size_t i = 0; i < len; i++) {
-            kr_cmp_shm->mems[idx].a[i] = p1[i];
-            kr_cmp_shm->mems[idx].b[i] = p2[i];
-        }
+        for (size_t i = 0; i < la; i++) kr_cmp_shm->mems[idx].a[i] = p1[i];
+        for (size_t i = 0; i < lb; i++) kr_cmp_shm->mems[idx].b[i] = p2[i];
     }
 }
 
@@ -174,6 +176,13 @@ __attribute__((noinline)) static void kr_replay_cmp_slot(const KrCmpRec &r) {
     }
 }
 
+template <size_t... Is>
+static void kr_replay_cmp_dispatch(const KrCmpRec &r, std::index_sequence<Is...>) {
+    using Fn = void (*)(const KrCmpRec &);
+    static constexpr Fn table[] = { &kr_replay_cmp_slot<static_cast<int>(Is)>... };
+    table[r.slot & 63](r);
+}
+
 static void kr_cov_merge_parent(void) {
     for (size_t m = 0; m < kr_cov_nmods; m++) {
         uint8_t *dst = kr_cov_mods[m].start;
@@ -190,33 +199,25 @@ static void kr_cov_merge_parent(void) {
         uint32_t nc = kr_cmp_shm->n_cmp;
         if (nc > 2048) nc = 2048;
         for (uint32_t i = 0; i < nc; i++) {
-            const KrCmpRec &r = kr_cmp_shm->cmps[i];
-            switch (r.slot & 7) {
-                case 0: kr_replay_cmp_slot<0>(r); break;
-                case 1: kr_replay_cmp_slot<1>(r); break;
-                case 2: kr_replay_cmp_slot<2>(r); break;
-                case 3: kr_replay_cmp_slot<3>(r); break;
-                case 4: kr_replay_cmp_slot<4>(r); break;
-                case 5: kr_replay_cmp_slot<5>(r); break;
-                case 6: kr_replay_cmp_slot<6>(r); break;
-                default: kr_replay_cmp_slot<7>(r); break;
-            }
+            kr_replay_cmp_dispatch(kr_cmp_shm->cmps[i], std::make_index_sequence<64>{});
         }
         uint32_t nm = kr_cmp_shm->n_mem;
         if (nm > 256) nm = 256;
         for (uint32_t i = 0; i < nm; i++) {
             const KrMemRec &r = kr_cmp_shm->mems[i];
             if (r.kind == 1 && __real___sanitizer_weak_hook_memcmp) {
-                __real___sanitizer_weak_hook_memcmp(r.pc, r.a, r.b, r.len, r.res);
+                size_t n = r.len_a < r.len_b ? r.len_a : r.len_b;
+                if (n) __real___sanitizer_weak_hook_memcmp(r.pc, r.a, r.b, n, r.res);
             } else if (r.kind == 2 && __real___sanitizer_weak_hook_strncmp) {
                 char sa[33], sb[33];
-                memcpy(sa, r.a, r.len); sa[r.len] = '\0';
-                memcpy(sb, r.b, r.len); sb[r.len] = '\0';
-                __real___sanitizer_weak_hook_strncmp(r.pc, sa, sb, r.len, r.res);
+                memcpy(sa, r.a, r.len_a); sa[r.len_a] = '\0';
+                memcpy(sb, r.b, r.len_b); sb[r.len_b] = '\0';
+                size_t n = r.len_a > r.len_b ? r.len_a : r.len_b;
+                __real___sanitizer_weak_hook_strncmp(r.pc, sa, sb, n, r.res);
             } else if (r.kind == 3 && __real___sanitizer_weak_hook_strcmp) {
                 char sa[33], sb[33];
-                memcpy(sa, r.a, r.len); sa[r.len] = '\0';
-                memcpy(sb, r.b, r.len); sb[r.len] = '\0';
+                memcpy(sa, r.a, r.len_a); sa[r.len_a] = '\0';
+                memcpy(sb, r.b, r.len_b); sb[r.len_b] = '\0';
                 __real___sanitizer_weak_hook_strcmp(r.pc, sa, sb, r.res);
             }
         }
@@ -292,29 +293,29 @@ void __wrap___sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) {
     if (__real___sanitizer_cov_trace_const_cmp8) __real___sanitizer_cov_trace_const_cmp8(a, b);
 }
 void __wrap___sanitizer_weak_hook_memcmp(void *pc, const void *s1, const void *s2, size_t n, int res) {
-    kr_record_mem(1, pc, s1, s2, n, res);
+    kr_record_mem(1, pc, s1, n, s2, n, res);
     if (__real___sanitizer_weak_hook_memcmp) __real___sanitizer_weak_hook_memcmp(pc, s1, s2, n, res);
 }
 void __wrap___sanitizer_weak_hook_strncmp(void *pc, const char *s1, const char *s2, size_t n, int res) {
     size_t l1 = s1 ? strnlen(s1, n > 32 ? 32 : n) : 0;
     size_t l2 = s2 ? strnlen(s2, n > 32 ? 32 : n) : 0;
-    kr_record_mem(2, pc, s1, s2, l1 > l2 ? l1 : l2, res);
+    kr_record_mem(2, pc, s1, l1, s2, l2, res);
     if (__real___sanitizer_weak_hook_strncmp) __real___sanitizer_weak_hook_strncmp(pc, s1, s2, n, res);
 }
 void __wrap___sanitizer_weak_hook_strcmp(void *pc, const char *s1, const char *s2, int res) {
     size_t l1 = s1 ? strnlen(s1, 32) : 0;
     size_t l2 = s2 ? strnlen(s2, 32) : 0;
-    kr_record_mem(3, pc, s1, s2, l1 > l2 ? l1 : l2, res);
+    kr_record_mem(3, pc, s1, l1, s2, l2, res);
     if (__real___sanitizer_weak_hook_strcmp) __real___sanitizer_weak_hook_strcmp(pc, s1, s2, res);
 }
 int __wrap_memcmp(const void *s1, const void *s2, size_t n) {
     int res = __real_memcmp(s1, s2, n);
-    if (kr_in_fork_child) kr_record_mem(1, __builtin_return_address(0), s1, s2, n, res);
+    if (kr_in_fork_child) kr_record_mem(1, __builtin_return_address(0), s1, n, s2, n, res);
     return res;
 }
 int __wrap_bcmp(const void *s1, const void *s2, size_t n) {
     int res = __real_bcmp ? __real_bcmp(s1, s2, n) : __real_memcmp(s1, s2, n);
-    if (kr_in_fork_child) kr_record_mem(1, __builtin_return_address(0), s1, s2, n, res);
+    if (kr_in_fork_child) kr_record_mem(1, __builtin_return_address(0), s1, n, s2, n, res);
     return res;
 }
 int __wrap_strncmp(const char *s1, const char *s2, size_t n) {
@@ -322,7 +323,7 @@ int __wrap_strncmp(const char *s1, const char *s2, size_t n) {
     if (kr_in_fork_child) {
         size_t l1 = s1 ? strnlen(s1, n > 32 ? 32 : n) : 0;
         size_t l2 = s2 ? strnlen(s2, n > 32 ? 32 : n) : 0;
-        kr_record_mem(2, __builtin_return_address(0), s1, s2, l1 > l2 ? l1 : l2, res);
+        kr_record_mem(2, __builtin_return_address(0), s1, l1, s2, l2, res);
     }
     return res;
 }
@@ -331,7 +332,7 @@ int __wrap_strcmp(const char *s1, const char *s2) {
     if (kr_in_fork_child) {
         size_t l1 = s1 ? strnlen(s1, 32) : 0;
         size_t l2 = s2 ? strnlen(s2, 32) : 0;
-        kr_record_mem(3, __builtin_return_address(0), s1, s2, l1 > l2 ? l1 : l2, res);
+        kr_record_mem(3, __builtin_return_address(0), s1, l1, s2, l2, res);
     }
     return res;
 }

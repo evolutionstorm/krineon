@@ -70,12 +70,20 @@ _MAX_REPAIRS = 4
 
 _RUST_HARNESS_BUILD_SCRIPT = (
     'set -e\n'
-    'SRC="$1"; OUT="$2"; FUZZ_REL="$3"; TARGET="$4"; RS_B64="$5"; TOML_B64="$6"; SAN="$7"; CARGO="$8"; TOOLCHAIN="$9"\n'
+    'SRC="$1"; OUT="$2"; FUZZ_REL="$3"; TARGET="$4"; RS_B64="$5"; TOML_B64="$6"; LOCK_B64="$7"; SAN="$8"; CARGO="$9"\n'
+    'shift 9; TOOLCHAIN="$1"; TOOLS_PATH="$2"\n'
+    'CARGO_DIR=$(dirname "$CARGO")\n'
+    'if [ -n "$TOOLS_PATH" ]; then export PATH="$TOOLS_PATH:$PATH"; fi\n'
+    'if [ -n "$CARGO_DIR" ] && [ "$CARGO_DIR" != "." ]; then export PATH="$CARGO_DIR:$PATH"; fi\n'
     'FDIR="$SRC/$FUZZ_REL"\n'
     'mkdir -p "$FDIR/fuzz_targets"\n'
     'if [ -n "$RS_B64" ]; then printf "%s" "$RS_B64" | base64 -d > "$FDIR/fuzz_targets/$TARGET.rs"; fi\n'
     'if [ -n "$TOML_B64" ]; then printf "%s" "$TOML_B64" | base64 -d > "$FDIR/Cargo.toml"; fi\n'
-    'if [ ! -f "$FDIR/Cargo.lock" ] && [ -f "$SRC/Cargo.lock" ]; then cp "$SRC/Cargo.lock" "$FDIR/Cargo.lock"; fi\n'
+    'if [ -n "$LOCK_B64" ]; then\n'
+    '  printf "%s" "$LOCK_B64" | base64 -d > "$FDIR/Cargo.lock"\n'
+    'elif [ ! -f "$FDIR/Cargo.lock" ] && [ -f "$SRC/Cargo.lock" ]; then\n'
+    '  cp "$SRC/Cargo.lock" "$FDIR/Cargo.lock"\n'
+    'fi\n'
     'export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0\n'
     'if [ -n "$TOOLCHAIN" ]; then export RUSTUP_TOOLCHAIN="$TOOLCHAIN"; fi\n'
     'if [ -n "$SAN" ]; then\n'
@@ -1296,6 +1304,8 @@ class RustHunt:
         if can_source_build:
             rs_b64 = base64.b64encode(target_rs.read_bytes()).decode("ascii")
             toml_b64 = base64.b64encode(fuzz_toml.read_bytes()).decode("ascii")
+            fuzz_lock = fuzz_folder / "Cargo.lock"
+            lock_b64 = base64.b64encode(fuzz_lock.read_bytes()).decode("ascii") if fuzz_lock.is_file() else ""
             return TargetSpec(
                 spec_id=verify_spec_id,
                 kind=TargetKind.GIT_BUILD,
@@ -1318,10 +1328,14 @@ class RustHunt:
                     target.name,
                     rs_b64,
                     toml_b64,
+                    lock_b64,
                     san_name,
                     self.tools.cargo,
                     self.tools.toolchain,
+                    self.tools.path,
                 ),
+                test_command=self.spec.test_command,
+                pinned_test_paths=self.spec.pinned_test_paths,
                 benign_baseline=b"",
                 metadata={
                     **base_meta,
@@ -1332,6 +1346,8 @@ class RustHunt:
                         "tests": target.tests,
                         "fuzzDir": target.fuzz_dir,
                         "rebuildsFromSource": True,
+                        "hasEmbeddedLockfile": bool(lock_b64),
+                        "inheritsTestCommand": bool(self.spec.test_command),
                         "sanitizer": san_name or "address",
                     },
                 },
@@ -1361,6 +1377,8 @@ class RustHunt:
                     str(durable_bin.resolve()),
                     "{out}",
                 ),
+                test_command=self.spec.test_command,
+                pinned_test_paths=self.spec.pinned_test_paths,
                 benign_baseline=b"",
                 metadata={
                     **base_meta,
@@ -1369,6 +1387,7 @@ class RustHunt:
                         "target": target.name,
                         "tests": target.tests,
                         "rebuildsFromSource": False,
+                        "inheritsTestCommand": bool(self.spec.test_command),
                         "durableBinary": str(durable_bin.resolve()),
                     },
                 },
