@@ -25,7 +25,7 @@ _COMMAND = re.compile(r"scripts/krineon((?:\s+--(?:compact|campaign\s+\S+))*)\s+
 
 def documents() -> list[Path]:
     listed = subprocess.run(
-        ["git", "ls-files", "-co", "--exclude-standard"], cwd=PROJECT, capture_output=True, text=True, check=True
+        ["git", "ls-files"], cwd=PROJECT, capture_output=True, text=True, check=True
     ).stdout.splitlines()
     skip = ("tests/", "krineon/", "scripts/")
     return [PROJECT / f for f in listed if f.endswith((".md", ".json", ".yaml", ".toml")) and not f.startswith(skip)]
