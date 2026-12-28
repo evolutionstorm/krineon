@@ -1264,7 +1264,7 @@ def _checksum_transparent_pass(
     state.checksum_fuzz = fb
     cs_crashes = state.work_dir / "checksum-crashes"
     cs_crashes.mkdir(exist_ok=True)
-    cap = max_len or max(4096, *(p.stat().st_size for p in state.corpus_dir.iterdir() if p.is_file()), default=4096)
+    cap = max_len or max([4096, *(p.stat().st_size for p in state.corpus_dir.iterdir() if p.is_file())])
     env = fuzz_env(state.work_dir, fork_isolate=state.fork_isolate)
     cmd = [
         str(fb.binary),
@@ -1289,11 +1289,11 @@ def _checksum_transparent_pass(
         if not artifact.is_file() or not artifact.name.startswith("crash-"):
             continue
         raw = artifact.read_bytes()
-        for idx, cand in enumerate(repair_witness_checksums(raw)):
+        for idx, cand in enumerate([raw, *repair_witness_checksums(raw)]):
             cand_file = replay_dir / f"{artifact.name}.{idx}"
             cand_file.write_bytes(cand)
-            sig = triage_crash(state.fuzz.binary, cand_file, oracle_id, state.work_dir, fork_isolate=state.fork_isolate)
-            if sig is not None:
+            sig = triage_crash(state.fuzz.binary, cand_file, state.work_dir)
+            if sig.kind == oracle_id.value:
                 if sig.key not in state.signatures:
                     state.signatures.add(sig.key)
                     repaired_witnesses.append((cand, sig.key))

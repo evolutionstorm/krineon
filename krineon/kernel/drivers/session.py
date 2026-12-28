@@ -40,6 +40,8 @@ class SharedSession:
         self._fired_secret = ""
         self._servers: dict[str, Any] = {}
         self._interactives: dict[str, Any] = {}
+        self.service_env: dict[str, str] = {}
+        self.service_connectors: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._stack = contextlib.ExitStack()
         self.step_waits_for_canary = False  # only a step that claims command execution waits by itself

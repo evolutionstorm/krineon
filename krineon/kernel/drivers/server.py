@@ -265,9 +265,36 @@ def running_server(
             _stop()
 
 
+@contextlib.contextmanager
+def _ready_running_server(
+    request: ExecutionRequest,
+    limits: ContainerLimits | None,
+    extra_env: dict[str, str] | None,
+) -> Iterator[RunningServer]:
+    """Start a server and wait until it answers, retrying transient ephemeral port bind collisions."""
+    attempts = 1 if limits is not None else 4
+    for attempt in range(attempts):
+        with contextlib.ExitStack() as stack:
+            srv = stack.enter_context(running_server(request, limits, extra_env=extra_env))
+            log = lambda: srv.log().decode("utf-8", "replace")  # noqa: E731
+            try:
+                if request.target_spec.ingress.kind == "tcp-server":
+                    wait_tcp_ready(srv.connect, srv.alive, request.target_spec.metadata, log)
+                else:
+                    wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, request.target_spec.metadata, log)
+            except SandboxUnavailableError as exc:
+                if "Address already in use" not in str(exc) or attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.05)
+                continue
+            yield srv
+            return
+
+
 def session_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> RunningServer:
     """The server of this target for the current chain run, started on first use."""
-    return request.session.server(request.target_spec.spec_id, lambda: running_server(request, limits))
+    extra = dict(request.session.service_env) if request.session and request.session.service_env else None
+    return request.session.server(request.target_spec.spec_id, lambda: _ready_running_server(request, limits, extra))
 
 
 def wait_tcp_ready(
@@ -521,6 +548,7 @@ def _execute_http_server_once(request: ExecutionRequest, *, limits: ContainerLim
             bindings=request.bindings,
             captures=request.captures,
             captured=captured,
+            peer_connectors=dict(session.service_connectors) if session else None,
         )
         own_exit = server.process.poll()  # None: the Kernel stopped a server that was still running
         if not session:

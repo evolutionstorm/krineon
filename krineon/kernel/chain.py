@@ -109,8 +109,9 @@ class ChainVerifier:
         references = [reference for data in inputs for reference in chain_references(data)]
         named = {ref for ref, name, _ in references if name == "baseUrl"}
         self.narrow = {(ref, name) for ref, name, fmt in references if fmt.startswith("p32")}
-        self.named_servers = [(s.step_id, s.target_spec) for s in chain.steps if s.step_id in named]
-        self.named_servers += [(s.service_id, s.target_spec) for s in chain.services]
+        self.service_ids = {s.service_id for s in chain.services}
+        self.named_servers = [(s.service_id, s.target_spec) for s in chain.services]
+        self.named_servers += [(s.step_id, s.target_spec) for s in chain.steps if s.step_id in named]
         self.network = ""
 
     def refusal(self, sandbox_required: bool) -> str:
@@ -175,6 +176,12 @@ class ChainVerifier:
                     limits = driver.docker_limits() if isinstance(driver, ContainerDriver) else None
                     server = reachable_server(self._request(spec, built, b"", nonce, session), limits)
                     bindings[link_id, "baseUrl"] = server.base_url.encode("ascii")
+                    if session is not None and server.base_url:
+                        session.service_connectors[server.base_url] = server.connect
+                        if link_id in self.service_ids:
+                            env_key = f"SERVICE_{link_id.upper().replace('-', '_')}_URL"
+                            session.service_env[env_key] = server.base_url
+                            session.service_env["UPSTREAM_URL"] = server.base_url
                 reached: list[OracleEvaluation] = []
                 last_run: _StepRun | None = None
                 batches: list[list[ChainStep]] = []

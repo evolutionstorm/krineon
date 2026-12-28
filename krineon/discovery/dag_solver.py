@@ -21,6 +21,7 @@ Zero imports from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import re
@@ -57,12 +58,26 @@ _BRIDGE_LEAD_RULES = frozenset(
         "fuzz-memory-heavy-input",
     }
 )
-_ROUTE_BIND_RE = re.compile(
-    r"""(?:(?:app|router|server|api|fastify)\.(get|post|put|patch|delete)\s*\(\s*["'](/[^"'\s]*)["']\s*,\s*([A-Za-z_]\w*))"""
-    r"""|(?:@\s*[A-Za-z_]\w*\.(get|post|put|patch|delete)\s*\(\s*["'](/[^"'\s]*)["'][^)]*\)\s*(?:async\s+)?def\s+([A-Za-z_]\w*))"""
-    r"""|(?:\.(?:HandleFunc|Handle|GET|POST|PUT|PATCH|DELETE)\s*\(\s*["'](?:(GET|POST|PUT|PATCH|DELETE)\s+)?(/[^"'\s]*)["']\s*,\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*))""",
+_CALL_ROUTE_START_RE = re.compile(
+    r"""\b(?:app|router|server|api|fastify|r|mux|e|g|route)\.(get|post|put|patch|delete|HandleFunc|Handle)\s*\(""",
     re.IGNORECASE,
 )
+_PY_STACKED_ROUTE_RE = re.compile(
+    r"""@\s*[A-Za-z_][\w.]*\.(get|post|put|patch|delete|route)\s*\(\s*["'](/[^"'\s]*)["'][^)]*\)\s*(?:@[A-Za-z_][\w.]*(?:\([^)]*\))?\s*)*(?:async\s+)?def\s+([A-Za-z_]\w*)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_RUST_ATTR_ROUTE_RE = re.compile(
+    r"""#\[\s*(get|post|put|patch|delete)\s*\(\s*"(/[^"\s]*)"[^)]*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_AXUM_ROUTE_RE = re.compile(
+    r"""\.route\s*\(\s*"(/[^"\s]*)"\s*,\s*(get|post|put|patch|delete)\s*\(\s*(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s*\)""",
+    re.IGNORECASE,
+)
+_ROUTE_PATH_ARG_RE = re.compile(r"""^\s*["'](?:(GET|POST|PUT|PATCH|DELETE)\s+)?(/[^"'\s]*)["']\s*$""", re.IGNORECASE)
+_HANDLER_IDENT_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_HANDLER_WRAP_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\(\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)$")
+_ARROW_CALL_RE = re.compile(r"=>\s*(?:\{\s*(?:return\s+)?(?:await\s+)?)?(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*)\s*\(")
 _TERMINAL_GOALS = (
     "code-exec",
     "file-write",
@@ -101,6 +116,160 @@ def _reverse_call_graph(cpg_doc: dict[str, Any]) -> dict[str, set[str]]:
     return rev
 
 
+def _balanced_call_args(text: str, open_paren: int) -> str | None:
+    """Return substring inside balanced ``(...)`` starting at ``open_paren``, ignoring strings."""
+    depth = 0
+    quote = ""
+    escaped = False
+    for i in range(open_paren, min(len(text), open_paren + 4096)):
+        ch = text[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in {"'", '"', "`"}:
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1 : i]
+    return None
+
+
+def _split_top_args(arg_text: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    quote = ""
+    escaped = False
+    for ch in arg_text:
+        if quote:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in {"'", '"', "`"}:
+            quote = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_handler_name(expr: str) -> str:
+    """Extract the terminal handler function name from the last argument of a route registration."""
+    raw = expr.strip()
+    if not raw:
+        return ""
+    if _HANDLER_IDENT_RE.fullmatch(raw):
+        return raw.rsplit(".", 1)[-1]
+    if m := _HANDLER_WRAP_RE.fullmatch(raw):
+        return m.group(1).rsplit(".", 1)[-1]
+    if m := _ARROW_CALL_RE.search(raw):
+        return m.group(1)
+    # Strip `.bind(...)` suffix on JS/TS methods like `ctrl.handleUpload.bind(ctrl)`
+    bind_m = re.match(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.bind\s*\(", raw)
+    if bind_m:
+        return bind_m.group(1).rsplit(".", 1)[-1]
+    return ""
+
+
+def _extract_py_routes(text: str) -> dict[str, tuple[str, str]]:
+    handlers: dict[str, tuple[str, str]] = {}
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        for m in _PY_STACKED_ROUTE_RE.finditer(text):
+            meth = "POST" if m.group(1).lower() == "route" else m.group(1).upper()
+            handlers[m.group(3)] = (meth, m.group(2))
+        return handlers
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
+                continue
+            attr = dec.func.attr.lower()
+            if attr not in {"get", "post", "put", "patch", "delete", "route"}:
+                continue
+            route_path = ""
+            if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                route_path = dec.args[0].value
+            else:
+                for kw in dec.keywords:
+                    if kw.arg in {"path", "rule"} and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        route_path = kw.value.value
+                        break
+            if not route_path.startswith("/"):
+                continue
+            if attr == "route":
+                method = "GET"
+                for kw in dec.keywords:
+                    if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                        vals = [
+                            str(el.value).upper()
+                            for el in kw.value.elts
+                            if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                        ]
+                        if vals:
+                            method = next((v for v in ("POST", "PUT", "PATCH", "DELETE", "GET") if v in vals), vals[0])
+            else:
+                method = attr.upper()
+            handlers[node.name] = (method, route_path)
+    return handlers
+
+
+def _extract_route_handlers_from_text(text: str, suffix: str = "") -> dict[str, tuple[str, str]]:
+    """Extract ``handler_name -> (METHOD, /path)`` across Python (stacked decorators), JS/TS middleware chains, Go, and Rust."""
+    if suffix.lower() == ".py":
+        return _extract_py_routes(text)
+    handlers: dict[str, tuple[str, str]] = {}
+    for m in _CALL_ROUTE_START_RE.finditer(text):
+        arg_str = _balanced_call_args(text, m.end() - 1)
+        if not arg_str:
+            continue
+        args = _split_top_args(arg_str)
+        if len(args) < 2:
+            continue
+        pm = _ROUTE_PATH_ARG_RE.match(args[0])
+        if not pm:
+            continue
+        verb = m.group(1)
+        method = (pm.group(1) or ("POST" if verb.lower().startswith("handle") else verb)).upper()
+        route_path = pm.group(2)
+        # Skip middleware arguments (`app.post('/x', authMiddleware, validate, handler)`): use the terminal handler arg
+        handler = _extract_handler_name(args[-1])
+        if handler:
+            handlers[handler] = (method, route_path)
+    for m in _RUST_ATTR_ROUTE_RE.finditer(text):
+        handlers[m.group(3)] = (m.group(1).upper(), m.group(2))
+    for m in _AXUM_ROUTE_RE.finditer(text):
+        handlers[m.group(3)] = (m.group(2).upper(), m.group(1))
+    return handlers
+
+
 def _route_handlers(source_root: Path) -> dict[str, tuple[str, str]]:
     """Map handler function name -> ``(METHOD, /path)`` for HTTP targets."""
     handlers: dict[str, tuple[str, str]] = {}
@@ -115,14 +284,7 @@ def _route_handlers(source_root: Path) -> dict[str, tuple[str, str]]:
             text = path.read_text(encoding="utf-8", errors="replace")[:131072]
         except OSError:
             continue
-        for m in _ROUTE_BIND_RE.finditer(text):
-            if m.group(1):
-                handlers[m.group(3)] = (m.group(1).upper(), m.group(2))
-            elif m.group(4):
-                handlers[m.group(6)] = (m.group(4).upper(), m.group(5))
-            elif m.group(8):
-                meth = (m.group(7) or "POST").upper()
-                handlers[m.group(9)] = (meth, m.group(8))
+        handlers.update(_extract_route_handlers_from_text(text, path.suffix))
     return handlers
 
 
@@ -316,20 +478,24 @@ def _backward_chain_search(
         if isinstance(pair, (list, tuple)) and len(pair) == 2:
             cpg_pairs.add((str(pair[0]), str(pair[1])))
 
-    def _satisfies_link(upstream: dict[str, Any], downstream: dict[str, Any]) -> bool:
-        if upstream["id"] == downstream["id"]:
-            return False
-        if downstream["requires"]:
-            for need in downstream["requires"]:
-                if any(prod.satisfies(need) for prod in upstream["produces"]):
-                    return True
+    def _cpg_connected(upstream: dict[str, Any], downstream: dict[str, Any]) -> bool:
         ufn, dfn = upstream.get("function") or "", downstream.get("function") or ""
-        if ufn and dfn and ((ufn, dfn) in cpg_pairs or (dfn, ufn) in cpg_pairs):
-            return True
-        return False
+        return bool(ufn and dfn and ((ufn, dfn) in cpg_pairs or (dfn, ufn) in cpg_pairs))
+
+    def _unmet_requirements(path: list[dict[str, Any]]) -> list[tuple[int, Capability]]:
+        """Every step ``path[i]`` must have all ``requires`` satisfied by strictly earlier steps ``path[:i]``."""
+        unmet: list[tuple[int, Capability]] = []
+        produced_so_far: list[Capability] = []
+        for idx, step in enumerate(path):
+            for need in step["requires"]:
+                if not any(prod.satisfies(need) for prod in produced_so_far):
+                    unmet.append((idx, need))
+            produced_so_far.extend(step["produces"])
+        return unmet
 
     candidates: list[list[dict[str, Any]]] = []
     seen_keys: set[tuple[str, ...]] = set()
+    visited_states: set[tuple[str, ...]] = set()
 
     # Start from any link that has explicit `requires` (or produces a high-impact terminal goal)
     sinks = sorted(
@@ -345,30 +511,37 @@ def _backward_chain_search(
         if len(candidates) >= max_candidates:
             break
         queue: deque[list[dict[str, Any]]] = deque([[sink]])
+        visited_states.add((sink["id"],))
         while queue and len(candidates) < max_candidates:
             path = queue.popleft()
-            head = path[0]
-            if len(path) >= 2:
-                # Emit chain once head has no unsatisfied requirements (or we found a valid 2..4 step link)
-                unmet = [
-                    need
-                    for need in head["requires"]
-                    if not any(any(p.satisfies(need) for p in step["produces"]) for step in path[:-1])
-                ]
-                if not head["requires"] or not unmet:
-                    key = tuple(step["id"] for step in path)
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        candidates.append(path)
-                        continue
+            unmet = _unmet_requirements(path)
+            if len(path) >= 2 and not unmet:
+                key = tuple(step["id"] for step in path)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    candidates.append(path)
+                continue
             if len(path) >= max_depth:
                 continue
             used = {step["id"] for step in path}
+            head = path[0]
             for cand in links:
                 if cand["id"] in used:
                     continue
-                if _satisfies_link(cand, head):
-                    queue.append([cand, *path])
+                if unmet:
+                    helps = any(
+                        any(prod.satisfies(need) for prod in cand["produces"])
+                        for _, need in unmet
+                    ) or (any(idx == 0 for idx, _ in unmet) and _cpg_connected(cand, head))
+                else:
+                    helps = _cpg_connected(cand, head)
+                if not helps:
+                    continue
+                nxt = [cand, *path]
+                nkey = tuple(step["id"] for step in nxt)
+                if nkey not in visited_states:
+                    visited_states.add(nkey)
+                    queue.append(nxt)
     return candidates
 
 
@@ -587,12 +760,80 @@ def solve_and_promote_dag(
                     cpg_bridged.append(info)
                 break
 
-    # 2. Backward-chaining ChainSpec synthesis & ProofKernel.verify_chain() subset-ablation verification
-    links = _primitive_links(store, kernel, cpg_doc)
-    candidate_paths = _backward_chain_search(links, cpg_doc, max_depth=4, max_candidates=max_chains)
+    # 2. Chain verification: embedded multi-service ChainDerivations (e.g. topology-* leads) + backward-chaining synthesis
     chains_attempted = 0
     confirmed_chains: list[dict[str, Any]] = []
     refuted_chains: list[dict[str, Any]] = []
+    seen_chain_docs: set[str] = set()
+
+    for lead in leads:
+        if chains_attempted >= max_chains:
+            break
+        if states.get(lead["id"]) in INVALIDATING_STATES:
+            continue
+        payload = lead.get("payload") or {}
+        chain_doc = payload.get("chainDerivation")
+        if not isinstance(chain_doc, dict) or not chain_doc.get("steps") or not chain_doc.get("terminalOracle"):
+            continue
+        doc_key = json.dumps(chain_doc, sort_keys=True)
+        if doc_key in seen_chain_docs:
+            continue
+        seen_chain_docs.add(doc_key)
+        doc_to_verify = {**chain_doc, "repetitions": max(2, int(repetitions))}
+        chains_attempted += 1
+        try:
+            receipt = kernel.verify_chain(doc_to_verify, require_sandbox=require_sandbox).to_dict()
+        except Exception as exc:
+            refuted_chains.append({"links": [lead["id"]], "reason": str(exc)[:240]})
+            continue
+        row = store.record_receipt(receipt)
+        store.link_if_exists(row["id"], lead["id"], "promotes")
+        if receipt.get("status") == VerdictStatus.CONFIRMED.value:
+            chain_node = save_chain(
+                store,
+                terminal_oracle=doc_to_verify["terminalOracle"],
+                steps=[
+                    {
+                        "stepId": str(s.get("stepId") or f"s{i}"),
+                        "specId": str(s.get("specId") or ""),
+                        "leadId": lead["id"],
+                    }
+                    for i, s in enumerate(doc_to_verify["steps"], 1)
+                ],
+                verdictId=row["id"],
+                status="confirmed",
+                autoSolved=True,
+                topologyRule=str(payload.get("ruleId") or ""),
+            )
+            store.link_if_exists(chain_node["id"], row["id"], "verified_by")
+            store.link_if_exists(chain_node["id"], lead["id"], "verifies")
+            confirmed_chains.append(
+                {
+                    "chainId": chain_node["id"],
+                    "verdictId": row["id"],
+                    "terminalOracle": doc_to_verify["terminalOracle"],
+                    "links": [lead["id"]],
+                    "ruleId": str(payload.get("ruleId") or ""),
+                    "proofTier": receipt.get("proofTier"),
+                    "derivationSha256": receipt.get("derivationSha256"),
+                }
+            )
+        else:
+            refuted_chains.append(
+                {
+                    "links": [lead["id"]],
+                    "status": receipt.get("status"),
+                    "reason": str(receipt.get("reason") or "")[:240],
+                }
+            )
+
+    links = _primitive_links(store, kernel, cpg_doc)
+    remaining_chain_budget = max(0, max_chains - chains_attempted)
+    candidate_paths = (
+        _backward_chain_search(links, cpg_doc, max_depth=4, max_candidates=remaining_chain_budget)
+        if remaining_chain_budget > 0
+        else []
+    )
 
     for path in candidate_paths:
         chain_doc = _build_chain_document(path, kernel, repetitions=repetitions)

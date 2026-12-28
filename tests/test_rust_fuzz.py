@@ -242,7 +242,10 @@ class HuntTests(RustCase):
         self.assertEqual((found["third"]["filePath"], found["third"]["startLine"]), ("src/lib.rs", 5))
         self.assertIn("AddressSanitizer", found["raw"]["summary"])
         self.assertEqual(set(found), {"third", "raw"})
-        self.assertEqual((report["rounds"][0]["driverMode"], report["confirmedVerdicts"]), ("cargo-fuzz", []))
+        self.assertEqual(report["rounds"][0]["driverMode"], "cargo-fuzz")
+        # Genuine ASan memory fault is mechanically verified as harness-only; Rust panic stays a lead only.
+        self.assertEqual([v["oracleId"] for v in report["confirmedVerdicts"]], ["asan-fault"], report["confirmedVerdicts"])
+        self.assertEqual(report["confirmedVerdicts"][0]["proofTier"], "harness-only")
         self.assertTrue(any("gone did not run" in w and "E0425" in w for w in report["warnings"]), report["warnings"])
         rules = {n["payload"]["function"]: n["payload"]["ruleId"] for n in list_nodes(self.store.conn, kind="lead")}
         self.assertEqual(rules, {"shapes::third": "rust-fuzz-panic", "shapes::raw": "rust-fuzz-memory-fault"})

@@ -462,21 +462,27 @@ def _run_visitor_steps(
 
 def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
     """Prove cross-visitor data disclosure or unauthorized cross-visitor state mutation on an http-server lab."""
-    cfg = _section(plan, "leakCheck", "victimSteps", "attackerSteps")
+    cfg = _section(plan, "leakCheck", "attackerSteps")
     if not lab:
         raise KernelError("leakCheck only runs on a disposable http-server lab target")
-    victim_steps = cfg["victimSteps"]
+    victim_steps = cfg.get("victimSteps") if cfg.get("victimSteps") is not None else []
     attacker_steps = cfg["attackerSteps"]
     control_steps = cfg.get("controlSteps") or []
     verify_step = cfg.get("verifyStep")
+    trigger_step = cfg.get("triggerStep")
     mode = str(cfg.get("mode") or ("write" if verify_step else "read"))
     concurrent = bool(cfg.get("concurrent", False))
-    if not isinstance(victim_steps, list) or not 1 <= len(victim_steps) <= 10:
-        raise KernelError("leakCheck.victimSteps must list 1 to 10 requests")
+    poll_attempts = max(1, min(6, int(cfg.get("pollAttempts") or 1)))
+    if mode == "cross-step":
+        if not isinstance(victim_steps, list) or len(victim_steps) > 10:
+            raise KernelError("leakCheck.victimSteps must be a list of at most 10 requests")
+    else:
+        if not isinstance(victim_steps, list) or not 1 <= len(victim_steps) <= 10:
+            raise KernelError("leakCheck.victimSteps must list 1 to 10 requests")
+        if not _carries_canary(victim_steps):
+            raise KernelError("leakCheck: victimSteps must place {verifierCanary}")
     if not isinstance(attacker_steps, list) or not 1 <= len(attacker_steps) <= 10:
         raise KernelError("leakCheck.attackerSteps must list 1 to 10 requests")
-    if not _carries_canary(victim_steps):
-        raise KernelError("leakCheck: victimSteps must place {verifierCanary}")
     if _carries_canary(attacker_steps) or _carries_canary(control_steps):
         raise KernelError("leakCheck: attackerSteps/controlSteps may not carry {verifierCanary}")
 
@@ -581,8 +587,18 @@ def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[s
         }
         c_replies = _run_visitor_steps(control_steps, send, c_tokens, {}, protected_tokens=protected)
         control_leaked = any(r.contains(canary) for r in c_replies)
-    a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars, protected_tokens=protected)
-    hit = next((r for r in a_replies if r.contains(canary)), None)
+    if isinstance(trigger_step, dict):
+        _run_visitor_steps([trigger_step], send, v_tokens, v_jars)
+    a_replies: list[HttpReply] = []
+    hit: HttpReply | None = None
+    poll_delays = (0.05, 0.1, 0.2, 0.3, 0.4)
+    for attempt in range(poll_attempts):
+        if attempt > 0:
+            time.sleep(poll_delays[min(attempt - 1, len(poll_delays) - 1)])
+        a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars, protected_tokens=protected)
+        hit = next((r for r in a_replies if r.contains(canary)), None)
+        if hit is not None:
+            break
     return {
         "mode": "read",
         "concurrent": False,
@@ -640,18 +656,24 @@ def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, s
         raise KernelError("interferenceCheck only runs on a disposable http-server lab target")
     mode = str(raw_cfg.get("mode") or "serializability")
     if mode == "lifecycle":
-        cfg = _section(plan, "interferenceCheck", "setupSteps", "revokeStep", "goalStep")
-        setup, revoke_step, goal_step = cfg["setupSteps"], cfg["revokeStep"], cfg["goalStep"]
+        cfg = _section(plan, "interferenceCheck", "revokeStep", "goalStep")
+        setup = cfg.get("setupSteps") if cfg.get("setupSteps") is not None else []
+        revoke_step, goal_step = cfg["revokeStep"], cfg["goalStep"]
+        skip_pre = bool(cfg.get("skipPreRead", False))
         if not isinstance(setup, list) or len(setup) > 10 or not isinstance(revoke_step, dict) or not isinstance(goal_step, dict):
             raise KernelError("interferenceCheck(lifecycle) requires setupSteps, revokeStep, and goalStep")
         phase = secrets.token_hex(6)
         known = {**tokens, "{phase}": phase}
         jars: dict[str, dict[str, str]] = {}
         _run_visitor_steps(setup, send, known, jars)
-        base_r = _run_visitor_steps([goal_step], send, known, jars)[0]
+        if skip_pre:
+            base_r = HttpReply()
+            base_ok = True
+        else:
+            base_r = _run_visitor_steps([goal_step], send, known, jars)[0]
+            base_ok = 200 <= base_r.status < 400
         rev_r = _run_visitor_steps([revoke_step], send, known, jars)[0]
         after_r = _run_visitor_steps([goal_step], send, known, jars)[0]
-        base_ok = 200 <= base_r.status < 400
         rev_ok = 200 <= rev_r.status < 400
         after_ok = 200 <= after_r.status < 400
         return {
@@ -1054,11 +1076,25 @@ def wait_ready(send: Send, alive: Callable[[], bool], metadata: dict[str, Any], 
     return health_path
 
 
-def lab_sender(connect: Connector, tokens: dict[str, str], timeout: float) -> Send:
+def lab_sender(
+    connect: Connector,
+    tokens: dict[str, str],
+    timeout: float,
+    peer_connectors: dict[str, Connector] | None = None,
+) -> Send:
     def _send(step: dict[str, Any], _principal: str = "") -> HttpReply:
         merged = {**tokens, **(step.get("__tokens__") or {})}
+        active_connect = connect
+        if step.get("targetUrl"):
+            resolved = str(step["targetUrl"])
+            for k, v in merged.items():
+                resolved = resolved.replace(k, v)
+            peer = (peer_connectors or {}).get(resolved)
+            if peer is None:
+                raise KernelError(f"targetUrl {resolved!r} is not a declared chain service")
+            active_connect = peer
         method, _, raw = build_request(step, merged, host="127.0.0.1")
-        return exchange(connect, raw, method=method, timeout=float(step.get("__timeout__") or timeout))
+        return exchange(active_connect, raw, method=method, timeout=float(step.get("__timeout__") or timeout))
 
     return _send
 
@@ -1077,6 +1113,7 @@ def run_server_session(
     bindings: dict[str, bytes] | None = None,
     captures: tuple[CaptureRule, ...] = (),
     captured: dict[str, bytes] | None = None,
+    peer_connectors: dict[str, Connector] | None = None,
 ) -> dict[str, Any]:
     """Wait for readiness, execute the plan against a running server, return web observations.
 
@@ -1088,7 +1125,7 @@ def run_server_session(
     bound = {token: value.decode("utf-8", "surrogateescape") for token, value in (bindings or {}).items()}
     tokens = {**bound, "{nonce}": nonce_hex, "{verifierCanary}": canary, **boundary_tokens}
 
-    send = lab_sender(connect, tokens, timeout)
+    send = lab_sender(connect, tokens, timeout, peer_connectors=peer_connectors)
     health_path = wait_ready(send, alive, metadata, server_log)
 
     replies: list[HttpReply] = []

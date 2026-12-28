@@ -939,6 +939,224 @@ def _methods_by_type(source: str) -> dict[str, list[tuple[str, str, list[str]]]]
     return by_type
 
 
+_LOOM_SYNC_ITEMS = frozenset(
+    {
+        "Arc",
+        "Mutex",
+        "RwLock",
+        "Condvar",
+        "Barrier",
+        "Once",
+        "MutexGuard",
+        "RwLockReadGuard",
+        "RwLockWriteGuard",
+        "LockResult",
+        "PoisonError",
+        "TryLockError",
+        "TryLockResult",
+        "atomic",
+    }
+)
+_LOOM_USE_GROUP_RE = re.compile(r"\buse\s+(?:std|core|alloc)::sync::\{([^{};]*(?:\{[^{};]*\}[^{};]*)*)\}\s*;")
+_LOOM_ATOMIC_PATH_RE = re.compile(r"\b(?:std|core)::sync::atomic\b")
+_LOOM_SYNC_ITEM_RE = re.compile(
+    r"\b(?:std|core|alloc)::sync::(Arc|Mutex|RwLock|Condvar|Barrier|Once|MutexGuard|RwLockReadGuard|RwLockWriteGuard|LockResult|PoisonError|TryLockError|TryLockResult)\b"
+)
+_LOOM_YIELD_RE = re.compile(r"\bstd::thread::yield_now\b")
+
+
+def _split_top_rust_items(group: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in group:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                parts.append(item)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def rewrite_source_for_loom(source: str) -> tuple[str, int]:
+    """Rewrite ``std::sync`` / ``core::sync`` primitives to ``loom::sync`` for disposable Loom exploration.
+
+    Crates that already gate ``#[cfg(loom)]`` or import ``loom::sync`` are left untouched.
+    """
+    if "#[cfg(loom)]" in source or "loom::sync" in source:
+        return source, 0
+    replacements = 0
+
+    def _rewrite_group(match: re.Match[str]) -> str:
+        nonlocal replacements
+        items = _split_top_rust_items(match.group(1))
+        loom_items: list[str] = []
+        std_items: list[str] = []
+        for item in items:
+            head = re.split(r"[:\s{]", item, maxsplit=1)[0].strip()
+            if head in _LOOM_SYNC_ITEMS:
+                loom_items.append(item)
+            else:
+                std_items.append(item)
+        if not loom_items:
+            return match.group(0)
+        replacements += len(loom_items)
+        out: list[str] = [f"use loom::sync::{{{', '.join(loom_items)}}};"]
+        if std_items:
+            out.append(f"use std::sync::{{{', '.join(std_items)}}};")
+        return "\n".join(out)
+
+    text = _LOOM_USE_GROUP_RE.sub(_rewrite_group, source)
+    text, n1 = _LOOM_ATOMIC_PATH_RE.subn("loom::sync::atomic", text)
+    text, n2 = _LOOM_SYNC_ITEM_RE.subn(r"loom::sync::\1", text)
+    text, n3 = _LOOM_YIELD_RE.subn("loom::thread::yield_now", text)
+    replacements += n1 + n2 + n3
+    return text, replacements
+
+
+def _find_local_loom_crate(crate_dir: Path, *, cargo_home: Path | None = None) -> Path | None:
+    """Locate an offline ``loom`` crate in vendor directories or the local Cargo registry cache."""
+    for candidate in (crate_dir / "vendor" / "loom", crate_dir.parent / "vendor" / "loom"):
+        if (candidate / "Cargo.toml").is_file():
+            return candidate.resolve()
+    home = cargo_home or Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    reg_src = home / "registry" / "src"
+    if not reg_src.is_dir():
+        return None
+    found = sorted(
+        (p for p in reg_src.glob("*/loom-*") if p.is_dir() and (p / "Cargo.toml").is_file()),
+        key=lambda p: p.name,
+    )
+    return found[-1].resolve() if found else None
+
+
+def _inject_loom_dependency(manifest_text: str, dep_line: str) -> str:
+    """Ensure ``loom`` is present under ``[dependencies]`` in a disposable ``Cargo.toml`` copy."""
+    dep_section = re.search(r"(?m)^\[dependencies\]\s*$", manifest_text)
+    if dep_section:
+        insert_at = dep_section.end()
+        return manifest_text[:insert_at] + f"\n{dep_line}" + manifest_text[insert_at:]
+    return manifest_text.rstrip() + f"\n\n[dependencies]\n{dep_line}\n"
+
+
+def prepare_loom_crate_copy(
+    crate_dir: Path,
+    dst_dir: Path,
+    *,
+    loom_path: Path | None = None,
+    cargo_home: Path | None = None,
+) -> dict[str, Any]:
+    """Copy a crate to ``dst_dir``, rewrite ``std::sync`` -> ``loom::sync`` in ``src/``, and wire ``loom``."""
+    src_root = crate_dir.expanduser().resolve()
+    dst_root = dst_dir.expanduser().resolve()
+    if dst_root.exists():
+        shutil.rmtree(dst_root)
+    shutil.copytree(
+        src_root,
+        dst_root,
+        ignore=shutil.ignore_patterns("target", _FUZZ_DIR, ".git", "node_modules"),
+    )
+
+    rewritten_files = 0
+    total_replacements = 0
+    src_dir = dst_root / "src"
+    if src_dir.is_dir():
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if not rs_file.is_file() or rs_file.is_symlink():
+                continue
+            raw = rs_file.read_text(encoding="utf-8", errors="replace")
+            rewritten, count = rewrite_source_for_loom(raw)
+            if count > 0:
+                rs_file.write_text(rewritten, encoding="utf-8")
+                rewritten_files += 1
+                total_replacements += count
+
+    manifest_path = dst_root / "Cargo.toml"
+    mdata = _manifest(manifest_path) if manifest_path.is_file() else {}
+    deps = mdata.get("dependencies") or {}
+    dev_deps = mdata.get("dev-dependencies") or {}
+    local_loom = loom_path.expanduser().resolve() if loom_path is not None else _find_local_loom_crate(src_root, cargo_home=cargo_home)
+    loom_source = ""
+    loom_available = False
+
+    if "loom" in deps:
+        loom_available = True
+        loom_source = "crate-dependencies"
+    elif "loom" in dev_deps:
+        loom_available = True
+        loom_source = "crate-dev-dependencies"
+        if total_replacements > 0 and manifest_path.is_file():
+            mtxt = manifest_path.read_text(encoding="utf-8", errors="replace")
+            if local_loom is not None:
+                dep_line = f'loom = {{ path = "{local_loom.as_posix()}" }}'
+                (dst_root / "Cargo.lock").unlink(missing_ok=True)
+            else:
+                spec_val = dev_deps["loom"]
+                dep_line = f'loom = "{spec_val}"' if isinstance(spec_val, str) else 'loom = "0.7"'
+            manifest_path.write_text(_inject_loom_dependency(mtxt, dep_line), encoding="utf-8")
+    elif local_loom is not None and manifest_path.is_file():
+        mtxt = manifest_path.read_text(encoding="utf-8", errors="replace")
+        dep_line = f'loom = {{ path = "{local_loom.as_posix()}" }}'
+        manifest_path.write_text(_inject_loom_dependency(mtxt, dep_line), encoding="utf-8")
+        (dst_root / "Cargo.lock").unlink(missing_ok=True)
+        loom_available = True
+        loom_source = str(local_loom)
+
+    return {
+        "ok": loom_available,
+        "crateDir": str(dst_root),
+        "rewrittenFiles": rewritten_files,
+        "replacements": total_replacements,
+        "loomSource": loom_source,
+    }
+
+
+def _loom_sample_arg(ty: str, variant: int) -> str | None:
+    """Synthesize a small deterministic Rust expression for a Loom concurrency test parameter."""
+    t = re.sub(r"\s+", "", ty)
+    if t in {"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"}:
+        return f"{1 + variant}_{t}"
+    if t in {"f32", "f64"}:
+        return f"{1 + variant}.0_{t}"
+    if t == "bool":
+        return "true" if variant == 0 else "false"
+    if t == "char":
+        return "'a'" if variant == 0 else "'b'"
+    if t == "&str":
+        return '"a"' if variant == 0 else '"b"'
+    if t == "String":
+        return 'String::from("a")' if variant == 0 else 'String::from("b")'
+    if t == "&[u8]":
+        return 'b"a".as_slice()' if variant == 0 else 'b"b".as_slice()'
+    if t == "Vec<u8>":
+        return "vec![1u8]" if variant == 0 else "vec![2u8]"
+    opt_m = re.fullmatch(r"Option<(.+)>", t)
+    if opt_m:
+        inner = _loom_sample_arg(opt_m.group(1), variant)
+        if inner is not None:
+            return f"Some({inner})" if variant == 0 else "None"
+    return None
+
+
+def _loom_call_args(types: list[str], variant: int) -> str | None:
+    vals: list[str] = []
+    for idx, ty in enumerate(types):
+        expr = _loom_sample_arg(ty, (variant + idx) % 2)
+        if expr is None:
+            return None
+        vals.append(expr)
+    return ", ".join(vals)
+
+
 def build_loom_model_tests(crate_name: str, source: str, module_path: str) -> list[tuple[str, str]]:
     """Synthesize bounded ``loom::model`` exhaustive concurrency tests for Rust types using atomics/locks/UnsafeCell."""
     if not _LOOM_HINT_RE.search(source):
@@ -948,13 +1166,31 @@ def build_loom_model_tests(crate_name: str, source: str, module_path: str) -> li
     for type_name, methods in _methods_by_type(source).items():
         if not re.search(rf"\bpub\s+struct\s+{re.escape(type_name)}\b", clean):
             continue
-        ctors = [m for m in methods if m[0] == "ctor" and not m[2]]
-        shared_ops = [m for m in methods if m[0] == "ref" and not m[2] and not _SKIP_RE.search(m[1])]
+        ctors: list[tuple[str, str]] = []
+        for m in methods:
+            if m[0] != "ctor":
+                continue
+            args = _loom_call_args(m[2], 0)
+            if args is not None:
+                ctors.append((m[1], args))
+        ctors.sort(key=lambda item: (bool(item[1]), item[0] != "new", item[0]))
+
+        shared_ops: list[tuple[str, list[str]]] = []
+        for m in methods:
+            if m[0] != "ref" or _SKIP_RE.search(m[1]):
+                continue
+            if _loom_call_args(m[2], 0) is not None and _loom_call_args(m[2], 1) is not None:
+                shared_ops.append((m[1], list(m[2])))
         if not ctors or not shared_ops:
             continue
-        ctor_name = ctors[0][1]
-        op_a = shared_ops[0][1]
-        op_b = shared_ops[1][1] if len(shared_ops) > 1 else op_a
+
+        # Prefer parameterized/state-changing &self ops alongside readers so both threads perturb shared state
+        shared_ops.sort(key=lambda item: (not bool(item[1]), item[0]))
+        ctor_name, ctor_args = ctors[0]
+        op_a_name, op_a_types = shared_ops[0]
+        op_b_name, op_b_types = shared_ops[1] if len(shared_ops) > 1 else shared_ops[0]
+        args_a = _loom_call_args(op_a_types, 0) or ""
+        args_b = _loom_call_args(op_b_types, 1) or ""
         tpath = f"{module_path}::{type_name}"
         code = (
             f"// Auto-generated by krineon: bounded loom concurrency model for {tpath}\n"
@@ -965,11 +1201,11 @@ def build_loom_model_tests(crate_name: str, source: str, module_path: str) -> li
             "#[test]\n"
             f"fn krineon_loom_{type_name.lower()}() {{\n"
             "    loom::model(|| {\n"
-            f"        let shared = Arc::new({tpath}::{ctor_name}());\n"
+            f"        let shared = Arc::new({tpath}::{ctor_name}({ctor_args}));\n"
             "        let s1 = Arc::clone(&shared);\n"
             "        let s2 = Arc::clone(&shared);\n"
-            f"        let t1 = thread::spawn(move || {{ let _ = s1.{op_a}(); }});\n"
-            f"        let t2 = thread::spawn(move || {{ let _ = s2.{op_b}(); }});\n"
+            f"        let t1 = thread::spawn(move || {{ let _ = s1.{op_a_name}({args_a}); }});\n"
+            f"        let t2 = thread::spawn(move || {{ let _ = s2.{op_b_name}({args_b}); }});\n"
             "        let _ = t1.join();\n"
             "        let _ = t2.join();\n"
             "    });\n"
@@ -1359,21 +1595,18 @@ class RustHunt:
         self._miri_replayed_targets: set[str] = set()
 
     def run_loom_pass(self, *, timeout: int = 90) -> list[dict[str, Any]]:
-        """Synthesize and execute bounded ``loom::model`` concurrency tests when ``loom`` is in crate dev-deps."""
+        """Synthesize and execute bounded ``loom::model`` tests in a disposable ``std::sync -> loom::sync`` crate copy."""
         if self._loom_ran:
             return []
         self._loom_ran = True
         leads: list[dict[str, Any]] = []
-        for manifest in sorted(self.root.rglob("Cargo.toml")):
+        loom_work = self.work_dir / "loom-work"
+        for idx, manifest in enumerate(sorted(self.root.rglob("Cargo.toml"))):
             folder = manifest.parent
             rel = folder.relative_to(self.root)
             if manifest.is_symlink() or {"target", "vendor", _FUZZ_DIR} & set(rel.parts):
                 continue
             mdata = _manifest(manifest)
-            dev_deps = mdata.get("dev-dependencies") or {}
-            deps = mdata.get("dependencies") or {}
-            if "loom" not in dev_deps and "loom" not in deps:
-                continue
             pkg = mdata.get("package") or {}
             lib = mdata.get("lib") or {}
             crate_name = str(lib.get("name") or str(pkg.get("name") or "").replace("-", "_"))
@@ -1385,50 +1618,53 @@ class RustHunt:
                 loom_tests.extend(build_loom_model_tests(crate_name, file.read_text(encoding="utf-8", errors="replace"), module))
             if not loom_tests:
                 continue
-            tests_dir = folder / "tests"
-            created_dir = not tests_dir.exists()
+            copy_dir = loom_work / f"crate-{idx}-{crate_name}"
+            prep = prepare_loom_crate_copy(folder, copy_dir)
+            if not prep.get("ok"):
+                continue
+            tests_dir = copy_dir / "tests"
             tests_dir.mkdir(exist_ok=True)
             for tname, code in loom_tests[:4]:
                 tf = tests_dir / f"krineon_{tname}.rs"
-                try:
-                    tf.write_text(code, encoding="utf-8")
-                    rc, log = run_group(
-                        [self.tools.cargo, "test", "--offline", "--test", f"krineon_{tname}", "--target-dir", str(self.out / "loom")],
-                        cwd=folder,
-                        env={**self.env, "RUSTFLAGS": f"{self.env.get('RUSTFLAGS', '')} --cfg loom".strip()},
-                        timeout=timeout,
-                        log_path=self.work_dir / f"loom-{tname}.log",
-                    )
-                    if rc != 0 and ("panicked at" in log or "FAILED" in log):
-                        node_id = f"LEAD-LOOM-{hashlib.sha256(f'{crate_name}:{tname}'.encode()).hexdigest()[:16]}"
-                        if node_id not in self.known:
-                            self.known.add(node_id)
-                            payload = {
-                                "stage": "hunt",
-                                "ruleId": "rust-loom-concurrency-bug",
-                                "oracleId": "asan-fault",
-                                "specId": self.spec.spec_id,
-                                "title": f"Loom exhaustive interleaving failed on {crate_name}::{tname}",
-                                "summary": " ".join(log.splitlines()[-8:])[:300],
-                                "priority": 94,
-                            }
-                            blob = self.store.put_blob(log[-8192:].encode("utf-8", "replace"))
-                            self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
-                            leads.append({"leadId": node_id, "summary": payload["summary"]})
-                finally:
-                    tf.unlink(missing_ok=True)
-            if created_dir:
-                try:
-                    tests_dir.rmdir()
-                except OSError:
-                    pass
+                tf.write_text(code, encoding="utf-8")
+                rc, log = run_group(
+                    [self.tools.cargo, "test", "--offline", "--test", f"krineon_{tname}", "--target-dir", str(self.out / "loom")],
+                    cwd=copy_dir,
+                    env={**self.env, "RUSTFLAGS": f"{self.env.get('RUSTFLAGS', '')} --cfg loom".strip()},
+                    timeout=timeout,
+                    log_path=self.work_dir / f"loom-{tname}.log",
+                )
+                if rc != 0 and ("panicked at" in log or "FAILED" in log):
+                    node_id = f"LEAD-LOOM-{hashlib.sha256(f'{crate_name}:{tname}'.encode()).hexdigest()[:16]}"
+                    if node_id not in self.known:
+                        self.known.add(node_id)
+                        payload = {
+                            "stage": "hunt",
+                            "ruleId": "rust-loom-concurrency-bug",
+                            "oracleId": "asan-fault",
+                            "specId": self.spec.spec_id,
+                            "title": f"Loom exhaustive interleaving failed on {crate_name}::{tname}",
+                            "summary": " ".join(log.splitlines()[-8:])[:300],
+                            "rewrittenFiles": prep["rewrittenFiles"],
+                            "loomSource": prep["loomSource"],
+                            "priority": 94,
+                        }
+                        blob = self.store.put_blob(log[-8192:].encode("utf-8", "replace"))
+                        self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
+                        leads.append({"leadId": node_id, "summary": payload["summary"]})
         return leads
 
     def run_miri_corpus_replay(self, target: RustTarget, corpus_dir: Path, *, timeout: int = 90) -> list[dict[str, Any]]:
         """Replay discovered cargo-fuzz corpus frontier seeds directly under ``cargo miri test``."""
         if target.key in self._miri_replayed_targets:
             return []
-        code, _ = run_group([self.tools.cargo, "miri", "--version"], cwd=self.root, env=self.env, timeout=15)
+        code, _ = run_group(
+            [self.tools.cargo, "miri", "--version"],
+            cwd=self.root,
+            env=self.env,
+            timeout=15,
+            log_path=self.work_dir / "miri-version.log",
+        )
         if code != 0:
             return []
         fuzz_folder = self.root / target.fuzz_dir
@@ -1502,7 +1738,13 @@ class RustHunt:
         if self._miri_ran:
             return []
         self._miri_ran = True
-        code, _ = run_group([self.tools.cargo, "miri", "--version"], cwd=self.root, env=self.env, timeout=15)
+        code, _ = run_group(
+            [self.tools.cargo, "miri", "--version"],
+            cwd=self.root,
+            env=self.env,
+            timeout=15,
+            log_path=self.work_dir / "miri-version.log",
+        )
         if code != 0:
             return []
         leads: list[dict[str, Any]] = []

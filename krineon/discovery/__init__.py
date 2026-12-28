@@ -63,10 +63,16 @@ from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.flows import explore_flow, synthesize_flows
+from krineon.discovery.rust_fuzz import prepare_loom_crate_copy, rewrite_source_for_loom
 from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential, run_pipeline_differential
 from krineon.discovery.variants import run_variants
 from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
-from krineon.discovery.topology import RunningTopology, boot_topology, probe_topology_consistency
+from krineon.discovery.topology import (
+    RunningTopology,
+    boot_topology,
+    probe_topology_consistency,
+    synthesize_topology_checks,
+)
 from krineon.discovery.traffic_tap import LoopbackTrafficTap, RecordedExchange, harvest_flows_from_tests, lift_trace_to_flows
 from krineon.discovery.websocket import (
     H2_CLIENT_PREFACE,

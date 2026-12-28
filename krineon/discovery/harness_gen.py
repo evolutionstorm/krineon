@@ -214,7 +214,7 @@ class _Api:
         )
 
     def handle_chains(self, root: str, *, max_depth: int = 5) -> list[list[tuple[str, list[tuple[CFunction, bool]]]]]:
-        """BFS over ``child_factories`` discovering topological handle chains up to ``max_depth`` tiers."""
+        """BFS over ``child_factories`` discovering topological handle chains of 3..``max_depth`` tiers."""
         chains: list[list[tuple[str, list[tuple[CFunction, bool]]]]] = []
         queue: list[list[tuple[str, list[tuple[CFunction, bool]]]]] = [[(root, [])]]
         while queue and len(chains) < 12:
@@ -234,7 +234,7 @@ class _Api:
                     ):
                         queue.append([*path, (nxt, facs)])
                         extended = True
-            if not extended and len(path) >= 4:
+            if not extended and len(path) >= 3:
                 chains.append(path)
         return chains
 
@@ -1999,7 +1999,7 @@ def write_ntier_graph_harness(
     *,
     fault_inject: bool = False,
 ) -> Harness:
-    """Generalized N-tier handle DAG harness (4..5 tiers: e.g. Ctx -> Conn -> Session -> Stream)."""
+    """Generalized N-tier handle DAG harness (3..5 tiers: e.g. Env -> Conn -> Stmt or Ctx -> Conn -> Sess -> Stream)."""
     root = chain[0][0]
     made, init, root_destroy = api.constructor(root), api.unary(root, _INIT_RE), api.unary(root, _DESTROY_RE)
     if root_destroy is None or (made is None and not (init is not None and root.endswith("*"))):
@@ -2020,31 +2020,37 @@ def write_ntier_graph_harness(
         assert init is not None
         base = root[:-1].strip()
         decls.append(f"    static {base} kr_root_obj[SLOTS]; for (int i = 0; i < SLOTS; i++) h0[i] = &kr_root_obj[i];")
-        create0 = f"if (!live0[s0]) {{ {init.name}(h0[s0]); live0[s0] = 1; }}"
+        create0 = f"if (!live0[s0]) {{ h0[s0] = &kr_root_obj[s0]; {init.name}(h0[s0]); live0[s0] = 1; }}"
 
     def _end_tier(t: int, slot: str) -> str:
         d = destroys[t]
         free_stmt = f"{d.name}(h{t}[{slot}]); " if d is not None else ""
         return f"{free_stmt}h{t}[{slot}] = NULL; live{t}[{slot}] = 0; own{t}[{slot}] = -1;"
 
-    def _retire_below(t: int, slot: str) -> str:
-        parts: list[str] = []
-        for k in range(len(chain) - 1, t, -1):
-            parts.append(f"for (int j{k} = 0; j{k} < SLOTS; j{k}++) if (live{k}[j{k}] && own{k}[j{k}] == {slot}) {{ {_end_tier(k, f'j{k}')} }}")
-        return " ".join(parts)
+    def _retire_subtree(t: int, slot: str) -> str:
+        """Transitively retire all descendants owned by ``(t, slot)`` bottom-up, then end ``(t, slot)``."""
+        if t + 1 < len(chain):
+            child_var = f"j{t + 1}"
+            retire_children = (
+                f"for (int {child_var} = 0; {child_var} < SLOTS; {child_var}++) "
+                f"if (live{t + 1}[{child_var}] && own{t + 1}[{child_var}] == {slot}) {{ "
+                f"{_retire_subtree(t + 1, child_var)} "
+                f"}} "
+            )
+        else:
+            retire_children = ""
+        return f"{retire_children}{_end_tier(t, slot)}"
 
     cases: list[str] = [
         f"        case 0: {{ {create0} break; }}",
-        f"        case 1: {{ if (live0[s0]) {{ {_retire_below(0, 's0')} {_end_tier(0, 's0')} }} break; }}",
+        f"        case 1: {{ if (live0[s0]) {{ {_retire_subtree(0, 's0')} }} break; }}",
     ]
     used: list[str] = []
     for tier in range(1, len(chain)):
         d = destroys[tier]
         if d is None:
             continue
-        next_has_dtor = tier + 1 < len(chain) and destroys[tier + 1] is not None
-        retire = "" if next_has_dtor else _retire_below(tier, f"s{tier}")
-        cases.append(f"        case {len(cases)}: {{ if (live{tier}[s{tier}]) {{ {retire} {_end_tier(tier, f's{tier}')} }} break; }}")
+        cases.append(f"        case {len(cases)}: {{ if (live{tier}[s{tier}]) {{ {_retire_subtree(tier, f's{tier}')} }} break; }}")
 
     all_factory_fns: set[CFunction] = set()
     for tier in range(1, len(chain)):
@@ -2063,7 +2069,7 @@ def write_ntier_graph_harness(
                 f"live{tier}[s{tier}]",
                 f"own{tier}[s{tier}]",
                 f"s{tier - 1}",
-                _end_tier(tier, f"s{tier}"),
+                _retire_subtree(tier, f"s{tier}"),
                 is_out,
             )
             if lines is not None:
