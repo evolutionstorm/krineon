@@ -129,6 +129,20 @@ SIGNALS: tuple[_Signal, ...] = (
         _OWNER, needs_input=True,
     ),
     _sig(
+        "P1", "orm-filter-injection", _WEB,
+        r"\.filter\(\s*\*\*\s*(?:" + _REQ + r"|\w*data\b|\w*filters?\b)|\bwhere\s*:\s*(?:\{\s*\.\.\.\s*)?(?:req|request|ctx)\.(?:body|query|json|args)\b|\.find(?:One|Many)?\(\s*(?:\{\s*\.\.\.\s*)?(?:req|request|ctx)\.(?:body|query|json|args)\b",
+        "Caller-controlled keys are passed directly as ORM query filters. Can relational lookups leak hidden fields?",
+        r"allow(?:ed)?_?(?:fields|keys|filters)|whitelist|pick\(|schema\.parse|zod|pydantic",
+        needs_input=True,
+    ),
+    _sig(
+        "P1", "missing-tenant-where", _WEB,
+        r"""(?i)['"`]\s*(?:UPDATE|DELETE\s+FROM)\s+\w+[^'"`\n]*\bWHERE\s+id\s*=\s*(?:%s|\?|\$\d|:[a-z_])(?![^'"`\n]*(?:tenant|org|workspace|account|owner)_?id)""",
+        "A mutating SQL query filters only by row ID in a multi-tenant file. Is tenant ownership enforced?",
+        r"(?:tenant|org|workspace|account|owner)_?id",
+        context=re.compile(r"(?i)\b(?:tenant_?id|org_?id|workspace_?id|multi_?tenant)\b"),
+    ),
+    _sig(
         "P1", "client-chosen-authority", _WEB,
         r"(?i)\b(?:req(?:uest)?|ctx)\.(?:body|query|args|json|form)(?:\.|\[['\"]|\.get\(['\"])(?:role|roles|is_?admin|tenant_?id|org_?id|owner_?id|user_?id|account_?id|plan)\b",
         "The client names its own role, tenant or account. Is the value checked against the session?",
@@ -166,6 +180,12 @@ SIGNALS: tuple[_Signal, ...] = (
         "A service credential is attached to an outbound request in a function that reads caller input. Can the caller pick the destination?",
         r"allow(?:ed)?_?(?:list|hosts?|origins?)|same_?origin|req(?:uest)?\.headers", needs_input=True,
     ),
+    _sig(
+        "P3", "k8s-iam-wildcard", _YAML | {".json", ".tf"},
+        r"""verbs:\s*\[[^\]]*['"]\*['"]|['"](?:pods/exec|impersonate|escalate)['"]|['"](?:iam:PassRole|sts:AssumeRole)['"][^\n]*\*""",
+        "A Kubernetes RBAC or cloud IAM policy grants wildcard or privilege-escalation verbs. Can a lower-privileged workload assume it?",
+        r"resourceNames|Condition|StringEquals",
+    ),
     # P4
     _sig(
         "P4", "loose-redirect-check", _WEB,
@@ -184,6 +204,12 @@ SIGNALS: tuple[_Signal, ...] = (
         r"\b(?:def|function|func|fun|void|const)\s+(?:\(\w+ \*?\w+\)\s*)?(?i:\w*(?:reset|change|update)_?password\w*)\s*[(=]",
         "A password change does not visibly revoke sessions or tokens. Do old ones keep working?",
         r"revoke|invalidat|log_?out|token_?version|session_?epoch|update_session_auth_hash|(?:delete|destroy|clear|remove)\w*(?:session|token)|sessions?\.(?:delete|destroy|clear)",
+    ),
+    _sig(
+        "P4", "weak-crypto-or-timing", _CODE,
+        r"(?i)\b(?:signature|hmac|mac|digest|expected_?sig|api_?sig)\s*[!=]==?\s*(?:\w+\.)*(?:sig|signature|hmac|mac|digest|token|header)\b|\bAES\.MODE_ECB\b|\bcreateCipheriv\([^,]+,\s*[^,]+,\s*(?:Buffer\.alloc\(\d+\)|['\"]0{8,}['\"])",
+        "A cryptographic check uses non-constant-time equality, ECB mode, or a static IV. Can timing or replay bypass it?",
+        r"compare_digest|timingSafeEqual|constant_?time|subtle\.ConstantTimeCompare",
     ),
     # P5
     _sig(
@@ -400,6 +426,13 @@ SIGNALS: tuple[_Signal, ...] = (
         r"(?<!fun )(?<!def )(?<!func )(?<!function )\b(?:gunzip|inflate|unzip|brotliDecompress)(?:Sync)?\(|\b(?:gzip|zlib|bz2|lzma|zstd)\.decompress\(|\bgzip\.NewReader\(|new GZIPInputStream\(",
         "Data is decompressed with no visible output limit. How large can the result get?",
         r"maxOutputLength|max_?(?:length|size|bytes|output)|LimitReader|LimitedReader|MaxBytesReader|limit",
+    ),
+    _sig(
+        "P15", "negative-amount-arithmetic", _WEB,
+        r"(?i)\b(?:balance|credit|credits|points|quota)\b[^\n;]*[-+]=[^\n;]*(?:amount|qty|quantity|count|delta|value|price)\b",
+        "A balance or quota is updated with a caller-influenced amount without a visible sign check. Does a negative value reverse the operation?",
+        r"(?:amount|qty|quantity|count|delta|value|price)\s*(?:<=?|>=?)\s*0|\bMath\.abs|\babs\(|\bPositiveInt\b|\bgt\s*=\s*0",
+        needs_input=True,
     ),
 )
 
@@ -643,7 +676,7 @@ def _is_check(name: str) -> bool:
 
 _MAX_PATHS = 200
 _UTILITY_PATHS = 40  # reached from this many places: a helper, not a protected operation
-_MAX_DEPTH = 5
+_MAX_DEPTH = 10
 
 
 Caller = tuple[Function, frozenset[str], int]  # caller, checks it always makes first, line of the call
@@ -863,8 +896,19 @@ class _ObjectUse:
                     return None  # one call gets both, so it can tell whether they belong together
             words = "|".join(map(re.escape, parent))
             owned = re.compile(rf"(\w+)\s*[?!]?(?:\.|\[['\"])\s*_?(?:{words})", re.IGNORECASE)
+            child_tokens = {path.split(".")[0].lower(), *kind} | {w.lower() for w in _WORD_RE.findall(shown) if w.lower() not in _REQUEST_PARTS | _ID_WORDS}
+            parent_tokens = {one.path.split(".")[0].lower(), *parent} | {w.lower() for w in _WORD_RE.findall(one.shown) if w.lower() not in _REQUEST_PARTS | _ID_WORDS}
             for line in self.text.splitlines():
-                if _COMPARES_RE.search(line) and any(m[1].lower() not in _REQUEST_PARTS for m in owned.finditer(line)):
+                if not _COMPARES_RE.search(line):
+                    continue
+                lhs_matches = [m[1].lower() for m in owned.finditer(line) if m[1].lower() not in _REQUEST_PARTS]
+                if not lhs_matches:
+                    continue
+                line_words = {w.lower() for w in _WORD_RE.findall(line)}
+                # Require the comparison line to mention a child-related variable (or loaded object) AND the parent variable/id.
+                if (set(lhs_matches) & child_tokens or any(tok in line.lower() for tok in child_tokens if len(tok) >= 3)) and (
+                    line_words & parent_tokens or one.path in line or one.shown in line
+                ):
                     return None  # doc.workspaceId !== workspaceId
         named = {w.lower() for w in _WORD_RE.findall(" ".join(self.fn.labels[at].split(".")))}
         return parents[-1][0] if not named & set().union(*(parent for _, parent in parents)) else None
@@ -875,44 +919,137 @@ class _ObjectUse:
         return bool(words) and words[-1] in _ID_WORDS - {"name", "number", "ref"}
 
 
+def _interproc_sinks(
+    graph: CallGraph,
+    file_map: dict[str, _File],
+    start: Function,
+    param_idx: int,
+    *,
+    max_depth: int = 8,
+) -> list[tuple[Function, str, int, bool, list[str]]]:
+    """Follow parameter ``param_idx`` down through callees up to ``max_depth`` hops to find read/write sinks."""
+    found: list[tuple[Function, str, int, bool, list[str]]] = []
+    visited: set[tuple[int, int]] = set()
+    stack: list[tuple[Function, int, list[str]]] = [(start, param_idx, [start.name])]
+    while stack:
+        fn, pidx, chain = stack.pop()
+        if pidx < 0 or pidx >= len(fn.params) or (id(fn), pidx) in visited or len(chain) > max_depth:
+            continue
+        visited.add((id(fn), pidx))
+        pname = fn.params[pidx]
+        for at, ((cname, cline, _), uses, label, args) in enumerate(zip(fn.calls, fn.uses, fn.labels, fn.call_args)):
+            if _is_check(cname):
+                continue
+            origins_hit = any(pname in _origins(fn, u) or u == pname or u.startswith(f"{pname}.") for u in uses)
+            if not origins_hit:
+                continue
+            reads = _READS_RE.match(cname) is not None
+            if reads or _ACTS_RE.match(cname):
+                # Check if callee itself calls an internal check on this parameter
+                callee_checked = any(
+                    _is_check(cn) and any(pname in _origins(fn, cu) for cu in cuses)
+                    for (cn, _, _), cuses in zip(fn.calls, fn.uses)
+                )
+                if not callee_checked:
+                    found.append((fn, cname, cline, reads, [*chain, cname]))
+            # Continue down to resolved callees where pname is passed as an argument
+            targets = [t for t in (graph.callees.get(id(fn), {}).get(label), *graph.extra_callees.get(id(fn), ())) if t is not None and t is not fn]
+            for cidx, arg in enumerate(args):
+                if arg and (arg == pname or pname in _origins(fn, arg)):
+                    for target in targets:
+                        if target.name == cname or label.endswith(f".{target.name}"):
+                            stack.append((target, cidx, [*chain, target.name]))
+    return found
+
+
 def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int = 25) -> dict[str, Any]:
-    """Report functions that check one object and then use another one that the check does not cover."""
+    """Report functions that check one object and then use another (directly or across callees) that the check does not cover."""
+    graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
+    file_map = {file.rel: file for file in files}
     leads: list[dict[str, Any]] = []
     for file, fn in ((file, fn) for file in files for fn in file.functions if any(fn.uses)):
         objects = _ObjectUse(file, fn)
-        for at, ((name, line, _), uses) in enumerate(zip(fn.calls, fn.uses)):
-            earlier = [one for one in objects.checked if one.at < at]
-            reads = _READS_RE.match(name) is not None
-            if not earlier or _is_check(name) or not (reads or _ACTS_RE.match(name)):
+        if not objects.checked:
+            continue
+        for at, ((name, line, _), uses, before, label, args) in enumerate(zip(fn.calls, fn.uses, fn.before, fn.labels, fn.call_args)):
+            # Use CFG dominance (`before` or entry markers) rather than linear text index alone.
+            earlier = [one for one in objects.checked if one.at < at and (one.check in before or one.check in fn.markers)]
+            if not earlier or _is_check(name):
                 continue
-            for path in sorted(uses):
-                if "$this$" in path or "_u24" in path:
-                    continue  # a decompiler made this name up
-                origins = _origins(fn, path)
-                # What was read may still be checked afterwards, before it is given to anybody.
-                if any(path in one.made or one.path in origins for one in (objects.checked if reads else earlier)):
-                    continue  # the check covers this object, or one that it was made from
-                shown = objects.shown(origins, path)
-                other, parent = objects.other_of_same_kind(name, shown, earlier), False
-                if other is None:
-                    other, parent = objects.parent_of(at, path, shown, earlier), True
-                if other is None:
+            reads = _READS_RE.match(name) is not None
+            is_direct_sink = reads or _ACTS_RE.match(name)
+            if is_direct_sink:
+                for path in sorted(uses):
+                    if "$this$" in path or "_u24" in path:
+                        continue  # a decompiler made this name up
+                    origins = _origins(fn, path)
+                    # What was read may still be checked afterwards, before it is given to anybody.
+                    if any(path in one.made or one.path in origins for one in (objects.checked if reads else earlier)):
+                        continue  # the check covers this object, or one that it was made from
+                    shown = objects.shown(origins, path)
+                    other, parent = objects.other_of_same_kind(name, shown, earlier), False
+                    if other is None:
+                        other, parent = objects.parent_of(at, path, shown, earlier), True
+                    if other is None:
+                        continue
+                    leads.append(
+                        {
+                            "filePath": fn.file,
+                            "startLine": line,
+                            "function": fn.name,
+                            "sink": name,
+                            "rule": other.check,
+                            "checked": other.shown,
+                            "used": shown,
+                            "summary": f"{fn.name} calls {other.check}() for {other.shown}, then {name}() for {shown}"
+                            + (", and nothing ties the two together" if parent else ""),
+                            "priority": (60 if parent else 80) - (10 if reads else 0),
+                        }
+                    )
+                    break
+                continue
+
+            # Inter-procedural propagation: check in caller, sink 2..6 frames deeper in callee(s).
+            targets = [t for t in (graph.callees.get(id(fn), {}).get(label), *graph.extra_callees.get(id(fn), ())) if t is not None and t is not fn]
+            if not targets:
+                continue
+            # If the call passes a checked parent/object alongside the arg, the callee can verify ownership itself.
+            if any(any(u in one.made or one.path in _origins(fn, u) for u in uses) for one in earlier):
+                continue
+            for cidx, arg in enumerate(args):
+                if not arg or "$this$" in arg or "_u24" in arg:
                     continue
-                leads.append(
-                    {
-                        "filePath": fn.file,
-                        "startLine": line,
-                        "function": fn.name,
-                        "sink": name,
-                        "rule": other.check,
-                        "checked": other.shown,
-                        "used": shown,
-                        "summary": f"{fn.name} calls {other.check}() for {other.shown}, then {name}() for {shown}"
-                        + (", and nothing ties the two together" if parent else ""),
-                        "priority": (60 if parent else 80) - (10 if reads else 0),
-                    }
-                )
-                break
+                origins = _origins(fn, arg)
+                if any(arg in one.made or one.path in origins for one in earlier):
+                    continue
+                shown = objects.shown(origins, arg)
+                for target in targets:
+                    if target.name != name and not label.endswith(f".{target.name}"):
+                        continue
+                    for sink_fn, sink_name, sink_line, sink_reads, chain in _interproc_sinks(graph, file_map, target, cidx):
+                        other, parent = objects.other_of_same_kind(sink_name, shown, earlier), False
+                        if other is None:
+                            other, parent = objects.parent_of(at, arg, shown, earlier), True
+                        if other is None:
+                            continue
+                        leads.append(
+                            {
+                                "filePath": fn.file,
+                                "startLine": line,
+                                "function": fn.name,
+                                "sink": sink_name,
+                                "sinkFile": sink_fn.file,
+                                "sinkLine": sink_line,
+                                "chain": [fn.name, *chain],
+                                "rule": other.check,
+                                "checked": other.shown,
+                                "used": shown,
+                                "summary": f"{fn.name} calls {other.check}() for {other.shown}, then reaches {sink_name}() via {' -> '.join(chain)} for {shown}"
+                                + (", and nothing ties the two together" if parent else ""),
+                                "priority": (65 if parent else 80) - (10 if sink_reads else 0),
+                            }
+                        )
+                        break
     leads.sort(key=lambda item: (-item["priority"], item["filePath"], item["startLine"]))
     kept = [_lead(store, "checked-other-object", "P1", item, f"{item['filePath']}:{item['function']}:{item['summary']}") for item in leads[:max_leads]]
     return {"leads": kept, "leadsDropped": len(leads) - len(kept)}

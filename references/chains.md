@@ -51,7 +51,9 @@ matches any, and a path matches its parent directories. Classes: `input`, `sessi
 - `primitiveId`, `filePath` and `startLine` connect a step to the campaign and to report locations.
 - `repetitions` with `minViolations` accepts a chain that works only sometimes, such as a race. The rate of the full chain
   decides how often each control must stay safe, so a race that rarely wins is refused rather than guessed.
-- `services` lists HTTP servers that no step talks to directly: `{"serviceId": "inner", "specId": ..., "patch": ...}`.
+- `parallelGroup` on consecutive steps fires them simultaneously at a barrier for cross-step or cross-target races.
+- `services` lists HTTP or TCP servers (`http-server` or `tcp-server`) that no step talks to directly: `{"serviceId": "inner", "specId": ..., "patch": ...}`.
+- `interactive` targets stay alive as a single persistent stdio process across consecutive steps in a `workspace` chain (for in-process infoleak-to-trigger chains).
 
 **Captures.** `{"from": SOURCE}` with `body`, `json` (`pointer`), `header` or `cookie` (`name`) for HTTP steps, and
 `stdout`, `stderr`, `json` or `file` (`path` in the workspace) for native ones. `regex` narrows any of them, `reply`

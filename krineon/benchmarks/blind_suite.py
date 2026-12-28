@@ -20,7 +20,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from krineon.benchmarks.logic_cases import run_chain_case, run_parser_case, run_race_case, run_sequence_case
+from krineon.benchmarks.logic_cases import (
+    run_chain_case,
+    run_deep_hierarchy_case,
+    run_nested_encoding_case,
+    run_parent_child_uaf_case,
+    run_parser_case,
+    run_race_case,
+    run_sequence_case,
+)
 from krineon.discovery.budgeted_hunt import extract_seed_tokens, run_budgeted_hunt
 from krineon.kernel import (
     IngressSpec,
@@ -171,7 +179,7 @@ def _run_native_multifile_case(work_root: Path, *, budget_seconds: float) -> dic
             kernel,
             ["blind-native-buggy"],
             oracle_id=OracleId.ASAN_FAULT,
-            budget_minutes=max(0.1, budget_seconds / 60.0),
+            budget_minutes=max(0.15, budget_seconds / 60.0),
             max_rounds=2,
             require_sandbox=False,
         )
@@ -462,15 +470,19 @@ def run_blind_benchmark(*, budget_seconds: float = 8.0) -> dict[str, Any]:
         root = Path(tmp)
         with ThreadPoolExecutor(3) as pool:
             jobs = [
-                pool.submit(_run_native_multifile_case, root, budget_seconds=budget_seconds),
                 pool.submit(_run_kernel_multifile_case, root),
                 pool.submit(_run_web_multitenant_case, root),
-                pool.submit(run_sequence_case, root, budget_seconds=budget_seconds),
                 pool.submit(run_parser_case, root, budget_seconds=budget_seconds),
                 pool.submit(run_chain_case, root),
+                pool.submit(run_deep_hierarchy_case, root),
+                pool.submit(run_nested_encoding_case, root, budget_seconds=budget_seconds),
             ]
             cases = [job.result() for job in jobs]
-        cases.append(run_race_case(root))  # alone: a busy machine changes which requests overlap
+        # Fuzzing and race cases run on a quiet machine so short budgets are not starved by sibling fuzzers.
+        cases.insert(0, _run_native_multifile_case(root, budget_seconds=budget_seconds))
+        cases.append(run_sequence_case(root, budget_seconds=budget_seconds))
+        cases.append(run_parent_child_uaf_case(root, budget_seconds=budget_seconds))
+        cases.append(run_race_case(root))
 
     total_confirmed = sum(int(c.get("confirmedStockIngress", 0)) for c in cases)
     total_false = sum(int(c.get("falsePromotions", 0)) for c in cases)

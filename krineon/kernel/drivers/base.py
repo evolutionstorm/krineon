@@ -7,20 +7,26 @@ from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
 import os
 import secrets
+import select
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from krineon.kernel.captures import expand_bytes
 from krineon.kernel.oracles import RawTelemetry
 from krineon.kernel.spec import KernelError, TargetSpec, sha256_bytes
 
@@ -415,6 +421,276 @@ def collect_boundary_observations(
     }
 
 
+@dataclass
+class _InteractiveProcess:
+    process: subprocess.Popen[bytes]
+    san_dir: Path
+    exec_cwd: Path
+    protected_dir: Path | None
+    before_snapshot: dict[str, dict[str, Any]]
+    exec_receipt_file: Path | None
+    exec_secret: str
+    canary_bin_str: str
+    stop: Any
+
+
+def _drain_fd(fd: int, *, until: bytes = b"", max_bytes: int = 65536, timeout: float = 1.5, proc: subprocess.Popen[bytes] | None = None) -> bytes:
+    """Read available bytes from a pipe fd using select(), stopping on ``until``, EOF, or brief idle after data."""
+    buf = bytearray()
+    deadline = time.monotonic() + max(0.05, timeout)
+    while len(buf) < max_bytes and time.monotonic() < deadline:
+        rem = max(0.01, deadline - time.monotonic())
+        wait = min(rem, 0.12 if buf and not until else min(rem, 0.2))
+        ready, _, _ = select.select([fd], [], [], wait)
+        if not ready:
+            if buf and not until:
+                break
+            if proc is not None and proc.poll() is not None:
+                # Drain anything left in kernel pipe buffer after exit
+                r2, _, _ = select.select([fd], [], [], 0.02)
+                if not r2:
+                    break
+            continue
+        chunk = os.read(fd, min(4096, max_bytes - len(buf)))
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if until and until in buf:
+            break
+    return bytes(buf)
+
+
+@contextlib.contextmanager
+def _running_interactive(request: ExecutionRequest) -> Iterator[_InteractiveProcess]:
+    spec = request.target_spec
+    session = request.session
+    observe_boundary = bool(request.observe_boundary or request.observe_command_exec or session)
+    boundary_cfg = dict(spec.metadata.get("boundary") or {})
+    with tempfile.TemporaryDirectory(prefix="krineon-int-") as run_tmp:
+        run_root = Path(run_tmp)
+        exec_cwd = run_root / "cwd"
+        exec_tmp = run_root / "tmp"
+        exec_home = run_root / "home"
+        san_dir = run_root / "verifier-san-private"
+        for p in (exec_cwd, exec_tmp, exec_home, san_dir):
+            p.mkdir(mode=0o700)
+        san_prefix = san_dir / "sanitizer.log"
+
+        protected_dir: Path | None = None
+        before_snapshot: dict[str, dict[str, Any]] = {}
+        exec_receipt_file: Path | None = None
+        exec_secret = ""
+        canary_bin_str = ""
+        effective_argv = list(spec.ingress.argv)
+
+        if observe_boundary:
+            if session is not None:
+                allowed_dir, protected_dir = session.allowed, session.protected
+                before_snapshot = session.begin_step()
+            else:
+                allowed_dir = run_root / "allowed"
+                protected_dir = run_root / "protected"
+                allowed_dir.mkdir(mode=0o700)
+                protected_dir.mkdir(mode=0o700)
+                before_snapshot = seed_protected_boundary(
+                    protected_dir, nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg
+                )
+            exec_cwd = allowed_dir
+            if request.observe_command_exec and session is not None:
+                canary_script, exec_secret, exec_receipt_file = session.canary(san_dir, guest=False)
+                canary_bin_str = str(canary_script)
+            elif request.observe_command_exec:
+                canary_dir = run_root / f"canary-{secrets.token_hex(4)}"
+                exec_receipt_file = san_dir / f"exec-canary.{secrets.token_hex(6)}.json"
+                canary_script, exec_secret = create_exec_canary(
+                    canary_dir, exec_receipt_file, nonce_hex=request.nonce_hex, executable_mode=0o500
+                )
+                canary_bin_str = str(canary_script)
+            effective_argv = expand_boundary_argv(
+                spec.ingress.argv,
+                allowed_dir=str(allowed_dir),
+                protected_dir=str(protected_dir),
+                canary_bin=canary_bin_str,
+            )
+
+        assert request.binary_path is not None
+        argv = [str(request.binary_path.resolve()), *effective_argv]
+        env = {
+            "PATH": os.defpath,
+            "LANG": "C",
+            "LC_ALL": "C",
+            "PYTHONUNBUFFERED": "1",
+            "TMPDIR": str(exec_tmp),
+            "HOME": str(exec_home),
+            "ASAN_OPTIONS": f"detect_leaks=0:symbolize=1:abort_on_error=1:log_path={san_prefix}",
+            "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
+        }
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(exec_cwd),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            shell=False,
+            start_new_session=True,
+        )
+
+        def _stop() -> None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+        try:
+            yield _InteractiveProcess(
+                process=proc,
+                san_dir=san_dir,
+                exec_cwd=exec_cwd,
+                protected_dir=protected_dir,
+                before_snapshot=before_snapshot,
+                exec_receipt_file=exec_receipt_file,
+                exec_secret=exec_secret,
+                canary_bin_str=canary_bin_str,
+                stop=_stop,
+            )
+        finally:
+            _stop()
+
+
+def _parse_interactive_turns(witness: bytes) -> list[dict[str, Any]]:
+    try:
+        doc = json.loads(witness.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        doc = None
+    if isinstance(doc, dict):
+        if isinstance(doc.get("turns"), list):
+            return [t for t in doc["turns"] if isinstance(t, dict)]
+        if any(k in doc for k in ("send", "sendLine", "sendBase64", "recvUntil", "recvBytes", "eof")):
+            return [doc]
+    return [{"rawBytes": witness, "recvBytes": 65536}]
+
+
+def execute_interactive(request: ExecutionRequest) -> RawTelemetry:
+    """Execute one or more interactive stdio turns against a persistent or fresh native process."""
+    spec, session = request.target_spec, request.session
+    if request.binary_path is None or not request.binary_path.is_file():
+        raise KernelError(f"target binary is absent: {request.binary_path}")
+
+    ctx = (
+        contextlib.nullcontext(session.interactive(spec.spec_id, lambda: _running_interactive(request)))
+        if session is not None
+        else _running_interactive(request)
+    )
+    with ctx as handle:
+        if session is not None:
+            handle.before_snapshot = session.begin_step()
+        proc = handle.process
+        assert proc.stdout is not None and proc.stderr is not None
+        turns = _parse_interactive_turns(request.witness_bytes)
+
+        def _prepare(raw: bytes) -> bytes:
+            out = expand_bytes(raw, request.bindings) if request.bindings else raw
+            if handle.protected_dir is not None:
+                out = materialize_boundary_witness(
+                    out,
+                    allowed_dir=str(handle.exec_cwd),
+                    protected_dir=str(handle.protected_dir),
+                    nonce_hex=request.nonce_hex,
+                    canary_bin=handle.canary_bin_str,
+                )
+            else:
+                out = out.replace(b"{krineonNonce}", request.nonce_hex.encode("ascii"))
+            return out
+
+        out_buf = bytearray()
+        err_buf = bytearray()
+        for turn in turns:
+            payload = b""
+            if "rawBytes" in turn:
+                payload = _prepare(turn["rawBytes"])
+            elif turn.get("sendBase64") is not None:
+                payload = _prepare(base64.b64decode(str(turn["sendBase64"]), validate=True))
+            elif turn.get("sendLine") is not None:
+                payload = _prepare((str(turn["sendLine"]) + "\n").encode("utf-8", "surrogateescape"))
+            elif turn.get("send") is not None:
+                payload = _prepare(str(turn["send"]).encode("utf-8", "surrogateescape"))
+            if payload and proc.stdin is not None and not proc.stdin.closed:
+                with contextlib.suppress(BrokenPipeError, OSError):
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+            if turn.get("eof") and proc.stdin is not None and not proc.stdin.closed:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            until = str(turn.get("recvUntil") or "").encode("utf-8") if turn.get("recvUntil") else b""
+            want = int(turn.get("recvBytes", 65536))
+            rtimeout = float(turn.get("recvTimeout", min(request.timeout_seconds, 2.0)))
+            if want > 0:
+                out_buf.extend(_drain_fd(proc.stdout.fileno(), until=until, max_bytes=want, timeout=rtimeout, proc=proc))
+            err_buf.extend(_drain_fd(proc.stderr.fileno(), max_bytes=16384, timeout=0.05, proc=proc))
+
+        timed_out = False
+        if session is None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            try:
+                proc.wait(timeout=request.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                handle.stop()
+            out_buf.extend(_drain_fd(proc.stdout.fileno(), max_bytes=65536, timeout=0.1, proc=proc))
+            err_buf.extend(_drain_fd(proc.stderr.fileno(), max_bytes=16384, timeout=0.1, proc=proc))
+        else:
+            # Give a crashing interactive step a short moment to flush its sanitizer log
+            if proc.poll() is None and any(t.get("eof") for t in turns):
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=min(request.timeout_seconds, 2.0))
+            if proc.poll() is not None:
+                time.sleep(0.05)
+
+        target_pid = proc.pid
+        san_bytes = b""
+        exact_san = handle.san_dir / f"sanitizer.log.{target_pid}"
+        if exact_san.is_file() and not exact_san.is_symlink():
+            san_bytes = exact_san.read_bytes()
+
+        boundary_obs: dict[str, Any] = {}
+        if (request.observe_boundary or request.observe_command_exec or session) and handle.protected_dir is not None:
+            boundary_obs = collect_boundary_observations(
+                handle.protected_dir,
+                handle.before_snapshot,
+                nonce_hex=request.nonce_hex,
+                allowed_dir_label=str(handle.exec_cwd),
+                protected_dir_label=str(handle.protected_dir),
+                boundary_cfg=dict(spec.metadata.get("boundary") or {}),
+                exec_receipt_file=handle.exec_receipt_file,
+                exec_expected_secret=handle.exec_secret,
+            )
+            if session is not None:
+                session.settle()
+
+        rc = proc.poll()
+        return RawTelemetry(
+            exit_code=rc,
+            signal_name=signal_name_from_returncode(rc),
+            target_pid=target_pid,
+            timed_out=timed_out,
+            stdout=bytes(out_buf),
+            stderr=bytes(err_buf),
+            asan_private_log=san_bytes,
+            ubsan_private_log=san_bytes,
+            boundary_observations=boundary_obs,
+            sandbox_kind="local-process",
+            nonce_hex=request.nonce_hex,
+        )
+
+
 class LocalNativeDriver(Driver):
     """Clean-room ephemeral subprocess driver for local-unisolated native targets.
 
@@ -439,9 +715,15 @@ class LocalNativeDriver(Driver):
             from krineon.kernel.drivers.server import execute_http_server  # imports this module
 
             return execute_http_server(request)
+        if ingress.kind == "tcp-server":
+            from krineon.kernel.drivers.server import execute_tcp_server  # imports this module
+
+            return execute_tcp_server(request)
+        if ingress.kind == "interactive":
+            return execute_interactive(request)
         if ingress.kind not in {"stdin", "file", "protocol"}:
             raise KernelError(
-                f"LocalNativeDriver supports stdin/file/protocol ingress; got {ingress.kind!r}"
+                f"LocalNativeDriver supports stdin/file/protocol/interactive/http-server/tcp-server ingress; got {ingress.kind!r}"
             )
 
         with tempfile.TemporaryDirectory(prefix="krineon-kern-run-") as run_tmp:

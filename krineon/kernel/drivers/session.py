@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -38,54 +39,67 @@ class SharedSession:
         self._fired = self._private / "fired.json"
         self._fired_secret = ""
         self._servers: dict[str, Any] = {}
+        self._interactives: dict[str, Any] = {}
+        self._lock = threading.RLock()
         self._stack = contextlib.ExitStack()
         self.step_waits_for_canary = False  # only a step that claims command execution waits by itself
 
     def begin_step(self) -> dict[str, dict[str, Any]]:
         """Snapshot the protected directory, so a step is only credited with its own effects."""
-        self.settle()
-        files, _ = _snapshot_directory(self.protected)
-        return {rel: {"sha256": info["sha256"], "size": info["size"]} for rel, info in files.items()}
+        with self._lock:
+            self.settle()
+            files, _ = _snapshot_directory(self.protected)
+            return {rel: {"sha256": info["sha256"], "size": info["size"]} for rel, info in files.items()}
 
     def canary(self, san_dir: Path, *, guest: bool) -> tuple[Path, str, Path]:
         """Return ``(script, secret, receipt)``. The path stays the same for every step of the run."""
-        if guest not in self._canaries:
-            name = f"exec-canary.{secrets.token_hex(6)}.json"
-            script, secret = create_exec_canary(
-                self.root / ("canary-guest" if guest else "canary-host"),
-                self._private / name,
-                nonce_hex=self.nonce_hex,
-                receipt_path_in_guest=f"/krineon-san/{name}" if guest else None,
-                executable_mode=0o555 if guest else 0o500,
-            )
-            self._canaries[guest] = (script, secret, name)
-        script, secret, name = self._canaries[guest]
-        receipt = (san_dir if guest else self._private) / name
-        self._watched[receipt] = secret
-        return script, secret, receipt
+        with self._lock:
+            if guest not in self._canaries:
+                name = f"exec-canary.{secrets.token_hex(6)}.json"
+                script, secret = create_exec_canary(
+                    self.root / ("canary-guest" if guest else "canary-host"),
+                    self._private / name,
+                    nonce_hex=self.nonce_hex,
+                    receipt_path_in_guest=f"/krineon-san/{name}" if guest else None,
+                    executable_mode=0o555 if guest else 0o500,
+                )
+                self._canaries[guest] = (script, secret, name)
+            script, secret, name = self._canaries[guest]
+            receipt = (san_dir if guest else self._private) / name
+            self._watched[receipt] = secret
+            return script, secret, receipt
 
     def settle(self) -> None:
         """Keep the first canary receipt of the run and re-arm the live ones."""
-        for receipt, secret in self._watched.items():
-            if receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size:
-                if not self._fired_secret:
-                    self._fired.write_bytes(receipt.read_bytes())
-                    self._fired_secret = secret
-                receipt.unlink()
+        with self._lock:
+            for receipt, secret in self._watched.items():
+                if receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size:
+                    if not self._fired_secret:
+                        self._fired.write_bytes(receipt.read_bytes())
+                        self._fired_secret = secret
+                    receipt.unlink()
 
     def wait_for_canary(self, seconds: float = 2.0) -> None:
         """A server may start the canary after it answered, so the run ends with one last look."""
         deadline = time.monotonic() + seconds
         self.settle()
-        while self._servers and self._watched and not self._fired_secret and time.monotonic() < deadline:
+        while (self._servers or self._interactives) and self._watched and not self._fired_secret and time.monotonic() < deadline:
             time.sleep(0.05)
             self.settle()
 
     def server(self, key: str, start: Any) -> Any:
         """Start a server once and keep it until the run ends."""
-        if key not in self._servers:
-            self._servers[key] = self._stack.enter_context(start())
-        return self._servers[key]
+        with self._lock:
+            if key not in self._servers:
+                self._servers[key] = self._stack.enter_context(start())
+            return self._servers[key]
+
+    def interactive(self, key: str, start: Any) -> Any:
+        """Start a persistent single-process interactive stdio target once and keep it across steps."""
+        with self._lock:
+            if key not in self._interactives:
+                self._interactives[key] = self._stack.enter_context(start())
+            return self._interactives[key]
 
     def whole_run(self, telemetry: RawTelemetry) -> RawTelemetry:
         """The last step's telemetry with every boundary effect since the run began.

@@ -188,6 +188,85 @@ def _object_program(makers: list[tuple[str, list[str]]], methods: list[tuple[str
     )
 
 
+def _deep_object_program(
+    makers: list[tuple[str, list[str]]],
+    methods: list[tuple[str, str, list[str], str]],
+    child_methods: dict[str, list[tuple[str, list[str]]]] | None = None,
+) -> str:
+    """2-slot stateful Rust fuzz target supporting &Self pairs, consuming self, # Panics, and returned child handles."""
+    child_methods = child_methods or {}
+
+    def _step(call: str, types: list[str], *, small: bool = False) -> str:
+        made = [_INPUTS.get(kind, (kind, "{} % 4096" if small and kind == "usize" else "{}")) for kind in types]
+        filled = call.format(", ".join(form.format(f"a{i}") for i, (_, form) in enumerate(made)))
+        if not made:
+            return f"{{ {filled} }}"
+        names, kinds = "".join(f"a{i}, " for i in range(len(made))), "".join(f"{kind}, " for kind, _ in made)
+        return f"match u.arbitrary::<({kinds})>() {{ Ok(({names})) => {{ {filled} }} Err(_) => return }}"
+
+    def _pick(steps: list[str], indent: str) -> str:
+        arms = "".join(f"\n{indent}    {i if i < len(steps) - 1 else '_'} => {step}," for i, step in enumerate(steps))
+        return f"match u.arbitrary::<u8>().unwrap_or(0) % {len(steps)} {{{arms}\n{indent}}}"
+
+    make_arms = [_step(call, types, small=True) for call, types in makers]
+    make_expr = _pick(make_arms, "        ")
+    child_types = sorted({ret for _, _, _, ret in methods if ret and ret in child_methods})
+    child_decls = "\n".join(f"    let mut child_{idx}: Option<{ct}> = None;" for idx, ct in enumerate(child_types))
+    child_idx = {ct: idx for idx, ct in enumerate(child_types)}
+
+    arms: list[str] = [f"{{ if slots[s].is_none() {{ slots[s] = {make_expr}; }} }}"]
+    for mode, name, types, ret_child in methods:
+        small = bool(_SIZE_RE.search(name))
+        if mode == "ref":
+            if ret_child and ret_child in child_idx:
+                ci = child_idx[ret_child]
+                call = f"if let Some(it) = slots[s].as_mut() {{{{ child_{ci} = Some(it.{name}({{}})); }}}}"
+            else:
+                call = f"if let Some(it) = slots[s].as_mut() {{{{ let _ = it.{name}({{}}); }}}}"
+            arms.append(_step(call, types, small=small))
+        elif mode == "ref_opt_child" and ret_child in child_idx:
+            ci = child_idx[ret_child]
+            call = f"if let Some(it) = slots[s].as_mut() {{{{ if let Some(ch) = it.{name}({{}}) {{{{ child_{ci} = Some(ch); }}}} }}}}"
+            arms.append(_step(call, types, small=small))
+        elif mode == "ref_res_child" and ret_child in child_idx:
+            ci = child_idx[ret_child]
+            call = f"if let Some(it) = slots[s].as_mut() {{{{ if let Ok(ch) = it.{name}({{}}) {{{{ child_{ci} = Some(ch); }}}} }}}}"
+            arms.append(_step(call, types, small=small))
+        elif mode == "consume":
+            call = f"if let Some(it) = slots[s].take() {{{{ let _ = it.{name}({{}}); }}}}"
+            arms.append(_step(call, types, small=small))
+        elif mode == "pair_ref":
+            call = (
+                "let (left, right) = slots.split_at_mut(1); "
+                "let (a, b) = if s == 0 {{ (&mut left[0], &right[0]) }} else {{ (&mut right[0], &left[0]) }}; "
+                f"if let (Some(it), Some(other)) = (a.as_mut(), b.as_ref()) {{{{ let _ = it.{name}(other"
+                + (", {}" if types else "")
+                + "); }}"
+            )
+            arms.append(_step(call, types, small=small))
+    for ct, ci in child_idx.items():
+        for cname, ctypes in child_methods.get(ct, [])[:8]:
+            call = f"if let Some(ch) = child_{ci}.as_mut() {{{{ let _ = ch.{cname}({{}}); }}}}"
+            arms.append(_step(call, ctypes, small=bool(_SIZE_RE.search(cname))))
+
+    body_pick = _pick(arms, "        ")
+    return (
+        "#![no_main]\n#![allow(unused_mut, unused_variables, unused_must_use, unreachable_patterns, clippy::all)]\n"
+        "libfuzzer_sys::fuzz_target!(|data: &[u8]| {\n"
+        "    let mut u = libfuzzer_sys::arbitrary::Unstructured::new(data);\n"
+        "    let mut slots = [None, None];\n"
+        f"{child_decls}\n"
+        f"    slots[0] = {make_expr};\n"
+        "    if slots[0].is_none() { return; }\n"
+        "    for _ in 0..48 {\n"
+        "        if u.is_empty() { return; }\n"
+        "        let s = (u.arbitrary::<u8>().unwrap_or(0) & 1) as usize;\n"
+        f"        {body_pick}\n"
+        "    }\n"
+        "});\n"
+    )
+
+
 def _leave_out(program: Path, log: str) -> bool:
     """Empty the calls of a generated program that the compiler refused. False when that would not help."""
     lines = program.read_text(encoding="utf-8").split("\n")
@@ -195,7 +274,8 @@ def _leave_out(program: Path, log: str) -> bool:
     changed = False
     for number in {int(n) - 1 for n in errors}:
         if arm := re.match(r"(\s*(?:\d+|_) => )(?!\{\},|return,)", lines[number] if number < len(lines) else ""):
-            lines[number] = arm[1] + ("{}," if "let _ = it." in lines[number] else "return,")
+            is_stmt = any(tok in lines[number] for tok in ("let _ = it.", "slots[s]", "child_", "split_at_mut"))
+            lines[number] = arm[1] + ("{}," if is_stmt else "return,")
             changed = True
     program.write_text("\n".join(lines), encoding="utf-8")
     return changed
@@ -257,6 +337,114 @@ def _objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
         free = any(_INPUTS.keys() & set(types) for _, types in [*makers, *methods])
         if makers and methods and free:
             yield f"{kind}::methods", _object_program(makers[:16], methods[:64]), path
+
+
+def _deep_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
+    """Deep 2-slot targets for types that have consuming self, &Self pairs, child handles, or # Panics methods."""
+    text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
+    inner = [(start, end, m[1]) for start, end, m in _spans(text, _MOD_RE) if m[2] == "{"]
+    impls = _spans(text, _IMPL_RE)
+    public_types = list(dict.fromkeys(_TYPE_RE.findall(text)))
+
+    # Collect simple &self/&mut self methods for potential child handle types
+    child_methods: dict[str, list[tuple[str, list[str]]]] = {}
+    type_paths: dict[str, str] = {}
+    for kind in public_types:
+        blocks = [(start, end, m) for start, end, m in impls if m[3] == kind and not re.search(r"[A-Z]", m[1] or "")]
+        blocks = [b for b in blocks if not any(start < b[0] < end for start, end in hidden)]
+        if not blocks:
+            continue
+        path = module + "".join(f"::{name}" for start, end, name in inner if start < blocks[0][0] < end) + f"::{kind}"
+        type_paths[kind] = path
+        cm: list[tuple[str, list[str]]] = []
+        for start, end, block in blocks:
+            if block[2]:
+                continue
+            for match in _FN_RE.finditer(text, start, end):
+                close = _closing(text, match.end() - 1)
+                raw, name = text[match.end() : close], match[2]
+                rec = re.match(r"\s*(&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:mut\s+)?self\s*(,|$)", raw)
+                if not rec or not rec[1] or _SKIP_RE.search(name):
+                    continue
+                types = _types(raw[rec.end() :], match[3] or "")
+                if types is not None:
+                    cm.append((name, types))
+        if cm:
+            child_methods[path] = cm
+
+    for kind in public_types:
+        blocks = [(start, end, m) for start, end, m in impls if m[3] == kind and not re.search(r"[A-Z]", m[1] or "")]
+        blocks = [b for b in blocks if not any(start < b[0] < end for start, end in hidden)]
+        if not blocks:
+            continue
+        path = type_paths[kind]
+        makers: list[tuple[str, list[str]]] = []
+        methods: list[tuple[str, str, list[str], str]] = []
+        has_extra = False
+        if any(kind in pair for pair in _DEFAULT_RE.findall(text)):
+            makers.append((f"Some(<{path} as Default>::default())", []))
+        for start, end, block in blocks:
+            if block[2]:
+                if "FromStr" in block[2]:
+                    makers.append((f"<{path} as std::str::FromStr>::from_str({{}}).ok()", ["&str"]))
+                else:
+                    makers.append((f"{path}::try_from({{}}).ok()", ["&str" if "str" in block[2] else "&[u8]"]))
+                continue
+            for match in _FN_RE.finditer(text, start, end):
+                close = _closing(text, match.end() - 1)
+                raw, name = text[match.end() : close], match[2]
+                if _SKIP_RE.search(name):
+                    continue
+                receiver = re.match(r"\s*(&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:mut\s+)?self\s*(,|$)", raw)
+                rest_raw = raw[receiver.end() :] if receiver else raw
+                result = re.sub(r"\s|<'\w+>", "", re.split(r"[{;]|\bwhere\b", text[close + 1 :], maxsplit=1)[0]).removeprefix("->")
+                if not receiver:
+                    types = _types(rest_raw, match[3] or "")
+                    if types is None:
+                        continue
+                    form = re.fullmatch(rf"(?:(?:\w+::)*(Option|Result)<)?(?:Self|{kind})(?:,.*)?>?", result)
+                    if form:
+                        before, after = {"Result": ("", ".ok()"), "Option": ("", "")}.get(form[1] or "", ("Some(", ")"))
+                        makers.append((f"{before}{path}::{name}({{}}){after}", types))
+                    continue
+
+                is_panicking = bool(_PANICS_RE.search(_notes(source, match.start())))
+                parts = _split(rest_raw)
+                # Detect two-object method taking &Self / &Kind as first param
+                if receiver[1] and parts:
+                    first_ty = re.sub(r"\s", "", re.sub(r"'\w+\s*", "", parts[0].partition(":")[2]))
+                    if first_ty in {f"&{kind}", "&Self"}:
+                        tail_types = _types(", ".join(parts[1:]), match[3] or "")
+                        if tail_types is not None:
+                            methods.append(("pair_ref", name, tail_types, ""))
+                            has_extra = True
+                            continue
+                types = _types(rest_raw, match[3] or "")
+                if types is None:
+                    continue
+                if not receiver[1]:
+                    methods.append(("consume", name, types, ""))
+                    has_extra = True
+                    continue
+                # Check if method returns another public handle type (Parent -> Child)
+                ret_child = ""
+                mode = "ref"
+                for other_kind, other_path in type_paths.items():
+                    if other_kind == kind or other_path not in child_methods:
+                        continue
+                    cmatch = re.fullmatch(rf"(?:(?:\w+::)*(Option|Result)<)?(?:(?:\w+::)*{other_kind})(?:,.*)?>?", result)
+                    if cmatch:
+                        ret_child = other_path
+                        mode = {"Option": "ref_opt_child", "Result": "ref_res_child"}.get(cmatch[1] or "", "ref")
+                        has_extra = True
+                        break
+                if is_panicking:
+                    has_extra = True
+                methods.append((mode, name, types, ret_child))
+        free = any(_INPUTS.keys() & set(t) for _, t in makers) or any(_INPUTS.keys() & set(t) for _, _, t, _ in methods)
+        if has_extra and makers and methods and free:
+            yield f"{kind}::deep_methods", _deep_object_program(makers[:16], methods[:64], child_methods), path
 
 
 def _notes(source: str, at: int) -> str:
@@ -366,6 +554,7 @@ def prepare_rust_targets(root: Path) -> list[RustTarget]:
             source = file.read_text(encoding="utf-8", errors="replace")
             wanted = [(label, _program(call, types), call.partition("(")[0], may_panic) for label, call, types, may_panic in _calls(source, module)]
             wanted += [(label, program, path, False) for label, program, path in _objects(source, module)]
+            wanted += [(label, program, path, True) for label, program, path in _deep_objects(source, module)]
             for label, program, tested, may_panic in wanted:
                 if names is not None and re.split(r"::|_(?:from_str|try_from)$", label)[0] not in names:
                     continue

@@ -27,7 +27,9 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -174,15 +176,55 @@ class ChainVerifier:
                     server = reachable_server(self._request(spec, built, b"", nonce, session), limits)
                     bindings[link_id, "baseUrl"] = server.base_url.encode("ascii")
                 reached: list[OracleEvaluation] = []
+                last_run: _StepRun | None = None
+                batches: list[list[ChainStep]] = []
                 for step in chain.steps:
-                    if step.step_id == omit:
-                        for rule in step.captures:
-                            bindings[step.step_id, rule.name] = self._decoy(step, rule.name)
+                    if step.parallel_group and batches and batches[-1][0].parallel_group == step.parallel_group:
+                        batches[-1].append(step)
+                    else:
+                        batches.append([step])
+                for batch in batches:
+                    active_batch: list[ChainStep] = []
+                    for step in batch:
+                        if step.step_id == omit:
+                            for rule in step.captures:
+                                bindings[step.step_id, rule.name] = self._decoy(step, rule.name)
+                        else:
+                            active_batch.append(step)
+                    if not active_batch:
                         continue
-                    run = self._step(step, built, nonce, session, bindings, active=step.step_id not in neutral)
-                    done[step.step_id] = run
-                    reached.append(evaluate_oracle(chain.oracle_id, run.telemetry))
-                last = session.whole_run(run.telemetry) if session else run.telemetry
+                    if len(active_batch) == 1:
+                        step = active_batch[0]
+                        run = self._step(step, built, nonce, session, bindings, active=step.step_id not in neutral)
+                        done[step.step_id] = run
+                        reached.append(evaluate_oracle(chain.oracle_id, run.telemetry))
+                        last_run = run
+                    else:
+                        if session is not None:
+                            for s in active_batch:
+                                if s.target_spec.ingress.kind in {"http-server", "tcp-server"}:
+                                    driver = self.drivers[s.target_spec.spec_id]
+                                    limits = driver.docker_limits() if isinstance(driver, ContainerDriver) else None
+                                    reachable_server(self._request(s.target_spec, built, b"", nonce, session), limits)
+                        base_bindings = dict(bindings)
+                        barrier = threading.Barrier(len(active_batch))
+
+                        def _run_parallel(s: ChainStep) -> tuple[ChainStep, _StepRun, dict[tuple[str, str], bytes]]:
+                            local_bindings = dict(base_bindings)
+                            barrier.wait(timeout=10)
+                            r = self._step(s, built, nonce, session, local_bindings, active=s.step_id not in neutral)
+                            added = {k: v for k, v in local_bindings.items() if k[0] == s.step_id}
+                            return s, r, added
+
+                        with ThreadPoolExecutor(max_workers=len(active_batch)) as pool:
+                            results = list(pool.map(_run_parallel, active_batch))
+                        for s, r, added in results:
+                            done[s.step_id] = r
+                            bindings.update(added)
+                            reached.append(evaluate_oracle(chain.oracle_id, r.telemetry))
+                            last_run = r
+                assert last_run is not None
+                last = session.whole_run(last_run.telemetry) if session else last_run.telemetry
                 terminal = evaluate_oracle(chain.oracle_id, last)
             finally:
                 if session:
@@ -221,6 +263,7 @@ class ChainVerifier:
         raw = step.witness_bytes if active else step.control_bytes
         tokens = resolve_tokens(raw, bindings)
         http = spec.ingress.kind in _HTTP_INGRESS
+        structured = http or spec.ingress.kind in {"tcp-server", "interactive"}
         relevant = {step.postcondition, self.chain.oracle_id if step is self.chain.steps[-1] else None}
         staged = session.staged_files() if session else {}
         if session:
@@ -229,12 +272,12 @@ class ChainVerifier:
             self._request(
                 spec,
                 built,
-                raw if http else expand_bytes(raw, tokens, in_json=spec.ingress.kind == "protocol"),
+                raw if structured else expand_bytes(raw, tokens, in_json=spec.ingress.kind == "protocol"),
                 nonce,
                 session,
                 observe_pc=OracleId.CONTROLLED_PC in relevant,
                 captures=step.captures if http else (),
-                bindings=tokens if http else {},
+                bindings=tokens if structured else {},
             )
         )
         if telemetry.timed_out:

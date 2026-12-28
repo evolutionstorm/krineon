@@ -43,6 +43,9 @@ Server-side effects can only be proven on a server the Kernel starts itself. Use
 | `web-dos` | `dosCheck: {attackSteps}` (at most 10 requests, `readyPath` must stay down for 6 s) | yes |
 | `web-request-smuggling` | `smuggleCheck: {attackRaw, victimStep}` with `{verifierCanary}` in `attackRaw` | yes |
 | `web-limit-bypass` | `limitCheck: {setupSteps, step, stateStep, requests?}` ([guide](bug-classes/race-condition.md)) | yes |
+| `web-state-leak` | `leakCheck: {victimSteps, attackerSteps, verifyStep?, mode?, concurrent?}` with `{verifierCanary}` in `victimSteps` | yes |
+| `web-interference` | `interferenceCheck: {setupSteps?, concurrentSteps, observeSteps}` with `{phase}` | yes |
+| `web-cost-amplification` | `costCheck: {benignStep, attackStep, minRatio?, minAttackSeconds?}` (attack `<= 8192B`) | yes |
 | `web-cache-poisoning` | `cacheCheck: {poisonStep, victimStep}` (deployed targets need `{nonce}` in both paths) | no |
 | `web-sql-injection` | `sqlCheck: {step, trueMarker}` with `{sqlCond}` in `step` | no |
 | `web-xss` | `xssCheck: {visitPath, storeSteps?}` with `{xssPayload}`, needs Chromium (`KRINEON_CHROME`) | no |

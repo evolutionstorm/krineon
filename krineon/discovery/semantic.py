@@ -12,6 +12,8 @@ only the Proof Kernel confirms a finding. Zero imports from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -21,12 +23,13 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from krineon.discovery.budgeted_hunt import extract_seed_tokens
 from krineon.discovery.cleanroom import is_cleanroom_excluded
@@ -34,7 +37,9 @@ from krineon.discovery.corpus import load_corpus
 from krineon.discovery.disagreement import differing_parts
 from krineon.discovery.odd_inputs import OddForms
 from krineon.discovery.source_graph import BRACE_SUFFIXES, Function, source_functions
-from krineon.kernel import KernelError, ProofKernel, TargetKind, TargetSpec
+from krineon.kernel import ExecutionRequest, KernelError, ProofKernel, TargetKind, TargetSpec
+from krineon.kernel.drivers.http_lab import build_request, exchange, lab_sender, wait_ready
+from krineon.kernel.drivers.server import RunningServer, running_server
 from krineon.store import CampaignStore
 
 _WORKERS = 4
@@ -213,6 +218,241 @@ def _mutate(rng: random.Random, pool: list[bytes], tokens: list[bytes]) -> bytes
     return bytes(data[:65536])
 
 
+_HTTP_METHOD_RE = re.compile(rb"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+")
+_OPT_FLAG_RE = re.compile(r"^-O(?:[0-3sSzg]|fast)?$")
+_CC_BASENAMES = frozenset({"cc", "c++", "gcc", "g++", "clang", "clang++"})
+
+
+def _to_http_wire(data: bytes) -> tuple[str, bytes]:
+    """Turn raw differential bytes into ``(method, wire_bytes)`` for live http-server targets."""
+    stripped = data.lstrip()
+    if stripped.startswith(b"{"):
+        try:
+            doc = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            doc = None
+        if isinstance(doc, dict) and ("path" in doc or "method" in doc):
+            try:
+                method, _, raw = build_request(doc, {}, host="127.0.0.1")
+                return method, raw
+            except (KernelError, UnicodeEncodeError):
+                pass
+    if m := _HTTP_METHOD_RE.match(data):
+        method = m.group(1).decode("ascii")
+        wire = data if b"\r\n" in data else data.replace(b"\n", b"\r\n")
+        if b"\r\n\r\n" not in wire:
+            wire += b"\r\n\r\n"
+        return method, wire
+    if data.startswith(b"/") and b"\n" not in data and b"\r" not in data:
+        path = data.decode("utf-8", "surrogateescape")
+        return "GET", f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("utf-8", "surrogateescape")
+    ctype = "application/json" if stripped.startswith((b"{", b"[")) else "application/octet-stream"
+    head = (
+        f"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        f"Content-Type: {ctype}\r\nContent-Length: {len(data)}\r\n\r\n"
+    ).encode("ascii")
+    return "POST", head + data
+
+
+class _LiveHttpTarget:
+    """Thread-safe wrapper around one disposable http-server for differential runs."""
+
+    def __init__(self, spec: TargetSpec, src: Path, binary: Path) -> None:
+        self.spec, self.src, self.binary = spec, src, binary
+        self._lock = threading.Lock()
+        self._stack = contextlib.ExitStack()
+        self._server: RunningServer | None = None
+
+    def _ensure(self) -> RunningServer:
+        if self._server is not None and self._server.alive():
+            return self._server
+        self._stack.close()
+        self._stack = contextlib.ExitStack()
+        req = ExecutionRequest(self.spec, self.src, self.binary, b"{}", hashlib.sha256(self.spec.spec_id.encode()).hexdigest()[:32])
+        srv = self._stack.enter_context(running_server(req))
+        wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, self.spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
+        self._server = srv
+        return srv
+
+    def observe(self, data: bytes) -> _Outcome:
+        method, wire = _to_http_wire(data)
+        with self._lock:
+            srv = self._ensure()
+            reply = exchange(srv.connect, wire, method=method, timeout=2.0)
+            if reply.status == 0:
+                if not srv.alive():
+                    self._server = None
+                    return _Outcome("crash", "")
+                return _Outcome("timeout", "")
+        status = "accept" if 200 <= reply.status < 400 else "reject"
+        body = " ".join(reply.body[:65536].split())
+        return _Outcome(status, body if status == "accept" else "")
+
+    def close(self) -> None:
+        with self._lock:
+            self._server = None
+            self._stack.close()
+
+
+def _with_opt_level(spec: TargetSpec, opt_flag: str) -> TargetSpec:
+    """Return an in-memory copy of ``spec`` configured to compile with ``opt_flag`` (e.g. ``-O0`` or ``-O2``)."""
+    cmd = [tok for tok in spec.build_command if not _OPT_FLAG_RE.fullmatch(tok)]
+    if cmd and Path(cmd[0]).name in _CC_BASENAMES:
+        cmd.insert(1, opt_flag)
+    meta = dict(spec.metadata)
+    build_env = dict(meta.get("buildEnv") or {})
+    for key in ("CFLAGS", "CXXFLAGS"):
+        existing = [tok for tok in str(build_env.get(key) or "").split() if not _OPT_FLAG_RE.fullmatch(tok)]
+        existing.append(opt_flag)
+        build_env[key] = " ".join(existing)
+    meta["buildEnv"] = build_env
+    return dataclasses.replace(
+        spec,
+        spec_id=f"{spec.spec_id}.{opt_flag.lstrip('-')}",
+        build_command=tuple(cmd),
+        metadata=meta,
+    )
+
+
+def _run_differential_specs(
+    store: CampaignStore,
+    kernel: ProofKernel,
+    specs: list[TargetSpec],
+    *,
+    seconds: float = 30.0,
+    compare: str = "output",
+    seeds: list[bytes] | None = None,
+    seed: int = 0,
+    rule: str = "parser-differential",
+    corpus_spec_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    if compare not in {"output", "status"}:
+        raise KernelError("compare must be output or status")
+    if any(s.kind != TargetKind.GIT_BUILD for s in specs):
+        raise KernelError("differential testing supports git-build targets")
+    ingress_kinds = {s.ingress.kind for s in specs}
+    is_http = ingress_kinds == {"http-server"}
+    if not is_http and not ingress_kinds <= {"stdin", "file"}:
+        raise KernelError("differential testing supports git-build stdin/file targets or matching http-server targets")
+    rng = random.Random(seed)
+    with tempfile.TemporaryDirectory(prefix="krineon-diff-") as tmp, ThreadPoolExecutor(_WORKERS) as pool:
+        root = Path(tmp)
+        binaries: list[Path] = []
+        srcs: list[Path] = []
+        tokens: list[bytes] = [b"0", b"-1", b"00", b"\0", b" ", b"4294967296", b"\r\n"]
+        for idx, spec in enumerate(specs):
+            src = root / f"src{idx}"
+            kernel._materialize_source(spec, src)
+            srcs.append(src)
+            binaries.append(kernel._run_build(spec, src, root / f"out{idx}"))
+            tokens += extract_seed_tokens(Path(spec.source_uri), max_tokens=64)
+
+        live_servers: list[_LiveHttpTarget] = []
+        try:
+            if is_http:
+                live_servers = [_LiveHttpTarget(s, src, b) for s, src, b in zip(specs, srcs, binaries)]
+                for srv in live_servers:
+                    srv._ensure()
+
+            def _outcomes(data: bytes) -> tuple[_Outcome, ...]:
+                if is_http:
+                    return tuple(srv.observe(data) for srv in live_servers)
+                return tuple(_observe(b, s, data, root) for b, s in zip(binaries, specs))
+
+            def _parts(outcomes: tuple[_Outcome, ...], data: bytes) -> frozenset[str]:
+                """What the targets disagree about, empty when they all agree."""
+                statuses = [o.status for o in outcomes]
+                if len(set(statuses)) > 1:
+                    return frozenset({"status:" + "/".join(statuses)})
+                if compare == "status" or len({o.output for o in outcomes}) == 1:
+                    return frozenset()
+                sent = set(_WORD_RE.findall(data.decode("utf-8", "replace")))
+                return frozenset().union(*(differing_parts(outcomes[0].output, o.output, lambda word: word in known or word not in sent) for o in outcomes[1:]))
+
+            def _minimize(data: bytes, parts: frozenset[str], budget: int) -> bytes:
+                size = max(1, len(data) // 2)
+                while size and budget > 0 and time.monotonic() < stop:
+                    pos = 0
+                    while pos < len(data) and budget > 0 and time.monotonic() < stop:
+                        shorter, budget = data[:pos] + data[pos + size :], budget - 1
+                        if _parts(_outcomes(shorter), shorter) == parts:
+                            data = shorter
+                        else:
+                            pos += size
+                    size //= 2
+                return data
+
+            default_seed = b'{"method":"GET","path":"/"}' if is_http else b"0"
+            corpus = [s.benign_baseline or default_seed for s in specs] + list(seeds or [])
+            for cid in corpus_spec_ids or [s.spec_id for s in specs]:
+                corpus += load_corpus(store, cid)[:500]
+            queue = list(dict.fromkeys(corpus))
+            inputs = list(queue)
+            odd = OddForms(inputs)
+            known = {word for data in [*queue, *tokens] for word in _WORD_RE.findall(data.decode("utf-8", "replace"))}
+            behaviors: set[tuple[Any, ...]] = set()
+            found: dict[frozenset[str], dict[str, bytes]] = {}  # what differs -> form of the input -> shortest input
+            executions = 0
+            deadline = time.monotonic() + max(1.0, seconds)
+            while time.monotonic() < deadline:
+                batch = [queue.pop() for _ in range(min(32, len(queue)))] or odd.take(16)
+                batch += [_mutate(rng, inputs, tokens) for _ in range(32 - len(batch))]
+                for data, outcomes in zip(batch, pool.map(_outcomes, batch)):
+                    executions += 1
+                    parts = _parts(outcomes, data)
+                    behavior = (parts, *((o.status, _shape(o.output)) for o in outcomes))
+                    if behavior not in behaviors and len(behaviors) < 5000:
+                        behaviors.add(behavior)
+                        inputs.append(data)
+                    if parts and (parts in found or len(found) < 400):
+                        forms, form = found.setdefault(parts, {}), _shape(data.decode("utf-8", "replace"))
+                        if len(data) < len(forms.get(form, data + b" ")):
+                            forms[form] = data
+                        if len(forms) > _MAX_FORMS:
+                            del forms[max(forms, key=lambda f: (len(forms[f]), f))]
+
+            def _confirm(item: tuple[frozenset[str], bytes, int]) -> bytes | None:
+                parts, data, budget = item
+                if any(_parts(_outcomes(data), data) != parts for _ in range(2)):
+                    return None  # nondeterministic output is not a disagreement
+                return _minimize(data, parts, budget)
+
+            disagreements: list[dict[str, Any]] = []
+            stop = time.monotonic() + max(15.0, seconds)  # shortening the inputs takes no longer than finding them
+            reported: set[str] = set()
+            for wanted in sorted({len(parts) for parts in found}):  # single fields first: they explain the combinations
+                left = [(p, sorted(f.values(), key=len)) for p, f in found.items() if len(p) == wanted and not p <= reported]
+                left = sorted(left, key=lambda item: (len(item[1][0]), sorted(item[0])))[: _MAX_REPORTED - len(disagreements)]
+                tasks = [(parts, data, 200 if n == 0 else 60) for parts, inputs_ in left for n, data in enumerate(inputs_)]
+                results: dict[frozenset[str], list[bytes]] = defaultdict(list)
+                for (parts, _, _), short in zip(tasks, pool.map(_confirm, tasks)):
+                    if short is not None:
+                        results[parts].append(short)
+                for parts, inputs_ in results.items():
+                    by_form = {_shape(data.decode("utf-8", "replace")): data for data in sorted(inputs_, key=len, reverse=True)}
+                    data, *others = sorted(by_form.values(), key=len)
+                    reported |= parts
+                    label = next(iter(parts)) if parts and next(iter(parts)).startswith("status:") else "output:" + ", ".join(sorted(parts))
+                    shown = {s.spec_id: {"status": o.status, "output": o.output[:200]} for s, o in zip(specs, _outcomes(data))}
+                    item: dict[str, Any] = {"class": label, "witnessHex": data[:512].hex(), "bytes": len(data), "outcomes": shown}
+                    item["alsoSeen"] = [other[:512].hex() for other in others]
+                    priority = 85 if _DECIDES_RE.search(label) else 70
+                    payload = {**item, "priority": priority, "summary": f"{' and '.join(shown)} disagree ({label[:120]})"}
+                    item["nodeId"] = _record_lead(store, rule, f"{sorted(shown)}:{label}", payload, data)
+                    disagreements.append(item)
+            disagreements.sort(key=lambda item: (not item["class"].startswith("status:"), not _DECIDES_RE.search(item["class"]), item["bytes"]))
+        finally:
+            for srv in live_servers:
+                srv.close()
+    return {
+        "stage": "differential",
+        "targets": [s.spec_id for s in specs],
+        "executions": executions,
+        "behaviors": len(behaviors),
+        "disagreements": disagreements,
+    }
+
+
 def run_differential(
     store: CampaignStore,
     kernel: ProofKernel,
@@ -223,122 +463,44 @@ def run_differential(
     seeds: list[bytes] | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
-    """Search for inputs on which targets that should agree do not.
+    """Search for inputs on which targets that should agree do not (stdin/file binaries or live http-server pairs).
 
     The pool grows with every input that produces a new combination of outcomes, so the
     search is guided by differences in behavior and works for any language. Each input in the
     pool is first tried in its odd forms (``odd_inputs``): two equal JSON keys, unusual numbers,
-    look-alike letters, path and line-ending variants.
-
-    A disagreement is named after the fields that differ (``disagreement``). One that only combines
-    fields which were already reported on their own is a repeat. Inputs of another form that end in the
-    same disagreement are kept in ``alsoSeen``, since they may have another cause.
+    look-alike letters, nested JWT/base64/gzip/URL/multipart encodings, path and line-ending variants.
     """
     if len(set(spec_ids)) < 2:
         raise KernelError("differential testing needs at least two different targets")
-    if compare not in {"output", "status"}:
-        raise KernelError("compare must be output or status")
     specs = [kernel.registry.get(spec_id) for spec_id in dict.fromkeys(spec_ids)]
-    if any(s.kind != TargetKind.GIT_BUILD or s.ingress.kind not in {"stdin", "file"} for s in specs):
-        raise KernelError("differential testing supports git-build stdin/file targets")
-    rng = random.Random(seed)
-    with tempfile.TemporaryDirectory(prefix="krineon-diff-") as tmp, ThreadPoolExecutor(_WORKERS) as pool:
-        root = Path(tmp)
-        binaries: list[Path] = []
-        tokens: list[bytes] = [b"0", b"-1", b"00", b"\0", b" ", b"4294967296", b"\r\n"]
-        for idx, spec in enumerate(specs):
-            kernel._materialize_source(spec, root / f"src{idx}")
-            binaries.append(kernel._run_build(spec, root / f"src{idx}", root / f"out{idx}"))
-            tokens += extract_seed_tokens(Path(spec.source_uri), max_tokens=64)
+    return _run_differential_specs(store, kernel, specs, seconds=seconds, compare=compare, seeds=seeds, seed=seed)
 
-        def _outcomes(data: bytes) -> tuple[_Outcome, ...]:
-            return tuple(_observe(b, s, data, root) for b, s in zip(binaries, specs))
 
-        def _parts(outcomes: tuple[_Outcome, ...], data: bytes) -> frozenset[str]:
-            """What the targets disagree about, empty when they all agree."""
-            statuses = [o.status for o in outcomes]
-            if len(set(statuses)) > 1:
-                return frozenset({"status:" + "/".join(statuses)})
-            if compare == "status" or len({o.output for o in outcomes}) == 1:
-                return frozenset()
-            sent = set(_WORD_RE.findall(data.decode("utf-8", "replace")))
-            return frozenset().union(*(differing_parts(outcomes[0].output, o.output, lambda word: word in known or word not in sent) for o in outcomes[1:]))
-
-        def _minimize(data: bytes, parts: frozenset[str], budget: int) -> bytes:
-            size = max(1, len(data) // 2)
-            while size and budget > 0 and time.monotonic() < stop:
-                pos = 0
-                while pos < len(data) and budget > 0 and time.monotonic() < stop:
-                    shorter, budget = data[:pos] + data[pos + size :], budget - 1
-                    if _parts(_outcomes(shorter), shorter) == parts:
-                        data = shorter
-                    else:
-                        pos += size
-                size //= 2
-            return data
-
-        corpus = [s.benign_baseline or b"0" for s in specs] + list(seeds or [])
-        for spec in specs:
-            corpus += load_corpus(store, spec.spec_id)[:500]
-        queue = list(dict.fromkeys(corpus))
-        inputs = list(queue)
-        odd = OddForms(inputs)
-        known = {word for data in [*queue, *tokens] for word in _WORD_RE.findall(data.decode("utf-8", "replace"))}
-        behaviors: set[tuple[Any, ...]] = set()
-        found: dict[frozenset[str], dict[str, bytes]] = {}  # what differs -> form of the input -> shortest input
-        executions = 0
-        deadline = time.monotonic() + max(1.0, seconds)
-        while time.monotonic() < deadline:
-            batch = [queue.pop() for _ in range(min(32, len(queue)))] or odd.take(16)
-            batch += [_mutate(rng, inputs, tokens) for _ in range(32 - len(batch))]
-            for data, outcomes in zip(batch, pool.map(_outcomes, batch)):
-                executions += 1
-                parts = _parts(outcomes, data)
-                behavior = (parts, *((o.status, _shape(o.output)) for o in outcomes))
-                if behavior not in behaviors and len(behaviors) < 5000:
-                    behaviors.add(behavior)
-                    inputs.append(data)
-                if parts and (parts in found or len(found) < 400):
-                    forms, form = found.setdefault(parts, {}), _shape(data.decode("utf-8", "replace"))
-                    if len(data) < len(forms.get(form, data + b" ")):
-                        forms[form] = data
-                    if len(forms) > _MAX_FORMS:
-                        del forms[max(forms, key=lambda f: (len(forms[f]), f))]
-
-        def _confirm(item: tuple[frozenset[str], bytes, int]) -> bytes | None:
-            parts, data, budget = item
-            if any(_parts(_outcomes(data), data) != parts for _ in range(2)):
-                return None  # nondeterministic output is not a disagreement
-            return _minimize(data, parts, budget)
-
-        disagreements: list[dict[str, Any]] = []
-        stop = time.monotonic() + max(15.0, seconds)  # shortening the inputs takes no longer than finding them
-        reported: set[str] = set()
-        for wanted in sorted({len(parts) for parts in found}):  # single fields first: they explain the combinations
-            left = [(p, sorted(f.values(), key=len)) for p, f in found.items() if len(p) == wanted and not p <= reported]
-            left = sorted(left, key=lambda item: (len(item[1][0]), sorted(item[0])))[: _MAX_REPORTED - len(disagreements)]
-            tasks = [(parts, data, 200 if n == 0 else 60) for parts, inputs_ in left for n, data in enumerate(inputs_)]
-            results: dict[frozenset[str], list[bytes]] = defaultdict(list)
-            for (parts, _, _), short in zip(tasks, pool.map(_confirm, tasks)):
-                if short is not None:
-                    results[parts].append(short)
-            for parts, inputs_ in results.items():
-                by_form = {_shape(data.decode("utf-8", "replace")): data for data in sorted(inputs_, key=len, reverse=True)}
-                data, *others = sorted(by_form.values(), key=len)
-                reported |= parts
-                label = next(iter(parts)) if parts and next(iter(parts)).startswith("status:") else "output:" + ", ".join(sorted(parts))
-                shown = {s.spec_id: {"status": o.status, "output": o.output[:200]} for s, o in zip(specs, _outcomes(data))}
-                item: dict[str, Any] = {"class": label, "witnessHex": data[:512].hex(), "bytes": len(data), "outcomes": shown}
-                item["alsoSeen"] = [other[:512].hex() for other in others]
-                priority = 85 if _DECIDES_RE.search(label) else 70
-                payload = {**item, "priority": priority, "summary": f"{' and '.join(shown)} disagree ({label[:120]})"}
-                item["nodeId"] = _record_lead(store, "parser-differential", f"{sorted(shown)}:{label}", payload, data)
-                disagreements.append(item)
-        disagreements.sort(key=lambda item: (not item["class"].startswith("status:"), not _DECIDES_RE.search(item["class"]), item["bytes"]))
-    return {
-        "stage": "differential",
-        "targets": [s.spec_id for s in specs],
-        "executions": executions,
-        "behaviors": len(behaviors),
-        "disagreements": disagreements,
-    }
+def run_opt_differential(
+    store: CampaignStore,
+    kernel: ProofKernel,
+    spec_id: str,
+    *,
+    seconds: float = 30.0,
+    compare: str = "output",
+    seeds: list[bytes] | None = None,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compare one C/C++ target compiled at ``-O0`` vs ``-O2`` to surface compiler-induced UB divergence."""
+    base = kernel.registry.get(spec_id)
+    if base.kind != TargetKind.GIT_BUILD or base.ingress.kind not in {"stdin", "file"}:
+        raise KernelError("opt-level differential testing requires a git-build stdin/file target")
+    specs = [_with_opt_level(base, "-O0"), _with_opt_level(base, "-O2")]
+    result = _run_differential_specs(
+        store,
+        kernel,
+        specs,
+        seconds=seconds,
+        compare=compare,
+        seeds=seeds,
+        seed=seed,
+        rule="opt-level-differential",
+        corpus_spec_ids=[spec_id],
+    )
+    result["mode"] = "opt-diff"
+    return result

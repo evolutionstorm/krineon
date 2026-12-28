@@ -38,7 +38,7 @@ from krineon.kernel.drivers.base import (
     seed_protected_boundary,
     signal_name_from_returncode,
 )
-from krineon.kernel.drivers.server import ContainerLimits, execute_http_server
+from krineon.kernel.drivers.server import ContainerLimits, execute_http_server, execute_tcp_server
 from krineon.kernel.oracles import RawTelemetry
 from krineon.kernel.spec import KernelError, TargetKind
 
@@ -369,8 +369,12 @@ class ContainerDriver(Driver):
             raise KernelError(f"ContainerDriver does not support target kind {spec.kind.value!r}")
         if spec.ingress.kind == "http-server":
             return execute_http_server(request, limits=self.docker_limits())
-        if spec.ingress.kind not in {"stdin", "file", "protocol"}:
-            raise KernelError(f"ContainerDriver supports stdin/file/protocol ingress; got {spec.ingress.kind!r}")
+        if spec.ingress.kind == "tcp-server":
+            return execute_tcp_server(request, limits=self.docker_limits())
+        if spec.ingress.kind not in {"stdin", "file", "protocol", "interactive"}:
+            raise KernelError(
+                f"ContainerDriver supports stdin/file/protocol/interactive/http-server/tcp-server ingress; got {spec.ingress.kind!r}"
+            )
 
         if request.session is not None and request.session.network:
             backend_name, backend_bin = "docker", self.docker_limits().docker_bin
@@ -455,7 +459,7 @@ class ContainerDriver(Driver):
             witness_file: Path | None = None
             stdin_payload: bytes | None = None
             peer_dir: Path | None = None
-            if spec.ingress.kind == "stdin":
+            if spec.ingress.kind in {"stdin", "interactive"}:
                 stdin_payload = effective_witness
             elif spec.ingress.kind == "file":
                 witness_file = tmp_root / "witness.bin"

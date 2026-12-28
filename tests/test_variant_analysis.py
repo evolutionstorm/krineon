@@ -22,6 +22,16 @@ CASES: dict[str, tuple[str, str, str]] = {
         "app.get('/i/:id', async (req, res) => {\n  res.json(await db.invoice.findUnique({ where: { id: req.params.id } }))\n})\n",
         "app.get('/i/:id', async (req, res) => {\n  res.json(await db.invoice.findUnique({ where: { id: req.params.id, ownerId: me } }))\n})\n",
     ),
+    "orm-filter-injection": (
+        "a.py",
+        "def find(request):\n    return User.objects.filter(**request.json)\n",
+        "def find(request):\n    allowed_keys = ('name',)\n    return User.objects.filter(**request.json)\n",
+    ),
+    "missing-tenant-where": (
+        "a.py",
+        "TENANT_COL = 'tenant_id'\ndef remove_item(db, item_id):\n    db.execute('DELETE FROM items WHERE id = %s', (item_id,))\n",
+        "TENANT_COL = 'tenant_id'\ndef remove_item(db, item_id, tenant_id):\n    db.execute('DELETE FROM items WHERE id = %s AND tenant_id = %s', (item_id, tenant_id))\n",
+    ),
     "client-chosen-authority": (
         "a.py",
         "def save(request):\n    role = request.json['role']\n    store(role)\n",
@@ -44,6 +54,11 @@ CASES: dict[str, tuple[str, str, str]] = {
         "async function relay(req) {\n  const h = { Authorization: `Bearer ${serviceToken}` }\n  return send(req.query.to, h)\n}\n",
         "async function relay(req) {\n  assertAllowedHost(req.query.to)\n  const h = { Authorization: `Bearer ${serviceToken}` }\n  return send(req.query.to, h)\n}\n",
     ),
+    "k8s-iam-wildcard": (
+        "rbac.yaml",
+        "rules:\n  - apiGroups: ['']\n    resources: ['pods']\n    verbs: ['*']\n",
+        "rules:\n  - apiGroups: ['']\n    resources: ['pods']\n    resourceNames: ['web']\n    verbs: ['*']\n",
+    ),
     "loose-redirect-check": (
         "a.js",
         "function ok(redirectUri) {\n  return redirectUri.startsWith(base)\n}\n",
@@ -58,6 +73,11 @@ CASES: dict[str, tuple[str, str, str]] = {
         "a.py",
         "def change_password(user, new):\n    user.hash = digest(new)\n    user.save()\n",
         "def change_password(user, new):\n    user.hash = digest(new)\n    revoke_all(user)\n",
+    ),
+    "weak-crypto-or-timing": (
+        "a.py",
+        "def verify_hook(expected_sig, token):\n    return expected_sig == token\n",
+        "def verify_hook(expected_sig, token):\n    return hmac.compare_digest(expected_sig, token)\n",
     ),
     "in-process-sandbox": ("a.js", "const vm = require('vm')\nvm.runInNewContext(code, box)\n", "runInWorker(code)\n"),
     "privileged-container": ("a.yaml", "securityContext:\n  privileged: true\n", "securityContext:\n  privileged: false\n"),
@@ -204,6 +224,11 @@ CASES: dict[str, tuple[str, str, str]] = {
         "a.js",
         "function open(b) {\n  return zlib.gunzipSync(b)\n}\n",
         "function open(b) {\n  return zlib.gunzipSync(b, { maxOutputLength: 1e6 })\n}\n",
+    ),
+    "negative-amount-arithmetic": (
+        "a.py",
+        "def transfer(request, acct):\n    amount = int(request.json['amount'])\n    acct.balance -= amount\n",
+        "def transfer(request, acct):\n    amount = int(request.json['amount'])\n    if amount <= 0:\n        raise ValueError('bad')\n    acct.balance -= amount\n",
     ),
 }
 

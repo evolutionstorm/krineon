@@ -38,6 +38,7 @@ from krineon.discovery import (
     run_budgeted_hunt,
     run_composition_analysis,
     run_differential,
+    run_opt_differential,
     run_prepass,
     run_repair_bundle,
     seed_ledger,
@@ -589,15 +590,28 @@ def _cmd_variants(args: argparse.Namespace) -> int:
 def _cmd_differential(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     kernel = ProofKernel(_kernel_state_dir(args, campaign))
+    seeds = [path.read_bytes() for path in args.seed_file]
     with CampaignStore(campaign) as store:
-        result = run_differential(
-            store,
-            kernel,
-            args.spec_id,
-            seconds=args.seconds,
-            compare=args.compare,
-            seeds=[path.read_bytes() for path in args.seed_file],
-        )
+        if getattr(args, "opt_diff", False):
+            if len(args.spec_id) != 1:
+                raise ValueError("--opt-diff takes exactly one --spec-id")
+            result = run_opt_differential(
+                store,
+                kernel,
+                args.spec_id[0],
+                seconds=args.seconds,
+                compare=args.compare,
+                seeds=seeds,
+            )
+        else:
+            result = run_differential(
+                store,
+                kernel,
+                args.spec_id,
+                seconds=args.seconds,
+                compare=args.compare,
+                seeds=seeds,
+            )
     _emit(result, compact=args.compact)
     return 0
 
@@ -1217,7 +1231,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_har.add_argument("--prepare", default="", help="shell command that builds the library inside the pinned source")
     p_har.add_argument("--link-arg", action="append", default=[], help="link this instead of compiling every C source")
     p_har.add_argument("--cflag", action="append", default=[], help="extra compiler flag, e.g. --cflag=-DHAVE_X=1")
-    p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined"])
+    p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined", "memory", "thread"])
     p_har.add_argument("--state-dir", type=Path)
     p_har.set_defaults(func=_cmd_harness)
 
@@ -1240,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dif = sub.add_parser("differential", help="search for inputs on which targets that should agree do not")
     p_dif.add_argument("--spec-id", action="append", required=True)
+    p_dif.add_argument("--opt-diff", action="store_true", help="compare one C/C++ target compiled at -O0 vs -O2")
     p_dif.add_argument("--seconds", type=float, default=30.0)
     p_dif.add_argument("--compare", default="output", choices=["output", "status"])
     p_dif.add_argument("--seed-file", action="append", default=[], type=Path)

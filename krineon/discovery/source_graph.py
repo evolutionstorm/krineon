@@ -43,6 +43,11 @@ _TYPE_RE = re.compile(
     r"\b(?:class|struct|interface|trait|object)\s+([A-Za-z_]\w*)[^;{}()]*\{"
     r"|\bimpl\b(?:\s*<[^{}]*?>)?(?:\s+[\w:<>, ]+?\s+for)?\s+(?:\w+::)*([A-Za-z_]\w*)[^;{}]*\{"
 )
+_IMPLEMENTS_RE = re.compile(
+    r"\bclass\s+([A-Za-z_]\w*)\b[^;{}()]*\b(?:implements|extends)\s+([A-Za-z_][\w,\s<>]*)\{"
+    r"|\bimpl\b(?:\s*<[^{}]*?>)?\s+(?:\w+::)*([A-Za-z_]\w*)(?:<[^{}]*>)?\s+for\s+(?:\w+::)*([A-Za-z_]\w*)"
+)
+_PARAM_NAME_RE = re.compile(r"([A-Za-z_$][\w$]*)\s*(?:=[^,]*)?$")
 _GO_METHOD_RE = re.compile(r"\bfunc\s*\(\s*\w*\s*\*?\s*([A-Za-z_]\w*)[^)]*\)\s*\w+\s*\(")
 _CPP_METHOD_RE = re.compile(r"\b([A-Za-z_]\w*)(?:<[^<>]*>)?::~?\w+\s*\(")
 _RECEIVER_RE = re.compile(r"([A-Za-z_$][\w$]*)?(?:\([^()]*\)|\[[^\[\]]*\])?\s*[?!]?(?:\.|->|::)\s*$")
@@ -71,12 +76,24 @@ class Function:
     labels: list[str] = field(default_factory=list)  # for each call: "cache.delete", or "delete" for a plain call
     uses: list[frozenset[str]] = field(default_factory=list)  # for each call: the objects it names, as "req.params.id"
     derived: dict[str, set[str]] = field(default_factory=dict)  # local name -> the objects it was made from
+    params: tuple[str, ...] = ()  # ordered parameter names of this function
+    call_args: list[tuple[str, ...]] = field(default_factory=list)  # positional argument object paths per call
 
-    def add(self, callee: str, line: int, ignored: bool, made: set[str], receiver: str = "", uses: Iterable[str] = ()) -> None:
+    def add(
+        self,
+        callee: str,
+        line: int,
+        ignored: bool,
+        made: set[str],
+        receiver: str = "",
+        uses: Iterable[str] = (),
+        arg_paths: tuple[str, ...] = (),
+    ) -> None:
         self.calls.append((callee, line, ignored))
         self.before.append(frozenset(made))
         self.labels.append(f"{receiver}.{callee}" if receiver else callee)
         self.uses.append(frozenset(uses))
+        self.call_args.append(arg_paths)
         made.add(callee)
 
     def least_guarded(self, wanted: object = None, *, by_label: bool = False) -> dict[str, tuple[frozenset[str], int]]:
@@ -163,7 +180,8 @@ class _PythonBody:
                 self.fn.methods.add(_py_name(call))
                 receiver = _py_path(call.func.value).rpartition(".")[2] or "?"
             uses = _py_paths([*call.args, *(k.value for k in call.keywords), *([call.func.value] if receiver else [])])
-            self.fn.add(_py_name(call), call.lineno, call is ignored, made, receiver, uses)
+            arg_paths = tuple(_py_path(a) for a in call.args)
+            self.fn.add(_py_name(call), call.lineno, call is ignored, made, receiver, uses, arg_paths)
         for body in later:
             self.expr(body, set(made))
 
@@ -226,7 +244,11 @@ def _python_functions(rel: str, text: str) -> list[Function]:
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        fn = Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno, owner=owners.get(id(node), ""))
+        owner = owners.get(id(node), "")
+        raw_params = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+        if owner and raw_params and raw_params[0] in {"self", "cls"}:
+            raw_params = raw_params[1:]
+        fn = Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno, owner=owner, params=tuple(raw_params))
         made: set[str] = set()
         for decorator in node.decorator_list:
             if _py_name(decorator):
@@ -299,7 +321,8 @@ class _BraceFile:
         method = _GO_METHOD_RE.search(head) or (_CPP_METHOD_RE.search(head) if self.rel.endswith((".cc", ".cpp", ".cxx")) else None)
         around = [(opened, owner) for opened, closed, owner in self.types if opened < brace < closed]
         owner = method[1] if method else max(around)[1] if around and not outer else ""
-        fn = Function(name, self.rel, line, end=self.line(end), handler=not assigned and bool(_HANDLER_RE.search(head)), owner=owner)
+        params = self._parse_params(head)
+        fn = Function(name, self.rel, line, end=self.line(end), handler=not assigned and bool(_HANDLER_RE.search(head)), owner=owner, params=params)
         made: set[str] = set()
         if "=>" in head or re.search(r"\bfunction\b", head):  # router.post(path, requireAuth, (req, res) => {
             for marker in _IDENT_RE.findall(head[head.find("(") + 1 : head.rfind("(")]):
@@ -308,12 +331,83 @@ class _BraceFile:
         fn.markers = made | outer
         self.found.append(fn)
         self._block(brace + 1, end, fn, made)
-        if any(_CHECK_HINT_RE.search(callee) for callee, _, _ in fn.calls):  # reading every argument is slow, and only checks need it
-            self._derive(fn, self.text[brace:end])
-            fn.uses = [self._used(at) for at in self.spans.pop(id(fn), [])]
-        else:
-            fn.uses = [frozenset()] * len(fn.calls)
+        self._derive(fn, self.text[brace:end])
+        spans = self.spans.pop(id(fn), [])
+        fn.uses = [self._used(at) for at in spans]
+        fn.call_args = [self._arg_paths(at) for at in spans]
         return end
+
+    def _parse_params(self, head: str) -> tuple[str, ...]:
+        """Extract ordered parameter names from a brace-language function signature."""
+        end = head.rfind(")")
+        if end < 0:
+            return ()
+        depth, start = 0, -1
+        for i in range(end, -1, -1):
+            if head[i] == ")":
+                depth += 1
+            elif head[i] == "(":
+                depth -= 1
+                if depth == 0:
+                    start = i
+                    break
+        if start < 0:
+            return ()
+        raw = head[start + 1 : end].strip()
+        if not raw or raw == "void":
+            return ()
+        out: list[str] = []
+        buf, nested = [], 0
+        for ch in raw + ",":
+            if ch in "(<[{}]>":
+                nested += 1 if ch in "(<[{" else -1
+            if ch == "," and nested == 0:
+                part = "".join(buf).strip()
+                buf.clear()
+                if not part:
+                    continue
+                part = part.split("=", 1)[0].strip()
+                # Strip TypeScript/Rust/Python/Kotlin `: Type` annotation
+                if ":" in part and not part.startswith("{"):
+                    part = part.split(":", 1)[0].strip()
+                part = re.sub(r"^\s*(?:mut|final|const|ref|readonly|\.\.\.)\s+", "", part)
+                if re.fullmatch(r"[\w$]+", part):
+                    if part not in {"self", "this"}:
+                        out.append(part)
+                else:
+                    # Go/C/Java `Type name` or `name Type`
+                    tokens = re.findall(r"[A-Za-z_$][\w$]*", part)
+                    if self.rel.endswith(".go") and tokens:
+                        out.append(tokens[0])
+                    elif tokens:
+                        out.append(tokens[-1])
+            else:
+                buf.append(ch)
+        return tuple(out)
+
+    def _arg_paths(self, opened: int) -> tuple[str, ...]:
+        """Positional argument object paths of the call starting at ``opened``."""
+        if opened < 0:
+            return ()
+        close = self.pairs.get(opened, opened)
+        raw = self.text[opened + 1 : close]
+        if not raw.strip():
+            return ()
+        args: list[str] = []
+        buf, depth = [], 0
+        for ch in raw + ",":
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            if ch == "," and depth == 0:
+                piece = "".join(buf).strip()
+                buf.clear()
+                paths = self._paths(piece)
+                args.append(max(paths, key=len) if paths else "")
+            else:
+                buf.append(ch)
+        return tuple(args)
 
     def _add(self, fn: Function, name: str, line: int, ignored: bool, made: set[str], receiver: str, opened: int) -> None:
         self.spans[id(fn)].append(opened)
@@ -518,24 +612,63 @@ class CallGraph:
         self.defined: dict[str, list[Function]] = defaultdict(list)
         self.ambiguous: Counter[str] = Counter()
         self._fitting: dict[tuple[str, str, str], bool] = {}
+        self.impls: dict[str, set[str]] = defaultdict(set)  # interface/trait/base -> concrete types
         for rel, text, functions in files:
             self.functions += functions
             self.texts[rel] = text
             self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
+            for m in _IMPLEMENTS_RE.finditer(text):
+                if m[1] and m[2]:
+                    for base in re.findall(r"[A-Za-z_]\w*", re.sub(r"<[^<>]*>", "", m[2])):
+                        if base not in {"extends", "implements"}:
+                            self.impls[base].add(m[1])
+                elif m[3] and m[4]:
+                    self.impls[m[3]].add(m[4])
         for fn in self.functions:
             if not fn.handler:
                 self.defined[fn.name].append(fn)
         self.callers: dict[int, list[tuple[Function, str]]] = defaultdict(list)  # id(callee) -> (caller, label used)
         self.callees: dict[int, dict[str, Function | None]] = {}  # id(caller) -> label -> callee
+        self.extra_callees: dict[int, list[Function]] = defaultdict(list)  # indirect / interface / callback edges
         for fn in self.functions:
             targets: dict[str, Function | None] = {}
             for label in dict.fromkeys(fn.labels):
                 receiver, _, name = label.rpartition(".")
                 targets[label] = self.resolve(fn.file, name, receiver, fn.owner)
+                # Interface / trait dispatch: if receiver type is an interface with concrete impls, link them too.
+                if targets[label] is None and receiver and receiver != "?":
+                    for impl_target in self._resolve_interface(fn.file, name, receiver):
+                        if impl_target is not fn and impl_target not in self.extra_callees[id(fn)]:
+                            self.extra_callees[id(fn)].append(impl_target)
+                            self.callers[id(impl_target)].append((fn, label))
+            # Higher-order wrapper / callback arguments: e.g., withAuth(deleteDoc), bus.on('del', handleDelete)
+            for args in fn.call_args:
+                for arg in args:
+                    if arg and "." not in arg and arg in self.defined:
+                        cb = self.resolve(fn.file, arg, "", fn.owner)
+                        if cb is not None and cb is not fn and cb not in targets.values() and cb not in self.extra_callees[id(fn)]:
+                            self.extra_callees[id(fn)].append(cb)
+                            self.callers[id(cb)].append((fn, f"cb:{arg}"))
             self.callees[id(fn)] = targets
             for label, target in targets.items():
                 if target is not None and target is not fn:
                     self.callers[id(target)].append((fn, label))
+
+    def _resolve_interface(self, file: str, name: str, receiver: str) -> list[Function]:
+        """Resolve method calls made on an interface/trait receiver to concrete implementing methods."""
+        candidates = self.defined.get(name, [])
+        if not candidates or not self.impls:
+            return []
+        text = self.texts.get(file, "")
+        matched_ifaces: set[str] = set()
+        named = re.escape(receiver)
+        for iface in self.impls:
+            if iface in text and re.search(rf"\b{named}\b\s*:\s*(?:&?(?:dyn|impl)\s+)?{re.escape(iface)}\b|\b{re.escape(iface)}\b[\s*&]+{named}\b", text):
+                matched_ifaces.add(iface)
+            elif (_parts(iface) - _ROLE_WORDS) and (_parts(iface) - _ROLE_WORDS) & _parts(receiver):
+                matched_ifaces.add(iface)
+        concrete = {c for iface in matched_ifaces for c in self.impls.get(iface, ())}
+        return [fn for fn in candidates if fn.owner in concrete][:6]
 
     def _fits(self, file: str, receiver: str, fn: Function) -> bool:
         key = (file, receiver, fn.owner or fn.file)
@@ -590,7 +723,7 @@ class CallGraph:
         self.ambiguous[name] += 1
         return None
 
-    def reaching(self, target: Function, *, depth: int = 6) -> set[int]:
+    def reaching(self, target: Function, *, depth: int = 12) -> set[int]:
         """Identities of ``target`` and of every function with a call path to it."""
         seen, level = {id(target)}, [target]
         for _ in range(depth):
@@ -598,12 +731,17 @@ class CallGraph:
             seen |= {id(fn) for fn in level}
         return seen
 
-    def reachable(self, start: Iterable[Function], *, depth: int = 6) -> dict[int, Function]:
+    def reachable(self, start: Iterable[Function], *, depth: int = 12) -> dict[int, Function]:
         """``start`` and every function it calls, directly or not, by identity."""
         level = {id(fn): fn for fn in start}
         seen = dict(level)
         for _ in range(depth):
-            level = {id(c): c for fn in level.values() for c in self.callees.get(id(fn), {}).values() if c is not None and id(c) not in seen}
+            nxt: dict[int, Function] = {}
+            for fn in level.values():
+                for c in (*self.callees.get(id(fn), {}).values(), *self.extra_callees.get(id(fn), ())):
+                    if c is not None and id(c) not in seen:
+                        nxt[id(c)] = c
+            level = nxt
             seen |= level
         return seen
 

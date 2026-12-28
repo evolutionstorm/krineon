@@ -618,7 +618,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v1.2 https://github.com/evolutionstorm/krineon.git
+git clone --branch v1.3 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```
@@ -639,9 +639,9 @@ each suggestion and decides.
 | `variants` | Looks for 15 known root causes, call paths that skip a check, checks of the wrong object, and siblings of a known bug ([guide](references/variant-patterns.md)) |
 | `mine-invariants` | Finds code that skips a check most similar code makes |
 | `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, Go modules with Go's own fuzzer, and Rust crates with `cargo-fuzz`. Slow and memory-heavy inputs become leads too. Other languages only get blind mutation |
-| `harness` | Writes fuzz targets for a C library from its header, for single calls and for call sequences |
-| `differential` | Searches for inputs on which two programs disagree, including odd JSON, numbers and Unicode, and groups them by the field that differs |
-| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, switches users, and looks for data that leaks to the next user or to one at the same moment |
+| `harness` | Writes fuzz targets for a C or C++ library from its header: single calls, call sequences, and parent-to-child handle graphs |
+| `differential` | Searches for inputs on which two programs or live HTTP servers disagree—including odd JSON, numbers, Unicode, and nested JWT/Base64/gzip/multipart encodings—plus `--opt-diff` (`-O0` vs `-O2`) |
+| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, switches users, and looks for cross-visitor read/write IDORs, header-carried IDs, data leaks, and silent concurrent state corruption |
 | `ingest-artifact`, `inventory-interfaces` | Unpacks packages safely and lists the interfaces they describe |
 
 The source commands read text and simple structure, not full program semantics. They miss
@@ -660,10 +660,10 @@ done by the agent or by you. An empty result never means that a target is safe.
 5. records the result with a tier that says how realistic the setup was: `stock-ingress`,
    `library-api`, `harness-only` or `non-default-config`.
 
-There are 18 oracles, for memory errors, file and command boundaries, kernel faults and web bugs.
+There are 21 oracles, for memory errors, file and command boundaries, kernel faults, and web/state/interference/cost bugs.
 A bug that none of them can observe stays a lead.
 
-`chain verify` runs several bugs together and removes each one in turn, to show that every link
+`chain verify` runs several bugs together (including `tcp-server` targets, persistent `interactive` stdio sessions, and cross-step `parallelGroup` races) and removes each one in turn, to show that every link
 is needed ([guide](references/chains.md)).
 
 ### Around it
@@ -674,7 +674,7 @@ is needed ([guide](references/chains.md)).
 - `review` records a second person's result. A refuted or withdrawn finding leaves the reports,
   and so does everything that depends on it. The outcome `not-reproduced` alone does not remove it.
 - `export` writes SARIF or Markdown. `repair` checks a patch and looks for similar code.
-- `benchmark` runs seven small cases with known answers ([guide](references/rediscovery-benchmark.md)).
+- `benchmark` runs ten cases with known answers, including deeply nested inter-procedural, parent-child UAF, and nested-encoding cases ([guide](references/rediscovery-benchmark.md)).
 - `scripts/krineon tool` lists helpers for static analysis, long fuzzing campaigns and crash triage.
 
 ## Research coverage

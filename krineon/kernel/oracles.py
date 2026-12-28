@@ -636,6 +636,61 @@ def _eval_web_limit_bypass(telemetry: RawTelemetry) -> OracleEvaluation:
     return OracleEvaluation(True, "web-limit-bypass", {"source": "http-server-state", **obs})
 
 
+def _eval_web_state_leak(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "leakCheck")
+    if obs is None or telemetry.web_observations.get("serverSession") is not True:
+        return OracleEvaluation(False, "web-state-leak requires leakCheck on a verifier-started http-server target")
+    mode = str(obs.get("mode") or "read")
+    if mode == "write":
+        if obs.get("victimHadCanaryBefore") is not True:
+            return OracleEvaluation(False, "victim state did not hold the verifier canary before attacker steps ran")
+        if obs.get("victimMutated") is not True:
+            return OracleEvaluation(False, "attacker did not mutate or erase victim state")
+        if obs.get("controlMutated") is True:
+            return OracleEvaluation(False, "control request with scrambled ID also mutated victim state")
+        return OracleEvaluation(True, "web-state-leak", {"source": "http-server-visitor-isolation", **obs})
+    if obs.get("canaryLeaked") is not True:
+        return OracleEvaluation(False, "second visitor did not receive the first visitor's verifier canary")
+    status = int(obs.get("attackerStatus") or 0)
+    if not 200 <= status < 400:
+        return OracleEvaluation(False, f"attacker response was not successful (HTTP {status})")
+    if obs.get("controlLeaked") is True:
+        return OracleEvaluation(False, "control request with unrelated ID also received the canary")
+    return OracleEvaluation(True, "web-state-leak", {"source": "http-server-visitor-isolation", **obs})
+
+
+def _eval_web_interference(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "interferenceCheck")
+    if obs is None or telemetry.web_observations.get("serverSession") is not True:
+        return OracleEvaluation(False, "web-interference requires interferenceCheck on a verifier-started http-server target")
+    if obs.get("serialStable") is not True:
+        return OracleEvaluation(False, "serial reference runs were not deterministic")
+    if obs.get("interferenceObserved") is not True:
+        return OracleEvaluation(False, "overlapped requests matched a valid serial order in every attempt")
+    return OracleEvaluation(True, "web-interference", {"source": "http-server-serializability", **obs})
+
+
+def _eval_web_cost_amplification(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "costCheck")
+    if obs is None or telemetry.web_observations.get("serverSession") is not True:
+        return OracleEvaluation(False, "web-cost-amplification requires costCheck on a verifier-started http-server target")
+    benign_status = int(obs.get("benignStatus") or 0)
+    if not 200 <= benign_status < 500:
+        return OracleEvaluation(False, f"benign control request failed (HTTP {benign_status})")
+    attack_bytes = int(obs.get("attackBytes") or 0)
+    if attack_bytes <= 0 or attack_bytes > 8192:
+        return OracleEvaluation(False, f"attack request size ({attack_bytes}B) exceeds algorithmic-cost limit (8192B)")
+    attack_s = float(obs.get("attackSeconds") or 0.0)
+    ratio = float(obs.get("ratio") or 0.0)
+    min_attack = max(0.25, float(obs.get("minAttackSeconds") or 0.3))
+    min_ratio = max(8.0, float(obs.get("minRatio") or 8.0))
+    if attack_s < min_attack:
+        return OracleEvaluation(False, f"attack latency {attack_s:.3f}s is below threshold {min_attack:.3f}s")
+    if ratio < min_ratio:
+        return OracleEvaluation(False, f"latency amplification {ratio:.1f}x is below threshold {min_ratio:.1f}x")
+    return OracleEvaluation(True, "web-cost-amplification", {"source": "http-server-latency", **obs})
+
+
 _DISPATCH = {
     OracleId.ASAN_FAULT: _eval_asan_fault,
     OracleId.UBSAN_FAULT: _eval_ubsan_fault,
@@ -655,6 +710,9 @@ _DISPATCH = {
     OracleId.WEB_SQL_INJECTION: _eval_web_sql_injection,
     OracleId.WEB_XSS: _eval_web_xss,
     OracleId.WEB_LIMIT_BYPASS: _eval_web_limit_bypass,
+    OracleId.WEB_STATE_LEAK: _eval_web_state_leak,
+    OracleId.WEB_INTERFERENCE: _eval_web_interference,
+    OracleId.WEB_COST_AMPLIFICATION: _eval_web_cost_amplification,
 }
 
 

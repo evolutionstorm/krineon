@@ -20,6 +20,7 @@ from krineon.discovery.chains import plan_chains
 from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.flows import explore_flow
 from krineon.discovery.semantic import run_differential
+from krineon.discovery.variants import run_variants
 from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 from krineon.store import CampaignStore
 
@@ -252,3 +253,205 @@ def run_chain_case(work_root: Path) -> dict[str, Any]:
         "bug-chain", started, found=outcome["buggy"], false=outcome["fixed"] + max(0, outcome["buggy"] - 1),
         confirmedStockIngress=outcome["buggy"], witnessesSubmitted=2 * len(planned[:3]), chainsPlanned=len(planned),
     )  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# Deeply-nested v1.3 benchmark cases
+# ---------------------------------------------------------------------------
+
+_DEEP_HIERARCHY_FILES = {
+    "controller.ts": (
+        "import { dispatchDelete } from './service';\n"
+        "export async function handleDeleteDoc(req: any, res: any) {\n"
+        "  await requireWorkspaceAccess(req.params.workspaceId);\n"
+        "  @CALL@\n"
+        "  return res.json({ ok: true });\n"
+        "}\n"
+    ),
+    "service.ts": (
+        "import { CommandBus } from './bus';\n"
+        "export async function dispatchDelete(docId: string, workspaceId?: string) {\n"
+        "  const bus = new CommandBus();\n"
+        "  return await bus.executeDelete(docId, workspaceId);\n"
+        "}\n"
+    ),
+    "bus.ts": (
+        "import { DocWorkflow } from './workflow';\n"
+        "export class CommandBus {\n"
+        "  async executeDelete(docId: string, workspaceId?: string) {\n"
+        "    const workflow = new DocWorkflow();\n"
+        "    return await workflow.removeDocument(docId, workspaceId);\n"
+        "  }\n"
+        "}\n"
+    ),
+    "workflow.ts": (
+        "import { DocRepository } from './repo_iface';\n"
+        "export class DocWorkflow {\n"
+        "  async removeDocument(docId: string, workspaceId?: string) {\n"
+        "    const docRepo: DocRepository = getDocRepo();\n"
+        "    return await docRepo.purgeRecord(docId, workspaceId);\n"
+        "  }\n"
+        "}\n"
+    ),
+    "repo_iface.ts": (
+        "export interface DocRepository {\n"
+        "  purgeRecord(docId: string, workspaceId?: string): Promise<void>;\n"
+        "}\n"
+    ),
+    "sql_repo.ts": (
+        "import { DocRepository } from './repo_iface';\n"
+        "export class SqlDocRepository implements DocRepository {\n"
+        "  async purgeRecord(docId: string, workspaceId?: string) {\n"
+        "    return await db.delete(docId);\n"
+        "  }\n"
+        "}\n"
+    ),
+}
+
+_ARENA_H = """#ifndef ARENA_H
+#define ARENA_H
+#include <stddef.h>
+typedef struct Arena Arena;
+typedef struct View View;
+Arena *arena_new(void);
+int arena_decode(Arena *a, const char *data, size_t len);
+View *arena_view(Arena *a);
+int view_read(const View *v);
+void view_free(View *v);
+void arena_free(Arena *a);
+#endif
+"""
+
+_ARENA_C = """#include "arena.h"
+#include <stdlib.h>
+#include <string.h>
+struct Arena { char *buf; size_t len; };
+struct View { char *ptr; size_t len; int owned; };
+Arena *arena_new(void) {
+    Arena *a = calloc(1, sizeof *a);
+    if (!a) return NULL;
+    a->buf = malloc(16);
+    if (a->buf) { memcpy(a->buf, "init", 4); a->len = 4; }
+    return a;
+}
+int arena_decode(Arena *a, const char *data, size_t len) {
+    if (!a || !data || len == 0) return -1;
+    char *next = malloc(len + 1);
+    if (!next) return -1;
+    memcpy(next, data, len);
+    next[len] = 0;
+    free(a->buf);
+    a->buf = next;
+    a->len = len;
+    return 0;
+}
+View *arena_view(Arena *a) {
+    if (!a || !a->buf || a->len == 0) return NULL;
+    View *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->len = a->len;
+@VIEW_INIT@
+    return v;
+}
+int view_read(const View *v) {
+    if (!v || !v->ptr || v->len == 0) return -1;
+    return (unsigned char)v->ptr[0];
+}
+void view_free(View *v) {
+    if (!v) return;
+    if (v->owned) free(v->ptr);
+    free(v);
+}
+void arena_free(Arena *a) {
+    if (!a) return;
+    free(a->buf);
+    free(a);
+}
+"""
+
+_JWT_HEAD = r"""#!/usr/bin/env python3
+import base64, json, sys
+raw = sys.stdin.buffer.read().decode("utf-8", "replace").strip()
+parts = raw.split(".")
+if len(parts) != 3:
+    sys.exit(1)
+try:
+    seg = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+    payload = base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8")
+"""
+_JWT_GATEWAY = _JWT_HEAD + "    obj = json.loads(payload)\nexcept Exception:\n    sys.exit(1)\nprint(json.dumps({'role': obj.get('role', '')}))\n"
+_JWT_BACKEND_BUGGY = (
+    _JWT_HEAD
+    + "    obj = json.loads(payload, object_pairs_hook=lambda pairs: dict(reversed(pairs)))\n"
+    + "except Exception:\n    sys.exit(1)\nprint(json.dumps({'role': obj.get('role', '')}))\n"
+)
+
+
+def run_deep_hierarchy_case(work_root: Path) -> dict[str, Any]:
+    """A 6-file interface-dispatched parent/child IDOR checked at the top and deleted 5 frames deeper."""
+    started = time.monotonic()
+    found: dict[str, int] = {}
+    calls = {
+        "buggy": "await dispatchDelete(req.params.docId);",
+        "fixed": "await dispatchDelete(req.params.docId, req.params.workspaceId);",
+    }
+    for name, call_line in calls.items():
+        src = work_root / f"deep-hier-{name}"
+        src.mkdir(parents=True)
+        for rel, text in _DEEP_HIERARCHY_FILES.items():
+            (src / rel).write_text(text.replace("@CALL@", call_line), encoding="utf-8")
+        with CampaignStore(work_root / f"deep-hier-camp-{name}") as store:
+            res = run_variants(store, src)
+            leads = res.get("otherObject", {}).get("leads", [])
+            found[name] = sum(1 for lead in leads if lead.get("function") == "handleDeleteDoc")
+    return _result("deep-object-hierarchy", started, found=found["buggy"], false=found["fixed"], leadsFound=found["buggy"])
+
+
+def run_parent_child_uaf_case(work_root: Path, *, budget_seconds: float) -> dict[str, Any]:
+    """A parent->child stale View UAF across Arena re-decode/reset, found blindly by a multi-handle graph harness."""
+    if not shutil.which("clang"):
+        return {"domain": "parent-child-uaf", "status": "skipped", "reason": "clang unavailable"}
+    started = time.monotonic()
+    confirmed: dict[str, int] = {}
+    inits = {
+        "buggy": "    v->ptr = a->buf;\n    v->owned = 0;",
+        "fixed": "    v->ptr = malloc(a->len + 1);\n    if (!v->ptr) { free(v); return NULL; }\n    memcpy(v->ptr, a->buf, a->len);\n    v->ptr[a->len] = 0;\n    v->owned = 1;",
+    }
+    for name, init_code in inits.items():
+        root = work_root / f"uaf-{name}"
+        source = root / "src"
+        source.mkdir(parents=True)
+        (source / "arena.h").write_text(_ARENA_H, encoding="utf-8")
+        (source / "arena.c").write_text(_ARENA_C.replace("@VIEW_INIT@", init_code), encoding="utf-8")
+        kernel = ProofKernel(root / "kernel")
+        targets = generate_library_targets(kernel, source, revision="e" * 40, header="arena.h")["registered"]
+        specs = [t["specId"] for t in targets if t["function"].startswith("graph-")]
+        with CampaignStore(root / "camp") as store:
+            report = run_budgeted_hunt(
+                store, kernel, specs, budget_minutes=max(0.08, budget_seconds / 60), max_rounds=1, require_sandbox=False
+            )
+        confirmed[name] = len(report["confirmedVerdicts"])
+    return _result("parent-child-uaf", started, found=confirmed["buggy"], false=confirmed["fixed"], confirmedHarnessOnly=confirmed["buggy"])
+
+
+def run_nested_encoding_case(work_root: Path, *, budget_seconds: float) -> dict[str, Any]:
+    """Gateway vs backend disagree on a duplicate key hidden inside a base64url-encoded JWT payload."""
+    started = time.monotonic()
+    kernel = ProofKernel(work_root / "nested-kernel")
+    stdin = IngressSpec(kind="stdin")
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+    pay = base64.urlsafe_b64encode(b'{"role":"user","sub":"u1"}').decode("ascii").rstrip("=")
+    seed_jwt = f"{hdr}.{pay}.sig".encode("ascii")
+    specs = {
+        "gateway": _program(kernel, work_root, "blind-jwt-gw", _JWT_GATEWAY, stdin),
+        "buggy": _program(kernel, work_root, "blind-jwt-buggy", _JWT_BACKEND_BUGGY, stdin),
+        "fixed": _program(kernel, work_root, "blind-jwt-fixed", _JWT_GATEWAY, stdin),
+    }
+    found: dict[str, int] = {}
+    with CampaignStore(work_root / "nested-camp") as store:
+        for name in ("buggy", "fixed"):
+            report = run_differential(
+                store, kernel, [specs["gateway"], specs[name]], seconds=max(6.0, budget_seconds), seeds=[seed_jwt]
+            )
+            found[name] = len(report["disagreements"])
+    return _result("nested-encoding-differential", started, found=found["buggy"], false=found["fixed"], leadsFound=found["buggy"])

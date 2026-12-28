@@ -34,8 +34,8 @@ from krineon.kernel import KernelError, OracleId, ProofKernel, TargetKind, Targe
 MIN_SECONDS = 3  # a shorter round ends before AFL++ has tried its seeds
 CRASH_PREFIX = "crash-afl-"
 _STAT_RE = re.compile(r"^(execs_done|edges_found|corpus_count|saved_crashes|saved_hangs)\s*:\s*(\d+)", re.MULTILINE)
-# An optimizer folds `a && b && c` into one branch, which hides every step on the way to a match.
-_COMMON_FLAGS = ["-O0", "-g", "-fno-omit-frame-pointer", "-Wno-error", "-Wno-unused-command-line-argument"]
+# Optimize the main AFL++ binary (-O2) for throughput and realistic compiler UB behavior; CMPLOG logs comparisons separately.
+_COMMON_FLAGS = ["-O2", "-g", "-fno-omit-frame-pointer", "-Wno-error", "-Wno-unused-command-line-argument"]
 
 
 @dataclass

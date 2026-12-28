@@ -4,7 +4,7 @@ A long list of lanes says nothing about results. Measure how much Krineon finds,
 
 ## The built-in suite
 
-`scripts/krineon --compact benchmark [--budget-seconds 8] [--output score.json]` runs seven cases. Each has a buggy and a
+`scripts/krineon --compact benchmark [--budget-seconds 8] [--output score.json]` runs ten cases. Each has a buggy and a
 fixed twin, and one false confirmation fails the suite.
 
 | Case | Bug | What discovery is given |
@@ -16,9 +16,12 @@ fixed twin, and one false confirmation fails the suite.
 | `web-race` | a gift card redeemed twice by overlapping requests | one normal use of the shop |
 | `parser-disagreement` | two programs read a number differently | the two programs |
 | `bug-chain` | a leaked key opens a build endpoint | five single primitives, three of them decoys |
+| `deep-object-hierarchy` | 6-file interface-dispatched parent/child IDOR | the source tree |
+| `parent-child-uaf` | stale child view after parent arena reset/re-decode | the library header |
+| `nested-encoding-differential` | duplicate JSON role inside a base64url JWT payload | the two programs |
 
 These are small programs written for this test. Passing shows that the parts work together. It does not predict results on
-a real project. `parser-disagreement` counts leads and `native-call-sequence` has tier `harness-only`.
+a real project. `parser-disagreement`, `deep-object-hierarchy`, and `nested-encoding-differential` count leads; `native-call-sequence` and `parent-child-uaf` have tier `harness-only`.
 
 ## Your own corpus
 

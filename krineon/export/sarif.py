@@ -39,6 +39,9 @@ _ORACLE_RULE_DESCRIPTIONS: dict[str, str] = {
     "web-sql-injection": "Responses tracked a random sequence of conditions that only an SQL engine can evaluate.",
     "web-xss": "Payload script computed a run-time value inside the verifier's headless browser.",
     "web-limit-bypass": "Requests sent together changed a limited value further than the same requests sent one by one.",
+    "web-state-leak": "An unprivileged or concurrent second visitor read or mutated another visitor's canary-bound state.",
+    "web-interference": "Overlapped HTTP requests produced an observable state unreachable by any serial execution order.",
+    "web-cost-amplification": "A small request caused disproportionate server latency relative to a benign control request.",
 }
 
 

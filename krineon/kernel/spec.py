@@ -68,9 +68,14 @@ class OracleId(str, Enum):
     WEB_SQL_INJECTION = "web-sql-injection"
     WEB_XSS = "web-xss"
     WEB_LIMIT_BYPASS = "web-limit-bypass"
+    WEB_STATE_LEAK = "web-state-leak"
+    WEB_INTERFERENCE = "web-interference"
+    WEB_COST_AMPLIFICATION = "web-cost-amplification"
 
 
-VALID_INGRESS_KINDS = frozenset({"stdin", "file", "protocol", "syz-prog", "http-steps", "http-server"})
+VALID_INGRESS_KINDS = frozenset(
+    {"stdin", "file", "protocol", "syz-prog", "http-steps", "http-server", "tcp-server", "interactive"}
+)
 
 # Strict allowlist for TargetSpec.metadata.buildEnv (offline caches & pinned toolchains).
 # Blocks linker/runtime injection or sanitizer-override variables (LD_PRELOAD, ASAN_OPTIONS, etc.).
@@ -503,6 +508,7 @@ class CapabilityId(str, Enum):
 
 _STEP_ID_RE = re.compile(r"[A-Za-z][\w-]{0,31}")
 _DEFAULT_HTTP_CONTROL = b'{"steps":[{"method":"GET","path":"/"}]}'
+_DEFAULT_TCP_CONTROL = b'{"turns":[{"send":""}]}'
 _TIER_STRENGTH = (ProofTier.HARNESS_ONLY, ProofTier.LIBRARY_API, ProofTier.NON_DEFAULT_CONFIG, ProofTier.STOCK_INGRESS)
 CHAIN_TOPOLOGIES = ("isolated", "workspace")
 
@@ -519,6 +525,7 @@ class ChainStep:
     captures: tuple[Any, ...] = ()  # CaptureRule
     postcondition: OracleId | CapabilityId | None = None
     patch_diff: bytes | None = None
+    parallel_group: str = ""
 
     def principals(self) -> tuple[set[str], set[str]]:
         """``(attacker, victim)`` principals named by the witness and the control of a web-contract step."""
@@ -591,11 +598,15 @@ class ChainDerivation:
             raise KernelError("a chain needs at least two links: steps, or services with a patch")
         if self.services and self.topology != "workspace":
             raise KernelError("services require sharedTopology 'workspace'")
-        servers = {i for i, spec in self._targets() if spec.ingress.kind == "http-server"}
+        servers = {i for i, spec in self._targets() if spec.ingress.kind in {"http-server", "tcp-server"}}
         if any(s.service_id not in servers for s in self.services):
-            raise KernelError("a chain service must be a target with http-server ingress")
+            raise KernelError("a chain service must be a target with tcp-server or http-server ingress")
         known: dict[str, set[str]] = {s.service_id: set() for s in self.services}
+        group_ids: dict[str, set[str]] = {}
         for step in self.steps:
+            if step.parallel_group and not _STEP_ID_RE.fullmatch(step.parallel_group):
+                raise KernelError(f"step {step.step_id!r}: invalid parallelGroup {step.parallel_group!r}")
+            same_group = group_ids.get(step.parallel_group, set()) if step.parallel_group else set()
             for data, label in ((step.witness_bytes, "witness"), (step.control_bytes, "control")):
                 if not data or len(data) > MAX_WITNESS_BYTES:
                     raise KernelError(f"step {step.step_id!r}: the {label} is empty or too large")
@@ -603,6 +614,8 @@ class ChainDerivation:
                     if name == "baseUrl" and ref in servers:
                         if self.topology != "workspace":
                             raise KernelError(f"{{{ref}.baseUrl}} requires sharedTopology 'workspace'")
+                    elif ref in same_group:
+                        raise KernelError(f"step {step.step_id!r} cannot reference {{{ref}.{name}}} from the same parallelGroup")
                     elif ref in ids and name not in known.get(ref, set()):
                         raise KernelError(f"step {step.step_id!r} uses {{{ref}.{name}}}, which no earlier step captures")
             if step.witness_bytes == step.control_bytes:
@@ -614,6 +627,8 @@ class ChainDerivation:
             if step.postcondition in {CapabilityId.SECRET_DISCLOSURE, CapabilityId.ACQUIRED_VALUE} and not step.captures:
                 raise KernelError(f"step {step.step_id!r}: {step.postcondition.value} needs a capture")
             known[step.step_id] = {rule.name for rule in step.captures}
+            if step.parallel_group:
+                group_ids.setdefault(step.parallel_group, set()).add(step.step_id)
         for link_id, spec, patch in self.patched_links():
             if spec.kind != TargetKind.GIT_BUILD or not spec.test_command:
                 raise KernelError(f"link {link_id!r}: a patch needs a git-build target with a pinned test command")
@@ -666,6 +681,7 @@ class ChainDerivation:
                     "captures": {rule.name: rule.to_dict() for rule in s.captures},
                     "postcondition": s.postcondition.value if s.postcondition else None,
                     "patchSha256": _patch(s.patch_diff),
+                    **({"parallelGroup": s.parallel_group} if s.parallel_group else {}),
                 }
                 for s in self.steps
             ],
@@ -708,7 +724,11 @@ class ChainDerivation:
                 if wanted not in options:
                     raise KernelError(f"step {step_id!r}: unknown postcondition {wanted!r}")
                 postcondition = options[wanted]
-            default = spec.benign_baseline or (_DEFAULT_HTTP_CONTROL if spec.ingress.kind == "http-server" else b"")
+            default = spec.benign_baseline or (
+                _DEFAULT_HTTP_CONTROL
+                if spec.ingress.kind == "http-server"
+                else (_DEFAULT_TCP_CONTROL if spec.ingress.kind == "tcp-server" else b"")
+            )
             steps.append(
                 ChainStep(
                     step_id=step_id,
@@ -719,6 +739,7 @@ class ChainDerivation:
                     captures=parse_captures(item.get("captures"), allowed=HTTP_SOURCES if http else NATIVE_SOURCES),
                     postcondition=postcondition,
                     patch_diff=_decode_blob(item.get("patchDiffBase64"), f"step {step_id!r} patchDiffBase64"),
+                    parallel_group=str(item.get("parallelGroup") or ""),
                 )
             )
         services = [

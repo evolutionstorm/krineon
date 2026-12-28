@@ -53,7 +53,7 @@ from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.flows import explore_flow
-from krineon.discovery.semantic import mine_invariants, run_differential
+from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential
 from krineon.discovery.variants import run_variants
 from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
 from krineon.discovery.websocket import (
@@ -110,6 +110,7 @@ __all__ = [
     "run_budgeted_hunt",
     "run_composition_analysis",
     "run_differential",
+    "run_opt_differential",
     "run_prepass",
     "run_repair_bundle",
     "restore_sources",

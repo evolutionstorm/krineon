@@ -64,6 +64,13 @@ def _observed(node: dict[str, Any]) -> dict[str, Any] | None:
             "evidence": "observed",
             "payload": data,
         }
+    elif category in {"cpg_evidence", "static_analysis"}:
+        if data.get("produces"):
+            produces = list(data["produces"])
+        elif str(data.get("sink") or ""):
+            produces = ["code-exec" if "exec" in str(data["sink"]).lower() else "state-write"]
+        if data.get("requires"):
+            requires = list(data["requires"])
     if not produces:
         return None
     return {"id": node["id"], "alternatives": [requires], "produces": produces, "evidence": "observed", "payload": data}
@@ -279,7 +286,11 @@ def load_chain_file(path: Path, read_blob: Callable[[str], bytes]) -> tuple[dict
     for group, fields in (("steps", ("witness", "control", "patch")), ("services", ("patch",))):
         document[group] = []
         for item in data.get(group) or []:
-            known = {k: item[k] for k in ("stepId", "serviceId", "specId", "expectedSpecSha256", "captures", "postcondition") if k in item}
+            known = {
+                k: item[k]
+                for k in ("stepId", "serviceId", "specId", "expectedSpecSha256", "captures", "postcondition", "parallelGroup")
+                if k in item
+            }
             for name in fields:
                 if item.get(name) is not None:
                     key = "patchDiffBase64" if name == "patch" else f"{name}Base64"

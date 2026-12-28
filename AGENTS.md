@@ -30,8 +30,8 @@ scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision 
 scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"           # 15 root-cause patterns and unchecked call paths, see references/variant-patterns.md
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC" --like "$LEAD_ID"   # siblings of a finding (or FILE:LINE)
-scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B"
-scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" --flow flow.json   # order, repeats, races, leaks, other users
+scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B"   # stdin/file or live http-server pairs (or single --spec-id --opt-diff)
+scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" --flow flow.json   # order, repeats, races, leaks, cross-visitor read/write IDORs, silent corruption
 scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
 
 # Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
@@ -44,7 +44,7 @@ scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGE
 scripts/krineon --compact --campaign "$C" export --format markdown --source "$TARGET" --output report.md
 scripts/krineon --compact --campaign "$C" prune                                  # dry-run; add --apply to remove build caches
 scripts/krineon --compact --campaign "$C" finish --source "$RO_SRC"              # exits 1 until every ledger cell is decided
-scripts/krineon --compact benchmark                                             # 7 cases with fixed twins, see references/rediscovery-benchmark.md
+scripts/krineon --compact benchmark                                             # 10 cases with fixed twins, see references/rediscovery-benchmark.md
 scripts/krineon tool                                                            # list the helpers in scripts/; `tool NAME --help` runs one
 ```
 

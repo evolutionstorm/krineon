@@ -30,6 +30,9 @@ from krineon.store import CampaignStore
 
 _FUZZ_RE = re.compile(r"^func (Fuzz\w*)\(\w+ \*testing\.F\)", re.MULTILINE)
 _FUNC_RE = re.compile(r"^func ([A-Z]\w*)\(([^()]*)\)", re.MULTILINE)
+_STRUCT_RE = re.compile(r"^type ([A-Z]\w*) struct\s*\{", re.MULTILINE)
+_METHOD_RE = re.compile(r"^func \(\s*\w+\s+\*?([A-Z]\w*)\s*\)\s+([A-Z]\w*)\(([^()]*)\)", re.MULTILINE)
+_CTOR_RE = re.compile(r"^func (New[A-Z]\w*)\(([^()]*)\)\s*(?:\(\s*\*?([A-Z]\w*)\s*,\s*error\s*\)|\*?([A-Z]\w*))", re.MULTILINE)
 _PACKAGE_RE = re.compile(r"^package (\w+)", re.MULTILINE)
 _PLAIN = frozenset(
     "[]byte string bool byte rune float32 float64 int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64".split()
@@ -44,7 +47,8 @@ _EXECS_RE = re.compile(r"execs: (\d+)")
 _INTERESTING_RE = re.compile(r"new interesting: \d+ \(total: (\d+)\)")
 _ELAPSED_RE = re.compile(r"fuzz: elapsed: (?:(\d+)m)?(\d+)s")
 _OWN_BODY_RE = re.compile(r"(\.Fuzz\(\s*func\(\s*([A-Za-z]\w*)\s+\*testing\.T\b[^{}]*\)\s*\{)")
-_GOROUTINE_RE = re.compile(r"^\s*go\s+(?:func\b|[\w.]+\()", re.MULTILINE)
+_GOROUTINE_RE = re.compile(r"^\s*go\s+(?:func\b|[\w.]+\()|\b(?:sync\.(?:Mutex|RWMutex|WaitGroup|Map|Pool|Once)|net/http|http\.Handler)\b", re.MULTILINE)
+_PKG_VAR_RE = re.compile(r"^var\s+(?:\w+\s*=|\w+\s+(?:map\[|\[\]|[\w.*]+))", re.MULTILINE)
 _NO_RACE_RE = re.compile(r"-race requires cgo|C compiler|race is not supported|-race is only supported|exec: \"(?:gcc|clang|cc)\"")
 _RACE = "WARNING: DATA RACE"
 _GENERATED = "krineon_generated_fuzz_test.go"
@@ -76,14 +80,20 @@ func krineonNow() krineonMark {
 func krineonGuard(t *testing.T, start krineonMark) {
 	failure := recover()
 	if failure == nil {
-		if t.Failed() || t.Skipped() || os.Getenv("KRINEON_COSTS") == "" {
+		if t.Failed() || t.Skipped() {
 			return
 		}
 		now := krineonNow()
-		if spent := now.at.Sub(start.at); spent > time.Second {
-			t.Error(fmt.Sprintf("krineon: slow input: %%.1f seconds", spent.Seconds()))
-		} else if used := (now.bytes - start.bytes) >> 20; used >= 512 {
-			t.Error(fmt.Sprintf("krineon: memory-heavy input: %%d MB", used))
+		if os.Getenv("KRINEON_SLOW") != "" {
+			if spent := now.at.Sub(start.at); spent > time.Second {
+				t.Error(fmt.Sprintf("krineon: slow input: %%.1f seconds", spent.Seconds()))
+				return
+			}
+		}
+		if os.Getenv("KRINEON_MEM") != "" {
+			if used := (now.bytes - start.bytes) >> 20; used >= 512 {
+				t.Error(fmt.Sprintf("krineon: memory-heavy input: %%d MB", used))
+			}
 		}
 		return
 	}
@@ -145,6 +155,86 @@ def _generate(name: str, types: list[str]) -> str:
     return f"func FuzzKrineon{name}(f *testing.F) {{\n\tf.Add({seed})\n\tf.Fuzz(func(t *testing.T, {params}) {{ defer krineonGuard(t, krineonNow()); {name}({args}) }})\n}}\n"
 
 
+def _generate_struct_methods(struct_name: str, ctor: tuple[str, list[str], bool] | None, methods: list[tuple[str, list[str]]]) -> tuple[str, bool, bool]:
+    """Generate a stateful fuzz target calling exported methods on a Go struct (with optional concurrent race mode)."""
+    needs_bytes = False
+    cases: list[str] = []
+    for idx, (mname, mtypes) in enumerate(methods[:16]):
+        args: list[str] = []
+        for t in mtypes:
+            if t == "[]byte":
+                args.append("chunk")
+            elif t == "string":
+                args.append("string(chunk)")
+            elif t == "io.Reader":
+                needs_bytes = True
+                args.append("bytes.NewReader(chunk)")
+            elif t == "bool":
+                args.append("len(chunk)%2 == 1")
+            elif t in ("float32", "float64"):
+                args.append(f"{t}(len(chunk))")
+            else:
+                args.append(f"{t}(val)")
+        cases.append(f"\t\t\tcase {idx}: obj.{mname}({', '.join(args)})")
+    if ctor is not None:
+        cname, ctypes, has_err = ctor
+        cargs = []
+        for t in ctypes:
+            if t == "[]byte":
+                cargs.append("data")
+            elif t == "string":
+                cargs.append("string(data)")
+            elif t == "io.Reader":
+                needs_bytes = True
+                cargs.append("bytes.NewReader(data)")
+            elif t == "bool":
+                cargs.append("false")
+            else:
+                cargs.append(f"{t}(0)")
+        if has_err:
+            init_code = f"\t\tobj, err := {cname}({', '.join(cargs)})\n\t\tif err != nil {{ return }}"
+        else:
+            init_code = f"\t\tobj := {cname}({', '.join(cargs)})"
+    else:
+        init_code = f"\t\tobj := &{struct_name}{{}}"
+    body = (
+        f"func FuzzKrineon{struct_name}Methods(f *testing.F) {{\n"
+        f'\tf.Add([]byte("\\x00\\x01a\\x01\\x01b"))\n'
+        f"\tf.Fuzz(func(t *testing.T, data []byte) {{\n"
+        f"\t\tdefer krineonGuard(t, krineonNow())\n"
+        f"{init_code}\n"
+        f"\t\tstep := func(b []byte) {{\n"
+        f"\t\t\tfor i, n := 0, 0; i < len(b) && n < 32; n++ {{\n"
+        f"\t\t\t\top := int(b[i]) % {len(cases)}\n"
+        f"\t\t\t\ti++\n"
+        f"\t\t\t\tsz := 0\n"
+        f"\t\t\t\tif i < len(b) {{ sz = int(b[i]); i++ }}\n"
+        f"\t\t\t\tif sz > len(b)-i {{ sz = len(b) - i }}\n"
+        f"\t\t\t\tchunk := b[i : i+sz]\n"
+        f"\t\t\t\ti += sz\n"
+        f"\t\t\t\tval := 0\n"
+        f"\t\t\t\tif len(chunk) > 0 {{ val = int(chunk[0]) }}\n"
+        f"\t\t\t\tswitch op {{\n"
+        + "\n".join(cases)
+        + "\n\t\t\t\t}\n"
+        f"\t\t\t}}\n"
+        f"\t\t}}\n"
+        f'\t\tif os.Getenv("KRINEON_CONCURRENT") != "" && len(data) >= 4 {{\n'
+        f"\t\t\tvar wg sync.WaitGroup\n"
+        f"\t\t\twg.Add(2)\n"
+        f"\t\t\tmid := len(data) / 2\n"
+        f"\t\t\tgo func() {{ defer wg.Done(); step(data[:mid]) }}()\n"
+        f"\t\t\tgo func() {{ defer wg.Done(); step(data[mid:]) }}()\n"
+        f"\t\t\twg.Wait()\n"
+        f"\t\t\treturn\n"
+        f"\t\t}}\n"
+        f"\t\tstep(data)\n"
+        f"\t}})\n"
+        f"}}\n"
+    )
+    return body, needs_bytes, True
+
+
 def prepare_go_targets(root: Path) -> list[GoTarget]:
     """Find the module's fuzz functions and write new ones for functions that have none."""
     found: list[GoTarget] = []
@@ -171,13 +261,48 @@ def prepare_go_targets(root: Path) -> list[GoTarget]:
         sources = [t for p, t in texts.items() if not p.name.endswith("_test.go") and not is_cleanroom_excluded(p.relative_to(root))]
         names = {m[1] for t in sources if (m := _PACKAGE_RE.search(t))}
         bodies: list[str] = []
-        for name, raw in (match for text in sources for match in _FUNC_RE.findall(text)) if len(names) == 1 else ():
-            types = _parameters(raw)
-            if types and not _SKIP_RE.search(name):
-                bodies.append(_generate(name, types))
-                generated.append(GoTarget(package, f"FuzzKrineon{name}", name))
+        needs_bytes = False
+        needs_sync = False
+        if len(names) == 1:
+            for name, raw in (match for text in sources for match in _FUNC_RE.findall(text)):
+                types = _parameters(raw)
+                if types and not _SKIP_RE.search(name):
+                    body = _generate(name, types)
+                    needs_bytes |= "bytes.NewReader" in body
+                    bodies.append(body)
+                    generated.append(GoTarget(package, f"FuzzKrineon{name}", name))
+            # Exported structs with constructors or zero-value + exported methods
+            structs = sorted({m for text in sources for m in _STRUCT_RE.findall(text)})
+            ctors: dict[str, tuple[str, list[str], bool]] = {}
+            for text in sources:
+                for cname, craw, err_ret, plain_ret in _CTOR_RE.findall(text):
+                    sname = err_ret or plain_ret
+                    if sname in structs and not _SKIP_RE.search(cname):
+                        ctypes = [] if not craw.strip() else _parameters(craw)
+                        if ctypes is not None:
+                            ctors.setdefault(sname, (cname, ctypes, bool(err_ret)))
+            for sname in structs:
+                methods: list[tuple[str, list[str]]] = []
+                for text in sources:
+                    for rtype, mname, mraw in _METHOD_RE.findall(text):
+                        if rtype != sname or _SKIP_RE.search(mname):
+                            continue
+                        mtypes = [] if not mraw.strip() else _parameters(mraw)
+                        if mtypes is not None:
+                            methods.append((mname, mtypes))
+                if methods and any(_INPUTS & set(t) for _, t in methods):
+                    body, nb, ns = _generate_struct_methods(sname, ctors.get(sname), methods)
+                    needs_bytes |= nb
+                    needs_sync |= ns
+                    bodies.append(body)
+                    generated.append(GoTarget(package, f"FuzzKrineon{sname}Methods", f"{sname}.methods"))
         if bodies:
-            imports = '"testing"' if not any("bytes.NewReader" in b for b in bodies) else '"bytes"\n\t"testing"'
+            imp_list = ['"testing"']
+            if needs_bytes:
+                imp_list.append('"bytes"')
+            if needs_sync:
+                imp_list.extend(['"os"', '"sync"'])
+            imports = "\n\t".join(sorted(imp_list))
             guarded |= names
             text = f"package {names.pop()}\n\nimport (\n\t{imports}\n)\n\n" + "\n".join(bodies)
             (folder / _GENERATED).write_text(text, encoding="utf-8")
@@ -219,10 +344,11 @@ class GoHunt:
         self.env = {"GOFLAGS": "-buildvcs=false", **kernel._build_env(spec, self.root, out), "GOTOOLCHAIN": "local"}
         self.env["KRINEON_ROOT"] = str(self.root)
         self.targets = prepare_go_targets(self.root)
-        sources = (p for p in self.root.rglob("*.go") if not p.name.endswith("_test.go") and "vendor" not in p.parts)
-        self.concurrent = any(_GOROUTINE_RE.search(p.read_text(encoding="utf-8", errors="replace")) for p in sources)
+        sources = [p.read_text(encoding="utf-8", errors="replace") for p in self.root.rglob("*.go") if not p.name.endswith("_test.go") and "vendor" not in p.parts]
+        self.concurrent = any(_GOROUTINE_RE.search(t) or _PKG_VAR_RE.search(t) for t in sources) or any(t.tests.endswith(".methods") for t in self.targets)
         self.known: dict[str, set[str]] = {}  # function -> places where it panics
-        self.no_costs: set[str] = set()
+        self.no_slow: set[str] = set()
+        self.no_memory: set[str] = set()
         self.no_race: set[str] = set()
         self.notes: list[str] = []
         self.broken: dict[str, str] = {}
@@ -249,7 +375,9 @@ class GoHunt:
 
     def _go_test(self, target: GoTarget, key: str, options: list[str], *, race: bool, timeout: float) -> str:
         env = {**self.env, "KRINEON_KNOWN": f"|{'|'.join(sorted(self.known.get(key, ())))}|"}
-        env["KRINEON_COSTS"] = "" if key in self.no_costs or race else "1"  # the race detector is slow itself
+        env["KRINEON_SLOW"] = "" if key in self.no_slow or race else "1"
+        env["KRINEON_MEM"] = "" if key in self.no_memory or race else "1"
+        env["KRINEON_CONCURRENT"] = "1" if race else ""
         command = ["go", "test", *(["-race"] if race else []), *options, f"./{target.package}"]
         if race:
             env["CGO_ENABLED"] = "1"
@@ -286,13 +414,13 @@ class GoHunt:
         raw = artifact.read_bytes() if corpus and artifact.is_file() else log.encode("utf-8")
         message, file_path, line = _classify(log, self.root)
         special = "race detected" in log or "krineon: " in message or "hung or terminated" in log or not message
-        if corpus and special:  # run this input alone: the report of a worker process is not passed on
+        if corpus and special:  # run this input alone (-parallel=1 so process-wide alloc metrics stay accurate)
             case = f"-run=^{target.function}$/^{re.escape(Path(corpus).name)}$"
             count = "-count=5" if race else "-count=1"
-            again = self._go_test(target, key, [case, count, f"-timeout={_HANG_SECONDS}s"], race=race, timeout=90)
+            again = self._go_test(target, key, [case, count, "-parallel=1", f"-timeout={_HANG_SECONDS}s"], race=race, timeout=90)
             if "krineon: " in message and not re.search(r"krineon: |test timed out", again):
                 artifact.unlink(missing_ok=True)
-                return True  # it was only slow because the machine was busy
+                return True  # it was only slow or noisy because parallel workers ran alongside it
             replayed = _classify(again, self.root)
             message, file_path, line = replayed if replayed[0] else (message, file_path, line)
         artifact.unlink(missing_ok=True) if corpus else None  # Go would start the next run with it, and fail
@@ -302,8 +430,11 @@ class GoHunt:
         if message.startswith("data race"):
             self.no_race.add(key)
             return False
-        if message.startswith("krineon: "):
-            self.no_costs.add(key)
+        if message.startswith("krineon: slow"):
+            self.no_slow.add(key)
+            return True
+        if message.startswith("krineon: memory"):
+            self.no_memory.add(key)
             return True
         place = f"{self.root / file_path}:{line}"
         if message.startswith("panic: ") and "test timed out" not in message and file_path and place not in self.known.setdefault(key, set()):

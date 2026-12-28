@@ -57,6 +57,9 @@ ORACLE_PRODUCES: dict[str, str] = {
     "web-sql-injection": "sql-control",
     "web-xss": "script-exec",
     "web-limit-bypass": "state-write",
+    "web-state-leak": "data-read",
+    "web-interference": "state-write",
+    "web-cost-amplification": "denial-of-service",
 }
 _CAPABILITY_RE = re.compile(r"([a-z-]+)(?:@([\w.-]{1,64}))?(?::(\S.{0,199}))?")
 # compose hypotheses end in privileged execution, so only these oracles can settle one

@@ -8,24 +8,30 @@ is the loopback port it must listen on. Zero imports from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import json
 import os
 import re
 import secrets
 import signal
+import socket
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from krineon.kernel.captures import expand_bytes
 from krineon.kernel.drivers.base import (
     ExecutionRequest,
     SandboxUnavailableError,
     collect_boundary_observations,
     create_exec_canary,
     expand_boundary_argv,
+    materialize_boundary_witness,
     seed_protected_boundary,
     signal_name_from_returncode,
 )
@@ -143,10 +149,10 @@ def _container_command(
 
 @contextlib.contextmanager
 def running_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> Iterator[RunningServer]:
-    """Start the pinned server with a verifier-owned boundary and always tear it down."""
+    """Start the pinned HTTP or TCP server with a verifier-owned boundary and always tear it down."""
     spec = request.target_spec
-    if spec.ingress.kind != "http-server":
-        raise KernelError(f"server runs require http-server ingress; got {spec.ingress.kind!r}")
+    if spec.ingress.kind not in {"http-server", "tcp-server"}:
+        raise KernelError(f"server runs require http-server or tcp-server ingress; got {spec.ingress.kind!r}")
     boundary_cfg = dict(spec.metadata.get("boundary") or {})
     with tempfile.TemporaryDirectory(prefix="krineon-srv-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)  # mode 0700: the world-writable children below are unreachable for other host users
@@ -198,9 +204,10 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
             "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
         }
         name = f"krineon-{secrets.token_hex(8)}"
-        base_url = f"http://127.0.0.1:{port}"
+        scheme = "tcp" if spec.ingress.kind == "tcp-server" else "http"
+        base_url = f"{scheme}://127.0.0.1:{port}"
         if limits is not None:
-            base_url = f"http://{name}:{_PEER_PORT}" if session is not None and session.network else ""
+            base_url = f"{scheme}://{name}:{_PEER_PORT}" if session is not None and session.network else ""
             build_relay(root / "relay")
             cmd = _container_command(request, limits, dirs=dirs, name=name, argv=argv, env=env)
             proc_env, cwd = None, root
@@ -254,12 +261,190 @@ def session_server(request: ExecutionRequest, limits: ContainerLimits | None = N
     return request.session.server(request.target_spec.spec_id, lambda: running_server(request, limits))
 
 
+def wait_tcp_ready(
+    connect: Connector, alive: Callable[[], bool], metadata: dict[str, Any], server_log: Callable[[], str]
+) -> None:
+    """Wait until a tcp-server accepts a TCP connection."""
+    tcp_cfg = metadata.get("tcp") if isinstance(metadata.get("tcp"), dict) else (
+        metadata.get("http") if isinstance(metadata.get("http"), dict) else {}
+    )
+    deadline = time.monotonic() + float(tcp_cfg.get("startupSeconds") or 30)
+    while True:
+        try:
+            sock = connect(0.5)
+            sock.close()
+            return
+        except OSError:
+            if not alive() or time.monotonic() > deadline:
+                state = "did not accept TCP connections" if alive() else "exited during startup"
+                raise SandboxUnavailableError(f"tcp-server target {state}: {' '.join(server_log().split())[-300:]}")
+            time.sleep(0.05)
+
+
 def reachable_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> RunningServer:
     """A chain server that other targets are about to contact, so it must already answer."""
     server = session_server(request, limits)
     log = lambda: server.log().decode("utf-8", "replace")  # noqa: E731
-    wait_ready(lab_sender(server.connect, {}, 2.0), server.alive, request.target_spec.metadata, log)
+    if request.target_spec.ingress.kind == "tcp-server":
+        wait_tcp_ready(server.connect, server.alive, request.target_spec.metadata, log)
+    else:
+        wait_ready(lab_sender(server.connect, {}, 2.0), server.alive, request.target_spec.metadata, log)
     return server
+
+
+def _tcp_exchange(
+    connect: Connector,
+    witness: bytes,
+    *,
+    tokens: dict[str, str],
+    bindings: dict[str, bytes] | None,
+    timeout: float,
+    alive: Callable[[], bool],
+) -> tuple[bytes, list[str]]:
+    """Run raw bytes or a JSON ``{"turns": [...]}`` script over a TCP server connection."""
+    turns: list[dict[str, Any]]
+    try:
+        doc = json.loads(witness.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        doc = None
+    if isinstance(doc, dict) and isinstance(doc.get("turns"), list):
+        turns = [t for t in doc["turns"] if isinstance(t, dict)]
+    else:
+        turns = [{"rawBytes": witness, "recvBytes": 65536, "recvTimeout": min(timeout, 2.0)}]
+
+    def _subst_bytes(data: bytes) -> bytes:
+        out = data
+        if bindings:
+            out = expand_bytes(out, bindings)
+        for k, v in tokens.items():
+            out = out.replace(k.encode("utf-8"), v.encode("utf-8", "surrogateescape"))
+        return out
+
+    received = bytearray()
+    errors: list[str] = []
+    sock: socket.socket | None = None
+    try:
+        for idx, turn in enumerate(turns):
+            if sock is None or turn.get("newConnection"):
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                try:
+                    sock = connect(min(timeout, 5.0))
+                except OSError as exc:
+                    errors.append(f"turn {idx} connect: {type(exc).__name__}")
+                    sock = None
+                    break
+            if delay := float(turn.get("delayMs") or 0):
+                time.sleep(min(delay / 1000.0, 2.0))
+            payload = b""
+            if "rawBytes" in turn:
+                payload = _subst_bytes(turn["rawBytes"])
+            elif turn.get("sendBase64") is not None:
+                payload = _subst_bytes(base64.b64decode(str(turn["sendBase64"]), validate=True))
+            elif turn.get("sendLine") is not None:
+                payload = _subst_bytes((str(turn["sendLine"]) + "\n").encode("utf-8", "surrogateescape"))
+            elif turn.get("send") is not None:
+                payload = _subst_bytes(str(turn["send"]).encode("utf-8", "surrogateescape"))
+            if payload:
+                try:
+                    sock.settimeout(min(timeout, 5.0))
+                    sock.sendall(payload)
+                except OSError as exc:
+                    errors.append(f"turn {idx} send: {type(exc).__name__}")
+            if turn.get("halfClose"):
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_WR)
+            want = int(turn.get("recvBytes", 65536))
+            until = str(turn.get("recvUntil") or "").encode("utf-8") if turn.get("recvUntil") else b""
+            rtimeout = float(turn.get("recvTimeout", min(timeout, 1.5)))
+            if want > 0:
+                buf = bytearray()
+                deadline = time.monotonic() + rtimeout
+                while len(buf) < want and time.monotonic() < deadline:
+                    rem = max(0.05, deadline - time.monotonic())
+                    sock.settimeout(min(rem, 0.25 if buf and not until else rem))
+                    try:
+                        chunk = sock.recv(min(4096, want - len(buf)))
+                    except socket.timeout:
+                        if buf and not until:
+                            break
+                        if not alive():
+                            break
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if until and until in buf:
+                        break
+                received.extend(buf)
+    finally:
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+    return bytes(received), errors
+
+
+def execute_tcp_server(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:
+    """Run one witness or multi-turn TCP script against a disposable tcp-server target."""
+    spec, session = request.target_spec, request.session
+    with contextlib.nullcontext(session_server(request, limits)) if session else running_server(request, limits) as server:
+        if session:
+            server.before = session.begin_step()
+        known_logs = server.sanitizer_logs() if session else set()
+        log = lambda: server.log().decode("utf-8", "replace")  # noqa: E731
+        wait_tcp_ready(server.connect, server.alive, spec.metadata, log)
+        canary = f"KRINEON-CANARY-{request.nonce_hex}"
+        all_tokens = {"{nonce}": request.nonce_hex, "{verifierCanary}": canary, **server.tokens}
+        received, errors = _tcp_exchange(
+            server.connect,
+            request.witness_bytes or b"",
+            tokens=all_tokens,
+            bindings=request.bindings,
+            timeout=request.timeout_seconds,
+            alive=server.alive,
+        )
+        if server.exec_receipt is not None and (not session or session.step_waits_for_canary):
+            settle = time.monotonic() + 2.0
+            while time.monotonic() < settle and not (server.exec_receipt.is_file() and server.exec_receipt.stat().st_size):
+                time.sleep(0.05)
+        else:
+            time.sleep(0.15)
+        own_exit = server.process.poll()
+        if not session:
+            server.stop()
+        report, san_pid = server.sanitizer_report(known_logs)
+        boundary: dict[str, Any] = {}
+        if request.observe_boundary or request.observe_command_exec or session:
+            boundary = collect_boundary_observations(
+                server.protected_dir,
+                server.before,
+                nonce_hex=request.nonce_hex,
+                allowed_dir_label=server.labels[0],
+                protected_dir_label=server.labels[1],
+                boundary_cfg=dict(spec.metadata.get("boundary") or {}),
+                exec_receipt_file=server.exec_receipt,
+                exec_expected_secret=server.exec_secret,
+            )
+        if session:
+            session.settle()
+        target_pid = san_pid or (server.process.pid if limits is None else 0)
+        return RawTelemetry(
+            exit_code=own_exit,
+            signal_name=signal_name_from_returncode(own_exit),
+            target_pid=target_pid,
+            timed_out=False,
+            stdout=received + server.log("stdout"),
+            stderr=server.log("stderr"),
+            asan_private_log=report,
+            ubsan_private_log=report,
+            web_observations={"serverSession": True, "tcpSession": True, "errors": errors, "serverAlive": server.alive()},
+            boundary_observations=boundary,
+            sandbox_kind="container-docker" if limits is not None else "local-process",
+            nonce_hex=request.nonce_hex,
+        )
 
 
 @contextlib.contextmanager

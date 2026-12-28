@@ -38,15 +38,15 @@ _PATTERNS = "references/variant-patterns.md"
 BUG_CLASSES: dict[str, BugClass] = {
     item.class_id: item
     for item in (
-        BugClass("access-control", ("web",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION), "references/profile-web.md"),
+        BugClass("access-control", ("web",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION, O.WEB_STATE_LEAK), "references/profile-web.md"),
         BugClass("browser-trust", ("codebase",), (O.WEB_XSS, O.WEB_AUTHZ_MUTATION), _PATTERNS),
         BugClass("cache-poisoning", ("web",), (O.WEB_CACHE_POISONING,), "references/profile-web.md"),
         BugClass(
             "command-injection", ("web", "native"), (O.WEB_SERVER_RCE, O.NATIVE_COMMAND_EXEC), "references/profile-control-plane.md"
         ),
         BugClass("confused-deputy", ("codebase",), (O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION, O.WEB_SSRF_OOB), _PATTERNS),
-        BugClass("data-exposure", ("codebase",), (O.WEB_CROSS_TENANT_READ,), _PATTERNS),
-        BugClass("denial-of-service", ("web", "parser"), (O.WEB_DOS,), "references/profile-web.md"),
+        BugClass("data-exposure", ("codebase",), (O.WEB_CROSS_TENANT_READ, O.WEB_STATE_LEAK), _PATTERNS),
+        BugClass("denial-of-service", ("web", "parser"), (O.WEB_DOS, O.WEB_COST_AMPLIFICATION), "references/profile-web.md"),
         BugClass(
             "deserialization",
             ("web", "parser"),
@@ -86,6 +86,8 @@ BUG_CLASSES: dict[str, BugClass] = {
             ("web", "native", "kernel"),
             (
                 O.WEB_LIMIT_BYPASS,
+                O.WEB_INTERFERENCE,
+                O.WEB_STATE_LEAK,
                 O.WEB_AUTHZ_MUTATION,
                 O.WEB_CROSS_TENANT_READ,
                 O.NATIVE_PATH_ESCAPE,

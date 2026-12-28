@@ -70,6 +70,8 @@ _MAX_SUBMISSIONS_PER_ROUND = 8
 _MIN_USEFUL_EXECUTIONS = 100
 _INTERMITTENT_RUNS = 20
 _ASCII_TOKEN_RE = re.compile(rb'"([A-Za-z0-9_:/.-]{3,20})"')
+_HEX_MAGIC_RE = re.compile(rb"\b0[xX]([0-9A-Fa-f]{4,16})\b")
+_MEMCMP_RE = re.compile(rb'memcmp\s*\([^,]+,\s*"([^"\\]{2,16})"')
 _SEED_SOURCE_SUFFIXES = frozenset(
     {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts"}
 )
@@ -172,19 +174,76 @@ class _TargetState:
         return self.work_dir / "crashes"
 
 
-def _lead_files(store: CampaignStore, source_root: Path) -> list[str]:
-    """Source files named by recorded leads, highest priority first."""
-    ranked: dict[str, int] = {}
-    for node in list_nodes(store.conn, kind="lead"):
-        payload = node.get("payload") or {}
-        rel = str(payload.get("filePath") or "")
-        if Path(rel).suffix.lower() not in _SEED_SOURCE_SUFFIXES or not (source_root / rel).is_file():
+def extract_barrier_seeds(
+    source_root: Path,
+    tokens: list[bytes] | None = None,
+    *,
+    priority_files: list[str] | None = None,
+    max_seeds: int = 32,
+) -> list[bytes]:
+    """Synthesize magic-header, length-prefixed, and hex-constant seeds from source guards."""
+    if tokens is None:
+        tokens = extract_seed_tokens(source_root, max_tokens=48, priority_files=priority_files)
+    seeds: list[bytes] = []
+    seen: set[bytes] = set()
+
+    def _add(blob: bytes) -> None:
+        if blob and blob not in seen and len(seeds) < max_seeds:
+            seen.add(blob)
+            seeds.append(blob)
+
+    root = source_root.expanduser().resolve()
+    rank = {rel: idx for idx, rel in enumerate(priority_files or [])}
+    ordered = sorted(root.rglob("*"), key=lambda p: (rank.get(p.relative_to(root).as_posix(), len(rank)), p))
+    magics: list[bytes] = []
+    for path in ordered:
+        if len(magics) >= 16:
+            break
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if is_cleanroom_excluded(rel, exclude_markdown=True) or path.suffix.lower() not in _SEED_SOURCE_SUFFIXES:
             continue
         try:
-            priority = int(payload.get("priority") or 100)  # analyst leads carry no score: rank them first
-        except (TypeError, ValueError):
-            priority = 100
-        ranked[rel] = max(priority, ranked.get(rel, 0))
+            raw = path.read_bytes()[:65536]
+        except OSError:
+            continue
+        for m in _MEMCMP_RE.finditer(raw):
+            magics.append(m.group(1))
+        for m in _HEX_MAGIC_RE.finditer(raw):
+            hx = m.group(1)
+            if len(hx) % 2:
+                hx = b"0" + hx
+            try:
+                val = bytes.fromhex(hx.decode("ascii"))
+                magics.append(val)
+                magics.append(val[::-1])
+            except ValueError:
+                pass
+    for magic in magics[:4]:
+        _add(magic)
+        _add(magic + b"\x00\x04AAAA")
+    for tok in tokens[:3]:
+        _add(len(tok).to_bytes(2, "little") + tok)
+    return seeds
+
+
+def _lead_files(store: CampaignStore, source_root: Path) -> list[str]:
+    """Source files named by recorded leads and CPG/static observations, highest priority first."""
+    ranked: dict[str, int] = {}
+    for kind in ("lead", "observation"):
+        for node in list_nodes(store.conn, kind=kind):
+            payload = node.get("payload") or {}
+            if kind == "observation" and payload.get("category") not in {"cpg_evidence", "static_analysis", "subprocess_argv", "file_writer"}:
+                continue
+            rel = str(payload.get("filePath") or "")
+            if Path(rel).suffix.lower() not in _SEED_SOURCE_SUFFIXES or not (source_root / rel).is_file():
+                continue
+            try:
+                priority = int(payload.get("priority") or 100)  # analyst leads carry no score: rank them first
+            except (TypeError, ValueError):
+                priority = 100
+            ranked[rel] = max(priority, ranked.get(rel, 0))
     return sorted(ranked, key=lambda rel: (-ranked[rel], rel))
 
 
@@ -227,7 +286,8 @@ def _prepare_target(
             state.afl = afl.result() if afl else AflBuild()
     if state.fuzz.binary is not None or state.afl.binary is not None:
         state.costly = CostlyInputs(store, spec.spec_id)
-        seeds = [spec.benign_baseline or b"ok\n", *load_corpus(store, spec.spec_id)]
+        barrier = extract_barrier_seeds(source_root, state.tokens, priority_files=state.lead_files) if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir() else []
+        seeds = [spec.benign_baseline or b"ok\n", *barrier, *load_corpus(store, spec.spec_id)]
         write_corpus(state.corpus_dir, seeds)
         return state
 
@@ -362,14 +422,16 @@ def _collect_witnesses(
         if build is not None:
             env = fuzz_env(state.work_dir, symbolize=True)
             replay = libfuzzer_replay(build, cwd=state.work_dir, env=env, log_path=state.work_dir / "costly.log")
+            src_root = (state.work_dir / "fuzz" / "src").resolve()
         else:
             replay = afl_replay(state.afl, spec, state.work_dir)
+            src_root = (state.work_dir / "afl" / "src").resolve()
         leads = state.costly.leads(
             [p for p in fresh if p not in crashes],
             replay,
             what=spec.spec_id,
             ordinary=spec.benign_baseline or b"ok\n",
-            root=(state.work_dir / "fuzz" / "src").resolve(),
+            root=src_root,
             work_dir=state.work_dir,
         )
     # One shallow bug can produce hundreds of small duplicates: alternate small and large inputs

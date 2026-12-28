@@ -62,7 +62,8 @@ class CostlyInputs:
     def _is_quick(self, replay: Replay, what: str, data: bytes, work_dir: Path) -> bool:
         path = work_dir / "ordinary-input"
         path.write_bytes(data)
-        self.ordinary[what] = TIMED_OUT not in replay(path, SLOW_SECONDS)
+        log = replay(path, SLOW_SECONDS)
+        self.ordinary[what] = TIMED_OUT not in log and _NO_MEMORY not in log
         return self.ordinary[what]
 
     def _node_id(self, kind: str, what: str, function: str) -> str:
@@ -75,8 +76,8 @@ class CostlyInputs:
         self.known.add(node_id)
         raw = path.read_bytes()
         plain = work_dir / "ordinary-input-long"
-        plain.write_bytes((ordinary or b"0") * (len(raw) // max(1, len(ordinary)) + 1))
-        log = replay(plain, SLOW_SECONDS)
+        plain.write_bytes(_scale_ordinary(ordinary or b"0", len(raw)))
+        log = replay(plain, _LIMIT_SECONDS * 2 if cost.kind == "memory" else SLOW_SECONDS)
         only_size = TIMED_OUT in log or _NO_MEMORY in log
         summary = f"{what}: an input of {len(raw)} bytes takes {cost.amount}" + (f" in {cost.function}" if cost.function else "")
         payload = {
@@ -95,6 +96,39 @@ class CostlyInputs:
         blob = self.store.put_blob(raw)
         self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
         return {"leadId": node_id, "summary": payload["summary"], "filePath": cost.file_path, "startLine": cost.line, "inputSha256": blob}
+
+
+def _scale_ordinary(ordinary: bytes, target_len: int) -> bytes:
+    """Scale a valid ordinary input to ~target_len bytes while preserving JSON/XML syntax when possible."""
+    if len(ordinary) >= target_len:
+        return ordinary
+    need = target_len - len(ordinary)
+    try:
+        text = ordinary.decode("utf-8")
+    except UnicodeDecodeError:
+        return ordinary * (target_len // max(1, len(ordinary)) + 1)
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")) and stripped.endswith(("}", "]")):
+        import json as _json
+
+        try:
+            doc = _json.loads(stripped)
+            if isinstance(doc, dict):
+                doc["_pad"] = "a" * need
+                return _json.dumps(doc, separators=(",", ":")).encode("utf-8")
+            if isinstance(doc, list):
+                item = doc[0] if doc else "a"
+                item_len = max(2, len(_json.dumps(item, separators=(",", ":"))) + 1)
+                doc = [*doc, *([item] * max(1, need // item_len))]
+                return _json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        except ValueError:
+            pass
+    if stripped.startswith("<") and stripped.endswith(">"):
+        close = stripped.rfind("</")
+        if close > 0:
+            comment = f"<!--{'a' * need}-->"
+            return (stripped[:close] + comment + stripped[close:]).encode("utf-8")
+    return ordinary * (target_len // max(1, len(ordinary)) + 1)
 
 
 def _stack(log: str, root: Path) -> list[tuple[str, str, int]]:

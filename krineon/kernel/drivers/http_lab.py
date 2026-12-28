@@ -48,7 +48,17 @@ from krineon.kernel.spec import KernelError
 
 Connector = Callable[[float], socket.socket]
 _T = TypeVar("_T")
-CHECK_KEYS = ("dosCheck", "cacheCheck", "smuggleCheck", "sqlCheck", "xssCheck", "limitCheck")
+CHECK_KEYS = (
+    "dosCheck",
+    "cacheCheck",
+    "smuggleCheck",
+    "sqlCheck",
+    "xssCheck",
+    "limitCheck",
+    "leakCheck",
+    "interferenceCheck",
+    "costCheck",
+)
 _BODY_LIMIT = 256 * 1024
 _HOP_HEADERS = frozenset(
     {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "te", "upgrade"}
@@ -422,6 +432,263 @@ def _limit_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], la
     return {"requests": count, "sequential": sequential, "race": max(races, key=lambda r: abs(r["effect"])), "races": len(races)}
 
 
+def _run_visitor_steps(
+    steps: list[dict[str, Any]],
+    send: Send,
+    known: dict[str, str],
+    jars: dict[str, dict[str, str]],
+) -> list[HttpReply]:
+    replies: list[HttpReply] = []
+    for step in steps:
+        actor = str(step.get("as") or "")
+        headers = dict(step.get("headers") or {})
+        if cookies := jars.get(actor):
+            headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
+        reply = send({**step, "headers": headers, "__tokens__": {**known, "{attempt}": secrets.token_hex(8)}}, "")
+        replies.append(reply)
+        for name, value in reply.headers:
+            if name.lower() == "set-cookie" and "=" in value:
+                jars.setdefault(actor, {}).update([value.split(";", 1)[0].strip().split("=", 1)])
+        known.update(plan_tokens(capture_from_replies(plan_captures(step), [reply])))
+    return replies
+
+
+def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
+    """Prove cross-visitor data disclosure or unauthorized cross-visitor state mutation on an http-server lab."""
+    cfg = _section(plan, "leakCheck", "victimSteps", "attackerSteps")
+    if not lab:
+        raise KernelError("leakCheck only runs on a disposable http-server lab target")
+    victim_steps = cfg["victimSteps"]
+    attacker_steps = cfg["attackerSteps"]
+    control_steps = cfg.get("controlSteps") or []
+    verify_step = cfg.get("verifyStep")
+    mode = str(cfg.get("mode") or ("write" if verify_step else "read"))
+    concurrent = bool(cfg.get("concurrent", False))
+    if not isinstance(victim_steps, list) or not 1 <= len(victim_steps) <= 10:
+        raise KernelError("leakCheck.victimSteps must list 1 to 10 requests")
+    if not isinstance(attacker_steps, list) or not 1 <= len(attacker_steps) <= 10:
+        raise KernelError("leakCheck.attackerSteps must list 1 to 10 requests")
+    if not _carries_canary(victim_steps):
+        raise KernelError("leakCheck: victimSteps must place {verifierCanary}")
+    if _carries_canary(attacker_steps) or _carries_canary(control_steps):
+        raise KernelError("leakCheck: attackerSteps/controlSteps may not carry {verifierCanary}")
+
+    attacker_mark = f"KRINEON-ATK-{secrets.token_hex(8)}"
+    victim_phase = secrets.token_hex(6)
+    attacker_phase = secrets.token_hex(6)
+    v_tokens = {**tokens, "{phase}": victim_phase, "{victimPhase}": victim_phase}
+    v_jars: dict[str, dict[str, str]] = {}
+
+    if concurrent and mode == "read":
+        leaked = False
+        atk_status = 0
+        attempts = 0
+        for _ in range(4):
+            attempts += 1
+            vp, ap = secrets.token_hex(6), secrets.token_hex(6)
+            vt = {**tokens, "{phase}": vp, "{victimPhase}": vp}
+            at = {**tokens, "{phase}": ap, "{attackerPhase}": ap, "{attackerCanary}": attacker_mark}
+            vj, aj = {}, {}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                barrier = threading.Barrier(2)
+
+                def _run_v() -> list[HttpReply]:
+                    barrier.wait(timeout=5)
+                    return _run_visitor_steps(victim_steps, send, vt, vj)
+
+                def _run_a() -> list[HttpReply]:
+                    barrier.wait(timeout=5)
+                    return _run_visitor_steps(attacker_steps, send, at, aj)
+
+                fv = pool.submit(_run_v)
+                fa = pool.submit(_run_a)
+                fv.result()
+                a_replies = fa.result()
+            hit = next((r for r in a_replies if r.contains(canary)), None)
+            if hit is not None:
+                leaked = True
+                atk_status = hit.status
+                break
+            if a_replies:
+                atk_status = a_replies[-1].status
+        return {
+            "mode": "read",
+            "concurrent": True,
+            "attempts": attempts,
+            "canaryLeaked": leaked,
+            "attackerStatus": atk_status,
+            "controlLeaked": False,
+        }
+
+    _run_visitor_steps(victim_steps, send, v_tokens, v_jars)
+    shared_from_victim = {k: v for k, v in v_tokens.items() if k not in tokens and k not in {"{phase}", "{victimPhase}"}}
+    a_tokens = {**tokens, **shared_from_victim, "{phase}": attacker_phase, "{attackerPhase}": attacker_phase, "{attackerCanary}": attacker_mark}
+    a_jars: dict[str, dict[str, str]] = {}
+
+    if mode == "write":
+        if not isinstance(verify_step, dict):
+            raise KernelError("leakCheck in write mode requires verifyStep")
+        before = _run_visitor_steps([verify_step], send, v_tokens, v_jars)[-1]
+        had_before = before.contains(canary)
+        control_mutated = False
+        if control_steps:
+            c_tokens = {
+                **tokens,
+                **{k: f"other-{secrets.token_hex(6)}" for k in shared_from_victim},
+                "{phase}": secrets.token_hex(6),
+                "{attackerCanary}": attacker_mark,
+            }
+            _run_visitor_steps(control_steps, send, c_tokens, {})
+            mid = _run_visitor_steps([verify_step], send, v_tokens, v_jars)[-1]
+            control_mutated = (not mid.contains(canary)) or mid.contains(attacker_mark)
+        a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars)
+        after = _run_visitor_steps([verify_step], send, v_tokens, v_jars)[-1]
+        mutated = after.contains(attacker_mark) or (had_before and not after.contains(canary))
+        return {
+            "mode": "write",
+            "concurrent": False,
+            "victimHadCanaryBefore": had_before,
+            "victimMutated": mutated,
+            "controlMutated": control_mutated,
+            "attackerStatus": a_replies[-1].status if a_replies else 0,
+        }
+
+    control_leaked = False
+    if control_steps:
+        c_tokens = {
+            **tokens,
+            **{k: f"other-{secrets.token_hex(6)}" for k in shared_from_victim},
+            "{phase}": secrets.token_hex(6),
+        }
+        c_replies = _run_visitor_steps(control_steps, send, c_tokens, {})
+        control_leaked = any(r.contains(canary) for r in c_replies)
+    a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars)
+    hit = next((r for r in a_replies if r.contains(canary)), None)
+    return {
+        "mode": "read",
+        "concurrent": False,
+        "canaryLeaked": hit is not None,
+        "attackerStatus": hit.status if hit is not None else (a_replies[-1].status if a_replies else 0),
+        "controlLeaked": control_leaked,
+    }
+
+
+def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
+    """Compare serial permutations of requests against overlapped execution on a disposable http-server."""
+    cfg = _section(plan, "interferenceCheck", "concurrentSteps", "observeSteps")
+    if not lab:
+        raise KernelError("interferenceCheck only runs on a disposable http-server lab target")
+    setup = cfg.get("setupSteps") or []
+    group = cfg["concurrentSteps"]
+    observe = cfg["observeSteps"]
+    if not isinstance(setup, list) or len(setup) > 10:
+        raise KernelError("interferenceCheck.setupSteps must list at most 10 requests")
+    if not isinstance(group, list) or not 2 <= len(group) <= 16:
+        raise KernelError("interferenceCheck.concurrentSteps must list 2 to 16 requests")
+    if not isinstance(observe, list) or not 1 <= len(observe) <= 6:
+        raise KernelError("interferenceCheck.observeSteps must list 1 to 6 requests")
+    if "{phase}" not in json.dumps([setup, group, observe]):
+        raise KernelError("interferenceCheck needs {phase} so every trial starts on fresh state")
+
+    def _trial(order: list[int] | None) -> tuple[list[int], list[tuple[int, str]]]:
+        phase = secrets.token_hex(6)
+        known = {**tokens, "{phase}": phase}
+        jars: dict[str, dict[str, str]] = {}
+        _run_visitor_steps(setup, send, known, jars)
+
+        def _one(step: dict[str, Any]) -> HttpReply:
+            actor = str(step.get("as") or "")
+            headers = dict(step.get("headers") or {})
+            if cookies := jars.get(actor):
+                headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
+            return send({**step, "headers": headers, "__tokens__": {**known, "{attempt}": secrets.token_hex(8)}}, "")
+
+        if order is None:
+            raced = send_group(group, _one)
+        else:
+            raced = [_one(group[i]) for i in order]
+        obs_replies = _run_visitor_steps(observe, send, known, jars)
+        return [r.status for r in raced], [(r.status, r.body.replace(phase, "<PHASE>")) for r in obs_replies]
+
+    orders: list[list[int]] = [list(range(len(group)))]
+    rev = list(reversed(range(len(group))))
+    if rev != orders[0] and json.dumps(group[0], sort_keys=True) != json.dumps(group[-1], sort_keys=True):
+        orders.append(rev)
+    serial_a = [_trial(o)[1] for o in orders]
+    serial_b = [_trial(o)[1] for o in orders]
+    stable = serial_a == serial_b
+    allowed = {tuple(state) for state in serial_a}
+    interference = False
+    diff = ""
+    attempts = 0
+    if stable:
+        for _ in range(5):
+            attempts += 1
+            raced_statuses, state = _trial(None)
+            if any(st in {0, 429, 503} for st in raced_statuses) or any(st in {0, 429, 503} for st, _ in state):
+                continue
+            if tuple(state) not in allowed:
+                interference = True
+                diff = f"concurrent={state} not in serial={sorted(allowed)}"[:240]
+                break
+    return {
+        "serialStable": stable,
+        "serialOrders": len(orders),
+        "interferenceObserved": interference,
+        "concurrentAttempts": attempts,
+        "difference": diff,
+    }
+
+
+def _cost_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
+    """Measure server latency amplification between a benign control request and a small attack request."""
+    cfg = _section(plan, "costCheck", "benignStep", "attackStep")
+    if not lab:
+        raise KernelError("costCheck only runs on a disposable http-server lab target")
+    benign = cfg["benignStep"]
+    attack = cfg["attackStep"]
+    min_ratio = float(cfg.get("minRatio") or 8.0)
+    min_attack = float(cfg.get("minAttackSeconds") or 0.3)
+    _, _, benign_raw = build_request(benign, tokens, host="127.0.0.1")
+    _, _, attack_raw = build_request(attack, tokens, host="127.0.0.1")
+    if len(attack_raw) > 8192:
+        raise KernelError("costCheck.attackStep exceeds 8192 bytes: large floods are not algorithmic amplification")
+
+    # Warm up once
+    send({**benign, "__timeout__": 5.0}, "")
+    benign_times: list[float] = []
+    benign_status = 0
+    for _ in range(3):
+        t0 = time.monotonic()
+        rep = send({**benign, "__timeout__": 5.0}, "")
+        benign_times.append(time.monotonic() - t0)
+        benign_status = rep.status
+    benign_med = sorted(benign_times)[1]
+
+    t0 = time.monotonic()
+    atk_rep = send({**attack, "__timeout__": 10.0}, "")
+    attack_s = time.monotonic() - t0
+
+    t0 = time.monotonic()
+    after_rep = send({**benign, "__timeout__": 5.0}, "")
+    after_s = time.monotonic() - t0
+
+    ratio = attack_s / max(benign_med, 0.001)
+    return {
+        "benignSeconds": round(benign_med, 4),
+        "attackSeconds": round(attack_s, 4),
+        "benignAfterSeconds": round(after_s, 4),
+        "ratio": round(ratio, 2),
+        "benignBytes": len(benign_raw),
+        "attackBytes": len(attack_raw),
+        "benignStatus": benign_status,
+        "attackStatus": atk_rep.status,
+        "benignAfterStatus": after_rep.status,
+        "minRatio": min_ratio,
+        "minAttackSeconds": min_attack,
+    }
+
+
 def run_checks(
     plan: dict[str, Any],
     send: Send,
@@ -445,6 +712,12 @@ def run_checks(
         out["xssCheck"] = _xss_check(plan, send, render)
     if plan.get("limitCheck"):
         out["limitCheck"] = _limit_check(plan, send, tokens=tokens, lab=lab_connect is not None)
+    if plan.get("leakCheck"):
+        out["leakCheck"] = _leak_check(plan, send, canary, tokens=tokens, lab=lab_connect is not None)
+    if plan.get("interferenceCheck"):
+        out["interferenceCheck"] = _interference_check(plan, send, tokens=tokens, lab=lab_connect is not None)
+    if plan.get("costCheck"):
+        out["costCheck"] = _cost_check(plan, send, tokens=tokens, lab=lab_connect is not None)
     if plan.get("dosCheck"):
         out["dosCheck"] = _dos_check(plan, send, alive, health_path)
     return out
@@ -553,10 +826,38 @@ def parse_plan(witness: bytes) -> dict[str, Any]:
     return plan
 
 
+_PORT_LOCK = threading.Lock()
+_RECENT_PORTS: dict[int, float] = {}
+_PORT_COOLDOWN = 15.0
+
+
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    """Allocate a local TCP port, avoiding re-issuing recently handed-out ports across threads."""
+    now = time.monotonic()
+    with _PORT_LOCK:
+        for stale in [p for p, ts in _RECENT_PORTS.items() if now - ts > _PORT_COOLDOWN]:
+            del _RECENT_PORTS[stale]
+        held: list[socket.socket] = []
+        try:
+            for _ in range(64):
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", 0))
+                port = int(sock.getsockname()[1])
+                if port not in _RECENT_PORTS:
+                    _RECENT_PORTS[port] = now
+                    sock.close()
+                    return port
+                held.append(sock)
+            # Fallback if all ephemeral probes collided with recent ports
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+            _RECENT_PORTS[port] = now
+            sock.close()
+            return port
+        finally:
+            for s in held:
+                s.close()
 
 
 def wait_ready(send: Send, alive: Callable[[], bool], metadata: dict[str, Any], server_log: Callable[[], str]) -> str:
