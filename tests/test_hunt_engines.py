@@ -16,6 +16,7 @@ if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
 from krineon.discovery import generate_library_targets, run_budgeted_hunt
+from krineon.discovery.harness_gen import _DESTROY_RE, CFunction, _Api
 from krineon.discovery.go_fuzz import _parameters, prepare_go_targets
 from krineon.kernel import IngressSpec, ProofKernel, TargetKind, TargetSpec
 from krineon.store import CampaignStore, list_nodes
@@ -67,6 +68,36 @@ int buf_add(buf *b, const char *d, size_t n) { b->data = realloc(b->data, b->len
 int buf_first(const buf *b) { return b->len ? b->data[0] : -1; }
 int buf_copy(buf *t, const buf *f) { return f->len ? buf_add(t, f->data, f->len) : 0; }
 void buf_free(buf *b) { free(b->data); buf_init(b); }
+"""
+
+MAP_H = """#ifndef MAP_H
+#define MAP_H
+#include <stddef.h>
+typedef struct map map;
+map *map_new(void);
+int map_put(map *m, const char *data, size_t len);
+int map_delete_entry(map *m, const char *data, size_t len);
+int map_last(const map *m);
+int map_label(map *m, const char *text, size_t len);
+int map_at(const map *m, int index);
+int map_merge(map *to, map *from);
+void map_close_all(map *m);
+void map_free(map *m);
+#endif
+"""
+MAP_C = """#include "map.h"
+#include <stdlib.h>
+#include <string.h>
+struct map { char *entry, *last; int cells[4]; char *text; };
+map *map_new(void) { return calloc(1, sizeof(map)); }
+int map_put(map *m, const char *d, size_t n) { free(m->entry); m->entry = malloc(n + 1); memcpy(m->entry, d, n); m->entry[n] = 0; m->last = m->entry; return 0; }
+int map_delete_entry(map *m, const char *d, size_t n) { free(m->entry); m->entry = NULL; return n ? d[0] : 0; }  /* keeps last */
+int map_last(const map *m) { return m->last ? m->last[0] : -1; }
+int map_label(map *m, const char *t, size_t n) { char *b = malloc(300); if (n) memcpy(b, t, n); free(m->text); m->text = b; return b[0]; }
+int map_at(const map *m, int i) { int *c = malloc(sizeof m->cells); memcpy(c, m->cells, sizeof m->cells); int v = i > 3 || i < -1 ? 0 : c[i]; free(c); return v; }
+int map_merge(map *to, map *from) { char *t = from->text; if (!t) return 0; free(to->text); to->text = malloc(300); memcpy(to->text, t, 1); return 0; }
+void map_close_all(map *m) { map_free(m); }
+void map_free(map *m) { free(m->entry); free(m->text); free(m); }
 """
 
 GO_CODE = """package shapes
@@ -196,10 +227,42 @@ class SequenceTests(EngineCase):
 
     def test_a_correct_library_stays_silent(self) -> None:
         specs = [r["specId"] for r in self.library("s->top = NULL;")["registered"] if r["function"].startswith("sequence-")]
+        specs = [s for s in specs if not s.endswith("-wide")]
         self.assertEqual(len(specs), 2)
         report = run_budgeted_hunt(self.store, self.kernel, specs, budget_minutes=0.2, max_rounds=2)
         self.assertEqual(report["confirmedVerdicts"], [], report)
         self.assertTrue(all(r["executions"] > 1000 for r in report["rounds"]), report)
+
+
+    def test_wide_sequences_reach_integers_long_buffers_partial_ends_and_one_object_twice(self) -> None:
+        (self.src / "map.h").write_text(MAP_H, encoding="utf-8")
+        (self.src / "map.c").write_text(MAP_C, encoding="utf-8")
+        targets = {r["function"]: r for r in generate_library_targets(self.kernel, self.src, revision="r1", header="map.h")["registered"]}
+        plain, wide = targets["sequence-map"], targets["sequence-map-wide"]
+        self.assertIn("map_delete_entry", " ".join(plain["assumptions"]))
+        self.assertIn("map_close_all() was left out: it may end the object itself", plain["assumptions"])
+        self.assertIn("every integer argument is valid", wide["assumptions"])
+        seen: dict[str, str] = {}
+        for spec in (plain, wide):
+            report = run_budgeted_hunt(self.store, self.kernel, [spec["specId"]], budget_minutes=0.2, max_rounds=1)
+            seen[spec["function"]] = " ".join(v["crashSignature"] for v in report["confirmedVerdicts"])
+        self.assertRegex(seen["sequence-map"], r"map_last", seen)  # entry deleted, pointer kept
+        self.assertRegex(seen["sequence-map"], r"map_label", seen)  # needs a name of more than 300 bytes
+        self.assertNotRegex(seen["sequence-map"], r"map_at|map_merge", seen)
+        self.assertRegex(seen["sequence-map-wide"], r"map_at", seen)  # needs an index of exactly -1
+        self.assertRegex(seen["sequence-map-wide"], r"map_merge", seen)  # needs the same object twice
+
+    def test_names_that_end_an_object_or_a_part_of_it(self) -> None:
+        def fn(name: str, *types: str) -> CFunction:
+            return CFunction(name, "void", tuple((t, "") for t in types))
+
+        listed = [fn("mapFreeCache", "map *"), fn("map_free", "map *"), fn("freeze", "map *"), fn("map_delete", "map *", "const char *"),
+                  fn("map_close_stream", "map *", "int"), fn("map_close", "map *", "int")]  # fmt: skip
+        api = _Api({f.name: f for f in listed}, {})
+        self.assertEqual(api.unary("map *", _DESTROY_RE).name, "map_free")
+        self.assertIsNone(_DESTROY_RE.search("freeze"))
+        parts = [f.name for f in listed if api.ends_part(f, "map *")]
+        self.assertEqual(parts, ["map_delete", "map_close_stream"])
 
 
 class ToolCommandTests(unittest.TestCase):

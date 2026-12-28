@@ -19,7 +19,7 @@ scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
 2. **Service & deployment authority:** systemd units (`User=`, `AmbientCapabilities=`, `EnvironmentFile=`, `ExecStart*=`, `ReadWritePaths=`, `ListenStream=`), reverse-proxy rules, D-Bus `system.d/*.conf`, polkit `.rules`, and container compose specs.
 3. **Subprocess argument-position analysis (not just `shell=True`):** inspects list-based `subprocess.run`/`Popen`, Rust `Command::new`, Go `exec.Command`, and Node `spawn`/`execFile` for attacker-controlled values in option-sensitive positions (leading `-`, missing `--` separator, destination/config/bus flags).
 4. **Tool capability & IPC authority switch:** maps invoked binaries (`busctl`, `dbus-send`, `gdbus`, `systemctl`, `systemd-run`, `docker`, `podman`, `ssh`, `rsync`, `git`, `curl`, `tar`, `find`, `openssl`, `nginx`, `env`, `sudo`, `mount`) to reachable higher-authority buses, services, config loaders, or lifecycle methods.
-5. **Persistent content writer:** endpoints or operations writing attacker-controlled files, drop-ins, or environment configs.
+5. **Persistent content writer:** endpoints or operations writing attacker-controlled files, drop-ins, or environment configs. A writer counts only when a call path from a route reaches it. Others are listed in `unreachedWriters`.
 6. **Privileged consumer / interpreter:** root or capability-bearing services/scripts reading those paths (`EnvironmentFile=`, shell `source`, unit configs, plugin loaders).
 7. **Lifecycle activation:** `systemctl restart`/`reload`, D-Bus `RestartUnit`/`ReloadUnit`, SIGHUP, timers, or path units that activate the written artifact.
 

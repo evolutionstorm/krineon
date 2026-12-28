@@ -674,19 +674,19 @@ def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", m
     named: dict[str, list[Caller]] = defaultdict(list)
     for fn in graph.functions:
         always = {name for name in fn.markers if _is_check(name)} | file_checks[fn.file]
-        for callee, (before, line) in fn.least_guarded(_is_check).items():
-            target, item = graph.callees[id(fn)][callee], (fn, before | always, line)
+        for label, (before, line) in fn.least_guarded(_is_check, by_label=True).items():
+            target, item = graph.callees[id(fn)][label], (fn, before | always, line)
             if target is not fn:
-                named[callee].append(item)
+                named[label.rpartition(".")[2]].append(item)
                 if target is not None:
                     callers[id(target)].append(item)
 
     def checked_below(fn: Function, depth: int = 3) -> bool:
         """The operation, or one it delegates to, makes the check itself."""
-        below = graph.callees[id(fn)]
-        return any(_is_check(name) for name in below) or (
+        below = [(label.rpartition(".")[2], target) for label, target in graph.callees[id(fn)].items()]
+        return any(_is_check(name) for name, _ in below) or (
             depth > 0
-            and any(checked_below(c, depth - 1) for name, c in below.items() if c is not None and c is not fn and _SENSITIVE_RE.match(name))
+            and any(checked_below(c, depth - 1) for name, c in below if c is not None and c is not fn and _SENSITIVE_RE.match(name))
         )
 
     if sink:
@@ -739,6 +739,84 @@ def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", m
     leads = sorted(first.values(), key=lambda item: (-item["priority"], item["filePath"], item["startLine"]))
     kept = [_lead(store, "unchecked-path", "P1", item, f"{item['filePath']}:{'>'.join(item['chain'])}") for item in leads[:max_leads]]
     return {**report, "leads": kept, "leadsDropped": len(leads) - len(kept)}
+
+
+# ---------------------------------------------------------------------------
+# Checked one object, used another
+# ---------------------------------------------------------------------------
+
+_REQUEST_PARTS = frozenset("req request ctx context params param query body headers args arg json form input data payload event".split())
+_ID_WORDS = frozenset("id ids uuid guid key slug name ref number".split())
+_SIDES = frozenset(
+    "a b from to source target src dst dest destination origin old other another first second left right parent child current".split()
+)
+_ACTS_RE = re.compile(_SENSITIVE_RE.pattern.replace("|download|load|fetch|read|get", "|move|download"), re.IGNORECASE)
+
+
+def _object_words(path: str) -> tuple[frozenset[str], frozenset[str]]:
+    """What kind of thing ``path`` names, and which one: req.body.teamId is a team, the one from the body."""
+    words = [word.lower() for word in _WORD_RE.findall(path)]
+    last = {word.lower() for word in _WORD_RE.findall(path.rpartition(".")[2])}
+    kind = {w for w in words if w not in _REQUEST_PARTS | _ID_WORDS | _SIDES and not w.isdigit()}
+    named = kind & last or kind or (last & _ID_WORDS if set(words) & _REQUEST_PARTS else set())
+    return frozenset(named), frozenset(w for w in words if w in _REQUEST_PARTS - {"req", "request", "ctx", "context"} | _SIDES or w.isdigit())
+
+
+def _origins(fn: Function, path: str) -> set[str]:
+    """``path`` and every object it was made from inside ``fn``."""
+    seen: set[str] = set()
+    todo = [path]
+    while todo and len(seen) < 50:
+        if (item := todo.pop()) not in seen:
+            seen.add(item)
+            todo += fn.derived.get(item, ())
+            if "." in item:
+                todo += fn.derived.get(item.split(".")[0], ())
+    return seen
+
+
+def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int = 25) -> dict[str, Any]:
+    """Report functions that check one object and then act on another one of the same kind."""
+    leads: list[dict[str, Any]] = []
+    for fn in (fn for file in files for fn in file.functions):
+        checked: list[tuple[str, str, set[str]]] = []  # check, object, what the object was made from
+        for (name, line, _), uses in zip(fn.calls, fn.uses):
+            if _is_check(name):
+                checked += [(name, path, _origins(fn, path)) for path in sorted(uses)]
+                continue
+            if not checked or not _ACTS_RE.match(name):
+                continue
+            for path in sorted(uses):
+                origins = _origins(fn, path)
+                if any(path in made or one in origins for _, one, made in checked):
+                    continue  # the check covers this object, or one that it was made from
+                shown = min((o for o in origins if o not in fn.derived), default=path)  # as it came in
+                kind, which = _object_words(shown)
+                rivals = []
+                for check, _, made in checked:
+                    seen = min((o for o in made if o not in fn.derived), default="")
+                    other_kind, other = _object_words(seen)
+                    if kind and kind == other_kind:
+                        rivals.append((check, seen, bool(which and other and which != other)))
+                if rivals and all(differs for _, _, differs in rivals):
+                    check, seen, _ = rivals[-1]
+                    leads.append(
+                        {
+                            "filePath": fn.file,
+                            "startLine": line,
+                            "function": fn.name,
+                            "sink": name,
+                            "rule": check,
+                            "checked": seen,
+                            "used": shown,
+                            "summary": f"{fn.name} calls {check}() for {seen}, then {name}() for {shown}",
+                            "priority": 80,
+                        }
+                    )
+                    break
+    leads.sort(key=lambda item: (item["filePath"], item["startLine"]))
+    kept = [_lead(store, "checked-other-object", "P1", item, f"{item['filePath']}:{item['function']}:{item['summary']}") for item in leads[:max_leads]]
+    return {"leads": kept, "leadsDropped": len(leads) - len(kept)}
 
 
 # ---------------------------------------------------------------------------
@@ -834,4 +912,5 @@ def run_variants(
     result = {**base, "patterns": summary, "leads": leads, "guardedLeads": guarded}
     if not chosen or "P1" in chosen:
         result["pathComparison"] = compare_paths(store, files, max_leads=max_leads)
+        result["otherObject"] = compare_objects(store, files, max_leads=max_leads)
     return result

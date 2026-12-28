@@ -36,7 +36,7 @@ separately and record what it shows as facts for a lead. Krineon does not run it
 Install these core components:
 
 - Git
-- Python 3.10 or later
+- Python 3.11 or later
 - OpenSSL, for signed verdicts
 - Codex, OpenCode, OMP (Oh My Pi), or Antigravity (`agy` CLI / Antigravity 2.0 / IDE)
 - The target source code or a repository URL
@@ -176,7 +176,7 @@ pointer pairs and cross-boundary flows. These are leads, never findings.
 | LLDB or GDB | Independent crash, lifetime, and control-flow observations | Native exploitability verification |
 | `minidump_stackwalk` | Stable stack recovery from minidumps | Chromium and crash-reporting targets |
 | Node.js and a lockfile-aware package manager | Production JavaScript builds and persistent test workers | React, Next.js, Node.js, and web tooling |
-| Rust and Cargo | Reproducible Rust builds and sanitizer-compatible test targets | Rust projects |
+| Rust, Cargo and `cargo-fuzz` with a nightly toolchain | Reproducible Rust builds and coverage-guided fuzzing | Rust projects |
 | QEMU/KVM, qemu-img, bpftrace, and syzkaller | Disposable kernel overlays | `kernel-sandbox` campaigns |
 
 `scripts/harness_synthesizer.py` turns parser, protocol, and state-machine
@@ -580,7 +580,7 @@ Start your client in the target's directory and name the task, for example
 5. decides every entry point and bug class, until `finish` exits 0.
 
 `explore-flow` works on lab servers. It skips, reorders, repeats and overlaps the steps of a
-normal use, and sends each step as another user.
+normal use, sends each step as another user, and looks for one user's values in the replies to the next.
 
 ### Know the limits
 
@@ -612,6 +612,20 @@ Do not change Krineon versions during an active campaign. Record the current
 revision with `git -C /path/to/krineon rev-parse HEAD`, finish or checkpoint the
 campaign, and then update.
 
+### Pin a release
+
+If another system uses Krineon, pin it to one commit instead of following `main`. From version 1.1 on,
+every update has a branch `release/VERSION` and a tag `vVERSION`:
+
+```bash
+git clone --branch v1.1 https://github.com/evolutionstorm/krineon.git
+git -C krineon rev-parse HEAD                    # note this commit and review it
+git -C krineon checkout --detach COMMIT          # later, on every machine
+```
+
+Store the full commit hash in the system that uses Krineon and check it out by that hash. Branches and tags can be moved
+by anyone who controls the repository, a commit hash cannot. Releases are not signed.
+
 ## What Krineon does
 
 Krineon has two halves. Discovery suggests bugs and may be wrong. The Proof Kernel runs
@@ -622,12 +636,12 @@ each suggestion and decides.
 | Command | What it does |
 | --- | --- |
 | `prepass`, `compose` | Reads manifests, routes, service files and dangerous calls, and links the ones that could feed each other |
-| `variants` | Looks for 15 known root causes, call paths that skip a check, and siblings of a known bug ([guide](references/variant-patterns.md)) |
+| `variants` | Looks for 15 known root causes, call paths that skip a check, checks of the wrong object, and siblings of a known bug ([guide](references/variant-patterns.md)) |
 | `mine-invariants` | Finds code that skips a check most similar code makes |
-| `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, and Go modules with Go's own fuzzer. Other languages only get blind mutation |
+| `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, Go modules with Go's own fuzzer, and Rust crates with `cargo-fuzz`. Other languages only get blind mutation |
 | `harness` | Writes fuzz targets for a C library from its header, for single calls and for call sequences |
-| `differential` | Searches for inputs on which two programs disagree |
-| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, and switches users |
+| `differential` | Searches for inputs on which two programs disagree, including odd JSON, numbers and Unicode |
+| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, switches users, and looks for data that leaks to the next user |
 | `ingest-artifact`, `inventory-interfaces` | Unpacks packages safely and lists the interfaces they describe |
 
 The source commands read text and simple structure, not full program semantics. They miss
@@ -669,11 +683,11 @@ is needed ([guide](references/chains.md)).
 | --- | --- |
 | C and C++ programs and C libraries | Best: fuzzing, harnesses, sanitizer oracles, patch checks |
 | Web applications and APIs | Good for a local copy, narrower for a deployed one |
-| Go | Fuzzing. Panics are leads, because no oracle covers them |
+| Go and Rust | Fuzzing. Crashes are leads: no oracle covers a panic, and a Rust memory fault needs its own proof |
 | Linux kernel | Verifies a witness in an offline VM. You bring the witness and the image |
 | Chrome, V8, workerd | Verifies on builds you register. Fuzzilli runs through a helper, and the check in a real browser is manual |
 | Services, proxies, control planes | `compose`, chains and the command and file oracles |
-| Rust, Java, Python, JavaScript and others | Source leads, blind mutation, and the oracles for commands, files and web effects |
+| Java, Python, JavaScript and others | Source leads, blind mutation, and the oracles for commands, files and web effects |
 | C++ library APIs, CI systems, mobile and desktop apps, AI assistants | Leads only, unless the effect is one an oracle can see |
 
 The files in `profiles/` and many templates in `assets/` are checklists for agents. No command reads them.

@@ -8,14 +8,19 @@
 |---|---|
 | C and C++ on stdin or a file | libFuzzer in one long process and AFL++ with a fresh start per input, on one shared corpus |
 | Go module | native `go test` fuzzing: the module's own `FuzzXxx` functions and generated ones |
+| Rust crate | `cargo-fuzz`: the project's own targets and generated ones |
 | Everything else | blind mutation |
 
 - libFuzzer is fast. AFL++ finds bugs in programs that keep state or exit after one input. Choose one with
   `--engine libfuzzer` or `--engine afl`. `aflNote` says why AFL++ did not run.
 - Go findings are leads, since no oracle covers a Go panic. Tests are generated for exported functions that take bytes,
   strings, an `io.Reader` and simple values.
+- Rust findings are leads too. A target is generated for each public function that takes bytes, text or a `Read` and simple
+  values, for `FromStr` and for `TryFrom<&[u8]>`. `warnings` names every target that does not compile. An overflow panics in
+  this build and wraps in a release build.
 - `krineon harness` also registers `lib-<header>-sequence-<type>` targets. The input picks which functions run on the same
-  objects and in which order, which finds use-after-free and double free.
+  objects and in which order, which finds use-after-free and double free. The `-wide` twin also picks the integers
+  and passes one object twice.
 
 Details are in [profile-discovery.md](profile-discovery.md). Use the rest of this page for long campaigns, other engines and
 corpora you manage yourself.

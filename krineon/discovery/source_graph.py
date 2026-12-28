@@ -1,8 +1,9 @@
 """Functions, the calls they make, and which calls are certain to have run before each one.
 
 Python is read through ``ast``. The brace languages are read by a small scanner that follows blocks,
-conditions, early returns and nested functions, but not types. ``CallGraph`` links calls to
-definitions and says which names it could not resolve. Zero imports from legacy ``scripts/``.
+conditions, early returns and nested functions, but not types. Each call keeps the object it was
+made on and the names in its arguments. ``CallGraph`` links calls to definitions and says which
+names it could not resolve. Zero imports from legacy ``scripts/``.
 """
 
 from __future__ import annotations
@@ -24,6 +25,9 @@ KEYWORDS = frozenset(
 _CALL_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
 _IDENT_RE = re.compile(r"\b[A-Za-z_$][\w$]*\b")
 _ASSIGNED_RE = re.compile(r"\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\b[^=]*=")
+_DECLARED_RE = re.compile(
+    r"^\s*(?:(?:export|default|async|const|unsafe|pub(?:\([^()]*\))?)\s+)*(?:function\s*\*?|fn)\s*([A-Za-z_$][\w$]*)\s*[<(]", re.MULTILINE
+)
 _NOISE_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""", re.DOTALL)
 _HEAD_RE = re.compile(r"\)\s*(?:=>|const|noexcept|:\s*[\w<>\[\]. |]+|->[^;]*|(?:throws\s+)?[\w*.()\[\], ]*)?\s*$")
 _NAMED_RE = re.compile(
@@ -35,6 +39,19 @@ _TOKEN_RE = re.compile(
     r"[{)]|\b(?:if|else|for|while|switch|select|match|try|catch|return|throw|break|continue|case|default|panic)\b(?!\s*:)|"
     r"\bdefault\b|[A-Za-z_$][\w$]*(?=\s*\()"
 )
+_TYPE_RE = re.compile(
+    r"\b(?:class|struct|interface|trait|object)\s+([A-Za-z_]\w*)[^;{}()]*\{"
+    r"|\bimpl\b(?:\s*<[^{}]*?>)?(?:\s+[\w:<>, ]+?\s+for)?\s+(?:\w+::)*([A-Za-z_]\w*)[^;{}]*\{"
+)
+_GO_METHOD_RE = re.compile(r"\bfunc\s*\(\s*\w*\s*\*?\s*([A-Za-z_]\w*)[^)]*\)\s*\w+\s*\(")
+_CPP_METHOD_RE = re.compile(r"\b([A-Za-z_]\w*)(?:<[^<>]*>)?::~?\w+\s*\(")
+_RECEIVER_RE = re.compile(r"([A-Za-z_$][\w$]*)?(?:\([^()]*\)|\[[^\[\]]*\])?\s*[?!]?(?:\.|->|::)\s*$")
+_CALLED_ON_RE = re.compile(r"([A-Za-z_$][\w$]*(?:\s*(?:\?\.|\.|->)\s*[A-Za-z_$][\w$]*)*)\s*(?:\?\.|\.|->)\s*[A-Za-z_$][\w$]*\s*$")
+_CHECK_HINT_RE = re.compile(r"auth|check|verif|valid|perm|access|require|ensure|assert|enforce|needs|owner|admin|login|role|forbid|must|^_*(?:can|is|has)[A-Z_]", re.IGNORECASE)
+_PATH_RE = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*(?:\s*(?:\?\.|\.|->)\s*[A-Za-z_$][\w$]*)*(?!\s*[\w$(]|\s*:(?!:))")
+_ASSIGN_RE = re.compile(r"(?:\b(?:const|let|var|auto|final)\s+)?(?:\b[A-Za-z_][\w<>*&]*\s+)?\b([A-Za-z_$][\w$]*)\s*(?::[^=;,(){}\n]+)?(?::=|=(?![=>]))\s*([^;\n]+)")
+_UNPACK_RE = re.compile(r"\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*([^;\n]+)")
+_WORDS_NO_OBJECT = KEYWORDS | {"true", "false", "null", "nil", "undefined", "None", "const", "let", "var", "in", "of", "not", "and", "or", "as"}
 _ENDS = frozenset({"return", "throw", "break", "continue", "panic"})
 _LOOPS = frozenset({"for", "while", "switch", "select", "match"})
 
@@ -50,16 +67,23 @@ class Function:
     markers: set[str] = field(default_factory=set)  # decorators, middleware and injected dependencies
     end: int = 0
     handler: bool = False  # an anonymous route handler: nothing calls it by name
+    owner: str = ""  # the class or type it is defined in
+    labels: list[str] = field(default_factory=list)  # for each call: "cache.delete", or "delete" for a plain call
+    uses: list[frozenset[str]] = field(default_factory=list)  # for each call: the objects it names, as "req.params.id"
+    derived: dict[str, set[str]] = field(default_factory=dict)  # local name -> the objects it was made from
 
-    def add(self, callee: str, line: int, ignored: bool, made: set[str]) -> None:
+    def add(self, callee: str, line: int, ignored: bool, made: set[str], receiver: str = "", uses: Iterable[str] = ()) -> None:
         self.calls.append((callee, line, ignored))
         self.before.append(frozenset(made))
+        self.labels.append(f"{receiver}.{callee}" if receiver else callee)
+        self.uses.append(frozenset(uses))
         made.add(callee)
 
-    def least_guarded(self, wanted: object = None) -> dict[str, tuple[frozenset[str], int]]:
+    def least_guarded(self, wanted: object = None, *, by_label: bool = False) -> dict[str, tuple[frozenset[str], int]]:
         """For each callee the call with the fewest earlier calls, counting only names ``wanted`` accepts."""
         best: dict[str, tuple[frozenset[str], int]] = {}
-        for (callee, line, _), before in zip(self.calls, self.before):
+        for (callee, line, _), before, label in zip(self.calls, self.before, self.labels):
+            callee = label if by_label else callee
             prior = before if wanted is None else frozenset(n for n in before if wanted(n))  # type: ignore[operator]
             if callee not in best or len(prior) < len(best[callee][0]):
                 best[callee] = (prior, line)
@@ -83,6 +107,38 @@ def _py_name(node: ast.AST) -> str:
     return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
 
 
+def _py_path(node: ast.AST) -> str:
+    """``request.args["id"]`` as ``request.args.id``; empty for anything that is not a plain path."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _py_path(node.value)
+        return f"{base}.{node.attr}" if base else ""
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+        base = _py_path(node.value)
+        return f"{base}.{node.slice.value}" if base else ""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+        key = node.args[0]  # request.args.get("id")
+        base = _py_path(node.func.value)
+        return f"{base}.{key.value}" if base and isinstance(key, ast.Constant) and isinstance(key.value, str) else ""
+    return ""
+
+
+def _py_paths(nodes: Iterable[ast.AST | None]) -> set[str]:
+    """Every object named in ``nodes``, each by its longest path."""
+    found: set[str] = set()
+    stack = [node for node in nodes if node is not None]
+    while stack:
+        node = stack.pop()
+        if path := _py_path(node):
+            found.add(path)
+        elif isinstance(node, ast.Call):
+            stack += [*node.args, *(k.value for k in node.keywords), *([node.func.value] if isinstance(node.func, ast.Attribute) else [])]
+        else:
+            stack += ast.iter_child_nodes(node)
+    return found
+
+
 class _PythonBody:
     def __init__(self, fn: Function) -> None:
         self.fn = fn
@@ -102,9 +158,12 @@ class _PythonBody:
                 calls.append(item)
             stack.extend(ast.iter_child_nodes(item))
         for call in sorted(calls, key=lambda c: (c.end_lineno or 0, c.end_col_offset or 0)):  # arguments run first
+            receiver = ""
             if isinstance(call.func, ast.Attribute):
                 self.fn.methods.add(_py_name(call))
-            self.fn.add(_py_name(call), call.lineno, call is ignored, made)
+                receiver = _py_path(call.func.value).rpartition(".")[2] or "?"
+            uses = _py_paths([*call.args, *(k.value for k in call.keywords), *([call.func.value] if receiver else [])])
+            self.fn.add(_py_name(call), call.lineno, call is ignored, made, receiver, uses)
         for body in later:
             self.expr(body, set(made))
 
@@ -141,6 +200,10 @@ class _PythonBody:
                 self.expr(stmt, made)
                 return True
             else:
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                    names = [n.id for t in getattr(stmt, "targets", None) or [stmt.target] for n in ast.walk(t) if isinstance(n, ast.Name)]  # type: ignore[union-attr]
+                    for name in names:
+                        self.fn.derived.setdefault(name, set()).update(_py_paths([stmt.value]) - {name})
                 self.expr(stmt, made, ignored=stmt.value if isinstance(stmt, ast.Expr) else None)
         return False
 
@@ -159,10 +222,11 @@ def _python_functions(rel: str, text: str) -> list[Function]:
     except (SyntaxError, ValueError):
         return []
     found: list[Function] = []
+    owners = {id(item): node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef) for item in node.body}
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        fn = Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno)
+        fn = Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno, owner=owners.get(id(node), ""))
         made: set[str] = set()
         for decorator in node.decorator_list:
             if _py_name(decorator):
@@ -194,6 +258,8 @@ class _BraceFile:
             elif opened := stacks["(" if char == ")" else "{"]:
                 self.pairs[opened.pop()] = match.start()
         self.found: list[Function] = []
+        self.spans: dict[int, list[int]] = defaultdict(list)  # id(function) -> the bracket of each call
+        self.types = [(m.end() - 1, self.pairs.get(m.end() - 1, 0), m[1] or m[2]) for m in _TYPE_RE.finditer(self.text)]
 
     def line(self, pos: int) -> int:
         return bisect.bisect_left(self.newlines, pos) + 1
@@ -228,17 +294,55 @@ class _BraceFile:
         names = [n for n in _CALL_RE.findall(head) if n not in KEYWORDS]
         line = self.line(start + len(head) - len(head.lstrip()))
         assigned = _ASSIGNED_RE.match(head) if "=>" in head else None  # const save = async (req) => {
-        name = assigned.group(1) if assigned else names[0] if names else "<anonymous>"
-        fn = Function(name, self.rel, line, end=self.line(end), handler=not assigned and bool(_HANDLER_RE.search(head)))
+        declared = _DECLARED_RE.findall(head)  # code without semicolons puts the lines before it into the head too
+        name = assigned.group(1) if assigned else declared[-1] if declared else names[0] if names else "<anonymous>"
+        method = _GO_METHOD_RE.search(head) or (_CPP_METHOD_RE.search(head) if self.rel.endswith((".cc", ".cpp", ".cxx")) else None)
+        around = [(opened, owner) for opened, closed, owner in self.types if opened < brace < closed]
+        owner = method[1] if method else max(around)[1] if around and not outer else ""
+        fn = Function(name, self.rel, line, end=self.line(end), handler=not assigned and bool(_HANDLER_RE.search(head)), owner=owner)
         made: set[str] = set()
         if "=>" in head or re.search(r"\bfunction\b", head):  # router.post(path, requireAuth, (req, res) => {
             for marker in _IDENT_RE.findall(head[head.find("(") + 1 : head.rfind("(")]):
                 if marker not in KEYWORDS:
-                    fn.add(marker, line, False, made)
+                    self._add(fn, marker, line, False, made, "", -1)
         fn.markers = made | outer
         self.found.append(fn)
         self._block(brace + 1, end, fn, made)
+        if any(_CHECK_HINT_RE.search(callee) for callee, _, _ in fn.calls):  # reading every argument is slow, and only checks need it
+            self._derive(fn, self.text[brace:end])
+            fn.uses = [self._used(at) for at in self.spans.pop(id(fn), [])]
+        else:
+            fn.uses = [frozenset()] * len(fn.calls)
         return end
+
+    def _add(self, fn: Function, name: str, line: int, ignored: bool, made: set[str], receiver: str, opened: int) -> None:
+        self.spans[id(fn)].append(opened)
+        fn.add(name, line, ignored, made, receiver)
+
+    def _paths(self, text: str) -> set[str]:
+        """Every object named in ``text`` by its longest path. Calls, keys and literals are not objects."""
+        found = (re.sub(r"\s|\?", "", m[0]).replace("->", ".") for m in _PATH_RE.finditer(text))
+        return {path for path in found if path.split(".")[0] not in _WORDS_NO_OBJECT}
+
+    def _used(self, opened: int) -> frozenset[str]:
+        """The objects a call names: the one it is made on, and those in its arguments. ``opened`` is its bracket."""
+        if opened < 0:
+            return frozenset()
+        uses = self._paths(self.text[opened + 1 : self.pairs.get(opened, opened)])
+        if whole := _CALLED_ON_RE.search(self.text[max(0, opened - 200) : opened]):
+            uses |= self._paths(whole[1])
+        return frozenset(uses)
+
+    def _derive(self, fn: Function, body: str) -> None:
+        for name, value in _ASSIGN_RE.findall(body):
+            made_from = self._paths(value) | {m[1] for m in re.finditer(r"([A-Za-z_$][\w$]*)\s*\.\s*[\w$]+\s*\(", value)}
+            fn.derived.setdefault(name, set()).update(made_from - {name})
+        for names, value in _UNPACK_RE.findall(body):  # const { id, team: other } = req.params
+            source = next(iter(self._paths(value)), "")
+            for part in filter(None, (item.strip() for item in names.split(","))):
+                key, _, local = (piece.strip() for piece in part.split("=")[0].partition(":"))
+                if source and re.fullmatch(r"[\w$]+", local or key):
+                    fn.derived.setdefault(local or key, set()).add(f"{source}.{key}")
 
     def _skip(self, pos: int) -> int:
         while pos < len(self.text) - 1 and self.text[pos].isspace():
@@ -282,18 +386,18 @@ class _BraceFile:
     def _block(self, pos: int, end: int, fn: Function, made: set[str], base: set[str] | None = None) -> bool:
         """Record every call between ``pos`` and ``end``. True when control never reaches ``end``."""
         stopped = False
-        pending: list[tuple[int, str, int, bool]] = []  # calls whose arguments are being read
+        pending: list[tuple[int, str, int, bool, str, int]] = []  # calls whose arguments are being read
         while match := _TOKEN_RE.search(self.text, pos, end):
             token, at = match[0], match.start()
             pos = match.end()
             if token == ")":
                 while pending and pending[-1][0] <= at:
-                    _, name, line, ignored = pending.pop()
-                    fn.add(name, line, ignored, made)
+                    _, name, line, ignored, receiver, opened = pending.pop()
+                    self._add(fn, name, line, ignored, made, receiver, opened)
             elif token == "{":
                 close = min(self.pairs.get(at, end), end)
                 start, head = self._head(at)
-                seen = made | {name for _, name, _, _ in pending}
+                seen = made | {call[1] for call in pending}
                 if head.rstrip().endswith(("=>", "|")) or _HEAD_RE.search(head):
                     if _ASSIGNED_RE.match(head) or _HANDLER_RE.search(head) or self._is_named(start, head):
                         self._function(start, head, at, seen)
@@ -353,16 +457,21 @@ class _BraceFile:
                 if self._defines(prefix, opened):
                     pos = opened + 1
                     continue
-                if prefix.endswith((".", "->")):
-                    fn.methods.add(token)
-                call = (self.pairs.get(opened, opened), token, self.line(at), prefix[-1:] in (";", "{", "}"))
-                if opened < call[0] < end:
-                    pending.append(call)
+                receiver = ""
+                if prefix.endswith((".", "->", "::")):
+                    if not prefix.endswith("::"):
+                        fn.methods.add(token)
+                    called_on = _RECEIVER_RE.search(prefix)
+                    receiver = (called_on[1] if called_on else "") or "?"
+                close = self.pairs.get(opened, opened)
+                ignored = prefix[-1:] in (";", "{", "}")
+                if opened < close < end:
+                    pending.append((close, token, self.line(at), ignored, receiver, opened))
                 else:
-                    fn.add(token, call[2], call[3], made)
+                    self._add(fn, token, self.line(at), ignored, made, receiver, opened)
                 pos = opened + 1
-        for _, name, line, ignored in reversed(pending):
-            fn.add(name, line, ignored, made)
+        for _, name, line, ignored, receiver, opened in reversed(pending):
+            self._add(fn, name, line, ignored, made, receiver, opened)
         return stopped
 
 
@@ -380,34 +489,96 @@ def source_functions(rel: str, text: str) -> list[Function]:
 _IMPORT_RE = re.compile(r"\b(?:import|require|from|use|include)\b")
 
 
+_SELF = frozenset({"this", "self", "cls", "super", "Self"})
+_NO_SELF_CALLS = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".php"})  # a method needs its object here
+_NAME_PARTS_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+
+
+def _parts(name: str) -> set[str]:
+    """The words of a name without a plural: ``userServices`` is user and service."""
+    words = (word.lower() for word in _NAME_PARTS_RE.findall(name))
+    return {word[:-1] if len(word) > 3 and word.endswith("s") else word for word in words}
+
+
+_ROLE_WORDS = frozenset("service repo repository store manager client handler controller provider model dao impl base abstract default my the".split())
+
+
 class CallGraph:
-    """Which function calls which. A name with several definitions is matched by file, then by import."""
+    """Which function calls which.
+
+    A name with several definitions is matched by the object it is called on, by file, then by import.
+    ``cache.delete()`` is no call of the only ``delete`` in the source when that one belongs to
+    ``UserService``: a common method name needs a sign that the object fits.
+    """
 
     def __init__(self, files: Iterable[tuple[str, str, list[Function]]]) -> None:
         self.functions: list[Function] = []
         self.imports: dict[str, list[str]] = {}
+        self.texts: dict[str, str] = {}
         self.defined: dict[str, list[Function]] = defaultdict(list)
         self.ambiguous: Counter[str] = Counter()
+        self._fitting: dict[tuple[str, str, str], bool] = {}
         for rel, text, functions in files:
             self.functions += functions
+            self.texts[rel] = text
             self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
         for fn in self.functions:
             if not fn.handler:
                 self.defined[fn.name].append(fn)
-        self.callers: dict[int, list[tuple[Function, str]]] = defaultdict(list)  # id(callee) -> (caller, name used)
-        self.callees: dict[int, dict[str, Function | None]] = {}
+        self.callers: dict[int, list[tuple[Function, str]]] = defaultdict(list)  # id(callee) -> (caller, label used)
+        self.callees: dict[int, dict[str, Function | None]] = {}  # id(caller) -> label -> callee
         for fn in self.functions:
-            targets = {name: self.resolve(fn.file, name) for name in {callee for callee, _, _ in fn.calls}}
+            targets: dict[str, Function | None] = {}
+            for label in dict.fromkeys(fn.labels):
+                receiver, _, name = label.rpartition(".")
+                targets[label] = self.resolve(fn.file, name, receiver, fn.owner)
             self.callees[id(fn)] = targets
-            for name, target in targets.items():
+            for label, target in targets.items():
                 if target is not None and target is not fn:
-                    self.callers[id(target)].append((fn, name))
+                    self.callers[id(target)].append((fn, label))
 
-    def resolve(self, file: str, name: str) -> Function | None:
-        """The function that ``name`` means inside ``file``, or None when that is not certain."""
+    def _fits(self, file: str, receiver: str, fn: Function) -> bool:
+        key = (file, receiver, fn.owner or fn.file)
+        if key not in self._fitting:
+            self._fitting[key] = self._may_be(file, receiver, fn)
+        return self._fitting[key]
+
+    def _may_be(self, file: str, receiver: str, fn: Function) -> bool:
+        """Whether an object called ``receiver`` in ``file`` may be what ``fn`` is a method of, or a module that has it."""
+        if not fn.owner:
+            lines = [line for line in self.imports.get(file, []) if re.search(rf"\b{re.escape(receiver)}\b", line)]
+            module = _module(fn.file)
+            return receiver in (module, Path(fn.file).parent.name) or any(re.search(rf"\b{re.escape(module)}\b", line) for line in lines)
+        owner = _parts(fn.owner)
+        if (owner - _ROLE_WORDS or owner) & _parts(receiver):
+            return True
+        if fn.owner not in self.texts.get(file, ""):
+            return False
+        named, kind = re.escape(receiver), re.escape(fn.owner)  # store := NewStore(), Store store, store: Store
+        return bool(re.search(rf"\b{named}\b\s*(?::=|[:=])[^\n;]*{kind}\b|\b{kind}\b(?:<[^<>\n]*>)?[\s*&]+{named}\b", self.texts.get(file, "")))
+
+    def resolve(self, file: str, name: str, receiver: str | None = None, owner: str = "") -> Function | None:
+        """The function that ``name`` means inside ``file``, or None when that is not certain.
+
+        ``receiver`` is the object it is called on, empty for a plain call and None when it is unknown.
+        """
         found = self.defined.get(name, [])
-        if len(found) <= 1:
-            return found[0] if found else None
+        if not found:
+            return None
+        if receiver == "" and Path(file).suffix.lower() in _NO_SELF_CALLS:
+            found = [fn for fn in found if not fn.owner]
+        elif receiver in _SELF and owner:
+            found = [fn for fn in found if fn.owner == owner and fn.file == file] or [fn for fn in found if fn.owner]
+        elif receiver:
+            fitting = [fn for fn in found if self._fits(file, receiver, fn)]
+            common = len(_NAME_PARTS_RE.findall(name)) < 2
+            if fitting or common or len(found) > 1:
+                found = fitting
+        if len(found) == 1:
+            return found[0]
+        if not found:
+            self.ambiguous[name] += 1
+            return None
         local = [fn for fn in found if fn.file == file]
         if len(local) == 1:
             return local[0]
@@ -427,14 +598,14 @@ class CallGraph:
             seen |= {id(fn) for fn in level}
         return seen
 
-    def reachable_files(self, start: Iterable[Function], *, depth: int = 6) -> list[str]:
-        """Files with a function that ``start`` calls, directly or not."""
+    def reachable(self, start: Iterable[Function], *, depth: int = 6) -> dict[int, Function]:
+        """``start`` and every function it calls, directly or not, by identity."""
         level = {id(fn): fn for fn in start}
         seen = dict(level)
         for _ in range(depth):
             level = {id(c): c for fn in level.values() for c in self.callees.get(id(fn), {}).values() if c is not None and id(c) not in seen}
             seen |= level
-        return sorted({fn.file for fn in seen.values()})
+        return seen
 
 
 def _module(rel: str) -> str:

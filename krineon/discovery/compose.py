@@ -481,11 +481,17 @@ def run_composition_analysis(
     # Follow calls from every route, so that a command is only tied to routes that reach it
     graph = CallGraph((rel, text, functions) for rel, (text, functions) in sources.items())
     handlers: list[list[Function]] = []
+    from_routes: set[int] = set()  # functions that some request makes run
     for ing in ingresses:
         text, functions = sources[ing["filePath"]]
         handlers.append(_route_handlers(graph, functions, ing, text.splitlines()[int(ing["line"]) - 1]))
-        ing["reaches"] = sorted({ing["filePath"], *graph.reachable_files(handlers[-1])})[:20]
+        reached = graph.reachable(handlers[-1])
+        from_routes |= reached.keys()
+        ing["reaches"] = sorted({ing["filePath"], *(fn.file for fn in reached.values())})[:20]
     privileged_services = [s for s in services if s.get("privileged")]
+    for wrt in writers:
+        inside = _enclosing(sources[wrt["filePath"]][1], int(wrt["line"]))
+        wrt["reachedByRequest"] = inside is not None and id(inside) in from_routes
     for trg in lifecycle_triggers:
         stems = {Path(str(s["unitName"])).stem for s in privileged_services}
         trg["units"] = sorted(stem for stem in stems if re.search(rf"(?<![\w-]){re.escape(stem)}(?![\w-])", trg["snippet"]))
@@ -542,6 +548,7 @@ def run_composition_analysis(
 
         # Correlate writer -> privileged service consumer pairs
         write_consume_pairs: list[tuple[str, dict[str, Any], str, dict[str, Any], str]] = []
+        unreached_pairs: list[tuple[str, dict[str, Any], str, dict[str, Any], str]] = []  # nobody was seen to call the writer
         for wid, wrt in wrt_ids:
             for svc in privileged_services:
                 for cpath in svc.get("consumedPaths") or []:
@@ -549,7 +556,7 @@ def run_composition_analysis(
                         sid = svc_ids[svc["filePath"]]
                         store.link_if_exists(wid, sid, "consumes_path")
                         store.link_if_exists(cid, sid, "switches_ipc_authority")
-                        write_consume_pairs.append((wid, wrt, sid, svc, cpath))
+                        (write_consume_pairs if wrt["reachedByRequest"] else unreached_pairs).append((wid, wrt, sid, svc, cpath))
                         break
 
         # Correlate lifecycle triggers (either direct trigger nodes or tool capability itself)
@@ -568,12 +575,15 @@ def run_composition_analysis(
                 if Path(str(svc["unitName"])).stem in trg["units"]:
                     store.link_if_exists(tid, svc_ids[svc["filePath"]], "triggers_lifecycle")
 
+        # A privileged unit elsewhere in the source says nothing: this chain has to touch it.
+        started_units = {unit for _, trg in matched_triggers for unit in trg["units"]}
+        linked_units = [s for s in privileged_services if Path(str(s["unitName"])).stem in used_units | started_units]
         stage_checks = (
             ("ingress", bool(linked_ingresses)),
-            ("service_authority", bool(privileged_services)),
+            ("service_authority", bool(linked_units)),
             ("argv_option_injection", True),
             ("ipc_authority_transition", True),
-            ("persistent_write", bool(wrt_ids)),
+            ("persistent_write", any(wrt["reachedByRequest"] for _, wrt in wrt_ids)),
             ("privileged_consumer", bool(write_consume_pairs)),
             ("lifecycle_trigger", bool(matched_triggers or tool_triggers_lifecycle)),
         )
@@ -599,7 +609,10 @@ def run_composition_analysis(
             "Runtime reachability, network exposure, and authentication enforcement of the ingress route are not yet Proof-Kernel verified.",
             "Systemd/service privilege level and write permissions on target paths must be verified in a production-equivalent environment.",
         ]
-        if any("implicit" in str(s.get("user", "")) for s in privileged_services):
+        if unreached_pairs:
+            _, wrt0, _, svc0, cpath0 = unreached_pairs[0]
+            assumptions.append(f"No call from a route to the writer at {wrt0['filePath']}:{wrt0['line']} was found, which would write {cpath0!r} for {svc0['unitName']}.")
+        if any("implicit" in str(s.get("user", "")) for s in linked_units):
             assumptions.append("Unit omits explicit User=; root authority assumes installation as a system (not --user) systemd unit.")
 
         chain_id = _nid("HYP-CHAIN", f"{cmd['filePath']}:{cmd['line']}:{cmd['tool']}")
@@ -610,8 +623,9 @@ def run_composition_analysis(
             "tool": cmd["tool"], "filePath": cmd["filePath"], "line": cmd["line"],
             "ingressRoutes": [ing["route"] for _, ing in linked_ingresses],
             "ingressEvidence": link_evidence if linked_ingresses else "none",
-            "privilegedUnits": [s["unitName"] for s in privileged_services],
+            "privilegedUnits": [s["unitName"] for s in linked_units],
             "writeConsumeLinks": [{"writer": f"{w['filePath']}:{w['line']}", "unit": s["unitName"], "path": cp} for _, w, _, s, cp in write_consume_pairs],
+            "unreachedWriters": [f"{w['filePath']}:{w['line']}" for _, w, _, _, _ in unreached_pairs][:10],
             "demonstratedFacts": facts, "deploymentAssumptions": assumptions,
             "requiredControls": ["authFailAndPass", "benignBoundaryStay", "manipulatedBoundaryCross", "inertWriteOnly", "lifecycleActivates", "numericUidCanary", "multiRunReplay"],
         }

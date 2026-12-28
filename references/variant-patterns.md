@@ -15,6 +15,8 @@ $K variants --source "$RO_SRC" --like src/a.py:42       # functions like a known
   matched (`controlSeen`). It is not hidden: read whether that control covers this case.
 - **Path comparison.** An `unchecked-path` lead is a route into a sensitive function that skips an identity check which another route makes. Large
   frameworks produce many harmless ones, so on those start from a function you care about with `--sink`.
+- **Other object.** A `checked-other-object` lead is a function that checks one object and then changes another of the same kind, such as
+  `requireOwner(req.params.id)` before `deleteNote(req.body.id)`.
 - **Siblings.** Run `--like` after every confirmed finding, before you write it up.
 - **Pattern summary.** `signals`, `no-signal` or `not-applicable` for each pattern. `no-signal` means no text matched. It is not a review, and no scan output can close a ledger cell.
 
@@ -27,7 +29,7 @@ $K variants --source "$RO_SRC" --like src/a.py:42       # functions like a known
 5. **Prove or record.** Verify with an oracle of the linked bug class. If none fits, use `record-lead` and name the blocker.
 6. **Sweep.** Fix at one central point, then rerun `--like` and `--sink` to find what the fix missed.
 
-The scan reads text. It misses renamed helpers, dynamic calls, framework magic and controls outside the repository. It follows a call through imports, `self` and the same file. Names it could
+The scan reads text. It misses renamed helpers, dynamic calls, framework magic and controls outside the repository. It follows a call through imports, `self`, the same file and the object it is made on: `cache.delete()` is not `UserService.delete`. Names it could
 not resolve are in `namesNotFollowed`, so a path through one of them may be missing. `.github` stays hidden from `search`. Only workflow and action files are read, and only by this command.
 
 The writeups behind these patterns are listed in `variant-pattern-sources.md`. Discovery workers must not open that file: it names real advisories, which clean-room discovery forbids.

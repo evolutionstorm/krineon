@@ -20,7 +20,7 @@ if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
 from krineon.discovery import extract_seed_tokens, run_budgeted_hunt
-from krineon.discovery.budgeted_hunt import _load_corpus
+from krineon.discovery.corpus import load_corpus
 from krineon.discovery.fuzz_build import classify_crash
 from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec
 from krineon.store import CampaignStore
@@ -184,7 +184,7 @@ class HuntLoopTests(unittest.TestCase):
         self.assertEqual(seeds[0], 1, first)
         self.assertGreater(seeds[1], 1, first)
         with CampaignStore(self.root / "campaign") as store:
-            self.assertGreater(len(_load_corpus(store, "t")), 1)
+            self.assertGreater(len(load_corpus(store, "t")), 1)
             second = run_budgeted_hunt(store, self.kernel, ["t"], budget_minutes=0.05, max_rounds=1, engine="libfuzzer")
         self.assertGreaterEqual(second["rounds"][0]["seedCorpusFiles"], seeds[1], second)
 

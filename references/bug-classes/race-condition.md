@@ -57,7 +57,8 @@ server. It needs no knowledge of the limit, because it compares one request afte
 - It runs the requests in sequence, then together up to 5 times, then in sequence again. It confirms only if the sequence
   gives the same number both times and the overlap goes past it.
 
-`explore-flow` writes this witness for you when the flow contains `{phase}` and a later `GET` step captures one number.
+`explore-flow` writes this witness for you when the flow contains `{phase}` and a later `GET` step captures one number. It also
+finds limits that several users share: steps may carry `"as": "bob"`, and each name keeps its own cookies.
 
 ## Clean means
 

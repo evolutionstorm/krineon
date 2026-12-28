@@ -4,7 +4,9 @@ Reads declarations from Clang's AST, so typedefs, macros and conditional code ar
 resolved by the compiler. A function is supported only when every parameter has a
 known role; anything else is skipped with a reason instead of being called with
 guessed arguments. For every object type a second kind of harness lets the input choose
-the order of calls on a few live objects, which is where use-after-free bugs hide. The harness source is embedded in ``TargetSpec.build_command``,
+the order of calls on a few live objects, which is where use-after-free bugs hide. Its ``wide``
+variant also picks integer arguments and may pass one object twice: it reaches more bugs and
+breaks more rules of the library, so it is a target of its own. The harness source is embedded in ``TargetSpec.build_command``,
 which pins it by the spec hash, and every resulting proof is tier ``harness-only``:
 whether real callers can pass such input still has to be shown.
 Zero imports from legacy ``scripts/``.
@@ -28,7 +30,10 @@ _BYTE_TYPES = frozenset({"char", "unsigned char", "signed char", "void"})
 _INT_RE = re.compile(r"^(?:unsigned |signed )?(?:_Bool|bool|char|short|int|long|long long|unsigned|enum \w+)(?: int)?$")
 _SIZE_TYPE_RE = re.compile(r"^(?:unsigned |signed )?(?:short|int|long|long long|unsigned)(?: int)?$")
 _SIZE_NAME_RE = re.compile(r"^(?:n|l|s|cb|sz|nb)$|len|size|count|num|cnt|bytes|nmemb|avail|_n$|_sz$", re.IGNORECASE)
-_DESTROY_RE = re.compile(r"(?:free|destroy|delete|close|release|cleanup|deinit|unref|fini|end)(?:$|_)", re.IGNORECASE)
+_DESTROY_RE = re.compile(
+    r"(?i:free|destroy|delete|close|release|cleanup|deinit|unref|fini|end)(?:$|_)"
+    r"|(?:Free|Destroy|Delete|Close|Release|Cleanup|Deinit|Unref)(?=[A-Z])"
+)
 _INIT_RE = re.compile(r"_init$|^init_|Init$")
 _PATH_RE = re.compile(r"path|file|dir|mode|url|host", re.IGNORECASE)
 # Many headers leave parameters unnamed, so the function name has to reveal what a lone string means.
@@ -115,9 +120,15 @@ class _Api:
         return min(makers, key=lambda f: (sum(not self.is_int(t) for t, _ in f.params), len(f.params)), default=None)
 
     def unary(self, handle: str, pattern: re.Pattern[str]) -> CFunction | None:
-        return next(
-            (f for f in self.functions.values() if [t for t, _ in f.params] == [handle] and pattern.search(f.name)), None
-        )
+        """A function of one object. A name that ends in the verb fits best: foo_free, before foo_free_cache."""
+        found = [(m.end() == len(f.name), f) for f in self.functions.values() if [t for t, _ in f.params] == [handle] and (m := pattern.search(f.name))]
+        return max(found, key=lambda item: item[0])[1] if found else None
+
+    def ends_part(self, fn: CFunction, handle: str) -> bool:
+        """True for ``map_delete(map, key)`` and ``conn_close_stream(conn, id)``, which end something inside the object."""
+        match = _DESTROY_RE.search(fn.name)
+        others = [t for t, _ in fn.params if t.removeprefix("const ") != handle]
+        return bool(match and others) and (fn.name[match.end() :].strip("_") != "" or any(self.is_bytes(t) for t in others))
 
     def readers(self, handle: str) -> list[CFunction]:
         """Accessors that promise not to modify the object: ``f(const T *)``."""
@@ -293,16 +304,52 @@ static unsigned char *kr_copy(const unsigned char *data, size_t size, int termin
     return out;
 }
 
+/* Up to 223 bytes as they are, or up to 65535: as they are, or repeated from a few, which a short input can afford. */
+static unsigned char *kr_take(const unsigned char **cur, size_t *left, int terminate, size_t *size) {
+    static unsigned char wide[1 << 16];
+    unsigned tag = *left ? (*cur)[0] : 0;
+    if (*left) { ++*cur; --*left; }
+    *size = tag;
+    if (tag >= 0xe0 && *left >= 2) {
+        *size = (size_t)(*cur)[0] << 8 | (*cur)[1];
+        *cur += 2; *left -= 2;
+        size_t unit = (tag & 15) + 1;
+        if (tag >= 0xf0 && *left >= unit) {
+            for (size_t i = 0; i < *size; i++) wide[i] = (*cur)[i % unit];
+            *cur += unit; *left -= unit;
+            return kr_copy(wide, *size, terminate);
+        }
+    }
+    if (*size > *left) *size = *left;
+    const unsigned char *data = *cur;
+    *cur += *size; *left -= *size;
+    return kr_copy(data, *size, terminate);
+}
+
+/* Mostly small numbers, then the values where arithmetic breaks, then anything. */
+static long long kr_int(const unsigned char **cur, size_t *left) {
+    static const long long edge[] = {0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x10000, 0x7ffffffe, 0x7fffffff,
+        0x80000000LL, 0xfffffffeLL, 0xffffffffLL, 0x100000000LL, 0x7fffffffffffffffLL, -0x7fffffffffffffffLL - 1};
+    unsigned tag = *left ? (*cur)[0] : 0;
+    if (*left) { ++*cur; --*left; }
+    if (tag < 0xb0) return (long long)tag - (tag >= 0xa0 ? 0xb0 : 0);
+    if (tag < 0xe0) return edge[tag % (sizeof edge / sizeof *edge)];
+    long long value = 0;
+    for (unsigned i = tag < 0xf0 ? 2 : 4; i && *left; i--) { value = value * 256 + (*cur)[0]; ++*cur; --*left; }
+    return value;
+}
+
+@OPTIONS@
 int main(void) {
-    static unsigned char raw[1 << 16];
-    enum { SLOTS = 3, CALLS = 64 };
+    static unsigned char raw[1 << 18];
+    enum { SLOTS = 3, CALLS = 256 };
     size_t left = fread(raw, 1, sizeof raw, stdin);
     const unsigned char *cur = raw;
 @DECLARE@
-    (void)kr_copy;
+    (void)kr_take; (void)kr_int;
     { int s = 0; @CREATE@ }
     for (int call = 0; call < CALLS && left >= 2; call++) {
-        int op = cur[0] % @COUNT@, s = cur[1] % SLOTS, other = (s + 1) % SLOTS;
+        int op = cur[0] % @COUNT@, s = cur[1] % SLOTS, other = (s + @OTHER@) % SLOTS;
         cur += 2; left -= 2;
         (void)other;
         switch (op) {
@@ -315,7 +362,17 @@ int main(void) {
 """
 
 
-def _sequence_call(api: _Api, fn: CFunction, handle: str) -> list[str]:
+# A refused allocation returns NULL, as it does in production, instead of ending the run as a finding.
+_WIDE_OPTIONS = """const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "allocator_may_return_null=1"; }
+"""
+
+
+def _number(api: _Api, ctype: str, wide: bool) -> str:
+    return f"({ctype.replace('const ', '')})kr_int(&cur, &left)" if wide else "0"
+
+
+def _sequence_call(api: _Api, fn: CFunction, handle: str, wide: bool) -> list[str]:
     """Statements that call ``fn`` on the live object ``h[s]``, or raise for a parameter that is not understood."""
     if fn.variadic:
         raise KernelError("variadic function")
@@ -339,16 +396,16 @@ def _sequence_call(api: _Api, fn: CFunction, handle: str) -> list[str]:
                 raise KernelError(f"parameter {idx} is a buffer without a length")
             if not sized and (_PATH_RE.search(name) or _RESOURCE_FN_RE.search(fn.name)):
                 raise KernelError(f"parameter {idx} may name an external resource")
-            lines.append(f"size_t {var}_size = left ? cur[0] : 0; if (left) {{ cur++; left--; }}")
-            lines.append(f"if ({var}_size > left) {var}_size = left;")
             terminate = int(not sized or (resolved == "const char *" and not next_name))
-            lines.append(f"unsigned char *{var} = kr_copy(cur, {var}_size, {terminate}); cur += {var}_size; left -= {var}_size;")
+            lines.append(f"size_t {var}_size; unsigned char *{var} = kr_take(&cur, &left, {terminate}, &{var}_size);")
             args.append(f"(const void *){var}")
             if sized:
                 args.append(f"({following}){var}_size")
                 idx += 1
         elif api.is_int(ctype):
-            args.append("0")
+            if wide:  # read in a fixed order: C does not say which argument is evaluated first
+                lines.append(f"{ctype.replace('const ', '')} {var} = {_number(api, ctype, wide)};")
+            args.append(var if wide else "0")
         else:
             raise KernelError(f"parameter {idx} ({ctype} {name}) belongs to something else")
         idx += 1
@@ -356,15 +413,22 @@ def _sequence_call(api: _Api, fn: CFunction, handle: str) -> list[str]:
     return [*lines, call if fn.returns == "void" else f"(void){call}"]
 
 
-def write_sequence_harness(api: _Api, handle: str, header_name: str) -> Harness:
-    """A harness in which the input picks which call comes next, on up to three objects of one type."""
+_SAME = "no integer argument and no call with two objects"
+_WIDE_RULES = ("every integer argument is valid", "one object may be passed twice")
+
+
+def write_sequence_harness(api: _Api, handle: str, header_name: str, *, wide: bool = False) -> Harness:
+    """A harness in which the input picks which call comes next, on up to three objects of one type.
+
+    ``wide`` also lets it pick every integer argument, and pass one object for both parameters of a call.
+    """
     made, init, destroy = api.constructor(handle), api.unary(handle, _INIT_RE), api.unary(handle, _DESTROY_RE)
     if destroy is None:
         raise KernelError("no function that ends its life")
-    assumptions = ["calls on one object may come in any order", "integer arguments = 0 are valid"]
+    assumptions = ["calls on one object may come in any order", *(_WIDE_RULES if wide else ["integer arguments = 0 are valid"])]
     if made is not None:
         declare = f"    {handle} h[SLOTS] = {{0}}; int live[SLOTS] = {{0}};"
-        create = f"if (!live[s]) {{ h[s] = {made.name}({', '.join('0' for _ in made.params)}); live[s] = h[s] != NULL; }}"
+        create = f"if (!live[s]) {{ h[s] = {made.name}({', '.join(_number(api, t, wide and api.is_int(t)) for t, _ in made.params)}); live[s] = h[s] != NULL; }}"
         end = f"{destroy.name}(h[s]); h[s] = NULL; live[s] = 0;"
         assumptions += [f"{made.name}() accepts NULL for {n or t}" for t, n in made.params if not api.is_int(t)]
     elif init is not None and handle.endswith("*"):
@@ -379,26 +443,34 @@ def write_sequence_harness(api: _Api, handle: str, header_name: str) -> Harness:
         raise KernelError("no constructor or init function")
     cases = [f"        case 0: {create} break;", f"        case 1: if (live[s]) {{ {end} }} break;"]
     used: list[str] = []
+    differs = made is not None and any(api.is_int(t) for t, _ in made.params)
     for fn in api.functions.values():
-        takes = any(t.removeprefix("const ") == handle for t, _ in fn.params)
-        if not takes or fn in (made, init, destroy) or _DESTROY_RE.search(fn.name) or _INIT_RE.search(fn.name):
+        objects = sum(t.removeprefix("const ") == handle for t, _ in fn.params)
+        if not objects or fn in (made, init, destroy) or _INIT_RE.search(fn.name):
+            continue
+        if _DESTROY_RE.search(fn.name) and not api.ends_part(fn, handle):
+            assumptions.append(f"{fn.name}() was left out: it may end the object itself")
             continue
         try:
-            body = _sequence_call(api, fn, handle)
+            body = _sequence_call(api, fn, handle, wide)
         except KernelError:
             continue
+        differs |= objects > 1 or any("kr_int" in line for line in body)
         number = len(cases)
         cases.append(f"        case {number}: {{ if (!live[s]) break; {' '.join(body)} break; }}")
         used.append(fn.name)
     if len(used) < 2:
         raise KernelError("fewer than two calls that can be combined")
+    if wide and not differs:
+        raise KernelError(_SAME)
     source = _SEQUENCE
     for key, value in {
         "HANDLE": handle, "HEADER": header_name, "DECLARE": declare, "CREATE": create, "COUNT": str(len(cases)),
-        "CASES": "\n".join(cases), "DESTROY": end,
+        "CASES": "\n".join(cases), "DESTROY": end, "OPTIONS": _WIDE_OPTIONS if wide else "",
+        "OTHER": "cur[1] / SLOTS" if wide else "1",
     }.items():  # fmt: skip
         source = source.replace(f"@{key}@", value)
-    return Harness(f"sequence of {handle}", source, [*assumptions, f"combines {', '.join(used)}"])
+    return Harness(f"{'wide ' if wide else ''}sequence of {handle}", source, [*assumptions, f"combines {', '.join(used)}"])
 
 
 def _library_sources(root: Path) -> list[str]:
@@ -455,11 +527,13 @@ def generate_library_targets(
         for h in handles
         if (whole := api.resolve(h)).endswith("*") and not api.is_bytes(h) and not api.is_int(whole[:-1]) and api.unary(h, _DESTROY_RE)
     }
-    sequences = {f"sequence-{re.sub(r'[^A-Za-z0-9]+', '-', h).strip('-')}": h for h in sorted(handles)} if not functions else {}
+    kinds = {f"sequence-{re.sub(r'[^A-Za-z0-9]+', '-', h).strip('-')}": h for h in sorted(handles)} if not functions else {}
+    sequences = {f"{name}{suffix}": (h, bool(suffix)) for name, h in kinds.items() for suffix in ("", "-wide")}
     for name in [*(functions or sorted(api.functions)), *sequences]:
         try:
             if name in sequences:
-                harness = write_sequence_harness(api, sequences[name], header_path.name)
+                handle, wide = sequences[name]
+                harness = write_sequence_harness(api, handle, header_path.name, wide=wide)
             else:
                 harness = write_harness(api, api.functions[name], header_path.name)
             encoded = base64.b64encode(harness.source.encode("utf-8")).decode("ascii")
@@ -483,7 +557,8 @@ def generate_library_targets(
             )
             digest = kernel.registry.register(spec)
         except KernelError as exc:
-            skipped.append({"function": name, "reason": str(exc)})
+            if not (name.endswith("-wide") and name in sequences):  # the plain one says why already
+                skipped.append({"function": name, "reason": str(exc)})
             continue
         # A harness that already fails on trivial input is more likely wrong than lucky: never fuzz it silently.
         preflight = kernel.verify_target_baseline(spec.spec_id, expected_spec_sha256=digest)

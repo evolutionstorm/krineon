@@ -18,7 +18,8 @@ from typing import Any
 from krineon.discovery.budgeted_hunt import run_budgeted_hunt
 from krineon.discovery.chains import plan_chains
 from krineon.discovery.harness_gen import generate_library_targets
-from krineon.discovery.semantic import explore_flow, run_differential
+from krineon.discovery.flows import explore_flow
+from krineon.discovery.semantic import run_differential
 from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 from krineon.store import CampaignStore
 

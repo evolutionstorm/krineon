@@ -13,7 +13,8 @@ if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
 from krineon.discovery import explore_flow, mine_invariants, run_composition_analysis
-from krineon.discovery.source_graph import source_functions
+from krineon.discovery.source_graph import _CHECK_HINT_RE, CallGraph, source_functions
+from krineon.discovery.variants import _is_check
 from krineon.discovery.variants import run_variants
 from krineon.kernel import IngressSpec, ProofKernel, TargetKind, TargetSpec
 from krineon.store import CampaignStore, list_nodes
@@ -86,6 +87,7 @@ class ParserTests(unittest.TestCase):
         self.assertNotIn("guard", names("a.py", "def f(x):\n    for i in x:\n        guard(i)\n    wipe()\n")["f"]["wipe"])
         switch = "function f(k) {\n  switch (k) {\n    case 1: guard(); break;\n    case 2: wipe();\n  }\n}\n"
         self.assertNotIn("guard", names("a.js", switch)["f"]["wipe"])
+        self.assertNotIn("guard", names("a.js", switch.replace("guard()", "this.a.guard()").replace("wipe()", "b.wipe()"))["f"]["wipe"])
 
     def test_nested_functions_are_their_own_and_callbacks_are_not(self) -> None:
         text = (
@@ -98,6 +100,12 @@ class ParserTests(unittest.TestCase):
         self.assertIn("touch", found["make"])
         self.assertNotIn("removeRow", found["make"])
         self.assertEqual(found["post"]["save"], {"requireAuth"})
+
+    def test_names_of_declared_functions(self) -> None:
+        cases = {"a.rs": "pub(crate) async fn wipe<T>(id: T) {\n  go(id);\n}\n", "a.js": "const x = make()\nexport async function wipe(id) {\n  go(id)\n}\n"}
+        for rel, text in cases.items():
+            with self.subTest(rel):
+                self.assertEqual(set(names(rel, text)), {"wipe"})
 
     def test_broken_and_empty_source_never_raises(self) -> None:
         for text in ("", "{", "function f( {", "function f() { if (", "if (a) else {", "function f() { a(b(c { ) } }", "fn f() { match x {", "try {"):
@@ -160,7 +168,7 @@ class DiscoveryPrecisionTests(unittest.TestCase):
         self.write(
             cron_dot_py="import subprocess\ndef go(name):\n    subprocess.run(['systemctl', 'restart', name])\n",
             health_dot_py="@app.route('/health')\ndef h():\n    return 'ok'\n",
-            jobs_dot_py="from cron import go\n@app.post('/jobs')\ndef jobs():\n    start(request.args['n'])\ndef start(n):\n    go(n)\n",
+            jobs_dot_py="from cron import go\n@app.post('/jobs')\ndef jobs():\n    start(request.args['n'])\ndef start(n):\n    open('/etc/a/env.conf', 'w').write(n)\n    go(n)\n",
             other_dot_sh="systemctl restart unrelated\n",
             a_dot_service="[Service]\nExecStart=/bin/a\nEnvironmentFile=/etc/a/env.conf\n",
             Dockerfile="FROM x AS b\nUSER root\nFROM y\nUSER app\nEXPOSE 80 443\nENTRYPOINT [\"/bin/serve\"]\n",
@@ -168,11 +176,77 @@ class DiscoveryPrecisionTests(unittest.TestCase):
         result = run_composition_analysis(self.store, self.src)
         (chain,) = [c for c in result["chains"] if c["tool"] == "systemctl"]
         self.assertEqual((chain["ingressRoutes"], chain["ingressEvidence"]), (["/jobs"], "call-path"))
+        self.assertEqual((chain["complete"], chain["privilegedUnits"]), (True, ["a.service"]))
         self.assertIn("omits explicit User=", " ".join(chain["deploymentAssumptions"]))
         self.assertNotIn("triggers_lifecycle", {e["relation"] for e in self.store.list_edges()})
         (image,) = [n["payload"] for n in list_nodes(self.store.conn, kind="observation") if n["payload"].get("kind") == "container-image"]
         self.assertEqual((image["user"], image["listenAddresses"], image["consumedPaths"]), ("app", ["80", "443"], ["/bin/serve"]))
         self.assertFalse(image["containerRoot"])
+
+    def test_compose_wants_a_call_path_to_the_writer(self) -> None:
+        self.write(
+            app_dot_py="import subprocess\n@app.post('/u')\ndef u():\n    subprocess.run(['systemctl', 'restart', request.json['n']])\n",
+            dead_dot_py="def never_called(x):\n    open('/etc/worker/env', 'w').write(x)\n",
+            worker_dot_service="[Service]\nUser=root\nEnvironmentFile=/etc/worker/env\nExecStart=/usr/bin/worker\n",
+        )
+        (chain,) = run_composition_analysis(self.store, self.src)["chains"]
+        self.assertFalse(chain["complete"])
+        self.assertEqual(chain["missingStages"], ["service_authority", "persistent_write", "privileged_consumer"])
+        self.assertEqual((chain["unreachedWriters"], chain["privilegedUnits"]), (["dead.py:2"], []))
+        self.assertIn("No call from a route to the writer at dead.py:2", " ".join(chain["deploymentAssumptions"]))
+
+    def test_a_common_method_name_needs_a_fitting_object(self) -> None:
+        method = "  delete(id) { db.wipe(id) }\n"
+        self.write(
+            svc_dot_ts="export class UserService {\n" + method + "  drop(id) { this.delete(id) }\n}\n",
+            use_dot_ts="import { UserService } from './svc'\nconst db2: UserService = make()\n"
+            "function a(k) { cache.delete(k) }\nfunction b(k) { userService.delete(k) }\nfunction c(k) { db2.delete(k) }\nfunction d(k) { delete(k) }\n",
+            store_dot_go="package store\ntype Store struct {\n}\nfunc (s *Store) Remove(id string) {\n\twipe(id)\n}\nfunc (c *Cache) Remove(id string) {\n\tdrop(id)\n}\n",
+            main_dot_go="package main\nfunc one(id string) {\n\tst := store.NewStore()\n\tst.Remove(id)\n}\nfunc two(id string) {\n\tcache.Remove(id)\n}\n",
+            repo_dot_py="class OrderRepo:\n    def save(self, o):\n        write(o)\n    def add(self, o):\n        self.save(o)\n\ndef f(form, orders):\n    form.save()\n    orders.save(1)\n",
+        )
+        paths = sorted(self.src.iterdir())
+        graph = CallGraph((p.name, p.read_text(), source_functions(p.name, p.read_text())) for p in paths)
+        targets = {
+            (fn.name, label): f"{to.owner}.{to.name}" if to else None
+            for fn in graph.functions for label, to in graph.callees[id(fn)].items()
+        }  # fmt: skip
+        expected = {
+            ("a", "cache.delete"): None, ("b", "userService.delete"): "UserService.delete", ("c", "db2.delete"): "UserService.delete",
+            ("d", "delete"): None, ("drop", "this.delete"): "UserService.delete", ("one", "st.Remove"): "Store.Remove",
+            ("two", "cache.Remove"): "Cache.Remove", ("f", "form.save"): None, ("f", "orders.save"): "OrderRepo.save",
+            ("add", "self.save"): "OrderRepo.save",
+        }  # fmt: skip
+        self.assertEqual({key: targets.get(key, "missing") for key in expected}, expected)
+
+    def test_a_check_of_one_object_does_not_cover_another(self) -> None:
+        wrong = {
+            "names": "function f(projectA, projectB) { checkPermission(projectA); deleteProject(projectB) }",
+            "request parts": "function f(req) { requireOwner(req.params.id); deleteNote(req.body.id) }",
+            "another check name": "function f(teamA, teamB) { this.enforceOwner(teamA); needsRole(teamA); removeTeam(teamB) }",
+            "object call": "function f(user, source, target) { checkAccess(user, source.account); target.account.updateLimit(5) }",
+            "unpacked": "function f(req) { const { teamId } = req.params; const { teamId: other } = req.body; requireRole(teamId); removeTeam(other) }",
+        }
+        for name in ("enforce_role", "needsMembership", "_is_owner", "_hasAccess", "canEdit", "login_required", "assertTenant"):
+            self.assertTrue(_is_check(name) and _CHECK_HINT_RE.search(name), name)  # the parser reads arguments only then
+        right = {
+            "same": "function f(project) { checkPermission(project); deleteProject(project) }",
+            "made from it": "function f(req) { const project = load(req.params.id); checkAccess(req.user, project); deleteProject(req.params.id) }",
+            "a user check": "function f(req) { requireAuth(req.user); deleteProject(req.params.id) }",
+            "both checked": "function f(a, projectA, projectB) { checkAccess(projectA); checkAccess(projectB); moveProject(projectA); deleteProject(projectB) }",
+            "id of the object": "function f(org, orgId) { checkAccess(org); deleteOrg(orgId) }",
+        }
+        for expected, cases in ((1, wrong), (0, right)):
+            for name, code in cases.items():
+                with self.subTest(name):
+                    (self.src / "f.js").unlink(missing_ok=True)
+                    self.write(f_dot_js=code + "\n")
+                    leads = run_variants(self.store, self.src, patterns=["P1"])["otherObject"]["leads"]
+                    self.assertEqual(len(leads), expected, leads)
+        (self.src / "f.js").unlink()
+        self.write(v_dot_py="def move(request):\n    src = request.args.get('team')\n    dst = request.json['team']\n    require_member(src)\n    delete_team(dst)\n")
+        (lead,) = run_variants(self.store, self.src, patterns=["P1"])["otherObject"]["leads"]
+        self.assertEqual((lead["checked"], lead["used"], lead["startLine"]), ("request.args.team", "request.json.team", 5))
 
     def test_paths_overlap_needs_a_path(self) -> None:
         from krineon.discovery.compose import _paths_overlap

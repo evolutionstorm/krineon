@@ -32,9 +32,9 @@ field in several files. A match is a place to read. It proves no transition.
 
 | Machine | Command | Proof |
 |---|---|---|
-| HTTP flow | `K explore-flow`: skips, reorders, repeats, overlaps and switches users | the web oracle that fits the effect |
+| HTTP flow | `K explore-flow`: skips, reorders, repeats, overlaps, adds `rivals` and switches users | the web oracle that fits the effect |
 | A limit or single use | `limitCheck` in a witness | `web-limit-bypass` |
-| C library object | `K harness`: the `sequence-` targets call functions in fuzzed order | `asan-fault`, tier `harness-only` |
+| C library object | `K harness`: the `sequence-` targets call functions in fuzzed order, the `-wide` ones with fuzzed integers too | `asan-fault`, tier `harness-only` |
 | Protocol or file parser | `K hunt` with a target that reads a whole session from stdin | the sanitizer oracles |
 | Several components | `K chain verify` | every link shown necessary |
 

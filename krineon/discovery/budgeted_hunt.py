@@ -7,7 +7,8 @@ Bounded multi-round hunting (`--budget-minutes`, `--max-rounds`):
   - The same targets with AFL++ beside it, one fresh process per input, when it is installed
     (see ``afl``). Both share one corpus
   - Go modules: native ``go test -fuzz`` (see ``go_fuzz``), whose crashes are leads
-  - Everything else (Rust, boundary oracles): TargetSpec-native build plus a
+  - Rust crates: ``cargo-fuzz`` (see ``rust_fuzz``), whose crashes are leads too
+  - Everything else (other languages, boundary oracles): TargetSpec-native build plus a
     small dictionary / boundary mutation runner
 
 The corpus survives rounds and later hunts (CAS blobs indexed by one observation
@@ -33,6 +34,7 @@ from typing import Any
 
 from krineon.discovery.afl import CRASH_PREFIX, MIN_SECONDS, AflBuild, afl_round, build_afl, triage_afl_crash
 from krineon.discovery.cleanroom import is_cleanroom_excluded
+from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
 from krineon.discovery.fuzz_build import (
     MAX_INPUT_BYTES,
     CrashSignature,
@@ -43,6 +45,7 @@ from krineon.discovery.fuzz_build import (
     triage_crash,
 )
 from krineon.discovery.go_fuzz import GoHunt, is_go_target
+from krineon.discovery.rust_fuzz import RustHunt, is_rust_target, rust_tools
 from krineon.kernel import (
     ExecutionRequest,
     OracleId,
@@ -60,7 +63,6 @@ _MEMORY_ORACLES = frozenset({OracleId.ASAN_FAULT, OracleId.UBSAN_FAULT})
 _BOUNDARY_ORACLES = frozenset(
     {OracleId.NATIVE_PATH_ESCAPE, OracleId.NATIVE_INTEGRITY_BYPASS, OracleId.NATIVE_COMMAND_EXEC}
 )
-_MAX_CORPUS_FILES = 20_000
 _MAX_TRIAGE_PER_ROUND = 256
 _TRIAGE_WORKERS = 4
 _MAX_SUBMISSIONS_PER_ROUND = 8
@@ -77,8 +79,7 @@ def probe_compiler_backends() -> dict[str, dict[str, Any]]:
     clang = shutil.which("clang")
     clangxx = shutil.which("clang++")
     afl = shutil.which("afl-fuzz")
-    cargo = shutil.which("cargo")
-    cargo_fuzz = shutil.which("cargo-fuzz")
+    rust, rust_missing = rust_tools()
     symcc = shutil.which("symcc")
     qsym = shutil.which("qsym")
     return {
@@ -94,9 +95,10 @@ def probe_compiler_backends() -> dict[str, dict[str, Any]]:
         },
         "go": {"available": bool(shutil.which("go")), "binary": shutil.which("go")},
         "cargo_fuzz": {
-            "available": bool(cargo and cargo_fuzz),
-            "cargo": cargo,
-            "binary": cargo_fuzz,
+            "available": rust is not None,
+            "cargo": rust.cargo if rust else shutil.which("cargo"),
+            "toolchain": rust.toolchain if rust else None,
+            "missing": rust_missing or None,
         },
         "symcc": {"available": bool(symcc), "binary": symcc},
         "qsym": {"available": bool(qsym), "binary": qsym},
@@ -147,7 +149,7 @@ class _TargetState:
     work_dir: Path
     fuzz: FuzzBuild = field(default_factory=FuzzBuild)
     afl: AflBuild = field(default_factory=AflBuild)
-    go: GoHunt | None = None
+    native: GoHunt | RustHunt | None = None  # the language's own fuzzer, which records leads itself
     tokens: list[bytes] = field(default_factory=list)
     lead_files: list[str] = field(default_factory=list)
     mutation_src: Path | None = None
@@ -166,41 +168,6 @@ class _TargetState:
     @property
     def crash_dir(self) -> Path:
         return self.work_dir / "crashes"
-
-
-def _corpus_node_id(spec_id: str) -> str:
-    return f"OBS-CORPUS-{hashlib.sha256(spec_id.encode('utf-8')).hexdigest()[:16]}"
-
-
-def _load_corpus(store: CampaignStore, spec_id: str) -> list[bytes]:
-    """Load the corpus retained by earlier hunts of the same target."""
-    row = store.conn.execute(
-        "SELECT blob_sha256 FROM nodes WHERE id = ?", (_corpus_node_id(spec_id),)
-    ).fetchone()
-    if row is None or not row[0]:
-        return []
-    blobs: list[bytes] = []
-    try:
-        for digest in json.loads(store.get_blob(str(row[0])).decode("utf-8"))[:_MAX_CORPUS_FILES]:
-            blobs.append(store.get_blob(str(digest)))
-    except (OSError, ValueError, KeyError):
-        pass  # a pruned blob only costs seeds
-    return blobs
-
-
-def _save_corpus(store: CampaignStore, state: _TargetState) -> None:
-    for item in sorted(state.corpus_dir.iterdir()):
-        if item.is_file() and item.name not in state.corpus_digests:
-            state.corpus_digests[item.name] = store.put_blob(item.read_bytes())
-    digests = sorted(set(state.corpus_digests.values()))[:_MAX_CORPUS_FILES]
-    manifest = store.put_blob(json.dumps(digests).encode("utf-8"), media_type="application/json")
-    store.upsert_node(
-        _corpus_node_id(state.spec.spec_id),
-        "observation",
-        fingerprint=manifest,
-        payload={"category": "hunt_corpus", "specId": state.spec.spec_id, "entries": len(digests)},
-        blob_sha256=manifest,
-    )
 
 
 def _lead_files(store: CampaignStore, source_root: Path) -> list[str]:
@@ -235,11 +202,21 @@ def _prepare_target(
         state.lead_files = _lead_files(store, source_root)
         state.tokens = extract_seed_tokens(source_root, max_tokens=256, priority_files=state.lead_files)
     if oracle_id in _MEMORY_ORACLES and is_go_target(spec):
-        state.go = GoHunt(store, kernel, spec, work_dir)
-        if state.go.targets:
+        state.native = GoHunt(store, kernel, spec, work_dir)
+        if state.native.targets:
             return state
         state.fuzz.reasons.append("the Go module has no fuzz function, and no exported function to generate one for")
-        state.go = None
+        state.native = None
+    elif oracle_id in _MEMORY_ORACLES and is_rust_target(spec):
+        rust, missing = rust_tools()
+        if rust is None:
+            state.fuzz.reasons.append(missing)
+        else:
+            state.native = RustHunt(store, kernel, spec, work_dir, rust)
+            if state.native.targets:
+                return state
+            state.fuzz.reasons.append("the Rust source has no cargo-fuzz target, and no public function to generate one for")
+            state.native = None
     elif oracle_id in _MEMORY_ORACLES:
         with ThreadPoolExecutor(2) as pool:
             fuzz = pool.submit(build_fuzzer, spec, kernel, oracle_id, work_dir / "fuzz") if engine != "afl" else None
@@ -247,10 +224,8 @@ def _prepare_target(
             state.fuzz = fuzz.result() if fuzz else FuzzBuild(reasons=["libFuzzer was not asked for"])
             state.afl = afl.result() if afl else AflBuild()
     if state.fuzz.binary is not None or state.afl.binary is not None:
-        seeds = [spec.benign_baseline or b"ok\n", *_load_corpus(store, spec.spec_id)]
-        for blob in seeds:
-            name = hashlib.sha1(blob, usedforsecurity=False).hexdigest()  # libFuzzer's own naming
-            (state.corpus_dir / name).write_bytes(blob)
+        seeds = [spec.benign_baseline or b"ok\n", *load_corpus(store, spec.spec_id)]
+        write_corpus(state.corpus_dir, seeds)
         return state
 
     # Mutation fallback: build the pinned target once and reuse it for every round.
@@ -528,7 +503,7 @@ def run_budgeted_hunt(
                 built = states[spec_id]
                 if engine == "afl" and built.afl.reason:
                     _warn(f"{spec_id}: {built.afl.reason}")
-                if oracle_id in _MEMORY_ORACLES and built.fuzz.binary is None and built.afl.binary is None and built.go is None:
+                if oracle_id in _MEMORY_ORACLES and built.fuzz.binary is None and built.afl.binary is None and built.native is None:
                     _warn(
                         f"{spec_id}: no coverage-guided fuzzer, using a few blind mutations instead "
                         f"({'; '.join(states[spec_id].fuzz.reasons)})"
@@ -539,12 +514,12 @@ def run_budgeted_hunt(
             search_started = time.monotonic()
             witnesses: list[tuple[bytes, str]]
 
-            if state.go is not None:
-                stats = state.go.round(seconds=max(1, int(share)), workers=workers)
-                budget_left -= max(1, int(share))  # the time spent fuzzing: Go builds inside the same command
+            if state.native is not None:
+                stats = state.native.round(seconds=max(1, int(share)), workers=workers)
+                budget_left -= max(1, int(share))  # the time spent fuzzing, without the builds
                 leads.update((lead["leadId"], lead) for lead in stats["leads"])
-                entry.update(driverMode="go-fuzz", **stats)
-                for name, reason in state.go.broken.items():
+                entry.update(driverMode=state.native.mode, **stats)
+                for name, reason in state.native.broken.items():
                     if not any(reason in str(lead["summary"]) for lead in leads.values()):
                         _warn(f"{spec_id}: {name} did not run: {reason}")
                 witnesses = []
@@ -560,7 +535,7 @@ def run_budgeted_hunt(
                     entry["buildNotes"] = state.fuzz.reasons
                 if stats["executions"] < _MIN_USEFUL_EXECUTIONS:
                     _warn(f"{spec_id}: round executed only {stats['executions']} inputs: {log_tail}")
-                _save_corpus(store, state)
+                save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)
                 corpus_digests.update(state.corpus_digests.values())
                 witnesses, entry["otherArtifacts"] = _collect_witnesses(store, state, oracle_id)
             else:

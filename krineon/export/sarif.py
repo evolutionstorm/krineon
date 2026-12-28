@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
+from krineon import __version__
 from krineon.export.common import chain_links, select_verdicts
 from krineon.export.retraction import atomic_export
 from krineon.store.dag import (
@@ -67,7 +68,7 @@ def build_sarif(
     *,
     source_root: Path | None = None,
     include_non_confirmed: bool = False,
-    tool_version: str = "0.4.0",
+    tool_version: str = __version__,
     verdict_ids: Iterable[str] | None = None,
     spec_ids: Iterable[str] | None = None,
     deduplicate: bool | None = None,

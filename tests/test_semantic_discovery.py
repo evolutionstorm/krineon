@@ -16,6 +16,7 @@ if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
 from krineon.discovery import explore_flow, generate_library_targets, mine_invariants, run_budgeted_hunt, run_differential
+from krineon.discovery.odd_inputs import OddForms, odd_variants
 from krineon.kernel import IngressSpec, KernelError, ProofKernel, TargetKind, TargetSpec
 from krineon.store import CampaignStore, list_nodes
 
@@ -214,6 +215,40 @@ class SemanticDiscoveryTests(unittest.TestCase):
         witness = bytes.fromhex(report["disagreements"][0]["witnessHex"]).decode("latin1").strip()
         self.assertNotEqual(int(witness), int(witness, 8))
         self.assertEqual(run_differential(self.store, self.kernel, [a, twin], seconds=4)["disagreements"], [])
+
+    def disagree(self, one: str, other: str, sample: bytes) -> None:
+        head = "#!/usr/bin/env python3\nimport sys, json, unicodedata\nraw = sys.stdin.buffer.read()\ntry:\n    print({})\nexcept Exception:\n    sys.exit(1)\n"
+        names = [self.script_target(name, head.replace("{}", body), IngressSpec(kind="stdin")) for name, body in (("one", one), ("other", other), ("twin", one))]
+        report = run_differential(self.store, self.kernel, names[:2], seconds=5, seeds=[sample])
+        self.assertTrue(report["disagreements"], report)
+        self.assertEqual(run_differential(self.store, self.kernel, names[::2], seconds=3, seeds=[sample])["disagreements"], [])
+
+    def test_differential_sends_the_same_json_key_twice(self) -> None:
+        first = "dict(reversed(json.loads(raw, object_pairs_hook=list)))['role']"
+        self.disagree("json.loads(raw)['role']", first, b'{"role":"user"}')
+
+    def test_differential_sends_numbers_a_float_cannot_hold(self) -> None:
+        self.disagree("int(json.loads(raw)['id'])", "int(json.loads(raw, parse_int=float)['id'])", b'{"id":7}')
+
+    def test_differential_sends_look_alike_letters(self) -> None:
+        folded = "unicodedata.normalize('NFKC', raw.decode()).strip().lower() == 'admin'"
+        self.disagree("raw.decode().strip().lower() == 'admin'", folded, b"admin")
+
+    def test_odd_forms(self) -> None:
+        forms = set(odd_variants(b'{"role":"user","id":7}'))
+        for expected in ('{"role":"user","role":"krineon","id":7}', '{"role":"user","id":7,"ID":0}', '{"role":"user","id":9007199254740993}', '{"role":"user","id":NaN}'):
+            self.assertIn(expected.encode(), forms)
+        self.assertIn("adm\u0131n".encode(), set(odd_variants(b"admin")))
+        self.assertIn(b"/a%2fb", set(odd_variants(b"/a/b")))
+        self.assertIn(b"A: 1\nA: 1\nB: 2", set(odd_variants(b"A: 1\nB: 2")))
+        for plain in (b"", b"\xff\xfe", b"9" * 9000):
+            self.assertNotIn(plain, set(odd_variants(plain)))
+        inputs = [b"1"]
+        odd = OddForms(inputs)
+        self.assertLess(len(odd.take(1000)), 1000)
+        self.assertEqual(odd.take(5), [])
+        inputs.append(b"2")
+        self.assertEqual(len(odd.take(5)), 5)
 
     def test_flow_reports_unenforced_payment(self) -> None:
         shop = self.script_target("shop", SHOP, IngressSpec(kind="http-server", argv=("lax", "{port}")))

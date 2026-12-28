@@ -25,13 +25,13 @@ scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" coverage seed --source "$RO_SRC"      # entry point x bug class ledger, see references/bug-classes.md
 scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"      # open cells with their guides and oracles
-scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # libFuzzer + AFL++, or Go fuzzing; check `degraded` and `warnings`
+scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # libFuzzer + AFL++, Go or Rust fuzzing; check `degraded` and `warnings`
 scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h   # C library APIs, single calls and call sequences
 scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"           # 15 root-cause patterns and unchecked call paths, see references/variant-patterns.md
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC" --like "$LEAD_ID"   # siblings of a finding (or FILE:LINE)
 scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B"
-scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" --flow flow.json   # order, repeats, races, other users
+scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" --flow flow.json   # order, repeats, races, leaks, other users
 scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
 
 # Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
@@ -47,6 +47,13 @@ scripts/krineon --compact --campaign "$C" finish --source "$RO_SRC"             
 scripts/krineon --compact benchmark                                             # 7 cases with fixed twins, see references/rediscovery-benchmark.md
 scripts/krineon tool                                                            # list the helpers in scripts/; `tool NAME --help` runs one
 ```
+
+## Releases
+
+Every update that lands on `main` gets its own release. Raise the version in `pyproject.toml` and `krineon/__init__.py`, push
+`main`, then run `python3 -m krineon.runtime.release`, which only checks, and again with `--push`. It creates the branch
+`release/VERSION` and the tag `vVERSION`, and refuses a version that exists. Never move or delete either one: fix a bad
+release with a new version.
 
 ## Runtime Adapter Routing
 

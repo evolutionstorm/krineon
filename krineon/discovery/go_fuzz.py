@@ -128,6 +128,8 @@ def _classify(log: str, root: Path) -> tuple[str, str, int]:
 class GoHunt:
     """Fuzz functions of one module, tried in turn over the rounds of a hunt."""
 
+    mode = "go-fuzz"
+
     def __init__(self, store: CampaignStore, kernel: ProofKernel, spec: TargetSpec, work_dir: Path) -> None:
         self.store, self.spec, self.work_dir = store, spec, work_dir
         self.root = (work_dir / "go-src").resolve()

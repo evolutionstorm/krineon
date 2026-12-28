@@ -1,0 +1,443 @@
+"""Rust fuzzing in ``hunt``: the project's own ``cargo-fuzz`` targets, and generated ones.
+
+Every target is built with AddressSanitizer, debug assertions and overflow checks, which is what
+``cargo-fuzz`` does by default. A crash is replayed once and recorded as a *lead* with its input,
+never as a verdict: most of them are panics, and whether a panic matters depends on who can send
+the input.
+
+A target is generated for a public function that takes at least one ``&[u8]``, ``&str``, ``Read`` or
+similar and otherwise only plain values, for a ``FromStr`` and for a ``TryFrom<&[u8]>``. Each one is a
+program of its own, so that one which does not compile costs nothing but itself.
+
+Nothing is downloaded: crates come from the local cargo cache. Zero imports from legacy ``scripts/``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+from krineon.discovery.cleanroom import is_cleanroom_excluded
+from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
+from krineon.discovery.fuzz_build import fuzz_env, run_group
+from krineon.kernel import ProofKernel, TargetKind, TargetSpec
+from krineon.store import CampaignStore
+
+# How a parameter is filled: (type that the fuzzer makes, expression that turns ``{}`` into the argument).
+_INPUTS = {
+    "&[u8]": ("&[u8]", "{}"), "&str": ("&str", "{}"), "String": ("String", "{}"), "Vec<u8>": ("Vec<u8>", "{}"), "&Vec<u8>": ("Vec<u8>", "&{}"),
+    "&String": ("String", "&{}"), "implRead": ("&[u8]", "{}"), "implBufRead": ("&[u8]", "{}"), "&mutimplRead": ("&[u8]", "&mut {{ {} }}"),
+    "implAsRef<[u8]>": ("&[u8]", "{}"), "implAsRef<str>": ("&str", "{}"), "implInto<String>": ("&str", "{}"), "implInto<Vec<u8>>": ("&[u8]", "{}"),
+    "&mut&[u8]": ("&[u8]", "&mut {{ {} }}"), "Option<&str>": ("Option<&str>", "{}"), "Option<&[u8]>": ("Option<&[u8]>", "{}"),
+}  # fmt: skip
+_PLAIN = frozenset("bool char u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64".split())
+_NOISE_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\[^\n]{1,8}?|[^'\\\n])'""", re.DOTALL)
+_FN_RE = re.compile(r"(?m)^([ \t]*)pub\s+(?:const\s+)?fn\s+(\w+)\s*(<(?:[^<>()]|<[^<>()]*>)*>)?\s*\(")
+_IMPL_RE = re.compile(r"(?m)^[ \t]*impl(\s*<[^{};]*?>)?\s+(?:(FromStr|(?:\w+::)+FromStr|TryFrom\s*<\s*&\s*(?:'\w+\s+)?(?:\[u8\]|str)\s*>)\s+for\s+)?(\w+)(?:<\s*'\w+\s*>)?\s*(?:where[^{};]*)?\{")
+_TYPE_RE = re.compile(r"(?m)^[ \t]*pub\s+(?:struct|enum)\s+(\w+)")
+_MOD_RE = re.compile(r"(?m)^[ \t]*pub\s+mod\s+(\w+)\s*([;{])")
+_USE_RE = re.compile(r"(?m)^[ \t]*pub\s+use\s+(?:self::|crate::)?(\w+)::(\*|\w+|\{[^{};]*\})\s*;")
+_PRIVATE_MOD_RE = re.compile(r"(?m)^[ \t]*(?:(?:pub\([^)]*\)\s+)?mod\s+\w+|macro_rules!\s*\w+)\s*\{")
+# Functions that touch the machine make bad fuzz targets.
+_SKIP_RE = re.compile(r"(?:^|_)(?:open|exec|execute|run|remove|delete|write|save|listen|bind|dial|connect|serve|spawn|file|dir|path|command|panic|exit|kill|main|env)(?:_|$)")
+_PANICS_RE = re.compile(r"///[ \t]*#+[ \t]*Panics\b")
+_PANIC_RE = re.compile(r"^thread '[^\n]*' (?:\(\d+\) )?panicked at ([^\n]*?):(\d+):\d+:\n(.*?)\n(?:stack backtrace:|note: |==\d+==|\n)", re.MULTILINE | re.DOTALL)
+_OLD_PANIC_RE = re.compile(r"^thread '[^\n]*' panicked at '(.*?)', ([^\s:]+):(\d+):\d+$", re.MULTILINE | re.DOTALL)
+_FAULT_RE = re.compile(r"ERROR: AddressSanitizer: ([\w-]+)")
+_FRAME_RE = re.compile(r"^\s+(?:at |#\d+ 0x[0-9a-f]+ in .*? )(\S+\.rs):(\d+)", re.MULTILINE)
+_COV_RE = re.compile(r"\bcov:\s*(\d+)\b")
+_EXECS_RE = re.compile(r"^#(\d+)[:\s]", re.MULTILINE)
+_C_BUILD_RE = re.compile(r"(?:^|[/\s])(?:clang|gcc|cc|g\+\+|c\+\+|clang\+\+)(?:-\d+)?(?:\s|$)")
+_FUZZ_DIR = "krineon-fuzz"
+_MAX_REPLAYS = 40
+
+
+@dataclass(frozen=True)
+class RustTools:
+    cargo: str
+    path: str  # PATH with the folder that has cargo and cargo-fuzz
+    toolchain: str
+
+
+@dataclass(frozen=True)
+class RustTarget:
+    fuzz_dir: str  # folder of the fuzz crate inside the source
+    name: str
+    tests: str = ""  # the public function a generated target calls, or ""
+    may_panic: bool = False  # its documentation says so
+
+    @property
+    def key(self) -> str:
+        return f"{self.fuzz_dir}:{self.name}"
+
+
+def _nightly(listing: str) -> str:
+    """The rolling nightly toolchain when it is installed, else the newest dated one."""
+    names = [line.split()[0] for line in listing.splitlines() if line.startswith("nightly")]
+    rolling = [name for name in names if not re.match(r"nightly-\d{4}-", name)]
+    return (rolling or sorted(names, reverse=True) or [""])[0]
+
+
+def rust_tools() -> tuple[RustTools | None, str]:
+    """What is needed to run cargo-fuzz, or the reason why it cannot run."""
+    path = os.pathsep.join([os.environ.get("PATH", os.defpath), str(Path.home() / ".cargo" / "bin")])
+    found = {name: shutil.which(name, path=path) for name in ("cargo", "cargo-fuzz", "rustup")}
+    missing = [name for name, where in found.items() if not where]
+    if missing:
+        return None, f"Rust fuzzing needs {' and '.join(missing)}"
+    try:
+        listing = subprocess.run([str(found["rustup"]), "toolchain", "list"], capture_output=True, text=True, timeout=20, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"rustup did not answer: {exc}"
+    if not (toolchain := _nightly(listing)):
+        return None, "Rust fuzzing needs a nightly toolchain (rustup toolchain install nightly)"
+    proxies = str(Path(str(found["rustup"])).parent)  # the cargo beside rustup is the one that can switch to nightly
+    path = os.pathsep.join([proxies, path])
+    return RustTools(str(shutil.which("cargo", path=path)), path, toolchain), ""
+
+
+def is_rust_target(spec: TargetSpec) -> bool:
+    """A Rust source tree, unless the target itself is built with a C compiler."""
+    command = " ".join(map(str, spec.build_command or ()))
+    return spec.kind == TargetKind.GIT_BUILD and (Path(spec.source_uri) / "Cargo.toml").is_file() and not _C_BUILD_RE.search(command)
+
+
+def _split(raw: str) -> list[str]:
+    """Split parameters at the commas that are not inside brackets."""
+    parts, depth, start = [], 0, 0
+    for at, char in enumerate(raw):
+        depth += (char in "(<[") - (char in ")>]")
+        if char == "," and depth == 0:
+            parts.append(raw[start:at])
+            start = at + 1
+    return [part.strip() for part in [*parts, raw[start:]] if part.strip()]
+
+
+def _parameters(raw: str, generics: str = "") -> list[str] | None:
+    """Parameter types in order and without spaces, or None when one of them is not understood."""
+    bounds = {name: f"impl{bound}" for name, bound in re.findall(r"(\w+)\s*:\s*([\w:]+(?:<[^<>]*>)?)", generics)}
+    types: list[str] = []
+    for part in _split(raw):
+        kind = re.sub(r"\s", "", re.sub(r"'\w+\s*|\bmut\s+(?=\w+\s*:)", "", part.partition(":")[2]))
+        by_reference = "&mut" if kind.startswith("&mut") else ""
+        kind = by_reference + bounds.get(kind[len(by_reference) :], kind[len(by_reference) :])
+        kind = re.sub(r"\b(impl)?(?:\w+::)+", r"\1", kind)
+        if kind not in _PLAIN and kind not in _INPUTS:
+            return None
+        types.append(kind)
+    return types if _INPUTS.keys() & set(types) else None
+
+
+def _program(call: str, types: list[str]) -> str:
+    made = [_INPUTS.get(kind, (kind, "{}")) for kind in types]
+    args = ", ".join(form.format(f"a{i}") for i, (_, form) in enumerate(made))
+    if len(made) == 1:
+        head = f"a0: {made[0][0]}"
+        body = f"let _ = {call.format(args)};"
+    else:
+        head = f"input: ({', '.join(kind for kind, _ in made)})"
+        body = f"let ({', '.join(f'a{i}' for i in range(len(made)))}) = input;\n    let _ = {call.format(args)};"
+    return f"#![no_main]\nlibfuzzer_sys::fuzz_target!(|{head}| {{\n    {body}\n}});\n"
+
+
+def _spans(text: str, pattern: re.Pattern[str]) -> list[tuple[int, int, re.Match[str]]]:
+    """Where the block of every match starts and ends."""
+    found = []
+    for match in pattern.finditer(text):
+        depth, end = 0, len(text)
+        for brace in re.finditer(r"[{}]", text[match.end() - 1 :]):
+            depth += 1 if brace[0] == "{" else -1
+            if depth == 0:
+                end = match.end() - 1 + brace.start()
+                break
+        found.append((match.end() - 1, end, match))
+    return found
+
+
+def _calls(source: str, module: str) -> Iterator[tuple[str, str, list[str], bool]]:
+    """``(name, call with {} for the arguments, parameter types, documented to panic)`` of one file."""
+    text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
+    inner = [(start, end, m[1]) for start, end, m in _spans(text, _MOD_RE) if m[2] == "{"]
+    impls = _spans(text, _IMPL_RE)
+    public = set(_TYPE_RE.findall(text))
+
+    def _place(at: int) -> str | None:
+        if any(start < at < end for start, end in hidden):
+            return None
+        return module + "".join(f"::{name}" for start, end, name in inner if start < at < end)
+
+    for start, _, match in impls:
+        place = _place(match.start())
+        if match[2] and match[3] in public and place is not None:
+            kind = "&str" if "FromStr" in match[2] or "str" in match[2] else "&[u8]"
+            call = f"<{place}::{match[3]} as std::str::FromStr>::from_str({{}})" if "FromStr" in match[2] else f"{place}::{match[3]}::try_from({{}})"
+            yield f"{match[3]}_{'from_str' if 'FromStr' in match[2] else 'try_from'}", call, [kind], False
+    for match in _FN_RE.finditer(text):
+        name, place = match[2], _place(match.start())
+        close = _closing(text, match.end() - 1)
+        types = _parameters(text[match.end() : close], match[3] or "")
+        if place is None or types is None or _SKIP_RE.search(name):
+            continue
+        owner = next((m for start, end, m in impls if start < match.start() < end), None)
+        if owner is not None and (owner[2] or owner[3] not in public or (owner[1] and re.search(r"[A-Z]", owner[1]))):
+            continue  # a type that is private or generic
+        if owner is None and match[1] and not inner:
+            continue  # inside something that is not understood, such as a macro
+        notes = re.search(r"(?:^[ \t]*(?:///|#\[)[^\n]*\n)*\Z", source[: match.start()], re.MULTILINE)
+        label = f"{owner[3]}::{name}" if owner else name
+        yield label, f"{place}::{label}({{}})", types, bool(notes and _PANICS_RE.search(notes[0]))
+
+
+def _closing(text: str, opened: int) -> int:
+    depth = 0
+    for match in re.finditer(r"[()]", text[opened:]):
+        depth += 1 if match[0] == "(" else -1
+        if depth == 0:
+            return opened + match.start()
+    return len(text)
+
+
+def _modules(entry: Path, crate: str) -> Iterator[tuple[Path, str, frozenset[str] | None]]:
+    """The files of a library that can be reached from outside, with their module path.
+
+    Of a private module only the names that ``pub use`` passes on count: they come third, None for all.
+    """
+    waiting: list[tuple[Path, str, Path, frozenset[str] | None]] = [(entry, crate, entry.parent, None)]
+    seen: set[Path] = set()
+    while waiting:
+        path, module, folder, names = waiting.pop()
+        if path in seen or not path.is_file() or path.is_symlink():
+            continue
+        seen.add(path)
+        yield path, module, names
+        text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), path.read_text(encoding="utf-8", errors="replace"))
+        inside: list[tuple[str, str, frozenset[str] | None]] = []
+        if names is None:
+            inside = [(name, f"{module}::{name}", None) for name, end in _MOD_RE.findall(text) if end == ";"]
+            for name, passed in _USE_RE.findall(text):
+                words = frozenset(re.findall(r"\w+(?!\s*(?:\w|::))", re.sub(r"\w+\s+as\s+\w+", "", passed)))
+                inside.append((name, module, None if passed == "*" else words))
+        for name, place, only in inside:
+            waiting = [(file, place, folder / name, only) for file in (folder / f"{name}.rs", folder / name / "mod.rs")] + waiting
+
+
+def _manifest(path: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def prepare_rust_targets(root: Path) -> list[RustTarget]:
+    """Find the fuzz crates in ``root`` and write one for each library that has functions to fuzz."""
+    found: list[RustTarget] = []
+    generated: list[RustTarget] = []
+    for path in sorted(root.rglob("Cargo.toml")):
+        folder = path.parent
+        rel = folder.relative_to(root)
+        if path.is_symlink() or {"target", "vendor"} & set(rel.parts):
+            continue
+        manifest = _manifest(path)
+        package = manifest.get("package") or {}
+        if (package.get("metadata") or {}).get("cargo-fuzz"):
+            found += [RustTarget(rel.as_posix(), str(b["name"])) for b in manifest.get("bin") or [] if b.get("name")]
+            continue
+        library = manifest.get("lib") or {}
+        entry = folder / str(library.get("path") or "src/lib.rs")
+        name = str(package.get("name") or "")
+        if not name or not entry.is_file() or library.get("proc-macro") or is_cleanroom_excluded(rel / "Cargo.toml"):
+            continue
+        crate = str(library.get("name") or name.replace("-", "_"))
+        fuzz_dir, bins, used = folder / _FUZZ_DIR, [], set()
+        for file, module, names in _modules(entry, crate):
+            for label, call, types, may_panic in _calls(file.read_text(encoding="utf-8", errors="replace"), module):
+                if names is not None and re.split(r"::|_(?:from_str|try_from)$", label)[0] not in names:
+                    continue
+                base = re.sub(r"\W+", "_", f"{module.partition('::')[2]}_{label}").strip("_").lower()
+                target = next(n for n in (base, *(f"{base}_{i}" for i in range(2, 9999))) if n not in used)
+                used.add(target)
+                bins.append((target, _program(call, types)))
+                generated.append(RustTarget(fuzz_dir.relative_to(root).as_posix(), target, call.partition("(")[0], may_panic))
+        if not bins:
+            continue
+        (fuzz_dir / "fuzz_targets").mkdir(parents=True)
+        for target, program in bins:
+            (fuzz_dir / "fuzz_targets" / f"{target}.rs").write_text(program, encoding="utf-8")
+        (fuzz_dir / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}-krineon-fuzz"\nversion = "0.0.0"\npublish = false\nedition = "2021"\n\n[package.metadata]\ncargo-fuzz = true\n\n'
+            f'[dependencies]\nlibfuzzer-sys = "0.4"\n\n[dependencies.{name}]\npath = ".."\n\n[workspace]\n'
+            + "".join(f'\n[[bin]]\nname = "{t}"\npath = "fuzz_targets/{t}.rs"\ntest = false\ndoc = false\nbench = false\n' for t, _ in bins),
+            encoding="utf-8",
+        )
+        lock = next((p / "Cargo.lock" for p in (folder, *folder.parents) if p.is_relative_to(root) and (p / "Cargo.lock").is_file()), None)
+        if lock is not None:  # the versions that the project uses, which are also the ones in the cache
+            shutil.copyfile(lock, fuzz_dir / "Cargo.lock")
+    return found + sorted(generated, key=lambda t: t.may_panic)
+
+
+def _classify(log: str, root: Path) -> tuple[str, str, int]:
+    """``(message, file, line)`` of the failure, preferring a place in the project's own code."""
+    fault, panic, old = _FAULT_RE.search(log), _PANIC_RE.search(log), _OLD_PANIC_RE.search(log)
+    places: list[tuple[str, str]] = []
+    if panic:
+        message = "panic: " + " ".join(panic[3].split())
+        places.append((panic[1], panic[2]))
+    elif old:
+        message = "panic: " + " ".join(old[1].split())
+        places.append((old[2], old[3]))
+    elif fault:
+        message = f"AddressSanitizer: {fault[1]}"
+    else:
+        return "", "", 0
+    own_code = []
+    for name, line in places + _FRAME_RE.findall(log):
+        path = Path(os.path.normpath(root / name))
+        if path.is_relative_to(root) and path.is_file():
+            own_code.append((path.relative_to(root).as_posix(), int(line)))
+    own_code.sort(key=lambda place: "fuzz_targets/" in place[0])  # the fuzz target itself only when nothing else is known
+    return (message[:300], *own_code[0]) if own_code else (message[:300], "", 0)
+
+
+class RustHunt:
+    """The cargo-fuzz targets of one source tree, tried in turn over the rounds of a hunt."""
+
+    mode = "cargo-fuzz"
+
+    def __init__(self, store: CampaignStore, kernel: ProofKernel, spec: TargetSpec, work_dir: Path, tools: RustTools) -> None:
+        self.store, self.spec, self.work_dir, self.tools = store, spec, work_dir, tools
+        self.root = (work_dir / "rust-src").resolve()
+        kernel._materialize_source(spec, self.root)
+        self.out = work_dir / "rust-out"
+        self.out.mkdir()
+        self.env = {
+            "CARGO_NET_OFFLINE": "true",
+            **kernel._build_env(spec, self.root, self.out),
+            "PATH": tools.path,
+            "RUSTUP_TOOLCHAIN": tools.toolchain,
+            "RUSTUP_AUTO_INSTALL": "0",
+        }
+        self.targets = prepare_rust_targets(self.root)
+        self.broken: dict[str, str] = {}
+        self.binaries: dict[str, Path] = {}
+        self.digests: dict[str, dict[str, str]] = {}
+        self.replayed: set[Path] = set()
+        self.known: set[str] = set()
+        self._next = 0
+
+    def _build(self, target: RustTarget) -> Path | None:
+        if target.key in self.binaries:
+            return self.binaries[target.key]
+        folder = self.root / target.fuzz_dir
+        code, log = run_group(
+            [self.tools.cargo, "fuzz", "build", "--fuzz-dir", str(folder), "--target-dir", str(self.out), target.name],
+            cwd=folder,
+            env=self.env,
+            timeout=900,
+            log_path=self.work_dir / "cargo-fuzz.log",
+        )
+        built = next((p for p in self.out.glob(f"*/release/{target.name}") if p.is_file()), None)
+        if code != 0 or built is None:
+            errors = re.findall(r"^error(?:\[E\d+\])?: .*$", log, re.MULTILINE)
+            reason = " ".join((errors[0] if errors else log).split())[-300:]
+            if "offline" in log or "--offline" in log:
+                reason += " (a crate is not in the local cargo cache, and nothing is downloaded here: run `cargo fetch` for it first)"
+            self.broken[target.key] = reason
+            return None
+        kept = self.work_dir / "rust-bin" / hashlib.sha256(target.key.encode()).hexdigest()[:16] / target.name
+        kept.parent.mkdir(parents=True)
+        shutil.copy2(built, kept)  # two fuzz crates may use the same name
+        self.binaries[target.key] = kept
+        folder_corpus = kept.parent / "corpus"
+        write_corpus(folder_corpus, [b"0", *load_corpus(self.store, f"{self.spec.spec_id}:{target.key}")])
+        (kept.parent / "crashes").mkdir()
+        own = folder / "corpus" / target.name
+        for seed in sorted(p for p in own.iterdir() if p.is_file())[:5000] if own.is_dir() else []:
+            shutil.copyfile(seed, folder_corpus / seed.name)
+        return kept
+
+    def round(self, *, seconds: int, workers: int) -> dict[str, Any]:
+        """Fuzz one target after another. Building is slow and not part of the time asked for."""
+        entry: dict[str, Any] = {"executions": 0, "maxCov": 0, "functions": [], "otherArtifacts": {}, "leads": []}
+        count, batch, looked = max(1, seconds // 10), [], 0
+        while len(batch) < count and looked < len(self.targets):
+            target = self.targets[self._next % len(self.targets)]
+            self._next, looked = self._next + 1, looked + 1
+            if target.key not in self.broken and (binary := self._build(target)) is not None:
+                batch.append((target, binary))
+        for target, binary in batch:
+            self._fuzz(target, binary, max(1, seconds // len(batch)), workers, entry)
+        return entry
+
+    def _fuzz(self, target: RustTarget, binary: Path, share: int, workers: int, entry: dict[str, Any]) -> None:
+        corpus, crashes = binary.parent / "corpus", binary.parent / "crashes"
+        _, log = run_group(
+            [
+                str(binary), str(corpus), f"-artifact_prefix={crashes}/", f"-max_total_time={share}", f"-fork={max(1, workers)}",
+                "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", "-timeout=2", "-use_value_profile=1", "-detect_leaks=0",
+            ],  # fmt: skip
+            cwd=binary.parent,
+            env=fuzz_env(binary.parent),
+            timeout=share + 60,
+            log_path=binary.parent / "fuzz.log",
+        )
+        executions = max(map(int, _EXECS_RE.findall(log)), default=0)
+        entry["executions"] += executions
+        entry["maxCov"] = max([entry["maxCov"], *map(int, _COV_RE.findall(log))])
+        entry["functions"].append(target.tests or target.key)
+        if not executions:
+            self.broken[target.key] = " ".join(log.split())[-300:] or "the target ran no input"
+        save_corpus(self.store, f"{self.spec.spec_id}:{target.key}", corpus, self.digests.setdefault(target.key, {}))
+        new = sorted((p for p in crashes.iterdir() if p not in self.replayed), key=lambda p: (p.stat().st_size, p.name))
+        self.replayed.update(new)
+        replays = 0
+        for artifact in new:
+            kind = artifact.name.partition("-")[0]
+            if kind != "crash" or replays >= _MAX_REPLAYS:
+                entry["otherArtifacts"][kind] = entry["otherArtifacts"].get(kind, 0) + 1
+                continue
+            replays += 1
+            env = {**fuzz_env(binary.parent, symbolize=True), "RUST_BACKTRACE": "1"}
+            _, log = run_group([str(binary), str(artifact)], cwd=self.root, env=env, timeout=30, log_path=binary.parent / "replay.log")
+            message, file_path, line = _classify(log, self.root)
+            if message and (lead := self._lead(target, message, file_path, line, artifact.read_bytes())):
+                entry["leads"].append(lead)
+
+    def _lead(self, target: RustTarget, message: str, file_path: str, line: int, raw: bytes) -> dict[str, Any] | None:
+        what = target.tests or target.name
+        place = f"{file_path}:{line}" if file_path else re.sub(r"\d+", "N", message)
+        kind = message.split(":")[0]
+        node_id = f"LEAD-RUST-{hashlib.sha256(f'{kind}:{place}'.encode()).hexdigest()[:16]}"
+        if node_id in self.known:
+            return None
+        self.known.add(node_id)
+        memory = kind == "AddressSanitizer"
+        overflow = re.search(r"attempt to .* with overflow", message) is not None
+        payload = {
+            "stage": "hunt",
+            "ruleId": "rust-fuzz-memory-fault" if memory else "rust-fuzz-panic",
+            "oracleId": "asan-fault" if memory else "semantic-review",
+            "specId": self.spec.spec_id,
+            "title": f"{what} fails on fuzzed input",
+            "summary": f"{what}: {message}",
+            "filePath": file_path or None,
+            "startLine": line or None,
+            "function": what,
+            "documentedPanic": target.may_panic,
+            "priority": 90 if memory else 40 if target.may_panic or overflow else 70,
+            "nextStep": "reproduce it through the registered target with asan-fault"
+            if memory
+            else "a release build wraps here instead of panicking: check what the wrong value is used for"
+            if overflow
+            else "show who can send this input, then prove the effect: web-dos if it ends a server",
+        }
+        blob = self.store.put_blob(raw)
+        self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
+        return {"leadId": node_id, "summary": payload["summary"], "filePath": file_path, "startLine": line, "inputSha256": blob}

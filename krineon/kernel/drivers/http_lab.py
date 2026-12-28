@@ -365,7 +365,7 @@ def _limit_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], la
     """Send one request N times in sequence and N times at once, and compare what each did to a number.
 
     Every phase gets its own ``{phase}`` value, so that ``setupSteps`` can create a fresh account or
-    coupon. Cookies set by ``setupSteps`` are kept. ``{attempt}`` differs for every request, for servers that want an idempotency key.
+    coupon. Cookies set by ``setupSteps`` are kept, apart for every ``as`` name. ``{attempt}`` differs for every request, for servers that want an idempotency key.
     """
     cfg = _section(plan, "limitCheck", "step", "stateStep")
     if not lab:
@@ -381,11 +381,11 @@ def _limit_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], la
 
     def _phase(together: bool) -> dict[str, Any]:
         known = {**tokens, "{phase}": secrets.token_hex(6)}
-        cookies: dict[str, str] = {}
+        jars: dict[str, dict[str, str]] = {}
 
         def _one(step: dict[str, Any]) -> HttpReply:
             headers = dict(step.get("headers") or {})
-            if cookies:
+            if cookies := jars.get(str(step.get("as") or "")):
                 headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
             return send({**step, "headers": headers, "__tokens__": {**known, "{attempt}": secrets.token_hex(8)}}, "")
 
@@ -399,7 +399,7 @@ def _limit_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], la
             reply = _one(step)
             for name, value in reply.headers:
                 if name.lower() == "set-cookie" and "=" in value:
-                    cookies.update([value.split(";", 1)[0].strip().split("=", 1)])
+                    jars.setdefault(str(step.get("as") or ""), {}).update([value.split(";", 1)[0].strip().split("=", 1)])
             known.update(plan_tokens(capture_from_replies(plan_captures(step), [reply])))
         before = _state()
         if together:
