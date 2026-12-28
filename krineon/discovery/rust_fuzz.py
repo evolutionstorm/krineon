@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -690,7 +691,359 @@ def _manifest(path: Path) -> dict[str, Any]:
         return {}
 
 
-def prepare_rust_targets(root: Path) -> list[RustTarget]:
+_LOOM_HINT_RE = re.compile(r"\b(?:Atomic(?:Bool|Usize|Isize|U8|U16|U32|U64|I8|I16|I32|I64|Ptr)|UnsafeCell|Mutex|RwLock)\b")
+_DERIVE_CLONE_EQ_RE = re.compile(r"#\[derive\([^)]*\bClone\b[^)]*\bPartialEq\b|#\[derive\([^)]*\bPartialEq\b[^)]*\bClone\b")
+
+
+def _rustdoc_type_str(ty: Any) -> str:
+    """Convert a ``cargo rustdoc --output-format json`` type tree into a normalized Rust signature token."""
+    if not isinstance(ty, dict):
+        return ""
+    if "primitive" in ty:
+        return str(ty["primitive"])
+    if "borrowed_ref" in ty and isinstance(ty["borrowed_ref"], dict):
+        br = ty["borrowed_ref"]
+        mut = "mut " if br.get("is_mutable") or br.get("mutable") else ""
+        inner = _rustdoc_type_str(br.get("type"))
+        return f"&{mut}{inner}" if inner else ""
+    if "slice" in ty:
+        inner = _rustdoc_type_str(ty["slice"])
+        return f"[{inner}]" if inner else ""
+    if "resolved_path" in ty and isinstance(ty["resolved_path"], dict):
+        rp = ty["resolved_path"]
+        name = str(rp.get("path") or rp.get("name") or "").split("::")[-1]
+        args = rp.get("args") or {}
+        if isinstance(args, dict) and isinstance(args.get("angle_bracketed"), dict):
+            gargs = [
+                _rustdoc_type_str(a.get("type"))
+                for a in args["angle_bracketed"].get("args") or ()
+                if isinstance(a, dict) and "type" in a
+            ]
+            gargs = [g for g in gargs if g]
+            if gargs:
+                return f"{name}<{','.join(gargs)}>"
+        return name
+    if "generic" in ty:
+        return str(ty["generic"])
+    return ""
+
+
+def parse_rustdoc_json(doc: dict[str, Any], crate_name: str) -> list[tuple[str, str, str, bool]]:
+    """Extract macro-generated functions and builder-pattern chains from parsed rustdoc JSON."""
+    index = doc.get("index")
+    if not isinstance(index, dict):
+        return []
+    out: list[tuple[str, str, str, bool]] = []
+    seen: set[str] = set()
+    # 1. Public free functions (including macro_rules!-generated ones invisible to regex scraping)
+    for item in index.values():
+        if not isinstance(item, dict) or item.get("visibility") != "public":
+            continue
+        inner = item.get("inner")
+        if not isinstance(inner, dict):
+            continue
+        fn_obj = inner.get("function")
+        if isinstance(fn_obj, dict) and item.get("name"):
+            fname = str(item["name"])
+            if _SKIP_RE.search(fname) or fname in seen:
+                continue
+            sig = fn_obj.get("sig") or fn_obj.get("decl") or {}
+            inputs = sig.get("inputs") or []
+            if not inputs:
+                continue
+            arg_types: list[str] = []
+            call_args: list[str] = []
+            has_bytes = False
+            ok = True
+            for i, pair in enumerate(inputs):
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    ok = False
+                    break
+                tstr = _rustdoc_type_str(pair[1]).replace(" ", "")
+                if tstr in _INPUTS:
+                    ft, expr = _INPUTS[tstr]
+                    arg_types.append(ft)
+                    call_args.append(expr.format(f"a{i}"))
+                    has_bytes = True
+                elif tstr in _PLAIN:
+                    arg_types.append(tstr)
+                    call_args.append(f"a{i}")
+                else:
+                    ok = False
+                    break
+            if ok and has_bytes:
+                seen.add(fname)
+                call = f"{crate_name}::{fname}({', '.join(call_args)})"
+                out.append((f"rd_{fname}", _program(call, arg_types), f"{crate_name}::{fname}", False))
+    # 2. Builder-pattern structs: new() -> Self, .with_*(self | &mut self, plain/bytes) -> Self, .build(self)/.parse(&self, &[u8])
+    for item in index.values():
+        if not isinstance(item, dict) or item.get("visibility") != "public":
+            continue
+        inner = item.get("inner")
+        if not isinstance(inner, dict) or "struct" not in inner or not item.get("name"):
+            continue
+        sname = str(item["name"])
+        impl_ids = (inner["struct"] or {}).get("impls") or []
+        ctor_fn: str = ""
+        setters: list[tuple[str, str, bool]] = []  # (name, param_ty, by_value)
+        finishers: list[tuple[str, str]] = []  # (name, input_ty)
+        for iid in impl_ids:
+            imp = index.get(str(iid))
+            if not isinstance(imp, dict):
+                continue
+            imp_inner = (imp.get("inner") or {}).get("impl") or {}
+            if imp_inner.get("trait") is not None:
+                continue
+            for mid in imp_inner.get("items") or ():
+                mitem = index.get(str(mid))
+                if not isinstance(mitem, dict) or mitem.get("visibility") != "public":
+                    continue
+                mfn = (mitem.get("inner") or {}).get("function")
+                mname = str(mitem.get("name") or "")
+                if not isinstance(mfn, dict) or not mname or _SKIP_RE.search(mname):
+                    continue
+                sig = mfn.get("sig") or mfn.get("decl") or {}
+                minputs = sig.get("inputs") or []
+                mret = _rustdoc_type_str(sig.get("output")).replace(" ", "")
+                if not minputs and mret in {"Self", sname}:
+                    ctor_fn = mname
+                elif len(minputs) == 2 and str(minputs[0][0]) == "self":
+                    s_ty = _rustdoc_type_str(minputs[0][1]).replace(" ", "")
+                    p_ty = _rustdoc_type_str(minputs[1][1]).replace(" ", "")
+                    if mret in {"Self", sname, f"&mutSelf", f"&mut{sname}"} and (p_ty in _PLAIN or p_ty in {"&str", "String", "&[u8]"}):
+                        setters.append((mname, p_ty, s_ty in {"Self", sname}))
+                    elif p_ty in {"&[u8]", "&str"}:
+                        finishers.append((mname, p_ty))
+                elif len(minputs) == 1 and str(minputs[0][0]) == "self" and mname in {"build", "finish", "finalize"}:
+                    finishers.append((mname, ""))
+        if ctor_fn and setters and finishers:
+            label = f"rd_{sname}_builder"
+            if label in seen:
+                continue
+            seen.add(label)
+            lines = [
+                "#![no_main]",
+                "use libfuzzer_sys::arbitrary::Unstructured;",
+                "use libfuzzer_sys::fuzz_target;",
+                "fuzz_target!(|data: &[u8]| {",
+                "    let mut u = Unstructured::new(data);",
+                f"    let mut b = {crate_name}::{sname}::{ctor_fn}();",
+            ]
+            for mname, p_ty, by_val in setters[:6]:
+                if p_ty == "&str":
+                    arg_line = 'if let Ok(v) = u.arbitrary::<String>() {'
+                    val_expr = "&v"
+                elif p_ty == "&[u8]":
+                    arg_line = 'if let Ok(v) = u.arbitrary::<Vec<u8>>() {'
+                    val_expr = "&v"
+                else:
+                    arg_line = f'if let Ok(v) = u.arbitrary::<{p_ty}>() {{'
+                    val_expr = "v"
+                if by_val:
+                    lines.append(f"    if u.arbitrary::<bool>().unwrap_or(false) {{ {arg_line} b = b.{mname}({val_expr}); }} }}")
+                else:
+                    lines.append(f"    if u.arbitrary::<bool>().unwrap_or(false) {{ {arg_line} let _ = b.{mname}({val_expr}); }} }}")
+            fin_name, fin_ty = finishers[0]
+            if fin_ty == "&[u8]":
+                lines.append(f"    let rest = u.take_rest(); let _ = b.{fin_name}(rest);")
+            elif fin_ty == "&str":
+                lines.append(f"    if let Ok(s) = std::str::from_utf8(u.take_rest()) {{ let _ = b.{fin_name}(s); }}")
+            else:
+                lines.append(f"    let _ = b.{fin_name}();")
+            lines.append("});\n")
+            out.append((label, "\n".join(lines), f"{crate_name}::{sname}", False))
+    return out
+
+
+def discover_rustdoc_api(
+    crate_dir: Path,
+    crate_name: str,
+    *,
+    cargo: str = "cargo",
+    toolchain: str = "nightly",
+    env: dict[str, str] | None = None,
+    rustdoc_json: Path | None = None,
+) -> list[tuple[str, str, str, bool]]:
+    """Run ``cargo rustdoc --offline -- -Zunstable-options --output-format json`` (or read ``rustdoc_json``) for full API discovery."""
+    json_path = rustdoc_json
+    if json_path is None:
+        if not shutil.which(cargo) or not toolchain:
+            return []
+        fuzz_root = crate_dir / _FUZZ_DIR
+        fuzz_root.mkdir(parents=True, exist_ok=True)
+        target_dir = fuzz_root / "rustdoc-target"
+        run_env = {
+            **(env or dict(os.environ)),
+            "CARGO_NET_OFFLINE": "true",
+            "RUSTUP_TOOLCHAIN": toolchain,
+            "RUSTUP_AUTO_INSTALL": "0",
+        }
+        code, _ = run_group(
+            [
+                cargo,
+                "rustdoc",
+                "--offline",
+                "--lib",
+                "--target-dir",
+                str(target_dir),
+                "--",
+                "-Zunstable-options",
+                "--output-format",
+                "json",
+            ],
+            cwd=crate_dir,
+            env=run_env,
+            timeout=60,
+            log_path=fuzz_root / "rustdoc.log",
+        )
+        if code != 0:
+            return []
+        cand = target_dir / "doc" / f"{crate_name}.json"
+        if not cand.is_file():
+            return []
+        json_path = cand
+    try:
+        doc = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return parse_rustdoc_json(doc, crate_name) if isinstance(doc, dict) else []
+
+
+def _methods_by_type(source: str) -> dict[str, list[tuple[str, str, list[str]]]]:
+    """Index inherent public methods per struct as ``type_name -> [(mode, fn_name, param_types)]``."""
+    text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
+    impls = _spans(text, _IMPL_RE)
+    by_type: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for start, end, block in impls:
+        if block[2] or re.search(r"[A-Z]", block[1] or "") or any(hs < start < he for hs, he in hidden):
+            continue
+        kind = block[3]
+        bucket = by_type.setdefault(kind, [])
+        for match in _FN_RE.finditer(text, start, end):
+            close = _closing(text, match.end() - 1)
+            raw, name = text[match.end() : close], match[2]
+            receiver = re.match(r"\s*(&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:mut\s+)?self\s*(,|$)", raw)
+            rest_raw = raw[receiver.end() :] if receiver else raw
+            types = _types(rest_raw, match[3] or "")
+            if types is None:
+                continue
+            if not receiver:
+                bucket.append(("ctor", name, types))
+            elif receiver[1] and "mut" in receiver[1]:
+                bucket.append(("mut", name, types))
+            elif receiver[1]:
+                bucket.append(("ref", name, types))
+            else:
+                bucket.append(("own", name, types))
+    return by_type
+
+
+def build_loom_model_tests(crate_name: str, source: str, module_path: str) -> list[tuple[str, str]]:
+    """Synthesize bounded ``loom::model`` exhaustive concurrency tests for Rust types using atomics/locks/UnsafeCell."""
+    if not _LOOM_HINT_RE.search(source):
+        return []
+    clean = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    out: list[tuple[str, str]] = []
+    for type_name, methods in _methods_by_type(source).items():
+        if not re.search(rf"\bpub\s+struct\s+{re.escape(type_name)}\b", clean):
+            continue
+        ctors = [m for m in methods if m[0] == "ctor" and not m[2]]
+        shared_ops = [m for m in methods if m[0] == "ref" and not m[2] and not _SKIP_RE.search(m[1])]
+        if not ctors or not shared_ops:
+            continue
+        ctor_name = ctors[0][1]
+        op_a = shared_ops[0][1]
+        op_b = shared_ops[1][1] if len(shared_ops) > 1 else op_a
+        tpath = f"{module_path}::{type_name}"
+        code = (
+            f"// Auto-generated by krineon: bounded loom concurrency model for {tpath}\n"
+            "#![cfg(loom)]\n"
+            "#![allow(unused_imports, unused_must_use, dead_code)]\n"
+            "use loom::sync::Arc;\n"
+            "use loom::thread;\n\n"
+            "#[test]\n"
+            f"fn krineon_loom_{type_name.lower()}() {{\n"
+            "    loom::model(|| {\n"
+            f"        let shared = Arc::new({tpath}::{ctor_name}());\n"
+            "        let s1 = Arc::clone(&shared);\n"
+            "        let s2 = Arc::clone(&shared);\n"
+            f"        let t1 = thread::spawn(move || {{ let _ = s1.{op_a}(); }});\n"
+            f"        let t2 = thread::spawn(move || {{ let _ = s2.{op_b}(); }});\n"
+            "        let _ = t1.join();\n"
+            "        let _ = t2.join();\n"
+            "    });\n"
+            "}\n"
+        )
+        out.append((f"{type_name.lower()}_loom", code))
+    return out
+
+
+def _metamorphic_objects(source: str, module: str) -> list[tuple[str, str, str]]:
+    """Generate Rust streaming-vs-bulk and Clone/Serialize roundtrip metamorphic fuzz targets."""
+    clean = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    out: list[tuple[str, str, str]] = []
+    for type_name, methods in _methods_by_type(source).items():
+        if not re.search(rf"\bpub\s+struct\s+{re.escape(type_name)}\b", clean):
+            continue
+        tpath = f"{module}::{type_name}"
+        ctors = [m for m in methods if m[0] == "ctor" and not m[2]]
+        if not ctors:
+            continue
+        ctor_name = ctors[0][1]
+        # 1. Streaming-vs-Bulk oracle: update/feed/write(&mut self, &[u8]) + finish/finalize/digest(self | &self)
+        feed_m = next((m for m in methods if m[0] == "mut" and re.match(r"^(?:feed|update|write|push|ingest|consume)$", m[1]) and m[2] == ["&[u8]"]), None)
+        fin_m = next((m for m in methods if m[0] in {"ref", "own"} and re.match(r"^(?:finish|finalize|digest|result|value|checksum|hash|sum)$", m[1]) and not m[2]), None)
+        if feed_m and fin_m:
+            prog = (
+                "#![no_main]\n"
+                "use libfuzzer_sys::fuzz_target;\n"
+                "fuzz_target!(|data: &[u8]| {\n"
+                "    if data.is_empty() { return; }\n"
+                "    let step = ((data[0] & 3) as usize) + 1;\n"
+                "    let payload = if data.len() > 1 { &data[1..] } else { data };\n"
+                f"    let mut a = {tpath}::{ctor_name}();\n"
+                f"    let mut b = {tpath}::{ctor_name}();\n"
+                f"    let _ = a.{feed_m[1]}(payload);\n"
+                f"    for chunk in payload.chunks(step) {{ let _ = b.{feed_m[1]}(chunk); }}\n"
+                f"    assert_eq!(a.{fin_m[1]}(), b.{fin_m[1]}(), \"streaming vs bulk divergence on {tpath}\");\n"
+                "});\n"
+            )
+            out.append((f"{type_name}::stream_metamorphic", prog, f"{tpath}::{feed_m[1]}"))
+        # 2. Clone + Serialize/Deserialize roundtrip oracle: apply(clone(s), op) == apply(from_bytes(to_bytes(s)), op)
+        ser_m = next((m for m in methods if m[0] == "ref" and m[1] in {"to_bytes", "encode", "serialize"} and not m[2]), None)
+        deser_m = next((m for m in methods if m[0] == "ctor" and m[1] in {"from_bytes", "decode", "deserialize"} and m[2] == ["&[u8]"]), None)
+        mut_m = next((m for m in methods if m[0] == "mut" and m[2] in ([], ["u8"], ["&[u8]"]) and not _SKIP_RE.search(m[1])), None)
+        if ser_m and deser_m and mut_m and _DERIVE_CLONE_EQ_RE.search(clean):
+            op_call_a = f"a.{mut_m[1]}(payload)" if mut_m[2] == ["&[u8]"] else (f"a.{mut_m[1]}(payload[0])" if mut_m[2] == ["u8"] else f"a.{mut_m[1]}()")
+            op_call_b = op_call_a.replace("a.", "b.", 1)
+            prog = (
+                "#![no_main]\n"
+                "use libfuzzer_sys::fuzz_target;\n"
+                "fuzz_target!(|data: &[u8]| {\n"
+                "    if data.is_empty() { return; }\n"
+                "    let payload = data;\n"
+                f"    let mut s = {tpath}::{ctor_name}();\n"
+                f"    let _ = s.{mut_m[1]}({'payload' if mut_m[2] == ['&[u8]'] else ('payload[0]' if mut_m[2] == ['u8'] else '')});\n"
+                f"    let raw = s.{ser_m[1]}();\n"
+                f"    if let Ok(mut b) = {tpath}::{deser_m[1]}(&raw) {{\n"
+                "        let mut a = s.clone();\n"
+                f"        let _ = {op_call_a};\n"
+                f"        let _ = {op_call_b};\n"
+                f"        assert_eq!(a, b, \"clone vs serialize/deserialize divergence on {tpath}\");\n"
+                "    }\n"
+                "});\n"
+            )
+            out.append((f"{type_name}::serde_metamorphic", prog, f"{tpath}::{ser_m[1]}"))
+    return out
+
+
+def prepare_rust_targets(
+    root: Path,
+    *,
+    rustdoc_tools: RustTools | None = None,
+    rustdoc_json: Path | None = None,
+) -> list[RustTarget]:
     """Find the fuzz crates in ``root`` and write one for each library that has functions to fuzz."""
     found: list[RustTarget] = []
     generated: list[RustTarget] = []
@@ -731,6 +1084,15 @@ def prepare_rust_targets(root: Path) -> list[RustTarget]:
                 )
             ]
             wanted += [(label, program, path, False) for label, program, path in _threaded_objects(source, module)]
+            wanted += [(label, program, path, False) for label, program, path in _metamorphic_objects(source, module)]
+            if module == crate and (rustdoc_json is not None or rustdoc_tools is not None):
+                wanted += discover_rustdoc_api(
+                    folder,
+                    crate,
+                    cargo=rustdoc_tools.cargo if rustdoc_tools else "cargo",
+                    toolchain=rustdoc_tools.toolchain if rustdoc_tools else "",
+                    rustdoc_json=rustdoc_json,
+                )
             for label, program, tested, may_panic in wanted:
                 if names is not None and re.split(r"::|_(?:from_str|try_from)$", label)[0] not in names:
                     continue
@@ -983,7 +1345,7 @@ class RustHunt:
             "RUSTUP_TOOLCHAIN": tools.toolchain,
             "RUSTUP_AUTO_INSTALL": "0",
         }
-        self.targets = prepare_rust_targets(self.root)
+        self.targets = prepare_rust_targets(self.root, rustdoc_tools=tools if tools.path else None)
         self.broken: dict[str, str] = {}
         self.binaries: dict[str, Path] = {}
         self.sanitizers: dict[str, str] = {}
@@ -993,7 +1355,74 @@ class RustHunt:
         self.costly = CostlyInputs(store, spec.spec_id)
         self._next = 0
         self._miri_ran = False
+        self._loom_ran = False
         self._miri_replayed_targets: set[str] = set()
+
+    def run_loom_pass(self, *, timeout: int = 90) -> list[dict[str, Any]]:
+        """Synthesize and execute bounded ``loom::model`` concurrency tests when ``loom`` is in crate dev-deps."""
+        if self._loom_ran:
+            return []
+        self._loom_ran = True
+        leads: list[dict[str, Any]] = []
+        for manifest in sorted(self.root.rglob("Cargo.toml")):
+            folder = manifest.parent
+            rel = folder.relative_to(self.root)
+            if manifest.is_symlink() or {"target", "vendor", _FUZZ_DIR} & set(rel.parts):
+                continue
+            mdata = _manifest(manifest)
+            dev_deps = mdata.get("dev-dependencies") or {}
+            deps = mdata.get("dependencies") or {}
+            if "loom" not in dev_deps and "loom" not in deps:
+                continue
+            pkg = mdata.get("package") or {}
+            lib = mdata.get("lib") or {}
+            crate_name = str(lib.get("name") or str(pkg.get("name") or "").replace("-", "_"))
+            entry = folder / str(lib.get("path") or "src/lib.rs")
+            if not crate_name or not entry.is_file():
+                continue
+            loom_tests: list[tuple[str, str]] = []
+            for file, module, _ in _modules(entry, crate_name):
+                loom_tests.extend(build_loom_model_tests(crate_name, file.read_text(encoding="utf-8", errors="replace"), module))
+            if not loom_tests:
+                continue
+            tests_dir = folder / "tests"
+            created_dir = not tests_dir.exists()
+            tests_dir.mkdir(exist_ok=True)
+            for tname, code in loom_tests[:4]:
+                tf = tests_dir / f"krineon_{tname}.rs"
+                try:
+                    tf.write_text(code, encoding="utf-8")
+                    rc, log = run_group(
+                        [self.tools.cargo, "test", "--offline", "--test", f"krineon_{tname}", "--target-dir", str(self.out / "loom")],
+                        cwd=folder,
+                        env={**self.env, "RUSTFLAGS": f"{self.env.get('RUSTFLAGS', '')} --cfg loom".strip()},
+                        timeout=timeout,
+                        log_path=self.work_dir / f"loom-{tname}.log",
+                    )
+                    if rc != 0 and ("panicked at" in log or "FAILED" in log):
+                        node_id = f"LEAD-LOOM-{hashlib.sha256(f'{crate_name}:{tname}'.encode()).hexdigest()[:16]}"
+                        if node_id not in self.known:
+                            self.known.add(node_id)
+                            payload = {
+                                "stage": "hunt",
+                                "ruleId": "rust-loom-concurrency-bug",
+                                "oracleId": "asan-fault",
+                                "specId": self.spec.spec_id,
+                                "title": f"Loom exhaustive interleaving failed on {crate_name}::{tname}",
+                                "summary": " ".join(log.splitlines()[-8:])[:300],
+                                "priority": 94,
+                            }
+                            blob = self.store.put_blob(log[-8192:].encode("utf-8", "replace"))
+                            self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
+                            leads.append({"leadId": node_id, "summary": payload["summary"]})
+                finally:
+                    tf.unlink(missing_ok=True)
+            if created_dir:
+                try:
+                    tests_dir.rmdir()
+                except OSError:
+                    pass
+        return leads
 
     def run_miri_corpus_replay(self, target: RustTarget, corpus_dir: Path, *, timeout: int = 90) -> list[dict[str, Any]]:
         """Replay discovered cargo-fuzz corpus frontier seeds directly under ``cargo miri test``."""
@@ -1177,6 +1606,8 @@ class RustHunt:
         entry: dict[str, Any] = {"executions": 0, "maxCov": 0, "functions": [], "otherArtifacts": {}, "leads": [], "verdicts": []}
         if not self._miri_ran:
             entry["leads"] += self.run_miri_pass(timeout=min(120, max(30, seconds * 2)))
+        if not self._loom_ran:
+            entry["leads"] += self.run_loom_pass(timeout=min(90, max(20, seconds * 2)))
         count, batch, looked = max(1, seconds // 10), [], 0
         while len(batch) < count and looked < len(self.targets):
             target = self.targets[self._next % len(self.targets)]

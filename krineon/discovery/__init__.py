@@ -17,6 +17,12 @@ from krineon.discovery.artifacts import (
     restore_sources,
 )
 from krineon.discovery.interfaces import inventory_interfaces, write_interface_inventory
+from krineon.discovery.checksum_fuzz import (
+    build_checksum_transparent_fuzzer,
+    detect_integrity_gates,
+    probe_checksum_sensitivity,
+    repair_witness_checksums,
+)
 from krineon.discovery.cleanroom import (
     CLEANROOM_EXCLUDED_DIRS,
     CLEANROOM_EXCLUDED_FILE_RE,
@@ -44,6 +50,8 @@ from krineon.discovery.compose import (
     TOOL_AUTHORITY_CAPABILITIES,
     run_composition_analysis,
 )
+from krineon.discovery.dag_solver import solve_and_promote_dag
+from krineon.discovery.dto_schema import extract_dto_schemas, sample_from_dto
 from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.hydrate import (
     SUPPORTED_ECOSYSTEMS,
@@ -58,6 +66,8 @@ from krineon.discovery.flows import explore_flow, synthesize_flows
 from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential, run_pipeline_differential
 from krineon.discovery.variants import run_variants
 from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
+from krineon.discovery.topology import RunningTopology, boot_topology, probe_topology_consistency
+from krineon.discovery.traffic_tap import LoopbackTrafficTap, RecordedExchange, harvest_flows_from_tests, lift_trace_to_flows
 from krineon.discovery.websocket import (
     H2_CLIENT_PREFACE,
     WebSocketDiscoveryError,

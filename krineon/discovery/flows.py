@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from krineon.discovery.cleanroom import is_cleanroom_excluded
+from krineon.discovery.dto_schema import extract_dto_schemas, match_route_dto
 from krineon.discovery.semantic import _record_lead
 from krineon.kernel import ExecutionRequest, KernelError, ProofKernel, TargetKind
 from krineon.kernel.captures import capture_from_replies, plan_captures, plan_tokens
@@ -303,9 +304,15 @@ def _extract_openapi_routes(path: Path) -> tuple[list[tuple[str, str, dict[str, 
     return routes, uses_bearer
 
 
-def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str, Any]]:
-    """Synthesize candidate multi-step HTTP flows automatically from OpenAPI specs or source routes."""
+def synthesize_flows(
+    source_root: Path,
+    *,
+    max_flows: int = 8,
+    harvested_flows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Synthesize candidate multi-step HTTP flows automatically from harvested tests, OpenAPI specs, AST DTO schemas, or routes."""
     root = source_root.expanduser().resolve()
+    dto_schemas = extract_dto_schemas(root)
     routes: list[tuple[str, str, str, dict[str, Any] | None]] = []  # (method, path, origin, sample_body)
     seen_routes: set[tuple[str, str]] = set()
     uses_bearer = False
@@ -339,13 +346,16 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
             uses_bearer = True
         for pat in (_EXPRESS_ROUTE_RE, _PY_ROUTE_RE, _SPRING_ROUTE_RE):
             for match in pat.finditer(text):
-                _add_route(match.group(1), match.group(2), rel)
+                dto_sample = match_route_dto(text, match.start(), dto_schemas) if match.group(1).upper() in {"POST", "PUT", "PATCH"} else None
+                _add_route(match.group(1), match.group(2), rel, dto_sample)
         for match in _PY_FLASK_ROUTE_RE.finditer(text):
+            dto_sample = match_route_dto(text, match.start(), dto_schemas)
             for meth in re.findall(r"GET|POST|PUT|PATCH|DELETE", match.group(2), re.IGNORECASE):
-                _add_route(meth, match.group(1), rel)
+                _add_route(meth, match.group(1), rel, dto_sample if meth.upper() in {"POST", "PUT", "PATCH"} else None)
         for match in _GO_ROUTE_RE.finditer(text):
             meth = match.group(1) or ("POST" if "POST" in match.group(0) else "GET")
-            _add_route(meth, match.group(2), rel)
+            dto_sample = match_route_dto(text, match.start(), dto_schemas) if meth.upper() in {"POST", "PUT", "PATCH"} else None
+            _add_route(meth, match.group(2), rel, dto_sample)
 
     auth_entry = next(((m, p, sample) for m, p, _, sample in routes if m == "POST" and _AUTH_PATH_RE.search(p)), None)
     auth_route = (auth_entry[0], auth_entry[1]) if auth_entry else None
@@ -364,7 +374,7 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
         base = re.sub(r"/\{[^}]+\}.*$", "", p) or p
         groups[base].append((m, p, origin, sample))
 
-    flows: list[dict[str, Any]] = []
+    flows: list[dict[str, Any]] = list(harvested_flows or [])[:max_flows]
     for base, items in sorted(groups.items()):
         if len(flows) >= max_flows:
             break
@@ -1260,16 +1270,44 @@ def explore_flow(
         return {"interferenceCheck": {"setupSteps": setup_steps, "concurrentSteps": conc_steps, "observeSteps": obs_steps}}
 
     def _finding(
-        rule: str, key: str, summary: str, plan: list[Any], sequence: list[str], priority: int, changes: list[str] | None = None
+        rule: str,
+        key: str,
+        summary: str,
+        plan: list[Any],
+        sequence: list[str],
+        priority: int,
+        changes: list[str] | None = None,
+        *,
+        oracle_id: str | None = None,
+        witness: dict[str, Any] | None = None,
     ) -> None:
         item: dict[str, Any] = {"ruleId": rule, "summary": summary, "sequence": sequence}
         if changes:
             item["changedValues"] = changes[:10]
             item["summary"] += f", but other values change ({changes[0]})"
             priority -= 10
+        if oracle_id:
+            item["oracleId"] = oracle_id
+        if witness is not None:
+            item["witness"] = witness
         payload = {**item, "specId": spec_id, "priority": priority}
-        blob = json.dumps({"steps": plan}, sort_keys=True).encode("utf-8")
+        blob = json.dumps(witness if witness is not None else {"steps": plan}, sort_keys=True).encode("utf-8")
         findings.append({**item, "nodeId": _record_lead(store, rule, f"{spec_id}:{key}", payload, blob)})
+
+    def _attach_witness(oracle_id: str, witness: dict[str, Any]) -> None:
+        """Persist verifiable oracleId + witness onto BOTH the returned finding and its DAG LEAD-* node."""
+        if not findings:
+            return
+        findings[-1].update(oracleId=oracle_id, witness=witness)
+        node_id = str(findings[-1].get("nodeId") or "")
+        if node_id:
+            row = store.conn.execute("SELECT fingerprint, payload_json FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            if row is not None:
+                fp, raw_p = str(row[0]), json.loads(str(row[1]))
+                raw_p["oracleId"] = oracle_id
+                raw_p["witness"] = witness
+                blob_sha = store.put_blob(json.dumps(witness, sort_keys=True).encode("utf-8"))
+                store.upsert_node(node_id, "lead", fingerprint=fp, payload=raw_p, blob_sha256=blob_sha)
 
     def _ordered(rule: str, key: str, summary: str, order: tuple[int, ...], priority: int) -> None:
         changes = happy[goal].changes(results[order][-1], volatile[goal])
@@ -1304,7 +1342,7 @@ def explore_flow(
             _finding("step-races", f"race:{names[i]}", summary, plan, [*names[:i], f"{names[i]} x{size} together"], 85)
             witness = _limit_witness(i)
             if witness is not None:
-                findings[-1].update(oracleId="web-limit-bypass", witness=witness)
+                _attach_witness("web-limit-bypass", witness)
     for group, overlap, wrong in interfering:
         what = f"{len(group)} times {names[group[0]]}" if len(set(group)) == 1 else " and ".join(names[i] for i in group)
         summary = f"{what} at the same moment give a result that no order of them gives ({wrong[0]})"
@@ -1313,7 +1351,7 @@ def explore_flow(
         _finding("steps-interfere", f"overlap:{what}", summary, plan, sequence, 80)
         findings[-1]["differences"] = wrong[:10]
         if (iw := _interference_witness(group, overlap)) is not None:
-            findings[-1].update(oracleId="web-interference", witness=iw)
+            _attach_witness("web-interference", iw)
     for i, who, mark in leaks:
         whose = "another visitor" if "same moment" in who else "the visitor before them"
         summary = f"{who} receives data of {whose} from {names[i]}"
@@ -1321,21 +1359,21 @@ def explore_flow(
         _finding("visitor-data-leak", f"leak:{names[i]}:{who}", summary, [*steps[: len(listed)], steps[i]], sequence, 85)
         findings[-1]["leakedValue"] = mark
         if (lw := _leak_witness(i, who)) is not None:
-            findings[-1].update(oracleId="web-state-leak", witness=lw)
+            _attach_witness("web-state-leak", lw)
     for i, who, secret in borrowed:
         summary = f"{who} can read {names[i]} with the ID that another visitor was given"
         summary += ", which is long and random: check whether knowing it is meant to be enough" if secret else ""
         sequence = [*names[: len(listed)], f"{names[i]} by {who}"]
         _finding("foreign-object-read", f"object:{names[i]}:{who}", summary, [*steps[: len(listed)], steps[i]], sequence, 55 if secret else 85)
         if (lw := _leak_witness(i, who)) is not None:
-            findings[-1].update(oracleId="web-state-leak", witness=lw)
+            _attach_witness("web-state-leak", lw)
     for i, who, secret in borrowed_writes:
         summary = f"{who} can write to {names[i]} with the ID that another visitor was given"
         summary += ", which is long and random: check whether knowing it is meant to be enough" if secret else ""
         sequence = [*names[: len(listed)], f"{names[i]} by {who}"]
         _finding("foreign-object-write", f"object-write:{names[i]}:{who}", summary, [*steps[: len(listed)], steps[i]], sequence, 60 if secret else 90)
         if (lw := _leak_witness(i, who, write_mode=True)) is not None:
-            findings[-1].update(oracleId="web-state-leak", witness=lw)
+            _attach_witness("web-state-leak", lw)
     for i, detail in concurrent_corrupt:
         summary = f"concurrent visitors corrupt {names[i]} ({detail[0]}) without echoing another visitor's token"
         _finding("concurrent-visitor-corruption", f"corrupt:{names[i]}", summary, list(steps[: len(listed)]), list(names[: len(listed)]), 85)
@@ -1369,24 +1407,24 @@ def explore_flow(
             att_so = [c_clean]
         else:
             att_so = [_clean_step(k) for k in sorted(login_steps)] + [c_clean]
-        findings[-1].update(
-            oracleId="web-state-leak",
-            witness={"leakCheck": {"victimSteps": victim_so, "attackerSteps": att_so, "concurrent": False}},
+        _attach_witness(
+            "web-state-leak",
+            {"leakCheck": {"victimSteps": victim_so, "attackerSteps": att_so, "concurrent": False}},
         )
     for inv_name, detail, diffs, iw in invariant_violations:
         summary = f"state invariant '{inv_name}' violated under concurrency ({detail})"
         _finding("invariant-violated", f"inv:{inv_name}", summary, list(steps[: len(listed)]), list(names[: len(listed)]), 90)
         findings[-1]["differences"] = diffs
         if iw is not None:
-            findings[-1].update(oracleId="web-interference", witness=iw)
+            _attach_witness("web-interference", iw)
     for label, seq, detail in lifecycle_bypasses:
         summary = f"non-monotonic lifecycle bypass ({label}): {detail[0]}"
         _finding("lifecycle-bypass", f"lc:{label}", summary, [steps[i] for i in seq], [names[i] for i in seq], 85)
         findings[-1]["differences"] = detail[:10]
         if len(seq) >= 3:
-            findings[-1].update(
-                oracleId="web-interference",
-                witness={
+            _attach_witness(
+                "web-interference",
+                {
                     "interferenceCheck": {
                         "mode": "lifecycle",
                         "setupSteps": [_clean_step(idx) for idx in full[:-1]],
@@ -1400,9 +1438,9 @@ def explore_flow(
         _finding("metamorphic-state-drift", f"drift:{label}", summary, [steps[i] for i in seq], [names[i] for i in seq], 88)
         findings[-1]["differences"] = drifts[:10]
         if len(seq) >= 2:
-            findings[-1].update(
-                oracleId="web-interference",
-                witness={
+            _attach_witness(
+                "web-interference",
+                {
                     "interferenceCheck": {
                         "mode": "drift",
                         "baselineSteps": [_clean_step(idx) for idx in full[:-1]],

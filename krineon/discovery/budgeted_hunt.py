@@ -37,9 +37,16 @@ from pathlib import Path
 from typing import Any
 
 from krineon.discovery.afl import CRASH_PREFIX, MIN_SECONDS, AflBuild, afl_replay, afl_round, build_afl, triage_afl_crash
+from krineon.discovery.checksum_fuzz import (
+    build_checksum_transparent_fuzzer,
+    detect_integrity_gates,
+    probe_checksum_sensitivity,
+    repair_witness_checksums,
+)
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
 from krineon.discovery.costly import CostlyInputs, libfuzzer_replay, memory_pass
+from krineon.discovery.dag_solver import solve_and_promote_dag
 from krineon.discovery.fuzz_build import (
     MAX_INPUT_BYTES,
     CrashSignature,
@@ -174,6 +181,8 @@ class _TargetState:
     fork_isolate: bool = False
     prefer_afl: bool = False
     frontier_exported: bool = False
+    checksum_fuzz: FuzzBuild = field(default_factory=FuzzBuild)
+    checksum_tried: bool = False
 
     @property
     def corpus_dir(self) -> Path:
@@ -1230,6 +1239,69 @@ def _run_targetspec_mutation_round(
     return tried, [], ""
 
 
+def _checksum_transparent_pass(
+    state: _TargetState,
+    kernel: ProofKernel,
+    oracle_id: OracleId,
+    *,
+    seconds: int = 4,
+    max_len: int | None = None,
+) -> tuple[list[tuple[bytes, str]], list[bytes]]:
+    """Run checksum-relaxed exploration on a temp source copy, then repair checksums for the unmodified target."""
+    if state.checksum_tried or state.spec.kind != TargetKind.GIT_BUILD or state.fuzz.binary is None:
+        return [], []
+    src_root = Path(state.spec.source_uri)
+    gates = detect_integrity_gates(src_root)
+    if not gates:
+        seeds = sorted((p for p in state.corpus_dir.iterdir() if p.is_file()), key=lambda p: p.stat().st_size)
+        if not seeds or not probe_checksum_sensitivity(state.fuzz.binary, seeds[0].read_bytes(), state.work_dir):
+            state.checksum_tried = True
+            return [], []
+    state.checksum_tried = True
+    fb, patched = build_checksum_transparent_fuzzer(state.spec, kernel, oracle_id, state.work_dir)
+    if fb.binary is None or patched == 0:
+        return [], []
+    state.checksum_fuzz = fb
+    cs_crashes = state.work_dir / "checksum-crashes"
+    cs_crashes.mkdir(exist_ok=True)
+    cap = max_len or max(4096, *(p.stat().st_size for p in state.corpus_dir.iterdir() if p.is_file()), default=4096)
+    env = fuzz_env(state.work_dir, fork_isolate=state.fork_isolate)
+    cmd = [
+        str(fb.binary),
+        str(state.corpus_dir),
+        f"-artifact_prefix={cs_crashes}/",
+        f"-max_total_time={max(2, min(8, seconds))}",
+        f"-max_len={min(cap, MAX_INPUT_BYTES)}",
+        "-ignore_crashes=1",
+        "-ignore_timeouts=1",
+        "-ignore_ooms=1",
+        "-timeout=2",
+        "-use_value_profile=1",
+        "-detect_leaks=0",
+    ]
+    run_group(cmd, cwd=state.work_dir, env=env, timeout=max(10, seconds + 15), log_path=state.work_dir / "checksum-fuzz.log")
+
+    repaired_witnesses: list[tuple[bytes, str]] = []
+    repaired_seeds: list[bytes] = []
+    replay_dir = state.work_dir / "checksum-replay"
+    replay_dir.mkdir(exist_ok=True)
+    for artifact in sorted(cs_crashes.iterdir()):
+        if not artifact.is_file() or not artifact.name.startswith("crash-"):
+            continue
+        raw = artifact.read_bytes()
+        for idx, cand in enumerate(repair_witness_checksums(raw)):
+            cand_file = replay_dir / f"{artifact.name}.{idx}"
+            cand_file.write_bytes(cand)
+            sig = triage_crash(state.fuzz.binary, cand_file, oracle_id, state.work_dir, fork_isolate=state.fork_isolate)
+            if sig is not None:
+                if sig.key not in state.signatures:
+                    state.signatures.add(sig.key)
+                    repaired_witnesses.append((cand, sig.key))
+                repaired_seeds.append(cand)
+                break
+    return repaired_witnesses, repaired_seeds
+
+
 def run_budgeted_hunt(
     store: CampaignStore,
     kernel: ProofKernel,
@@ -1242,6 +1314,7 @@ def run_budgeted_hunt(
     max_len: int | None = None,
     workers: int = 1,
     engine: str = "auto",
+    auto_solve: bool = True,
 ) -> dict[str, Any]:
     """Run continuous budgeted compiler-native fuzzing across targets with plateau rotation."""
     if engine not in {"auto", "libfuzzer", "afl"}:
@@ -1343,6 +1416,18 @@ def run_budgeted_hunt(
                     save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)
                     corpus_digests.update(state.corpus_digests.values())
                     entry["concolicSeedsAdded"] = len(solved_seeds)
+                if not witnesses and state.fuzz.binary is not None and not state.checksum_tried:
+                    cs_wits, cs_seeds = _checksum_transparent_pass(
+                        state, kernel, oracle_id, seconds=max(2, min(6, int(share))), max_len=max_len
+                    )
+                    if cs_seeds:
+                        write_corpus(state.corpus_dir, cs_seeds)
+                        save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)
+                        corpus_digests.update(state.corpus_digests.values())
+                        entry["checksumRepairedSeeds"] = len(cs_seeds)
+                    if cs_wits:
+                        witnesses.extend(cs_wits)
+                        entry["checksumRepairedWitnesses"] = len(cs_wits)
 
             # Persist candidate witnesses in CAS and submit directly to ProofKernel
             round_confirmed = 0
@@ -1426,6 +1511,24 @@ def run_budgeted_hunt(
         if state.pending:
             _warn(f"{spec_id}: {len(state.pending)} distinct crashes were not verified, run more rounds")
 
+    dag_solver_result: dict[str, Any] | None = None
+    if auto_solve:
+        src_hint: Path | None = None
+        if len(spec_ids) == 1 and spec_ids[0] in states and states[spec_ids[0]].spec.kind == TargetKind.GIT_BUILD:
+            cand_src = Path(states[spec_ids[0]].spec.source_uri)
+            if cand_src.is_dir():
+                src_hint = cand_src
+        dag_solver_result = solve_and_promote_dag(
+            store,
+            kernel,
+            source_root=src_hint,
+            require_sandbox=bool(require_sandbox),
+        )
+        for v in dag_solver_result.get("promotedVerdicts") or ():
+            confirmed_verdicts.append(v)
+        for v in dag_solver_result.get("cpgBridgedVerdicts") or ():
+            confirmed_verdicts.append(v)
+
     return {
         "stage": "hunt",
         "backends": probe_compiler_backends(),
@@ -1436,6 +1539,7 @@ def run_budgeted_hunt(
         "confirmedVerdicts": confirmed_verdicts,
         "leads": list(leads.values()),
         "coverageFrontier": frontier_blockers,
+        "dagSolver": dag_solver_result,
         "leadFilesUsed": {sid: st.lead_files[:20] for sid, st in states.items() if st.lead_files},
         "degraded": bool(warnings),
         "warnings": warnings,

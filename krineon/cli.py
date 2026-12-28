@@ -25,6 +25,7 @@ from krineon.discovery import (
     explore_flow,
     finish_campaign,
     generate_library_targets,
+    harvest_flows_from_tests,
     ingest_artifact,
     write_interface_inventory,
     hydrate_dependencies,
@@ -34,6 +35,7 @@ from krineon.discovery import (
     load_hydrated_build_env,
     mine_invariants,
     probe_protocol_differentials,
+    probe_topology_consistency,
     prune_campaign,
     run_blindspot_audit,
     run_budgeted_hunt,
@@ -44,6 +46,7 @@ from krineon.discovery import (
     run_prepass,
     run_repair_bundle,
     seed_ledger,
+    solve_and_promote_dag,
     synthesize_flows,
     verify_isolated_checkout,
 )
@@ -561,6 +564,7 @@ def _cmd_harness(args: argparse.Namespace) -> int:
         sanitizer=args.sanitizer,
         fault_inject=bool(args.fault_inject),
         threaded=bool(getattr(args, "threaded", False)),
+        sched_fuzz=bool(getattr(args, "sched_fuzz", False)),
     )
     with CampaignStore(campaign) as store:
         for item in result["registered"]:
@@ -646,10 +650,23 @@ def _cmd_explore_flow(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     kernel = ProofKernel(_kernel_state_dir(args, campaign))
     with CampaignStore(campaign) as store:
-        if getattr(args, "auto", False):
+        if getattr(args, "auto", False) or getattr(args, "harvest_tests", False):
             if not args.source:
-                raise ValueError("explore-flow --auto requires --source")
-            candidates = synthesize_flows(args.source, max_flows=int(args.max_flows))
+                raise ValueError("explore-flow --auto/--harvest-tests requires --source")
+            harvested_flows: list[dict[str, Any]] = []
+            harvest_info: dict[str, Any] | None = None
+            if getattr(args, "harvest_tests", False):
+                spec = kernel.registry.get(args.spec_id)
+                if spec.test_command:
+                    harvest_info = harvest_flows_from_tests(
+                        args.source, spec.test_command, server_spec=spec, kernel=kernel
+                    )
+                    harvested_flows = list(harvest_info.get("flows") or [])
+            candidates = synthesize_flows(
+                args.source,
+                max_flows=int(args.max_flows),
+                harvested_flows=harvested_flows or None,
+            )
             runs: list[dict[str, Any]] = []
             findings: list[dict[str, Any]] = []
             for flow_doc in candidates:
@@ -663,6 +680,7 @@ def _cmd_explore_flow(args: argparse.Namespace) -> int:
                 "stage": "explore-flow",
                 "specId": args.spec_id,
                 "autoSynthesized": len(candidates),
+                **({"harvest": harvest_info} if harvest_info is not None else {}),
                 "runs": runs,
                 "findings": findings,
             }
@@ -671,6 +689,32 @@ def _cmd_explore_flow(args: argparse.Namespace) -> int:
                 raise ValueError("explore-flow requires --flow (or --auto --source)")
             flow = json.loads(args.flow.read_text(encoding="utf-8"))
             result = explore_flow(store, kernel, args.spec_id, flow, max_variants=args.max_variants)
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_solve(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    kernel = ProofKernel(_kernel_state_dir(args, campaign))
+    with CampaignStore(campaign) as store:
+        result = solve_and_promote_dag(
+            store,
+            kernel,
+            source_root=Path(args.source).expanduser().resolve() if args.source else None,
+            max_promotions=int(args.max_promotions),
+            max_chains=int(args.max_chains),
+            repetitions=int(args.repetitions),
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_topology(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    kernel = ProofKernel(_kernel_state_dir(args, campaign))
+    topo_doc = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    with CampaignStore(campaign) as store:
+        result = probe_topology_consistency(store, kernel, topo_doc)
     _emit(result, compact=args.compact)
     return 0
 
@@ -1285,6 +1329,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined", "memory", "thread"])
     p_har.add_argument("--fault-inject", action="store_true", help="also emit deterministic allocation-failure (-fault) targets")
     p_har.add_argument("--threaded", action="store_true", help="also emit 2-thread TSan barrier concurrency harnesses")
+    p_har.add_argument("--sched-fuzz", action="store_true", help="also emit input-steered KRINEON_SCHED_FUZZ preemption TSan harnesses")
     p_har.add_argument("--state-dir", type=Path)
     p_har.set_defaults(func=_cmd_harness)
 
@@ -1320,12 +1365,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_flow = sub.add_parser("explore-flow", help="find HTTP flow steps the server does not enforce")
     p_flow.add_argument("--spec-id", required=True)
     p_flow.add_argument("--flow", type=Path)
-    p_flow.add_argument("--auto", action="store_true", help="synthesize candidate flows automatically from --source")
-    p_flow.add_argument("--source", type=Path, help="source directory or OpenAPI root for --auto flow synthesis")
+    p_flow.add_argument("--auto", action="store_true", help="synthesize candidate flows automatically from --source (OpenAPI + AST DTO schemas)")
+    p_flow.add_argument("--harvest-tests", action="store_true", help="tap loopback HTTP traffic while running pinned test_command and lift to flows")
+    p_flow.add_argument("--source", type=Path, help="source directory or OpenAPI root for --auto/--harvest-tests flow synthesis")
     p_flow.add_argument("--max-flows", type=int, default=4)
     p_flow.add_argument("--max-variants", type=int, default=96)
     p_flow.add_argument("--state-dir", type=Path)
     p_flow.set_defaults(func=_cmd_explore_flow)
+
+    p_slv = sub.add_parser("solve", help="autonomously promote verifiable leads to primitives and verify synthesized chains")
+    p_slv.add_argument("--source", type=Path, help="optional source root for CPG route bridging")
+    p_slv.add_argument("--max-promotions", type=int, default=12)
+    p_slv.add_argument("--max-chains", type=int, default=6)
+    p_slv.add_argument("--repetitions", type=int, default=2)
+    p_slv.add_argument("--state-dir", type=Path)
+    p_slv.set_defaults(func=_cmd_solve)
+
+    p_top = sub.add_parser("topology", help="boot a multi-service stateful topology (app+cache+queue+worker+db) and run cross-store consistency probes")
+    p_top.add_argument("--config", required=True, type=Path, help="JSON topology config (services + checks)")
+    p_top.add_argument("--state-dir", type=Path)
+    p_top.set_defaults(func=_cmd_topology)
 
     p_rep = sub.add_parser("repair", help="verify patch via ProofKernel, sweep sibling sites, and export SARIF/Markdown")
     p_rep.add_argument("--spec-id", required=True)

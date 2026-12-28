@@ -95,6 +95,13 @@ class CFunction:
 
 
 @dataclass(frozen=True)
+class CRecord:
+    name: str
+    tag: str  # "struct"
+    fields: tuple[tuple[str, str], ...]  # (type, field_name)
+
+
+@dataclass(frozen=True)
 class CppMethod:
     name: str
     returns: str
@@ -121,17 +128,19 @@ class Harness:
 
 
 class _Api:
-    """Function declarations of one header plus typedefs and C++ classes needed to understand them."""
+    """Function declarations of one header plus typedefs, C records, and C++ classes needed to understand them."""
 
     def __init__(
         self,
         functions: dict[str, CFunction],
         typedefs: dict[str, str],
         cpp_classes: dict[str, CppClass] | None = None,
+        records: dict[str, CRecord] | None = None,
     ) -> None:
         self.functions = functions
         self.typedefs = typedefs
         self.cpp_classes = cpp_classes or {}
+        self.records = records or {}
 
     def resolve(self, ctype: str) -> str:
         """Expand typedefs, keeping const and pointers."""
@@ -142,17 +151,92 @@ class _Api:
             ctype = f"{match.group(1) or ''}{self.typedefs[match.group(2)]}{match.group(3)}"
         return re.sub(r"\b(const) \1\b", r"\1", ctype)
 
+    def record_of(self, ctype: str) -> tuple[CRecord, bool] | None:
+        """Return ``(CRecord, is_pointer)`` when ``ctype`` names a known complete C struct (by value or pointer)."""
+        raw = self.resolve(ctype).removeprefix("const ").strip()
+        is_ptr = raw.endswith("*") and not raw.endswith("**")
+        base = raw[:-1].strip() if is_ptr else raw
+        base = base.removeprefix("const ").strip()
+        plain = re.sub(r"^struct\s+", "", base).strip()
+        rec = self.records.get(base) or self.records.get(plain) or self.records.get(f"struct {plain}")
+        if rec is None:
+            orig = ctype.removeprefix("const ").strip()
+            orig_ptr = orig.endswith("*") and not orig.endswith("**")
+            orig_base = (orig[:-1].strip() if orig_ptr else orig).removeprefix("const ").strip()
+            orig_plain = re.sub(r"^struct\s+", "", orig_base).strip()
+            rec = self.records.get(orig_base) or self.records.get(orig_plain)
+            if rec is not None:
+                return rec, orig_ptr
+            return None
+        return rec, is_ptr
+
+    def can_synth_record(self, ctype: str, depth: int = 0) -> bool:
+        if depth > 2:
+            return False
+        found = self.record_of(ctype)
+        if found is None:
+            return False
+        rec, _ = found
+        if not rec.fields or len(rec.fields) > 24:
+            return False
+        for fty, _ in rec.fields:
+            fres = self.resolve(fty)
+            if self.is_int(fty) or fres in {"const char *", "void *", "const void *"}:
+                continue
+            if _callback_sig(self, fty) is not None or _vtable_fn_kind(self, fty) is not None:
+                continue
+            if self.can_synth_record(fty, depth + 1):
+                continue
+            return False
+        return True
+
     def constructor(self, handle: str) -> CFunction | None:
-        """A function returning ``handle`` from integers and optional strings only; fewest parameters first."""
+        """A function returning ``handle`` from integers, optional strings, or synthesizable config/vtable structs."""
         makers = [
             f
             for f in self.functions.values()
             if f.returns == handle
             and not f.variadic
             and not _RESOURCE_FN_RE.search(f.name)
-            and all(self.is_int(t) or self.resolve(t) == "const char *" for t, _ in f.params)
+            and all(
+                self.is_int(t) or self.resolve(t) == "const char *" or self.can_synth_record(t)
+                for t, _ in f.params
+            )
         ]
-        return min(makers, key=lambda f: (sum(not self.is_int(t) for t, _ in f.params), len(f.params)), default=None)
+        return min(
+            makers,
+            key=lambda f: (
+                sum(self.can_synth_record(t) for t, _ in f.params),
+                sum(not self.is_int(t) for t, _ in f.params),
+                len(f.params),
+            ),
+            default=None,
+        )
+
+    def handle_chains(self, root: str, *, max_depth: int = 5) -> list[list[tuple[str, list[tuple[CFunction, bool]]]]]:
+        """BFS over ``child_factories`` discovering topological handle chains up to ``max_depth`` tiers."""
+        chains: list[list[tuple[str, list[tuple[CFunction, bool]]]]] = []
+        queue: list[list[tuple[str, list[tuple[CFunction, bool]]]]] = [[(root, [])]]
+        while queue and len(chains) < 12:
+            path = queue.pop(0)
+            cur_handle = path[-1][0]
+            visited = {h for h, _ in path}
+            by_next: dict[str, list[tuple[CFunction, bool]]] = {}
+            for fn, child, is_out in self.child_factories(cur_handle):
+                if child not in visited:
+                    by_next.setdefault(child, []).append((fn, is_out))
+            extended = False
+            if len(path) < max_depth:
+                for nxt, facs in sorted(by_next.items()):
+                    if any(
+                        any(t.removeprefix("const ") == nxt for t, _ in f.params) and f not in [x for x, _ in facs]
+                        for f in self.functions.values()
+                    ):
+                        queue.append([*path, (nxt, facs)])
+                        extended = True
+            if not extended and len(path) >= 4:
+                chains.append(path)
+        return chains
 
     def unary(self, handle: str, pattern: re.Pattern[str]) -> CFunction | None:
         """A function of one object. A name that ends in the verb fits best: foo_free, before foo_free_cache."""
@@ -248,6 +332,7 @@ def read_api(header: Path, cflags: list[str]) -> _Api:
     text = _COMMENT_RE.sub(" ", header.read_text(encoding="utf-8", errors="replace"))
     functions: dict[str, CFunction] = {}
     typedefs: dict[str, str] = {}
+    records: dict[str, CRecord] = {}
     cpp_classes: dict[str, CppClass] = {}
     stack: list[tuple[dict[str, Any], str]] = [
         (node, "") for node in reversed(json.loads(proc.stdout).get("inner") or [])
@@ -263,6 +348,24 @@ def read_api(header: Path, cflags: list[str]) -> _Api:
             stack.extend((child, child_ns) for child in reversed(node.get("inner") or []))
         elif kind == "TypedefDecl" and ctype not in (name, f"struct {name}", f"union {name}", f"enum {name}"):
             typedefs[name] = ctype
+            clean_ref = re.sub(r"^struct\s+", "", ctype).strip()
+            if clean_ref in records and name not in records:
+                records[name] = CRecord(name, "struct", records[clean_ref].fields)
+        elif (
+            kind == "RecordDecl"
+            and node.get("completeDefinition")
+            and not node.get("isImplicit")
+            and node.get("tagUsed") == "struct"
+        ):
+            rfields = tuple(
+                (_normalize(str((ch.get("type") or {}).get("qualType") or "")), str(ch.get("name") or ""))
+                for ch in node.get("inner") or []
+                if ch.get("kind") == "FieldDecl" and ch.get("name")
+            )
+            if name and rfields and re.search(rf"\b{re.escape(name)}\b", text):
+                rec = CRecord(name, "struct", rfields)
+                records[name] = rec
+                records[f"struct {name}"] = rec
         elif kind == "FunctionDecl" and node.get("storageClass") != "static" and re.search(rf"\b{re.escape(name)}\s*\(", text):
             params = tuple(
                 (_normalize(str((p.get("type") or {}).get("qualType") or "")), str(p.get("name") or ""))
@@ -357,8 +460,12 @@ def read_api(header: Path, cflags: list[str]) -> _Api:
             queue.extend(base_cls.bases)
         if len(merged) != len(cls.methods):
             cpp_classes[qual_name] = CppClass(cls.name, cls.qualified_name, cls.constructors, tuple(merged), cls.static_factories, cls.bases)
+    for td_name, td_target in typedefs.items():
+        clean_ref = re.sub(r"^struct\s+", "", td_target).strip()
+        if clean_ref in records and td_name not in records:
+            records[td_name] = CRecord(td_name, "struct", records[clean_ref].fields)
     cpp_classes = {k: v for k, v in cpp_classes.items() if v.methods}
-    return _Api(functions, typedefs, cpp_classes)
+    return _Api(functions, typedefs, cpp_classes, records)
 
 
 def write_harness(api: _Api, fn: CFunction, header_name: str) -> Harness:
@@ -373,6 +480,7 @@ def write_harness(api: _Api, fn: CFunction, header_name: str) -> Harness:
     inputs: list[tuple[str, bool]] = []  # (variable, NUL-terminated)
     assumptions: list[str] = []
     results: list[tuple[str, str]] = []  # (variable, handle type)
+    vtable_stubs: list[str] = []
     idx = 0
     while idx < len(fn.params):
         ctype, name = fn.params[idx]
@@ -412,14 +520,21 @@ def write_harness(api: _Api, fn: CFunction, header_name: str) -> Harness:
         elif ctype.endswith("*") and api.is_int(ctype[:-1].strip()):
             setup.append(f"    {ctype[:-1].replace('const ', '').strip()} {var} = 0;")
             args.append(f"&{var}")
+        elif api.can_synth_record(ctype):
+            rec_lines, rec_expr = _synth_record_expr(api, ctype, var, wide=False, vtable_stubs=vtable_stubs)
+            setup.extend(f"    {ln}" for ln in rec_lines)
+            args.append(rec_expr)
+            assumptions.append(f"synthesized struct {ctype} for {name or var}")
         else:
             handle = ctype.removeprefix("const ")
             made, init = api.constructor(handle), api.unary(handle, _INIT_RE)
             destroy = api.unary(handle, _DESTROY_RE)
             if made is not None:
-                setup.append(f"    {handle} {var} = {made.name}({', '.join('0' for _ in made.params)});")
+                ctor_lines, ctor_expr = _ctor_call_expr(api, made, f"{var}_c", wide=False, vtable_stubs=vtable_stubs)
+                setup.extend(f"    {ln}" for ln in ctor_lines)
+                setup.append(f"    {handle} {var} = {ctor_expr};")
                 setup.append(f"    if (!{var}) return 0;")
-                assumptions += [f"{made.name}() accepts NULL for {n or t}" for t, n in made.params if not api.is_int(t)]
+                assumptions += [f"{made.name}() accepts NULL/synthesized args for {n or t}" for t, n in made.params if not api.is_int(t)]
             elif init is not None and handle.endswith("*"):
                 setup.append(f"    {handle[:-1].strip()} {var}_obj;")
                 setup.append(f"    {handle} {var} = &{var}_obj; {init.name}({var});")
@@ -454,6 +569,8 @@ def write_harness(api: _Api, fn: CFunction, header_name: str) -> Harness:
         after.append(f"    if ({var}) {{ {' '.join([*uses, f'{destroy.name}({var});' if destroy else ''])} }}")
     body = "\n".join([*slices, *setup, f"    {call}", *after, *cleanup])
     source = _HARNESS.replace("@FUNCTION@", fn.name).replace("@HEADER@", header_name).replace("@BODY@", body)
+    if vtable_stubs:
+        source = source.replace("int main(void) {", "\n".join(vtable_stubs) + "\n\nint main(void) {", 1)
     return Harness(fn.name, source, assumptions)
 
 
@@ -667,6 +784,115 @@ void operator delete[](void *p, std::size_t, std::align_val_t) noexcept { std::f
 """
 
 
+def _vtable_fn_kind(api: _Api, ctype: str) -> str | None:
+    """Identify standard allocator/free/callback function-pointer fields inside C config/vtable structs."""
+    resolved = api.resolve(ctype)
+    m = _CB_RE.match(resolved)
+    if not m:
+        return None
+    ret = m.group(1).strip()
+    raw_p = m.group(2).strip()
+    params = [] if raw_p in {"", "void"} else [p.strip() for p in raw_p.split(",") if p.strip()]
+    if ret == "void *" and len(params) == 1 and api.is_int(params[0]):
+        return "malloc"
+    if ret == "void *" and len(params) == 2 and api.resolve(params[0]) == "void *" and api.is_int(params[1]):
+        return "realloc"
+    if ret == "void" and len(params) == 1 and api.resolve(params[0]) in {"void *", "const void *"}:
+        return "free"
+    if ret == "void" or api.is_int(ret):
+        return "generic"
+    return None
+
+
+def _synth_record_expr(
+    api: _Api,
+    ctype: str,
+    var: str,
+    *,
+    wide: bool,
+    vtable_stubs: list[str],
+    depth: int = 0,
+    take_fn: str = "",
+) -> tuple[list[str], str]:
+    """Recursively synthesize a C struct / config / callback vtable from fuzzer bytes."""
+    found = api.record_of(ctype)
+    assert found is not None
+    rec, is_ptr = found
+    decl_ty = ctype.removeprefix("const ").strip()
+    if is_ptr:
+        decl_ty = decl_ty[:-1].strip().removeprefix("const ").strip()
+    lines: list[str] = [f"{decl_ty} {var}; memset(&{var}, 0, sizeof({var}));"]
+    for idx, (fty, fname) in enumerate(rec.fields):
+        fres = api.resolve(fty)
+        subvar = f"{var}_f{idx}"
+        if api.is_int(fty):
+            if wide and take_fn == "kr_int":
+                lines.append(f"{var}.{fname} = ({fty.replace('const ', '')})kr_int(&cur, &left);")
+            else:
+                lines.append(f"{var}.{fname} = ({fty.replace('const ', '')})1;")
+        elif fres == "const char *":
+            if wide and take_fn == "kr_int":
+                lines.append(f"size_t {subvar}_sz = 0; unsigned char *{subvar} = kr_take(&cur, &left, 1, &{subvar}_sz); {var}.{fname} = (const char *){subvar};")
+            else:
+                lines.append(f'{var}.{fname} = "kr";')
+        elif fres in {"void *", "const void *"}:
+            lines.append(f"{var}.{fname} = NULL;")
+        elif (vkind := _vtable_fn_kind(api, fty)) is not None:
+            if vkind == "malloc":
+                lines.append(f"{var}.{fname} = malloc;")
+            elif vkind == "realloc":
+                lines.append(f"{var}.{fname} = realloc;")
+            elif vkind == "free":
+                lines.append(f"{var}.{fname} = free;")
+            else:
+                m = _CB_RE.match(fres)
+                assert m is not None
+                ret = m.group(1).strip()
+                raw_p = m.group(2).strip()
+                params = [] if raw_p in {"", "void"} else [p.strip() for p in raw_p.split(",") if p.strip()]
+                stub_name = f"kr_vt_stub_{len(vtable_stubs)}"
+                sig_p = ", ".join(f"{pt} p{i}" for i, pt in enumerate(params)) or "void"
+                voids = " ".join(f"(void)p{i};" for i in range(len(params)))
+                ret_stmt = "" if ret == "void" else " return 0;"
+                vtable_stubs.append(f"static {ret} {stub_name}({sig_p}) {{ {voids}{ret_stmt} }}")
+                lines.append(f"{var}.{fname} = {stub_name};")
+        elif api.can_synth_record(fty, depth + 1):
+            sub_lines, sub_expr = _synth_record_expr(
+                api, fty, subvar, wide=wide, vtable_stubs=vtable_stubs, depth=depth + 1, take_fn=take_fn
+            )
+            lines.extend(sub_lines)
+            lines.append(f"{var}.{fname} = {sub_expr};")
+    return lines, (f"&{var}" if is_ptr else var)
+
+
+def _ctor_call_expr(
+    api: _Api,
+    made: CFunction,
+    prefix: str,
+    *,
+    wide: bool,
+    vtable_stubs: list[str],
+    take_fn: str = "",
+) -> tuple[list[str], str]:
+    """Build setup lines and call expression for constructor ``made`` (including struct/vtable arguments)."""
+    lines: list[str] = []
+    args: list[str] = []
+    for idx, (pt, _) in enumerate(made.params):
+        if api.is_int(pt):
+            args.append(_number(api, pt, wide and take_fn == "kr_int"))
+        elif api.resolve(pt) == "const char *":
+            args.append('"kr"' if not (wide and take_fn == "kr_int") else '""')
+        elif api.can_synth_record(pt):
+            slines, sexpr = _synth_record_expr(
+                api, pt, f"{prefix}_{idx}", wide=wide, vtable_stubs=vtable_stubs, take_fn=take_fn
+            )
+            lines.extend(slines)
+            args.append(sexpr)
+        else:
+            args.append("0")
+    return lines, f"{made.name}({', '.join(args)})"
+
+
 def _number(api: _Api, ctype: str, wide: bool) -> str:
     return f"({ctype.replace('const ', '')})kr_int(&cur, &left)" if wide else "0"
 
@@ -862,11 +1088,14 @@ def write_sequence_harness(
     assumptions = ["calls on one object may come in any order", *(_WIDE_RULES if wide else ["integer arguments = 0 are valid"])]
     if fault_inject:
         assumptions.append("deterministic allocation failure injection via --wrap=malloc/calloc/realloc")
+    vtable_stubs: list[str] = []
     if made is not None:
         declare = f"    {handle} h[SLOTS] = {{0}}; int live[SLOTS] = {{0}};"
-        create = f"if (!live[s]) {{ h[s] = {made.name}({', '.join(_number(api, t, wide and api.is_int(t)) for t, _ in made.params)}); live[s] = h[s] != NULL; }}"
+        ctor_lines, ctor_expr = _ctor_call_expr(api, made, "kr_cfg", wide=wide, vtable_stubs=vtable_stubs, take_fn="kr_int")
+        ctor_prefix = (" ".join(ctor_lines) + " ") if ctor_lines else ""
+        create = f"if (!live[s]) {{ {ctor_prefix}h[s] = {ctor_expr}; live[s] = h[s] != NULL; }}"
         end = f"{destroy.name}(h[s]); h[s] = NULL; live[s] = 0;"
-        assumptions += [f"{made.name}() accepts NULL for {n or t}" for t, n in made.params if not api.is_int(t)]
+        assumptions += [f"{made.name}() accepts NULL/synthesized args for {n or t}" for t, n in made.params if not api.is_int(t)]
     elif init is not None and handle.endswith("*"):
         base = handle[:-1].strip()
         declare = (
@@ -909,11 +1138,12 @@ def write_sequence_harness(
     if callbacks:
         assumptions.append("fuzzer-driven re-entrant callbacks may mutate the active handle during iteration")
     options = _FAULT_WRAPPER if fault_inject else (_WIDE_OPTIONS if wide else "")
+    cb_block = ("\n".join(vtable_stubs) + "\n" if vtable_stubs else "") + _render_callbacks_groups([("p", handle, callbacks, reentrant)])
     source = _SEQUENCE
     for key, value in {
         "HANDLE": handle, "HEADER": header_name, "DECLARE": declare, "CREATE": create, "COUNT": str(len(cases)),
         "CASES": "\n".join(cases), "DESTROY": end, "OPTIONS": options,
-        "CALLBACKS": _render_callbacks_groups([("p", handle, callbacks, reentrant)]),
+        "CALLBACKS": cb_block,
         "CB_BIND": "    kr_cb_curp = &cur; kr_cb_leftp = &left;" if callbacks else "",
         "OTHER": "cur[1] / SLOTS" if wide else "1",
     }.items():  # fmt: skip
@@ -1084,9 +1314,12 @@ def write_graph_harness(
     made, init, destroy = api.constructor(parent), api.unary(parent, _INIT_RE), api.unary(parent, _DESTROY_RE)
     if destroy is None or (made is None and not (init is not None and parent.endswith("*"))):
         raise KernelError(f"parent handle {parent} needs constructor/init and destroy")
+    vtable_stubs: list[str] = []
     if made is not None:
         declare = f"    {parent} h[SLOTS] = {{0}}; int live[SLOTS] = {{0}};"
-        create = f"if (!live[s]) {{ h[s] = {made.name}({', '.join(_number(api, t, api.is_int(t)) for t, _ in made.params)}); live[s] = h[s] != NULL; }}"
+        ctor_lines, ctor_expr = _ctor_call_expr(api, made, "kr_gcfg", wide=True, vtable_stubs=vtable_stubs, take_fn="kr_int")
+        ctor_prefix = (" ".join(ctor_lines) + " ") if ctor_lines else ""
+        create = f"if (!live[s]) {{ {ctor_prefix}h[s] = {ctor_expr}; live[s] = h[s] != NULL; }}"
         end = f"{destroy.name}(h[s]); h[s] = NULL; live[s] = 0;"
     else:
         assert init is not None
@@ -1275,7 +1508,7 @@ def write_graph_harness(
         "CHILD_CLEANUP": child_cleanup,
         "DESTROY": end,
         "OPTIONS": _FAULT_WRAPPER if fault_inject else _WIDE_OPTIONS,
-        "CALLBACKS": _render_callbacks_groups(cb_groups),
+        "CALLBACKS": ("\n".join(vtable_stubs) + "\n" if vtable_stubs else "") + _render_callbacks_groups(cb_groups),
         "CB_BIND": "    kr_cb_curp = &cur; kr_cb_leftp = &left;" if has_any_cb else "",
     }.items():
         source = source.replace(f"@{key}@", value)
@@ -1537,6 +1770,460 @@ def write_cpp_class_harness(api: _Api, cls: CppClass, header_name: str, *, fault
     return Harness(f"{'fault-injected ' if fault_inject else ''}C++ class {cls.qualified_name}", source, assumptions)
 
 
+_SCHED_WRAPPER = r"""
+#ifdef KRINEON_SCHED_FUZZ
+#include <time.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int __real_pthread_mutex_lock(pthread_mutex_t *);
+extern int __real_pthread_mutex_unlock(pthread_mutex_t *);
+extern int __real_pthread_rwlock_rdlock(pthread_rwlock_t *);
+extern int __real_pthread_rwlock_wrlock(pthread_rwlock_t *);
+extern int __real_pthread_rwlock_unlock(pthread_rwlock_t *);
+extern int __real_pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
+extern int __real_pthread_cond_signal(pthread_cond_t *);
+extern int __real_pthread_cond_broadcast(pthread_cond_t *);
+
+struct KrSchedRule { unsigned char tid_mask; unsigned char pc_bucket; unsigned char yields; };
+static struct KrSchedRule kr_sched_rules[8];
+static int kr_sched_nrules = 0;
+static volatile int kr_sched_armed = 0;
+static __thread int kr_sched_tid = -1;
+static __thread int kr_in_sched = 0;
+
+static void kr_read_sched_plan(const unsigned char **cur, size_t *left) {
+    kr_sched_nrules = 0;
+    kr_sched_armed = 0;
+    if (!*left) return;
+    int n = (int)((*cur)[0] & 7);
+    (*cur)++; (*left)--;
+    for (int i = 0; i < n && *left >= 3; i++) {
+        kr_sched_rules[i].tid_mask = (*cur)[0];
+        kr_sched_rules[i].pc_bucket = (*cur)[1];
+        kr_sched_rules[i].yields = (unsigned char)(((*cur)[2] & 15) + 1);
+        *cur += 3; *left -= 3;
+        kr_sched_nrules++;
+    }
+    kr_sched_armed = kr_sched_nrules > 0;
+}
+
+static void kr_sched_point(void *pc) {
+    if (!kr_sched_armed || kr_sched_tid < 0 || kr_in_sched) return;
+    kr_in_sched = 1;
+    unsigned char bucket = (unsigned char)((((uintptr_t)pc >> 2) ^ ((uintptr_t)pc >> 8)) & 0x3F);
+    unsigned char bit = (unsigned char)(1u << (kr_sched_tid & 3));
+    for (int i = 0; i < kr_sched_nrules; i++) {
+        if ((kr_sched_rules[i].tid_mask & bit) &&
+            (kr_sched_rules[i].pc_bucket == 0xFF || (kr_sched_rules[i].pc_bucket & 0x3F) == bucket)) {
+            for (int y = 0; y < (int)kr_sched_rules[i].yields; y++) {
+                sched_yield();
+            }
+            struct timespec ts = { 0, (long)kr_sched_rules[i].yields * 2000L };
+            nanosleep(&ts, NULL);
+            break;
+        }
+    }
+    kr_in_sched = 0;
+}
+
+int __wrap_pthread_mutex_lock(pthread_mutex_t *m) {
+    kr_sched_point(__builtin_return_address(0));
+    return __real_pthread_mutex_lock(m);
+}
+int __wrap_pthread_mutex_unlock(pthread_mutex_t *m) {
+    int r = __real_pthread_mutex_unlock(m);
+    kr_sched_point(__builtin_return_address(0));
+    return r;
+}
+int __wrap_pthread_rwlock_rdlock(pthread_rwlock_t *l) {
+    kr_sched_point(__builtin_return_address(0));
+    return __real_pthread_rwlock_rdlock(l);
+}
+int __wrap_pthread_rwlock_wrlock(pthread_rwlock_t *l) {
+    kr_sched_point(__builtin_return_address(0));
+    return __real_pthread_rwlock_wrlock(l);
+}
+int __wrap_pthread_rwlock_unlock(pthread_rwlock_t *l) {
+    int r = __real_pthread_rwlock_unlock(l);
+    kr_sched_point(__builtin_return_address(0));
+    return r;
+}
+int __wrap_pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+    kr_sched_point(__builtin_return_address(0));
+    return __real_pthread_cond_wait(c, m);
+}
+int __wrap_pthread_cond_signal(pthread_cond_t *c) {
+    kr_sched_point(__builtin_return_address(0));
+    return __real_pthread_cond_signal(c);
+}
+int __wrap_pthread_cond_broadcast(pthread_cond_t *c) {
+    kr_sched_point(__builtin_return_address(0));
+    return __real_pthread_cond_broadcast(c);
+}
+#ifdef __cplusplus
+}
+#endif
+#else
+static void kr_read_sched_plan(const unsigned char **cur, size_t *left) { (void)cur; (void)left; }
+static void kr_sched_point(void *pc) { (void)pc; }
+#endif
+"""
+
+_NTIER_SEQUENCE = r"""/* Generated by krineon harness: N-tier handle DAG (@GRAPH_DESC@) */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "@HEADER@"
+
+@OPTIONS@
+static void *kr_ptrs[4096];
+static size_t kr_nptrs = 0;
+static void kr_free_all(void) {
+    for (size_t i = 0; i < kr_nptrs; i++) free(kr_ptrs[i]);
+    kr_nptrs = 0;
+}
+static unsigned char *kr_copy(const unsigned char *data, size_t size, int terminate) {
+#ifdef KRINEON_FAULT_INJECT
+    int prev_arm = kr_fault_armed; kr_fault_armed = 0;
+#endif
+    unsigned char *out = (unsigned char *)malloc(size + (terminate ? 1 : 0) + (size == 0));
+#ifdef KRINEON_FAULT_INJECT
+    kr_fault_armed = prev_arm;
+#endif
+    if (!out) exit(0);
+    if (size) memcpy(out, data, size);
+    if (terminate) out[size] = 0;
+    if (kr_nptrs < 4096) kr_ptrs[kr_nptrs++] = out;
+    return out;
+}
+static unsigned char *kr_take(const unsigned char **cur, size_t *left, int terminate, size_t *size) {
+    unsigned tag = *left ? (*cur)[0] : 0;
+    if (*left) { ++*cur; --*left; }
+    *size = tag > *left ? *left : tag;
+    const unsigned char *data = *cur;
+    *cur += *size; *left -= *size;
+    return kr_copy(data, *size, terminate);
+}
+static long long kr_int(const unsigned char **cur, size_t *left) {
+    unsigned tag = *left ? (*cur)[0] : 0;
+    if (*left) { ++*cur; --*left; }
+    if (tag < 0xb0) return (long long)tag - (tag >= 0xa0 ? 0xb0 : 0);
+    long long v = 0;
+    for (unsigned i = 2; i && *left; i--) { v = v * 256 + (*cur)[0]; ++*cur; --*left; }
+    return v;
+}
+@CALLBACKS@
+int main(void) {
+    enum { SLOTS = 2, CALLS = 256 };
+    static unsigned char raw[1 << 16];
+    size_t left = fread(raw, 1, sizeof raw, stdin);
+    const unsigned char *cur = raw;
+    (void)kr_take; (void)kr_int;
+#ifdef KRINEON_FAULT_INJECT
+    kr_read_fault_plan(&cur, &left);
+    kr_fault_armed = 1;
+#endif
+@DECLARE@
+    { int s0 = 0; @CREATE0@ }
+    for (int call = 0; call < CALLS && left >= 2; call++) {
+        int op = cur[0] % @COUNT@;
+        unsigned char sel = cur[1];
+        cur += 2; left -= 2;
+        int s0 = sel & 1; int s1 = (sel >> 1) & 1; int s2 = (sel >> 2) & 1;
+        int s3 = (sel >> 3) & 1; int s4 = (sel >> 4) & 1;
+        (void)s0; (void)s1; (void)s2; (void)s3; (void)s4;
+        switch (op) {
+@CASES@
+        }
+    }
+#ifdef KRINEON_FAULT_INJECT
+    kr_fault_armed = 0;
+#endif
+@CLEANUP@
+    kr_free_all();
+    return 0;
+}
+"""
+
+_STREAM_META_HARNESS = r"""/* Generated by krineon harness: streaming-vs-bulk metamorphic oracle on @HANDLE@ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "@HEADER@"
+
+@VTABLE_STUBS@
+static void kr_metamorphic_trap(void) {
+    fprintf(stderr, "KRINEON_METAMORPHIC_DIVERGENCE: streaming chunked parse diverged from bulk one-shot\n");
+    volatile char *p = (volatile char *)(uintptr_t)0xdead0001;
+    *p = 1;
+}
+
+int main(void) {
+    static unsigned char raw[1 << 15];
+    size_t total = fread(raw, 1, sizeof raw, stdin);
+    if (total == 0) return 0;
+    size_t step_sz = (raw[0] & 3) + 1;
+    const unsigned char *payload = total > 1 ? raw + 1 : raw;
+    size_t plen = total > 1 ? total - 1 : total;
+
+    @CREATE_BOTH@
+    if (!a || !b) {
+        if (a) { @DESTROY_A@ }
+        if (b) { @DESTROY_B@ }
+        return 0;
+    }
+    int rc_a = @FEED_BULK@;
+    int rc_b = 0;
+    for (size_t off = 0; off < plen; ) {
+        size_t chunk = (off + step_sz <= plen) ? step_sz : (plen - off);
+        int r = @FEED_CHUNK@;
+        rc_b = r;
+        if (r != 0) break;
+        off += chunk;
+    }
+    @FINISH_COMPARE@
+    @DESTROY_A@
+    @DESTROY_B@
+    return 0;
+}
+"""
+
+
+def write_ntier_graph_harness(
+    api: _Api,
+    chain: list[tuple[str, list[tuple[CFunction, bool]]]],
+    header_name: str,
+    *,
+    fault_inject: bool = False,
+) -> Harness:
+    """Generalized N-tier handle DAG harness (4..5 tiers: e.g. Ctx -> Conn -> Session -> Stream)."""
+    root = chain[0][0]
+    made, init, root_destroy = api.constructor(root), api.unary(root, _INIT_RE), api.unary(root, _DESTROY_RE)
+    if root_destroy is None or (made is None and not (init is not None and root.endswith("*"))):
+        raise KernelError(f"root handle {root} needs constructor/init and destroy")
+    vtable_stubs: list[str] = []
+    decls: list[str] = []
+    destroys: list[CFunction | None] = [root_destroy]
+    for tier, (htype, _) in enumerate(chain):
+        if tier > 0:
+            destroys.append(api.unary(htype, _DESTROY_RE))
+        decls.append(f"    {htype} h{tier}[SLOTS] = {{0}}; int live{tier}[SLOTS] = {{0}}; int own{tier}[SLOTS] = {{-1, -1}};")
+        decls.append(f"    (void)h{tier}; (void)live{tier}; (void)own{tier};")
+    if made is not None:
+        ctor_lines, ctor_expr = _ctor_call_expr(api, made, "kr_ntcfg", wide=True, vtable_stubs=vtable_stubs, take_fn="kr_int")
+        ctor_prefix = (" ".join(ctor_lines) + " ") if ctor_lines else ""
+        create0 = f"if (!live0[s0]) {{ {ctor_prefix}h0[s0] = {ctor_expr}; live0[s0] = h0[s0] != NULL; }}"
+    else:
+        assert init is not None
+        base = root[:-1].strip()
+        decls.append(f"    static {base} kr_root_obj[SLOTS]; for (int i = 0; i < SLOTS; i++) h0[i] = &kr_root_obj[i];")
+        create0 = f"if (!live0[s0]) {{ {init.name}(h0[s0]); live0[s0] = 1; }}"
+
+    def _end_tier(t: int, slot: str) -> str:
+        d = destroys[t]
+        free_stmt = f"{d.name}(h{t}[{slot}]); " if d is not None else ""
+        return f"{free_stmt}h{t}[{slot}] = NULL; live{t}[{slot}] = 0; own{t}[{slot}] = -1;"
+
+    def _retire_below(t: int, slot: str) -> str:
+        parts: list[str] = []
+        for k in range(len(chain) - 1, t, -1):
+            parts.append(f"for (int j{k} = 0; j{k} < SLOTS; j{k}++) if (live{k}[j{k}] && own{k}[j{k}] == {slot}) {{ {_end_tier(k, f'j{k}')} }}")
+        return " ".join(parts)
+
+    cases: list[str] = [
+        f"        case 0: {{ {create0} break; }}",
+        f"        case 1: {{ if (live0[s0]) {{ {_retire_below(0, 's0')} {_end_tier(0, 's0')} }} break; }}",
+    ]
+    used: list[str] = []
+    for tier in range(1, len(chain)):
+        d = destroys[tier]
+        if d is None:
+            continue
+        next_has_dtor = tier + 1 < len(chain) and destroys[tier + 1] is not None
+        retire = "" if next_has_dtor else _retire_below(tier, f"s{tier}")
+        cases.append(f"        case {len(cases)}: {{ if (live{tier}[s{tier}]) {{ {retire} {_end_tier(tier, f's{tier}')} }} break; }}")
+
+    all_factory_fns: set[CFunction] = set()
+    for tier in range(1, len(chain)):
+        parent_h = chain[tier - 1][0]
+        child_h, facs = chain[tier]
+        for fn, is_out in facs:
+            all_factory_fns.add(fn)
+            lines = _factory_case_lines(
+                api,
+                fn,
+                parent_h,
+                f"h{tier - 1}[s{tier - 1}]",
+                f"live{tier - 1}[s{tier - 1}]",
+                child_h,
+                f"h{tier}[s{tier}]",
+                f"live{tier}[s{tier}]",
+                f"own{tier}[s{tier}]",
+                f"s{tier - 1}",
+                _end_tier(tier, f"s{tier}"),
+                is_out,
+            )
+            if lines is not None:
+                cases.append(f"        case {len(cases)}: {{ {' '.join(lines)} break; }}")
+                used.append(fn.name)
+
+    for tier, (htype, _) in enumerate(chain):
+        for fn in api.functions.values():
+            if fn in all_factory_fns or fn in destroys or fn is made or fn is init or _INIT_RE.search(fn.name):
+                continue
+            if _DESTROY_RE.search(fn.name) and not api.ends_part(fn, htype):
+                continue
+            if any(t.removeprefix("const ") == htype for t, _ in fn.params):
+                try:
+                    body = _sequence_call(api, fn, htype, True)
+                except KernelError:
+                    continue
+                body = [
+                    ln.replace("h[s]", f"h{tier}[s{tier}]")
+                    .replace("live[other]", f"live{tier}[s{tier}]")
+                    .replace("h[other]", f"h{tier}[s{tier}]")
+                    for ln in body
+                ]
+                cases.append(f"        case {len(cases)}: {{ if (!live{tier}[s{tier}]) break; {' '.join(body)} break; }}")
+                used.append(fn.name)
+
+    cleanup = [
+        f"    for (int i = 0; i < SLOTS; i++) if (live{t}[i]) {{ {_end_tier(t, 'i')} }}"
+        for t in range(len(chain) - 1, -1, -1)
+    ]
+    desc = " -> ".join(h for h, _ in chain)
+    source = _NTIER_SEQUENCE
+    for k, v in {
+        "GRAPH_DESC": desc,
+        "HEADER": header_name,
+        "OPTIONS": _FAULT_WRAPPER if fault_inject else _WIDE_OPTIONS,
+        "CALLBACKS": "\n".join(vtable_stubs),
+        "DECLARE": "\n".join(decls),
+        "CREATE0": create0,
+        "COUNT": str(len(cases)),
+        "CASES": "\n".join(cases),
+        "CLEANUP": "\n".join(cleanup),
+    }.items():
+        source = source.replace(f"@{k}@", v)
+    return Harness(
+        f"{'fault-injected ' if fault_inject else ''}N-tier graph {desc}",
+        source,
+        [f"{len(chain)}-tier handle DAG {desc}", f"combines {', '.join(used)}"],
+    )
+
+
+_STREAM_FEED_RE = re.compile(r"(?:^|_)(?:feed|update|write|push|ingest|parse_chunk|parse_bytes|process|append|decode_chunk|consume)(?:_|$)", re.IGNORECASE)
+_STREAM_FINISH_RE = re.compile(r"(?:^|_)(?:finish|final|finalize|flush|digest|result|value|checksum|hash|sum|count|get_result|get_state|complete)(?:_|$)", re.IGNORECASE)
+
+
+def write_streaming_metamorphic_harness(api: _Api, handle: str, header_name: str) -> Harness:
+    """Metamorphic differential harness asserting 1..4-byte streaming parse equals one-shot bulk parse."""
+    made, init, destroy = api.constructor(handle), api.unary(handle, _INIT_RE), api.unary(handle, _DESTROY_RE)
+    if destroy is None or (made is None and not (init is not None and handle.endswith("*"))):
+        raise KernelError(f"streaming handle {handle} needs constructor/init and destroy")
+
+    feed_fn: CFunction | None = None
+    feed_arg_order: tuple[int, int, int] | None = None
+    for fn in api.functions.values():
+        if fn.variadic or not _STREAM_FEED_RE.search(fn.name) or len(fn.params) != 3:
+            continue
+        h_i = next((i for i, (t, _) in enumerate(fn.params) if t.removeprefix("const ") == handle), None)
+        b_i = next((i for i, (t, _) in enumerate(fn.params) if api.is_bytes(t) and api.resolve(t).startswith("const ")), None)
+        s_i = next((i for i, (t, n) in enumerate(fn.params) if i not in {h_i, b_i} and api.is_size(t, n)), None)
+        if h_i is not None and b_i is not None and s_i is not None:
+            feed_fn, feed_arg_order = fn, (h_i, b_i, s_i)
+            break
+    if feed_fn is None or feed_arg_order is None:
+        raise KernelError(f"{handle} has no streaming feed(handle, bytes, len) function")
+
+    finish_int = next(
+        (
+            f
+            for f in api.functions.values()
+            if f is not feed_fn
+            and f is not destroy
+            and _STREAM_FINISH_RE.search(f.name)
+            and [t.removeprefix("const ") for t, _ in f.params] == [handle]
+            and api.is_int(f.returns)
+        ),
+        None,
+    )
+    finish_buf: tuple[CFunction, bool] | None = None
+    if finish_int is None:
+        for f in api.functions.values():
+            if f is feed_fn or f is destroy or not _STREAM_FINISH_RE.search(f.name) or len(f.params) != 3:
+                continue
+            pts = [t for t, _ in f.params]
+            if pts[0].removeprefix("const ") == handle and api.is_bytes(pts[1]) and not api.resolve(pts[1]).startswith("const ") and api.is_int(pts[2]):
+                finish_buf = (f, api.is_int(f.returns))
+                break
+    if finish_int is None and finish_buf is None:
+        raise KernelError(f"{handle} has no finish/result accessor for streaming metamorphic check")
+
+    vtable_stubs: list[str] = []
+    if made is not None:
+        la, ea = _ctor_call_expr(api, made, "kr_ma", wide=False, vtable_stubs=vtable_stubs)
+        lb, eb = _ctor_call_expr(api, made, "kr_mb", wide=False, vtable_stubs=vtable_stubs)
+        create_both = "\n    ".join([*la, f"{handle} a = {ea};", *lb, f"{handle} b = {eb};"])
+        destroy_a, destroy_b = f"{destroy.name}(a);", f"{destroy.name}(b);"
+    else:
+        assert init is not None
+        base = handle[:-1].strip()
+        create_both = f"static {base} oa, ob; {handle} a = &oa; {handle} b = &ob; {init.name}(a); {init.name}(b);"
+        destroy_a, destroy_b = f"{destroy.name}(a);", f"{destroy.name}(b);"
+
+    def _feed_call(hname: str, ptr_expr: str, len_expr: str) -> str:
+        assert feed_fn is not None and feed_arg_order is not None
+        hi, bi, si = feed_arg_order
+        slots = ["", "", ""]
+        slots[hi] = hname
+        slots[bi] = f"({feed_fn.params[bi][0]}){ptr_expr}"
+        slots[si] = f"({feed_fn.params[si][0]}){len_expr}"
+        call = f"{feed_fn.name}({', '.join(slots)})"
+        return f"(int){call}" if api.is_int(feed_fn.returns) else f"({call}, 0)"
+
+    if finish_int is not None:
+        fin_cmp = (
+            f"long long fa = (long long){finish_int.name}(a), fb = (long long){finish_int.name}(b);\n"
+            "    if (rc_a != rc_b || fa != fb) kr_metamorphic_trap();"
+        )
+    else:
+        assert finish_buf is not None
+        ffn, has_ret = finish_buf
+        out_ty = ffn.params[1][0]
+        len_ty = ffn.params[2][0]
+        ca = f"{ffn.name}(a, ({out_ty})out_a, ({len_ty})sizeof(out_a))"
+        cb = f"{ffn.name}(b, ({out_ty})out_b, ({len_ty})sizeof(out_b))"
+        fin_cmp = (
+            "unsigned char out_a[4096] = {0}, out_b[4096] = {0};\n"
+            f"    long long fa = {'(long long)' + ca if has_ret else '(' + ca + ', 0)'};\n"
+            f"    long long fb = {'(long long)' + cb if has_ret else '(' + cb + ', 0)'};\n"
+            "    if (rc_a != rc_b || fa != fb || memcmp(out_a, out_b, sizeof(out_a)) != 0) kr_metamorphic_trap();"
+        )
+
+    source = _STREAM_META_HARNESS
+    for k, v in {
+        "HANDLE": handle,
+        "HEADER": header_name,
+        "VTABLE_STUBS": "\n".join(vtable_stubs),
+        "CREATE_BOTH": create_both,
+        "DESTROY_A": destroy_a,
+        "DESTROY_B": destroy_b,
+        "FEED_BULK": _feed_call("a", "payload", "plen"),
+        "FEED_CHUNK": _feed_call("b", "payload + off", "chunk"),
+        "FINISH_COMPARE": fin_cmp,
+    }.items():
+        source = source.replace(f"@{k}@", v)
+    return Harness(
+        f"streaming-vs-bulk metamorphic oracle on {handle}",
+        source,
+        [f"asserts 1..4-byte chunked {feed_fn.name}() produces identical result to bulk one-shot {feed_fn.name}()"],
+    )
+
+
 _THREADED_C_SEQUENCE = r"""/* Generated by krineon harness: 2-thread TSan barrier sequence on @HANDLE@ */
 #include <pthread.h>
 #include <sched.h>
@@ -1546,10 +2233,12 @@ _THREADED_C_SEQUENCE = r"""/* Generated by krineon harness: 2-thread TSan barrie
 #include <stdlib.h>
 #include <string.h>
 #include "@HEADER@"
-
+@SCHED_WRAPPER@
+@VTABLE_STUBS@
 typedef struct {
     const unsigned char *cur;
     size_t left;
+    int tid;
     void *ptrs[512];
     size_t nptrs;
 } KrThreadBuf;
@@ -1587,11 +2276,15 @@ static atomic_int kr_go = 0;
 
 static void *kr_worker(void *arg) {
     KrThreadBuf *tb = (KrThreadBuf *)arg;
+#ifdef KRINEON_SCHED_FUZZ
+    kr_sched_tid = tb->tid;
+#endif
     atomic_fetch_add(&kr_go, 1);
     while (atomic_load(&kr_go) < 2) sched_yield();
     for (int step = 0; step < 64 && tb->left >= 1; step++) {
         int op = tb->cur[0] % @COUNT@;
         tb->cur++; tb->left--;
+        kr_sched_point(__builtin_return_address(0));
         if (step & 1) sched_yield();
         switch (op) {
 @CASES@
@@ -1607,11 +2300,12 @@ int main(void) {
     const unsigned char *cur = raw;
     size_t left = total;
     (void)kr_ttake; (void)kr_tint;
+    kr_read_sched_plan(&cur, &left);
 @INIT_SHARED@
     if (!kr_shared_h) return 0;
     size_t half = left / 2;
-    KrThreadBuf t0 = { cur, half, {0}, 0 };
-    KrThreadBuf t1 = { cur + half, left - half, {0}, 0 };
+    KrThreadBuf t0 = { cur, half, 0, {0}, 0 };
+    KrThreadBuf t1 = { cur + half, left - half, 1, {0}, 0 };
     atomic_store(&kr_go, 0);
     pthread_t th0, th1;
     if (pthread_create(&th0, NULL, kr_worker, &t0) == 0) {
@@ -1628,13 +2322,15 @@ int main(void) {
 """
 
 
-def write_threaded_harness(api: _Api, handle: str, header_name: str) -> Harness:
-    """2-thread TSan barrier harness executing concurrent operations on one shared C handle."""
+def write_threaded_harness(api: _Api, handle: str, header_name: str, *, sched_fuzz: bool = False) -> Harness:
+    """2-thread TSan barrier harness (optionally with input-steered deterministic KRINEON_SCHED_FUZZ preemption)."""
     made, init, destroy = api.constructor(handle), api.unary(handle, _INIT_RE), api.unary(handle, _DESTROY_RE)
     if destroy is None or (made is None and not (init is not None and handle.endswith("*"))):
         raise KernelError(f"handle {handle} needs constructor/init and destroy for threaded harness")
+    vtable_stubs: list[str] = []
     if made is not None:
-        init_shared = f"    kr_shared_h = {made.name}({', '.join('0' for _ in made.params)});"
+        ctor_lines, ctor_expr = _ctor_call_expr(api, made, "kr_tcfg", wide=False, vtable_stubs=vtable_stubs)
+        init_shared = "\n".join([*(f"    {ln}" for ln in ctor_lines), f"    kr_shared_h = {ctor_expr};"])
         destroy_shared = f"{destroy.name}(kr_shared_h); kr_shared_h = NULL;"
     else:
         assert init is not None
@@ -1687,20 +2383,27 @@ def write_threaded_harness(api: _Api, handle: str, header_name: str) -> Harness:
     for key, value in {
         "HANDLE": handle,
         "HEADER": header_name,
+        "SCHED_WRAPPER": _SCHED_WRAPPER if sched_fuzz else "static void kr_read_sched_plan(const unsigned char **c, size_t *l) { (void)c; (void)l; }\nstatic void kr_sched_point(void *p) { (void)p; }",
+        "VTABLE_STUBS": "\n".join(vtable_stubs),
         "INIT_SHARED": init_shared,
         "DESTROY_SHARED": destroy_shared,
         "COUNT": str(len(cases)),
         "CASES": "\n".join(cases),
     }.items():
         source = source.replace(f"@{key}@", value)
+    assumptions = [f"concurrently executes {', '.join(used)} across 2 synchronized pthreads on a shared {handle}"]
+    if sched_fuzz:
+        assumptions.append("input-steered deterministic thread preemption via KRINEON_SCHED_FUZZ pthread wrappers")
     return Harness(
-        f"2-thread TSan barrier sequence on {handle}",
+        f"2-thread TSan{' sched-fuzz' if sched_fuzz else ''} barrier sequence on {handle}",
         source,
-        [f"concurrently executes {', '.join(used)} across 2 synchronized pthreads on a shared {handle}"],
+        assumptions,
     )
 
 
 _THREADED_CPP_SEQUENCE = r"""/* Generated by krineon harness: 2-thread C++ TSan barrier sequence on @CLASS@ */
+#include <pthread.h>
+#include <sched.h>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -1712,7 +2415,7 @@ _THREADED_CPP_SEQUENCE = r"""/* Generated by krineon harness: 2-thread C++ TSan 
 #include <thread>
 #include <vector>
 #include "@HEADER@"
-
+@SCHED_WRAPPER@
 struct KrCppTBuf {
     const unsigned char *cur;
     size_t left;
@@ -1743,19 +2446,28 @@ struct KrCppTBuf {
 int main(void) {
     static unsigned char raw[1 << 16];
     size_t total = std::fread(raw, 1, sizeof raw, stdin);
-    KrCppTBuf init_tb{raw, total, {}};
+    const unsigned char *s_cur = raw;
+    size_t s_left = total;
+    kr_read_sched_plan(&s_cur, &s_left);
+    KrCppTBuf init_tb{s_cur, s_left, {}};
     @HOLDER@ obj;
     try { @CREATE@ } catch (...) { return 0; }
     if (!obj) return 0;
     size_t half = init_tb.left / 2;
     std::atomic<int> ready{0};
-    auto worker = [&](const unsigned char *buf, size_t len) {
+    auto worker = [&](int tid, const unsigned char *buf, size_t len) {
+#ifdef KRINEON_SCHED_FUZZ
+        kr_sched_tid = tid;
+#else
+        (void)tid;
+#endif
         KrCppTBuf tb{buf, len, {}};
         ready.fetch_add(1, std::memory_order_acq_rel);
         while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
         for (int step = 0; step < 64 && tb.left >= 1; step++) {
             int op = tb.cur[0] % @COUNT@;
             tb.cur++; tb.left--;
+            kr_sched_point(__builtin_return_address(0));
             if (step & 1) std::this_thread::yield();
             try {
                 switch (op) {
@@ -1765,8 +2477,8 @@ int main(void) {
             }
         }
     };
-    std::thread t0(worker, init_tb.cur, half);
-    std::thread t1(worker, init_tb.cur + half, init_tb.left - half);
+    std::thread t0(worker, 0, init_tb.cur, half);
+    std::thread t1(worker, 1, init_tb.cur + half, init_tb.left - half);
     t0.join();
     t1.join();
     obj.reset();
@@ -1814,8 +2526,8 @@ def _cpp_tbuf_args(
     return lines, args
 
 
-def write_cpp_threaded_harness(api: _Api, cls: CppClass, header_name: str) -> Harness:
-    """2-thread C++17 TSan barrier harness supporting parameterized constructors, static factories, and concurrent methods."""
+def write_cpp_threaded_harness(api: _Api, cls: CppClass, header_name: str, *, sched_fuzz: bool = False) -> Harness:
+    """2-thread C++17 TSan barrier harness supporting parameterized constructors, static factories, and optional KRINEON_SCHED_FUZZ."""
     holder = f"std::shared_ptr<{cls.qualified_name}>"
     create = ""
     for ctor in sorted(cls.constructors, key=len):
@@ -1865,14 +2577,18 @@ def write_cpp_threaded_harness(api: _Api, cls: CppClass, header_name: str) -> Ha
         "HOLDER": holder,
         "CREATE": create,
         "HEADER": header_name,
+        "SCHED_WRAPPER": _SCHED_WRAPPER if sched_fuzz else "static void kr_read_sched_plan(const unsigned char **c, size_t *l) { (void)c; (void)l; }\nstatic void kr_sched_point(void *p) { (void)p; }",
         "COUNT": str(len(cases)),
         "CASES": "\n".join(cases),
     }.items():
         source = source.replace(f"@{key}@", value)
+    assumptions = [f"concurrently executes {', '.join(used)} across 2 synchronized std::threads on a shared {cls.qualified_name}"]
+    if sched_fuzz:
+        assumptions.append("input-steered deterministic thread preemption via KRINEON_SCHED_FUZZ pthread wrappers")
     return Harness(
-        f"2-thread C++ TSan barrier sequence on {cls.qualified_name}",
+        f"2-thread C++ TSan{' sched-fuzz' if sched_fuzz else ''} barrier sequence on {cls.qualified_name}",
         source,
-        [f"concurrently executes {', '.join(used)} across 2 synchronized std::threads on a shared {cls.qualified_name}"],
+        assumptions,
     )
 
 
@@ -1903,6 +2619,7 @@ def generate_library_targets(
     sanitizer: str = "address",
     fault_inject: bool = False,
     threaded: bool = False,
+    sched_fuzz: bool = False,
 ) -> dict[str, Any]:
     """Register one target per supported API function; report every function that was left out."""
     root = source_root.expanduser().resolve()
@@ -1961,6 +2678,20 @@ def generate_library_targets(
                 graphs[gname] = (parent, child, facs, False)
                 if fault_inject:
                     graphs[f"{gname}-fault"] = (parent, child, facs, True)
+    ntier_graphs: dict[str, tuple[list[tuple[str, list[tuple[CFunction, bool]]]], bool]] = {}
+    stream_meta: dict[str, str] = {}
+    if not functions:
+        for parent in sorted(handles):
+            for chain in api.handle_chains(parent, max_depth=5):
+                root_s = re.sub(r"[^A-Za-z0-9]+", "-", chain[0][0]).strip("-")
+                leaf_s = re.sub(r"[^A-Za-z0-9]+", "-", chain[-1][0]).strip("-")
+                nname = f"ntier-{root_s}-to-{leaf_s}"
+                if nname not in ntier_graphs:
+                    ntier_graphs[nname] = (chain, False)
+                    if fault_inject:
+                        ntier_graphs[f"{nname}-fault"] = (chain, True)
+            sname = f"metamorphic-stream-{re.sub(r'[^A-Za-z0-9]+', '-', parent).strip('-')}"
+            stream_meta[sname] = parent
     cpp_targets: dict[str, tuple[CppClass, bool]] = {}
     if not functions:
         for qual_name, cls in sorted(api.cpp_classes.items()):
@@ -1968,19 +2699,41 @@ def generate_library_targets(
             cpp_targets[cname] = (cls, False)
             if fault_inject:
                 cpp_targets[f"{cname}-fault"] = (cls, True)
-    threaded_c: dict[str, str] = {}
-    threaded_cpp: dict[str, CppClass] = {}
-    if not functions and (threaded or sanitizer == "thread"):
+    threaded_c: dict[str, tuple[str, bool]] = {}
+    threaded_cpp: dict[str, tuple[CppClass, bool]] = {}
+    if not functions and (threaded or sched_fuzz or sanitizer == "thread"):
         for name, h in kinds.items():
-            threaded_c[name.replace("sequence-", "threaded-", 1)] = h
+            base_t = name.replace("sequence-", "threaded-", 1)
+            if threaded or sanitizer == "thread":
+                threaded_c[base_t] = (h, False)
+            if sched_fuzz:
+                threaded_c[f"{base_t}-sched"] = (h, True)
         for qual_name, cls in sorted(api.cpp_classes.items()):
-            threaded_cpp[f"cpp-threaded-{re.sub(r'[^A-Za-z0-9]+', '-', qual_name).strip('-')}"] = cls
+            base_ct = f"cpp-threaded-{re.sub(r'[^A-Za-z0-9]+', '-', qual_name).strip('-')}"
+            if threaded or sanitizer == "thread":
+                threaded_cpp[base_ct] = (cls, False)
+            if sched_fuzz:
+                threaded_cpp[f"{base_ct}-sched"] = (cls, True)
     tsan_flags = ["-fsanitize=thread", "-pthread"]
+    sched_flags = [
+        "-DKRINEON_SCHED_FUZZ",
+        "-fsanitize=thread",
+        "-pthread",
+        "-Wl,--wrap=pthread_mutex_lock",
+        "-Wl,--wrap=pthread_mutex_unlock",
+        "-Wl,--wrap=pthread_rwlock_rdlock",
+        "-Wl,--wrap=pthread_rwlock_wrlock",
+        "-Wl,--wrap=pthread_rwlock_unlock",
+        "-Wl,--wrap=pthread_cond_wait",
+        "-Wl,--wrap=pthread_cond_signal",
+        "-Wl,--wrap=pthread_cond_broadcast",
+    ]
 
-    for name in [*(functions or sorted(api.functions)), *sequences, *graphs, *cpp_targets, *threaded_c, *threaded_cpp]:
+    for name in [*(functions or sorted(api.functions)), *sequences, *graphs, *ntier_graphs, *stream_meta, *cpp_targets, *threaded_c, *threaded_cpp]:
         is_cpp_target = name in cpp_targets or name in threaded_cpp
         is_fault_target = False
         is_threaded_target = name in threaded_c or name in threaded_cpp
+        is_sched_target = False
         try:
             if name in sequences:
                 handle, wide, is_fault_target = sequences[name]
@@ -1988,18 +2741,29 @@ def generate_library_targets(
             elif name in graphs:
                 parent, child, facs, is_fault_target = graphs[name]
                 harness = write_graph_harness(api, parent, child, facs, header_path.name, fault_inject=is_fault_target)
+            elif name in ntier_graphs:
+                chain, is_fault_target = ntier_graphs[name]
+                harness = write_ntier_graph_harness(api, chain, header_path.name, fault_inject=is_fault_target)
+            elif name in stream_meta:
+                harness = write_streaming_metamorphic_harness(api, stream_meta[name], header_path.name)
             elif name in cpp_targets:
                 cls_obj, is_fault_target = cpp_targets[name]
                 harness = write_cpp_class_harness(api, cls_obj, header_path.name, fault_inject=is_fault_target)
             elif name in threaded_c:
-                harness = write_threaded_harness(api, threaded_c[name], header_path.name)
+                h_t, is_sched_target = threaded_c[name]
+                harness = write_threaded_harness(api, h_t, header_path.name, sched_fuzz=is_sched_target)
             elif name in threaded_cpp:
-                harness = write_cpp_threaded_harness(api, threaded_cpp[name], header_path.name)
+                c_t, is_sched_target = threaded_cpp[name]
+                harness = write_cpp_threaded_harness(api, c_t, header_path.name, sched_fuzz=is_sched_target)
             else:
                 harness = write_harness(api, api.functions[name], header_path.name)
             encoded = base64.b64encode(harness.source.encode("utf-8")).decode("ascii")
             script = _CPP_BUILD_SCRIPT if is_cpp_target else _BUILD_SCRIPT
-            active_san = fault_flags if is_fault_target else (tsan_flags if is_threaded_target else san)
+            active_san = (
+                fault_flags
+                if is_fault_target
+                else (sched_flags if is_sched_target else (tsan_flags if is_threaded_target else san))
+            )
             target_link = [*link, "-lstdc++"] if is_cpp_target and "-lstdc++" not in link else link
             if is_threaded_target and "-pthread" not in target_link:
                 target_link = [*target_link, "-pthread"]
@@ -2023,7 +2787,7 @@ def generate_library_targets(
             )
             digest = kernel.registry.register(spec)
         except KernelError as exc:
-            if not (name.endswith(("-wide", "-fault")) and name in sequences):  # the plain one says why already
+            if not (name in stream_meta or (name.endswith(("-wide", "-fault")) and name in sequences)):
                 skipped.append({"function": name, "reason": str(exc)})
             continue
         # A harness that already fails on trivial input is more likely wrong than lucky: never fuzz it silently.
