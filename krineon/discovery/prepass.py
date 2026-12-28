@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from krineon.discovery.cleanroom import is_cleanroom_excluded
+from krineon.discovery.source_graph import CallGraph, source_functions
 from krineon.kernel.exclusions import is_dev_server_only_path
 from krineon.store import CampaignStore, find_active_suppression, hash_source_snippet
 
@@ -186,6 +187,120 @@ def _run_optional_semgrep(source_root: Path, timeout: float = 3.0) -> list[dict[
     return leads
 
 
+def _build_unified_cpg_artifact(
+    store: CampaignStore,
+    root: Path,
+    indexed_sources: list[tuple[str, str]],
+    *,
+    budget_seconds: float = 1.5,
+) -> dict[str, Any]:
+    """Build a unified Tree-sitter + CallGraph CPG export (edges, pointsTo, dataflowSlices) directly inside prepass."""
+    deadline = time.monotonic() + budget_seconds
+    parsed: list[tuple[str, str, list[Any]]] = []
+    for rel, text in indexed_sources[:250]:
+        if time.monotonic() >= deadline:
+            break
+        parsed.append((rel, text, source_functions(rel, text)))
+    graph = CallGraph(parsed)
+    # Auto-ingest any repo-local .krineon-cpg.json if present so downstream stages get a single merged CPG.
+    local_cpg = root / ".krineon-cpg.json"
+    if local_cpg.is_file():
+        try:
+            doc = json.loads(local_cpg.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                graph.inject_cpg(doc)
+        except (OSError, ValueError):
+            pass
+
+    edges: list[list[str]] = []
+    seen_edges: set[tuple[str, str]] = set()
+    points_to: dict[str, set[str]] = {}
+    slices: list[dict[str, str]] = []
+
+    for fn in graph.functions:
+        for var_name, ty in fn.var_types.items():
+            points_to.setdefault(var_name, set()).add(ty)
+        for target in (*graph.callees.get(id(fn), {}).values(), *graph.extra_callees.get(id(fn), ())):
+            if target is not None and target is not fn and (fn.name, target.name) not in seen_edges:
+                seen_edges.add((fn.name, target.name))
+                edges.append([fn.name, target.name])
+        # Emit parameter/kwarg dataflow slices into callees for downstream variants/compose consumption
+        kwargs_list = fn.call_kwargs if len(fn.call_kwargs) == len(fn.calls) else [{} for _ in fn.calls]
+        for label, args, kwargs in zip(fn.labels, fn.call_args, kwargs_list):
+            target = graph.callees.get(id(fn), {}).get(label)
+            if target is None or target is fn or not target.params:
+                continue
+            for idx, arg in enumerate(args):
+                if arg and idx < len(target.params) and len(slices) < 400:
+                    slices.append(
+                        {"caller": fn.name, "callee": target.name, "sourceParam": arg, "targetParam": target.params[idx]}
+                    )
+            for k, v in kwargs.items():
+                if v and k in target.params and len(slices) < 400:
+                    slices.append({"caller": fn.name, "callee": target.name, "sourceParam": v, "targetParam": k})
+    for iface, impls in graph.impls.items():
+        points_to.setdefault(iface, set()).update(impls)
+    for sym, pts in graph.points_to.items():
+        points_to.setdefault(sym, set()).update(pts)
+
+    cpg_payload: dict[str, Any] = {
+        "category": "cpg_evidence",
+        "generator": "krineon-prepass-treesitter",
+        "edges": edges[:1000],
+        "pointsTo": {k: sorted(v) for k, v in sorted(points_to.items())[:500]},
+        "dataflowSlices": slices[:400],
+        "functionsIndexed": len(graph.functions),
+    }
+    cpg_dir = store.root / "cpg"
+    cpg_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cpg_dir / "prepass-cpg.json"
+    out_path.write_text(json.dumps(cpg_payload, indent=2), encoding="utf-8")
+    digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    store.upsert_node(
+        f"OBS-CPG-{digest[:16]}",
+        "observation",
+        fingerprint=digest,
+        payload=cpg_payload,
+        blob_sha256=store.put_blob(out_path.read_bytes()),
+    )
+    return {
+        "artifact": str(out_path),
+        "functions": len(graph.functions),
+        "edges": len(cpg_payload["edges"]),
+        "pointsToSymbols": len(cpg_payload["pointsTo"]),
+        "dataflowSlices": len(cpg_payload["dataflowSlices"]),
+    }
+
+
+def _ingest_sarif_leads(source_root: Path) -> list[dict[str, Any]]:
+    """Auto-ingest any repo-local SARIF exports (CodeQL/Joern/Infer/Semgrep) into prepass leads."""
+    leads: list[dict[str, Any]] = []
+    for sarif in sorted(source_root.glob("*.sarif"))[:4]:
+        try:
+            doc = json.loads(sarif.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for run in doc.get("runs") or () if isinstance(doc, dict) else ():
+            for res in run.get("results") or () if isinstance(run, dict) else ():
+                locs = res.get("locations") or ()
+                phys = ((locs[0].get("physicalLocation") or {}) if locs and isinstance(locs[0], dict) else {})
+                uri = str(((phys.get("artifactLocation") or {}).get("uri")) or "")
+                line = int(((phys.get("region") or {}).get("startLine")) or 1)
+                msg = str(((res.get("message") or {}).get("text")) or res.get("ruleId") or "SARIF finding")
+                if uri:
+                    leads.append(
+                        {
+                            "ruleId": f"sarif/{res.get('ruleId', 'finding')}",
+                            "oracleId": "static-lead",
+                            "filePath": uri.lstrip("./"),
+                            "line": line,
+                            "summary": msg[:240],
+                            "priority": 82,
+                        }
+                    )
+    return leads
+
+
 def run_prepass(
     store: CampaignStore,
     source_root: Path,
@@ -193,7 +308,7 @@ def run_prepass(
     enable_external_scanners: bool = True,
     max_files: int = 2000,
 ) -> dict[str, Any]:
-    """Execute a fast (<5s) polyglot manifest + structural pre-pass into the DAG store."""
+    """Execute a fast (<5s) polyglot manifest, unified Tree-sitter/CPG, and structural pre-pass into the DAG store."""
     started = time.monotonic()
     root = source_root.expanduser().resolve()
     if not root.is_dir():
@@ -201,6 +316,7 @@ def run_prepass(
 
     manifests: list[dict[str, Any]] = []
     structural_hits: list[dict[str, Any]] = []
+    indexed_sources: list[tuple[str, str]] = []
     source_files_indexed = 0
     files_visited = 0
     skipped_excluded = 0
@@ -242,6 +358,8 @@ def run_prepass(
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        if len(indexed_sources) < 250 and len(text) <= 262_144:
+            indexed_sources.append((rel, text))
         for idx, line_text in enumerate(text.splitlines(), 1):
             for suffixes, rule_id, oracle_hint, pattern, description in _STRUCTURAL_RULES:
                 if suffix in suffixes and pattern.search(line_text):
@@ -255,6 +373,25 @@ def run_prepass(
                             "priority": 75,
                         }
                     )
+
+    cpg_summary = _build_unified_cpg_artifact(
+        store,
+        root,
+        indexed_sources,
+        budget_seconds=max(0.3, min(1.5, 3.0 - (time.monotonic() - started))),
+    )
+    structural_hits.extend(_ingest_sarif_leads(root))
+    external_analyzers = {
+        name: bool(shutil.which(cmd))
+        for name, cmd in (
+            ("osv-scanner", "osv-scanner"),
+            ("semgrep", "semgrep"),
+            ("joern", "joern-parse"),
+            ("codeql", "codeql"),
+            ("svf", "wpa"),
+            ("infer", "infer"),
+        )
+    }
 
     if enable_external_scanners:
         remaining = max(0.5, 4.0 - (time.monotonic() - started))
@@ -314,4 +451,6 @@ def run_prepass(
         "skippedSuppressed": skipped_suppressed,
         "skippedExcluded": skipped_excluded,
         "manifests": [m["filePath"] for m in manifests[:50]],
+        "cpgSummary": cpg_summary,
+        "externalAnalyzers": external_analyzers,
     }

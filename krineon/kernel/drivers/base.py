@@ -524,6 +524,8 @@ def _running_interactive(request: ExecutionRequest) -> Iterator[_InteractiveProc
             "HOME": str(exec_home),
             "ASAN_OPTIONS": f"detect_leaks=0:symbolize=1:abort_on_error=1:log_path={san_prefix}",
             "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
+            "TSAN_OPTIONS": f"halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
+            "MSAN_OPTIONS": f"abort_on_error=1:symbolize=1:log_path={san_prefix}",
         }
         proc = subprocess.Popen(
             argv,
@@ -830,6 +832,12 @@ class LocalNativeDriver(Driver):
                 ),
                 "UBSAN_OPTIONS": (
                     f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}"
+                ),
+                "TSAN_OPTIONS": (
+                    f"halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}"
+                ),
+                "MSAN_OPTIONS": (
+                    f"abort_on_error=1:symbolize=1:log_path={san_prefix}"
                 ),
             }
 

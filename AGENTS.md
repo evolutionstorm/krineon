@@ -26,11 +26,11 @@ scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" coverage seed --source "$RO_SRC"      # entry point x bug class ledger, see references/bug-classes.md
 scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"      # open cells with their guides and oracles
 scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # libFuzzer + AFL++, Go or Rust fuzzing; check `degraded` and `warnings`
-scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h [--fault-inject]   # C/C++ library APIs, 3-tier handle graphs, callbacks, OOM fault injection
+scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h [--fault-inject] [--threaded]   # C/C++ APIs, 3-tier graphs, OOM fault injection & 2-thread TSan harnesses
 scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"           # 15 root-cause patterns, multi-line semantic checks, unchecked call paths & object-hierarchy IDORs
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC" --like "$LEAD_ID"   # siblings of a finding (or FILE:LINE)
-scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B" [--protocol ws|h2]   # stdin/file, live http-server, WS/H2 framing, or --opt-diff
+scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B" [--pipeline | --protocol ws|h2 | --opt-diff]   # parallel, serial Proxy->Upstream, evolutionary WS/H2, or -O0/-O2 UB diff
 scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" [--flow flow.json | --auto --source "$RO_SRC"]   # order, repeats, races, leaks, second-order, cross-visitor read/write IDORs
 scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
 
@@ -44,7 +44,7 @@ scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGE
 scripts/krineon --compact --campaign "$C" export --format markdown --source "$TARGET" --output report.md
 scripts/krineon --compact --campaign "$C" prune                                  # dry-run; add --apply to remove build caches
 scripts/krineon --compact --campaign "$C" finish --source "$RO_SRC"              # exits 1 until every ledger cell is decided
-scripts/krineon --compact benchmark                                             # 15 cases with fixed twins, see references/rediscovery-benchmark.md
+scripts/krineon --compact benchmark                                             # 17 cases with fixed twins, see references/rediscovery-benchmark.md
 scripts/krineon tool                                                            # list the helpers in scripts/; `tool NAME --help` runs one
 ```
 

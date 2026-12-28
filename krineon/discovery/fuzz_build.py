@@ -40,7 +40,9 @@ _C_SUFFIXES = frozenset({".c"})
 _CPP_SUFFIXES = frozenset({".cc", ".cpp", ".cxx"})
 _SHIM_NAMES = ("clang", "clang++", "gcc", "g++", "cc", "c++")
 _COUNTERS_RE = re.compile(r"Loaded \d+ modules?\s+\(\d+ (?:inline 8-bit counters|guards)")
-_SAN_HEADER_RE = re.compile(r"ERROR:\s*(Address|Memory|Thread)Sanitizer:\s*([A-Za-z0-9_-]+)")
+_SAN_HEADER_RE = re.compile(
+    r"(?:ERROR:\s*(Address|Memory|Thread)Sanitizer:\s*([A-Za-z0-9_-]+)|WARNING:\s*(Thread)Sanitizer:\s*([^\n(]+))"
+)
 _UBSAN_RE = re.compile(r"([^\s:]+):(\d+):(\d+): runtime error: ([^\n]+)")
 _FRAME_RE = re.compile(r"^\s*#\d+ 0x[0-9a-f]+ (?:in (\S+)|\(([^)]+)\))", re.MULTILINE)
 _DRIVER_FRAME_RE = re.compile(r"^(?:kr_one_input|fuzzer::|__wrap_main|LLVMFuzzerRunDriver|__libc_start|_start$)")
@@ -54,11 +56,13 @@ _DRIVER_SOURCE = r"""
 #include <getopt.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <iostream>
 #ifdef __linux__
@@ -207,6 +211,36 @@ static int kr_one_input(const uint8_t *data, size_t size) {
 #else
     optind = 1;
 #endif
+    static int kr_fork_isolate = -1;
+    if (kr_fork_isolate < 0) {
+        const char *fi = getenv("KRINEON_FORK_ISOLATE");
+        kr_fork_isolate = (fi && fi[0] == '1') ? 1 : 0;
+    }
+    if (kr_fork_isolate) {
+        fflush(NULL);
+        pid_t child = fork();
+        if (child == 0) {
+            try {
+                int rc = KR_TARGET_MAIN(argc, argv);
+                _exit(rc & 0x7f);
+            } catch (...) {
+                _exit(0);
+            }
+        } else if (child > 0) {
+            int status = 0;
+            waitpid(child, &status, 0);
+            kr_cleanup();
+            if (WIFSIGNALED(status)) {
+                int sig = WTERMSIG(status);
+                if (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGFPE || sig == SIGILL) {
+                    raise(sig);
+                }
+            } else if (WIFEXITED(status) && (WEXITSTATUS(status) == 77 || WEXITSTATUS(status) == 66)) {
+                raise(SIGABRT);
+            }
+            return 0;
+        }
+    }
     if (setjmp(kr_env) == 0) {
         kr_active = 1;
         try {
@@ -270,21 +304,27 @@ class CrashSignature:
     key: str
 
 
-def fuzz_env(work_dir: Path, *, symbolize: bool = False) -> dict[str, str]:
+def fuzz_env(work_dir: Path, *, symbolize: bool = False, fork_isolate: bool = False) -> dict[str, str]:
     """Scrubbed environment matching the Proof Kernel's, plus the fuzz-mode switch."""
     tmp = work_dir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
     sym = int(symbolize)
-    return {
+    asan_opts = f"detect_leaks=0:symbolize={sym}" + (":exitcode=77" if fork_isolate else "")
+    env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "LANG": "C",
         "LC_ALL": "C",
         "HOME": str(tmp),
         "TMPDIR": str(tmp),
         "KRINEON_FUZZ": "1",
-        "ASAN_OPTIONS": f"detect_leaks=0:symbolize={sym}",
+        "ASAN_OPTIONS": asan_opts,
         "UBSAN_OPTIONS": f"halt_on_error=1:print_stacktrace=0:symbolize={sym}",
+        "TSAN_OPTIONS": f"halt_on_error=1:exitcode=66:symbolize={sym}",
+        "MSAN_OPTIONS": f"abort_on_error=1:symbolize={sym}",
     }
+    if fork_isolate:
+        env["KRINEON_FORK_ISOLATE"] = "1"
+    return env
 
 
 def run_group(
@@ -504,10 +544,6 @@ def build_fuzzer(spec: TargetSpec, kernel: ProofKernel, oracle_id: OracleId, wor
     except (KernelError, OSError, subprocess.SubprocessError) as exc:
         result.reasons.append(str(exc))
         return result
-    glob_cmd = _source_glob_command(src, Path(spec.source_uri).expanduser().resolve())
-    if not glob_cmd:
-        result.reasons.append("no C/C++ sources to instrument")
-        return result
     sanitize = _sanitizer_flags(spec, oracle_id)
 
     shim_dir: Path | None = None
@@ -529,6 +565,10 @@ def build_fuzzer(spec: TargetSpec, kernel: ProofKernel, oracle_id: OracleId, wor
             return result
         result.reasons.append(f"target-build: {problem}")
 
+    glob_cmd = _source_glob_command(src, Path(spec.source_uri).expanduser().resolve())
+    if not glob_cmd:
+        result.reasons.append("no C/C++ sources to instrument")
+        return result
     glob_bin = work_dir / "glob-target"
     if shim_dir is not None:
         cmd = [str(shim_dir / "clang"), *glob_cmd, "-o", str(glob_bin)]
@@ -557,11 +597,12 @@ def classify_crash(log: str) -> CrashSignature:
         message = re.sub(r"-?\b(?:0x[0-9a-f]+|\d+)\b", "N", ub.group(4))
         return CrashSignature("ubsan-fault", f"{Path(ub.group(1)).name}:{ub.group(2)}:{ub.group(3)}:{message[:80]}")
     if san:
+        bug_kind = re.sub(r"\s+", "-", (san.group(2) or san.group(4) or "sanitizer-fault").strip().lower())
         first_stack = re.split(r"\n\s*\n", log[san.end():], maxsplit=1)[0]
         frames = [a or Path(b).name for a, b in _FRAME_RE.findall(first_stack)]
         cut = next((i for i, f in enumerate(frames) if _DRIVER_FRAME_RE.match(f)), len(frames))
         named = [f for f in frames[:cut] if not _RUNTIME_FRAME_RE.match(f)]
-        return CrashSignature("asan-fault", "|".join([san.group(2), *named[:3]]))
+        return CrashSignature("asan-fault", "|".join([bug_kind, *named[:3]]))
     if "deadly signal" in log or "DEADLYSIGNAL" in log:
         return CrashSignature("other", "signal-without-sanitizer-report")
     return CrashSignature("other", "fuzz-target-exited" if "fuzz target exited" in log else "not-reproduced")

@@ -214,6 +214,10 @@ class ContainerDriver(Driver):
             f"ASAN_OPTIONS=detect_leaks=0:symbolize=1:abort_on_error=1:log_path={san_prefix}",
             "-e",
             f"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
+            "-e",
+            f"TSAN_OPTIONS=halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
+            "-e",
+            f"MSAN_OPTIONS=abort_on_error=1:symbolize=1:log_path={san_prefix}",
         ]
         # Verifier-owned run directories are mode 0700 and owned by the invoking
         # user.  With every capability dropped, image-root cannot traverse those
@@ -343,6 +347,10 @@ class ContainerDriver(Driver):
             f"ASAN_OPTIONS=detect_leaks=0:symbolize=1:abort_on_error=1:log_path={san_prefix}",
             "--env",
             f"UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
+            "--env",
+            f"TSAN_OPTIONS=halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
+            "--env",
+            f"MSAN_OPTIONS=abort_on_error=1:symbolize=1:log_path={san_prefix}",
             "--",
         ]
         effective_argv = list(ingress_argv) if ingress_argv is not None else list(spec.ingress.argv)

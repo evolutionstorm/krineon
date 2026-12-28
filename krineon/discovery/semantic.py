@@ -257,8 +257,9 @@ def _to_http_wire(data: bytes) -> tuple[str, bytes]:
 class _LiveHttpTarget:
     """Thread-safe wrapper around one disposable http-server for differential runs."""
 
-    def __init__(self, spec: TargetSpec, src: Path, binary: Path) -> None:
+    def __init__(self, spec: TargetSpec, src: Path, binary: Path, *, extra_env: dict[str, str] | None = None) -> None:
         self.spec, self.src, self.binary = spec, src, binary
+        self.extra_env = dict(extra_env or {})
         self._lock = threading.Lock()
         self._stack = contextlib.ExitStack()
         self._server: RunningServer | None = None
@@ -278,7 +279,7 @@ class _LiveHttpTarget:
                 hashlib.sha256(f"{self.spec.spec_id}:{attempt}:{time.monotonic_ns()}".encode()).hexdigest()[:32],
             )
             try:
-                srv = self._stack.enter_context(running_server(req))
+                srv = self._stack.enter_context(running_server(req, extra_env=self.extra_env or None))
                 wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, self.spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
                 self._server = srv
                 return srv
@@ -537,3 +538,226 @@ def run_opt_differential(
     )
     result["mode"] = "opt-diff"
     return result
+
+
+_PIPELINE_PATHS = ("/admin", "/internal", "/debug", "/api/admin", "/metrics", "/secret")
+
+
+def _pipeline_desync_variants(protected_path: str) -> list[tuple[str, bytes]]:
+    """Generate path-canonicalization, encoding, and header-desync requests targeting ``protected_path``."""
+    trimmed = protected_path.lstrip("/")
+    if not trimmed:
+        return []
+    first_hex = f"%{ord(trimmed[0]):02x}{trimmed[1:]}"
+    double_hex = f"%25{ord(trimmed[0]):02x}{trimmed[1:]}"
+    variants: list[tuple[str, bytes]] = [
+        ("dotdot-traversal", f"GET /public/../{trimmed} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("encoded-dotdot", f"GET /public/%2e%2e/{trimmed} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("double-slash", f"GET //{trimmed} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("semicolon-param", f"GET /{trimmed};.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("dot-semicolon", f"GET /public/..;/{trimmed} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("pct-first-char", f"GET /{first_hex} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("double-pct-char", f"GET /{double_hex} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("trailing-slash", f"GET /{trimmed}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        ("uppercase-path", f"GET /{trimmed.upper()} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")),
+        (
+            "x-original-url-override",
+            f"GET /public HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Original-URL: /{trimmed}\r\nX-Rewrite-URL: /{trimmed}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        ),
+        (
+            "x-forwarded-prefix",
+            f"GET /{trimmed} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Prefix: /public\r\nConnection: close\r\n\r\n".encode("ascii"),
+        ),
+        (
+            "method-override-header",
+            f"POST /public HTTP/1.1\r\nHost: 127.0.0.1\r\nX-HTTP-Method-Override: GET\r\nX-Original-URL: /{trimmed}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"),
+        ),
+    ]
+    return variants
+
+
+def run_pipeline_differential(
+    store: CampaignStore,
+    kernel: ProofKernel,
+    proxy_spec_id: str,
+    upstream_spec_id: str,
+    *,
+    paths: list[str] | None = None,
+    seconds: float = 20.0,
+    seeds: list[bytes] | None = None,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compositional serial pipeline differential testing: ``Proxy (f) -> Upstream (g)`` vs direct ``Upstream (g)``.
+
+    Starts the upstream server first, wires its base URL into the proxy via ``UPSTREAM_URL`` and ``{upstream}``,
+    identifies routes the proxy blocks canonically (401/403), and probes path-normalization, double-encoding,
+    semicolon-param, header-override, and odd-input mutations to catch ``g(f(x))`` authz/parser desyncs.
+    """
+    proxy_spec = kernel.registry.get(proxy_spec_id)
+    upstream_spec = kernel.registry.get(upstream_spec_id)
+    for sp in (proxy_spec, upstream_spec):
+        if sp.kind != TargetKind.GIT_BUILD or sp.ingress.kind != "http-server":
+            raise KernelError(f"{sp.spec_id}: pipeline differential requires git-build http-server targets")
+
+    # Discover candidate protected paths from caller-supplied paths OR source routes + standard defaults
+    cand_paths: list[str] = list(paths or [])
+    if not cand_paths:
+        route_re = re.compile(r"""['"](/[A-Za-z0-9_./-]{2,64})['"]""")
+        for sp in (proxy_spec, upstream_spec):
+            sroot = Path(sp.source_uri)
+            if sroot.is_dir():
+                for p in sorted(sroot.rglob("*"))[:60]:
+                    if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".py", ".js", ".ts", ".go", ".rs", ".c", ".cpp"}:
+                        try:
+                            txt = p.read_text(encoding="utf-8", errors="replace")[:65536]
+                        except OSError:
+                            continue
+                        for m in route_re.findall(txt):
+                            if m not in cand_paths and not m.endswith((".js", ".css", ".png", ".html")):
+                                cand_paths.append(m)
+        for default_p in _PIPELINE_PATHS:
+            if default_p not in cand_paths:
+                cand_paths.append(default_p)
+
+    disagreements: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    executions = 0
+    deadline = time.monotonic() + max(2.0, float(seconds))
+    rng = random.Random(seed)
+
+    with tempfile.TemporaryDirectory(prefix="krineon-pipe-diff-") as tmp:
+        root = Path(tmp)
+        up_src, up_out = root / "up_src", root / "up_out"
+        px_src, px_out = root / "px_src", root / "px_out"
+        kernel._materialize_source(upstream_spec, up_src)
+        up_bin = kernel._run_build(upstream_spec, up_src, up_out)
+        kernel._materialize_source(proxy_spec, px_src)
+        px_bin = kernel._run_build(proxy_spec, px_src, px_out)
+
+        up_srv = _LiveHttpTarget(upstream_spec, up_src, up_bin)
+        px_srv: _LiveHttpTarget | None = None
+        try:
+            up_running = up_srv._ensure()
+            px_srv = _LiveHttpTarget(proxy_spec, px_src, px_bin, extra_env={"UPSTREAM_URL": up_running.base_url})
+            px_srv._ensure()
+
+            # 0. Capture Upstream's generic public/fallback baseline so SPA/catch-all 200 responses don't cause FPs
+            pub_wire = b"GET /__krineon_public_baseline__ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            up_public = up_srv.observe(pub_wire)
+            executions += 1
+
+            # 1. Identify canonical paths blocked by Proxy (g(f(p)) rejected) while returning distinct content directly on Upstream
+            protected: list[tuple[str, _Outcome]] = []
+            for p in cand_paths[:24]:
+                if time.monotonic() >= deadline:
+                    break
+                wire = f"GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+                up_outc = up_srv.observe(wire)
+                px_outc = px_srv.observe(wire)
+                executions += 2
+                if up_outc.status == "accept" and px_outc.status == "reject" and up_outc.output != up_public.output:
+                    protected.append((p, up_outc))
+
+            # 2. Attack each proxy-blocked route with path-normalization / header-desync mutations
+            for p, up_canonical in protected:
+                for vname, wire in _pipeline_desync_variants(p):
+                    if time.monotonic() >= deadline:
+                        break
+                    px_res = px_srv.observe(wire)
+                    executions += 1
+                    if px_res.status == "accept" and (px_res.output == up_canonical.output or (up_canonical.output and up_canonical.output[:64] in px_res.output)):
+                        # Confirm on a fresh restart to avoid stateful artifacts
+                        px_confirm = px_srv.observe(wire, fresh=True)
+                        executions += 1
+                        if px_confirm.status == "accept":
+                            key = (p, vname)
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            summary = (
+                                f"serial pipeline desync ({proxy_spec_id} -> {upstream_spec_id}): "
+                                f"proxy blocks {p} canonically, but forwards {vname} reaching upstream 200 OK"
+                            )
+                            node_id = _record_lead(
+                                store,
+                                "pipeline-auth-desync",
+                                f"{proxy_spec_id}->{upstream_spec_id}:{p}:{vname}",
+                                {
+                                    "ruleId": "pipeline-auth-desync",
+                                    "proxySpecId": proxy_spec_id,
+                                    "upstreamSpecId": upstream_spec_id,
+                                    "protectedPath": p,
+                                    "variant": vname,
+                                    "upstreamSample": up_canonical.output[:200],
+                                    "pipelineSample": px_confirm.output[:200],
+                                    "summary": summary,
+                                    "priority": 92,
+                                },
+                                wire,
+                            )
+                            disagreements.append(
+                                {
+                                    "nodeId": node_id,
+                                    "ruleId": "pipeline-auth-desync",
+                                    "protectedPath": p,
+                                    "variant": vname,
+                                    "summary": summary,
+                                    "pipelineOutput": px_confirm.output[:200],
+                                }
+                            )
+                            break
+
+            # 3. Also test custom/odd seeds for pipeline body/header transformation desyncs
+            probe_seeds = list(seeds or [])
+            for raw in probe_seeds[:16]:
+                for cand in (raw, *list(odd_variants(raw))[:4]):
+                    if time.monotonic() >= deadline:
+                        break
+                    up_r = up_srv.observe(cand)
+                    px_r = px_srv.observe(cand)
+                    executions += 2
+                    if up_r.status != px_r.status or (up_r.status == "accept" and up_r.output != px_r.output):
+                        sig = hashlib.sha256(cand).hexdigest()[:12]
+                        key = ("seed", sig)
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        summary = f"serial pipeline parser desync ({proxy_spec_id} -> {upstream_spec_id}): direct={up_r.status} vs pipeline={px_r.status}"
+                        node_id = _record_lead(
+                            store,
+                            "pipeline-parser-desync",
+                            f"{proxy_spec_id}->{upstream_spec_id}:seed:{sig}",
+                            {
+                                "ruleId": "pipeline-parser-desync",
+                                "proxySpecId": proxy_spec_id,
+                                "upstreamSpecId": upstream_spec_id,
+                                "direct": {"status": up_r.status, "output": up_r.output[:200]},
+                                "pipeline": {"status": px_r.status, "output": px_r.output[:200]},
+                                "summary": summary,
+                                "priority": 82,
+                            },
+                            cand,
+                        )
+                        disagreements.append(
+                            {
+                                "nodeId": node_id,
+                                "ruleId": "pipeline-parser-desync",
+                                "summary": summary,
+                                "directStatus": up_r.status,
+                                "pipelineStatus": px_r.status,
+                            }
+                        )
+            _ = rng  # reserved for future stochastic scheduling
+        finally:
+            if px_srv is not None:
+                px_srv.close()
+            up_srv.close()
+
+    return {
+        "stage": "pipeline-differential",
+        "proxySpecId": proxy_spec_id,
+        "upstreamSpecId": upstream_spec_id,
+        "protectedPathsFound": [p for p, _ in protected],
+        "executions": executions,
+        "disagreements": disagreements,
+    }

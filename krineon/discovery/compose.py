@@ -480,21 +480,10 @@ def run_composition_analysis(
 
     # Follow calls from every route, so that a command is only tied to routes that reach it
     graph = CallGraph((rel, text, functions) for rel, (text, functions) in sources.items())
-    cpg_edges: list[tuple[str, str]] = []
-
-    def _absorb_cpg(payload: dict[str, Any]) -> None:
-        for pair in payload.get("edges") or ():
-            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
-                cpg_edges.append((str(pair[0]), str(pair[1])))
-            elif isinstance(pair, dict) and pair.get("caller") and pair.get("callee"):
-                cpg_edges.append((str(pair["caller"]), str(pair["callee"])))
-        if payload.get("caller") and payload.get("callee"):
-            cpg_edges.append((str(payload["caller"]), str(payload["callee"])))
-
     for node in list_nodes(store.conn, kind="observation"):
         payload = node.get("payload") or {}
         if payload.get("category") in {"cpg_evidence", "static_analysis"}:
-            _absorb_cpg(payload)
+            graph.inject_cpg(payload)
     cpg_dir = store.root / "cpg"
     for cpath in ([*sorted(cpg_dir.glob("*.json"))[:16]] if cpg_dir.is_dir() else []) + (
         [root / ".krineon-cpg.json"] if (root / ".krineon-cpg.json").is_file() else []
@@ -504,9 +493,7 @@ def run_composition_analysis(
         except (OSError, ValueError):
             continue
         if isinstance(doc, dict):
-            _absorb_cpg(doc)
-    if cpg_edges:
-        graph.inject_edges(cpg_edges)
+            graph.inject_cpg(doc)
     handlers: list[list[Function]] = []
     from_routes: set[int] = set()  # functions that some request makes run
     for ing in ingresses:

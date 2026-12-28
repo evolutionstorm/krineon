@@ -20,7 +20,7 @@ from krineon.discovery.budgeted_hunt import run_budgeted_hunt
 from krineon.discovery.chains import plan_chains
 from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.flows import explore_flow
-from krineon.discovery.semantic import run_differential
+from krineon.discovery.semantic import run_differential, run_pipeline_differential
 from krineon.discovery.variants import run_variants
 from krineon.discovery.websocket import probe_protocol_differentials
 from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
@@ -822,4 +822,229 @@ def run_return_taint_and_protocol_case(work_root: Path) -> dict[str, Any]:
         false=any_false,
         returnTaintLeads=ret_found["buggy"],
         wsDisagreements=ws_found["buggy"],
+    )
+
+
+_CPP_OOM_HPP = """#pragma once
+#include <cstddef>
+#include <new>
+namespace bench {
+class VaultBuf {
+public:
+    VaultBuf() : data_(new int[4]{1, 2, 3, 4}), len_(4) {}
+    ~VaultBuf() { delete[] data_; }
+    int grow(int n) {
+        if (n < 1 || n > 64) return 0;
+        @GROW_BODY@
+    }
+    int peek() const { return data_ ? data_[0] : 0; }
+private:
+    int *data_;
+    int len_;
+};
+}
+"""
+
+_TSAN_POOL_H = """#ifndef POOL_H
+#define POOL_H
+typedef struct CounterPool CounterPool;
+CounterPool *pool_new(void);
+void pool_bump(CounterPool *p, int delta);
+int pool_read(CounterPool *p);
+void pool_free(CounterPool *p);
+#endif
+"""
+
+_TSAN_POOL_C = """#include "pool.h"
+#include <pthread.h>
+#include <stdlib.h>
+struct CounterPool {
+    pthread_mutex_t mu;
+    int total;
+};
+CounterPool *pool_new(void) {
+    CounterPool *p = (CounterPool *)calloc(1, sizeof(*p));
+    if (p) pthread_mutex_init(&p->mu, NULL);
+    return p;
+}
+void pool_bump(CounterPool *p, int delta) {
+    if (!p) return;
+    @LOCK@
+    p->total += delta;
+    @UNLOCK@
+}
+int pool_read(CounterPool *p) {
+    if (!p) return 0;
+    @LOCK@
+    int v = p->total;
+    @UNLOCK@
+    return v;
+}
+void pool_free(CounterPool *p) {
+    if (!p) return;
+    pthread_mutex_destroy(&p->mu);
+    free(p);
+}
+"""
+
+_PIPE_UPSTREAM_PY = r"""#!/usr/bin/env python3
+import http.server, posixpath, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        norm = posixpath.normpath(self.path.split("?", 1)[0])
+        if norm == "/admin":
+            body = b'{"secret":"admin-panel-ok"}'
+            self.send_response(200)
+        else:
+            body = b'{"ok":true}'
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+_PIPE_PROXY_PY = r"""#!/usr/bin/env python3
+import http.client, http.server, os, posixpath, sys, urllib.parse
+STRICT = sys.argv[1] == "strict"
+UP = urllib.parse.urlsplit(os.environ.get("UPSTREAM_URL", "http://127.0.0.1:9"))
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        raw = self.path.split("?", 1)[0]
+        check_path = posixpath.normpath(urllib.parse.unquote(raw)) if STRICT else raw
+        if check_path.startswith("/admin") or "/admin" in (check_path if STRICT else ""):
+            self.send_response(403); self.send_header("Content-Length", "9"); self.end_headers(); self.wfile.write(b"forbidden"); return
+        conn = http.client.HTTPConnection(UP.hostname, UP.port, timeout=3)
+        conn.request("GET", self.path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        self.send_response(resp.status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), H).serve_forever()
+"""
+
+
+def run_multihop_taint_and_cpp_oom_case(work_root: Path, *, budget_seconds: float) -> dict[str, Any]:
+    """3-hop fixpoint return taint + option-bag DTO + OPA policy check paired with C++ operator new OOM rollback UAF."""
+    if not shutil.which("clang++"):
+        return {"domain": "multihop-return-taint-and-cpp-oom", "status": "skipped", "reason": "clang++ unavailable"}
+    started = time.monotonic()
+    taint_found: dict[str, int] = {}
+    for name, repo_body, call_args in (
+        ("buggy", "const row = db.findById(docId); return row;", "{ docId: req.params.docId }"),
+        (
+            "fixed",
+            "const row = db.findById(docId); if (row.workspaceId !== workspaceId) return null; return row;",
+            "{ docId: req.params.docId, workspaceId: req.params.workspaceId }",
+        ),
+    ):
+        src = work_root / f"mh-taint-{name}"
+        src.mkdir(parents=True)
+        (src / "repo.ts").write_text(
+            f"export function findDoc({{ docId, workspaceId }}: any) {{ {repo_body} }}\n",
+            encoding="utf-8",
+        )
+        (src / "service.ts").write_text(
+            "import { findDoc } from './repo';\n"
+            "export function loadDoc({ docId, workspaceId }: any) {\n"
+            "  const d = findDoc({ docId, workspaceId });\n"
+            "  return d;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (src / "handler.ts").write_text(
+            "import { loadDoc } from './service';\n"
+            "export function removeDocument(req: any, res: any) {\n"
+            "  evaluatePolicy(req.params.workspaceId);\n"
+            f"  const doc = loadDoc({call_args});\n"
+            "  return db.deleteRecord(doc);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        with CampaignStore(work_root / f"mh-taint-camp-{name}") as store:
+            res = run_variants(store, src)
+            leads = res.get("otherObject", {}).get("leads", [])
+            taint_found[name] = sum(1 for l in leads if l.get("function") == "removeDocument")
+
+    cpp_confirmed: dict[str, int] = {}
+    buggy_grow = "delete[] data_; int *next = new int[16]; data_ = next; len_ = 16; return data_[0];"
+    fixed_grow = "int *next = new int[16]; delete[] data_; data_ = next; len_ = 16; return data_[0];"
+    for name, body in (("buggy", buggy_grow), ("fixed", fixed_grow)):
+        root = work_root / f"cpp-oom-{name}"
+        src = root / "src"
+        src.mkdir(parents=True)
+        (src / "vault.hpp").write_text(_CPP_OOM_HPP.replace("@GROW_BODY@", body), encoding="utf-8")
+        kernel = ProofKernel(root / "kernel")
+        targets = generate_library_targets(kernel, src, revision="c" * 40, header="vault.hpp", fault_inject=True)["registered"]
+        specs = [t["specId"] for t in targets if t["function"].endswith("-fault")]
+        with CampaignStore(root / "camp") as store:
+            report = run_budgeted_hunt(
+                store,
+                kernel,
+                specs,
+                oracle_id=OracleId.ASAN_FAULT,
+                budget_minutes=max(0.08, budget_seconds / 60),
+                max_rounds=1,
+                require_sandbox=False,
+            )
+        cpp_confirmed[name] = len(report["confirmedVerdicts"])
+
+    both_found = int(taint_found["buggy"] >= 1 and cpp_confirmed["buggy"] >= 1)
+    any_false = taint_found["fixed"] + cpp_confirmed["fixed"]
+    return _result(
+        "multihop-return-taint-and-cpp-oom",
+        started,
+        found=both_found,
+        false=any_false,
+        multihopTaintLeads=taint_found["buggy"],
+        confirmedHarnessOnly=cpp_confirmed["buggy"],
+    )
+
+
+def run_pipeline_desync_and_tsan_race_case(work_root: Path) -> dict[str, Any]:
+    """Serial Proxy -> Upstream path-normalization desync paired with 2-thread native TSan data race."""
+    if not shutil.which("clang"):
+        return {"domain": "pipeline-desync-and-tsan-race", "status": "skipped", "reason": "clang unavailable"}
+    started = time.monotonic()
+    kernel = ProofKernel(work_root / "pipe-kernel")
+    s_up = _program(kernel, work_root, "blind-pipe-up", _PIPE_UPSTREAM_PY, IngressSpec(kind="http-server", argv=("{port}",)))
+    s_px_bug = _program(kernel, work_root, "blind-pipe-px-bug", _PIPE_PROXY_PY, IngressSpec(kind="http-server", argv=("lenient", "{port}")))
+    s_px_fix = _program(kernel, work_root, "blind-pipe-px-fix", _PIPE_PROXY_PY, IngressSpec(kind="http-server", argv=("strict", "{port}")))
+    pipe_found: dict[str, int] = {}
+    with CampaignStore(work_root / "pipe-camp") as store:
+        for name, px_id in (("buggy", s_px_bug), ("fixed", s_px_fix)):
+            res = run_pipeline_differential(store, kernel, px_id, s_up, paths=["/admin"], seconds=8.0)
+            pipe_found[name] = len(res["disagreements"])
+
+    tsan_confirmed: dict[str, int] = {}
+    for name, lock_s, unlock_s in (
+        ("buggy", "", ""),
+        ("fixed", "pthread_mutex_lock(&p->mu);", "pthread_mutex_unlock(&p->mu);"),
+    ):
+        root = work_root / f"tsan-{name}"
+        src = root / "src"
+        src.mkdir(parents=True)
+        (src / "pool.h").write_text(_TSAN_POOL_H, encoding="utf-8")
+        (src / "pool.c").write_text(_TSAN_POOL_C.replace("@LOCK@", lock_s).replace("@UNLOCK@", unlock_s), encoding="utf-8")
+        k_tsan = ProofKernel(root / "kernel")
+        targets = generate_library_targets(k_tsan, src, revision="d" * 40, header="pool.h", threaded=True)["registered"]
+        t_spec = next((t["specId"] for t in targets if t["function"].startswith("threaded-")), None)
+        if t_spec:
+            witness = bytes([0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8] * 4)
+            rec = k_tsan.verify(t_spec, OracleId.ASAN_FAULT, witness, repetitions=2, require_sandbox=False)
+            tsan_confirmed[name] = int(rec.status == VerdictStatus.CONFIRMED)
+        else:
+            tsan_confirmed[name] = 0
+
+    both_found = int(pipe_found["buggy"] >= 1 and tsan_confirmed["buggy"] >= 1)
+    any_false = pipe_found["fixed"] + tsan_confirmed["fixed"]
+    return _result(
+        "pipeline-desync-and-tsan-race",
+        started,
+        found=both_found,
+        false=any_false,
+        pipelineDisagreements=pipe_found["buggy"],
+        confirmedHarnessOnly=tsan_confirmed["buggy"],
     )

@@ -14,7 +14,158 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+
+_TS_SUFFIX_LANG: dict[str, str] = {
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".go": "go",
+    ".rs": "rust",
+    ".py": "python",
+}
+_TS_PARSERS: dict[str, Any] = {}
+_TS_MASK_TYPES = frozenset(
+    {
+        "comment",
+        "line_comment",
+        "block_comment",
+        "string",
+        "string_literal",
+        "raw_string_literal",
+        "interpreted_string_literal",
+        "char_literal",
+        "character_literal",
+        "regex",
+    }
+)
+_TS_TYPED_CONTAINERS = frozenset(
+    {
+        "parameter",
+        "parameter_declaration",
+        "required_parameter",
+        "optional_parameter",
+        "variable_declarator",
+        "let_declaration",
+        "declaration",
+        "var_spec",
+        "short_var_declaration",
+        "field_declaration",
+        "typed_parameter",
+    }
+)
+_TS_IDENT_TYPES = frozenset({"identifier", "field_identifier", "shorthand_property_identifier_pattern"})
+_TS_TYPE_TYPES = frozenset({"type_identifier", "qualified_type", "scoped_type_identifier"})
+
+
+def _get_ts_parser(suffix: str) -> Any | None:
+    lang = _TS_SUFFIX_LANG.get(suffix)
+    if not lang:
+        return None
+    if lang not in _TS_PARSERS:
+        try:
+            import tree_sitter_language_pack as tslp  # type: ignore[import-not-found]
+
+            _TS_PARSERS[lang] = tslp.get_parser(lang)
+        except Exception:
+            _TS_PARSERS[lang] = None
+    return _TS_PARSERS[lang]
+
+
+def _ts_mask_and_types(rel: str, text: str) -> tuple[str | None, dict[str, str]]:
+    """Use Tree-sitter to mask comments/strings/regexes (preserving Rust lifetimes) and extract variable types."""
+    suffix = Path(rel).suffix.lower()
+    parser = _get_ts_parser(suffix)
+    if parser is None or len(text) > 262_144:
+        return None, {}
+    raw = text.encode("utf-8", errors="surrogateescape")
+    try:
+        tree = parser.parse(raw)
+    except Exception:
+        return None, {}
+    buf = bytearray(raw)
+    var_types: dict[str, str] = {}
+
+    def _mask_span(start: int, end: int) -> None:
+        for i in range(max(0, start), min(len(buf), end)):
+            if buf[i] != 0x0A:
+                buf[i] = 0x20
+
+    def _first_text(node: Any, wanted: frozenset[str], *, max_depth: int = 4) -> str:
+        stack_n = [(node, 0)]
+        while stack_n:
+            cur, depth = stack_n.pop()
+            if cur.type in wanted:
+                return raw[cur.start_byte : cur.end_byte].decode("utf-8", errors="ignore").strip()
+            if depth < max_depth:
+                for ch in reversed(cur.children):
+                    stack_n.append((ch, depth + 1))
+        return ""
+
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        ntype = node.type
+        if ntype in _TS_MASK_TYPES:
+            _mask_span(node.start_byte, node.end_byte)
+            continue
+        if ntype == "template_string":
+            # Mask template literal text while keeping ${...} substitutions visible for call/object tracking.
+            pos = node.start_byte
+            for ch in node.children:
+                if ch.type == "template_substitution":
+                    _mask_span(pos, ch.start_byte)
+                    stack.append(ch)
+                    pos = ch.end_byte
+            _mask_span(pos, node.end_byte)
+            continue
+        if ntype in _TS_TYPED_CONTAINERS:
+            vname = ""
+            tname = ""
+            for ch in node.children:
+                if not vname and ch.type in _TS_IDENT_TYPES:
+                    vname = raw[ch.start_byte : ch.end_byte].decode("utf-8", errors="ignore").strip()
+                elif not vname and ch.type in {"pointer_declarator", "init_declarator", "reference_declarator"}:
+                    vname = _first_text(ch, _TS_IDENT_TYPES)
+                if not tname and ch.type in _TS_TYPE_TYPES:
+                    tname = raw[ch.start_byte : ch.end_byte].decode("utf-8", errors="ignore").strip()
+                elif not tname and ch.type in {
+                    "type_annotation",
+                    "pointer_type",
+                    "reference_type",
+                    "generic_type",
+                    "slice_type",
+                    "new_expression",
+                    "composite_literal",
+                    "unary_expression",
+                }:
+                    cand = _first_text(ch, _TS_TYPE_TYPES)
+                    if not cand and ch.type == "new_expression":
+                        cand = _first_text(ch, _TS_IDENT_TYPES)
+                    if cand:
+                        tname = cand
+            if vname and tname and vname not in KEYWORDS and vname not in {"self", "this"}:
+                clean_t = tname.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+                if re.fullmatch(r"[A-Za-z_]\w*", clean_t):
+                    var_types.setdefault(vname, clean_t)
+        if node.children:
+            stack.extend(reversed(node.children))
+    return buf.decode("utf-8", errors="surrogateescape"), var_types
+
+
+_RUST_NOISE_RE = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\[^\n]{1,8}?|[^'\\\n])'""",
+    re.DOTALL,
+)
 
 BRACE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".php", ".rs"})
 _BARE_CONDITIONS = frozenset({".go", ".rs"})  # `if x {` without parentheses
@@ -32,7 +183,7 @@ _NOISE_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\
 _HEAD_RE = re.compile(r"\)\s*(?:=>|const|noexcept|:\s*[\w<>\[\]. |]+|->[^;]*|(?:throws\s+)?[\w*.()\[\], ]*)?\s*$")
 _NAMED_RE = re.compile(
     r"^\s*(?:return\s+)?(?:(?:public|private|protected|static|async|override|export|default|get|set)\s+)*"
-    r"(?:(?:function|fn)\s*\*?\s*)?(?!(?:if|for|while|switch|catch|function|func|fn)\b)[A-Za-z_$][\w$]*\s*\([^{}]*\)\s*(?:(?::|->)[^{}=]*)?$"
+    r"(?:(?:function|fn)\s*\*?\s*)?(?!(?:if|for|while|switch|catch|function|func|fn)\b)[A-Za-z_$][\w$]*\s*\((?:[^(){}]|\{[^{}]*\})*\)\s*(?:(?::|->)[^{}=]*)?$"
 )
 _HANDLER_RE = re.compile(r"\.\w+\(\s*,[^{}]*(?:=>|\))\s*$")  # app.get(<string>, middleware, (req, res) =>
 _TOKEN_RE = re.compile(
@@ -93,8 +244,11 @@ class Function:
     derived: dict[str, set[str]] = field(default_factory=dict)  # local name -> the objects it was made from
     params: tuple[str, ...] = ()  # ordered parameter names of this function
     call_args: list[tuple[str, ...]] = field(default_factory=list)  # positional argument object paths per call
+    call_kwargs: list[dict[str, str]] = field(default_factory=list)  # keyword / option-bag arg paths per call
     returns_exprs: frozenset[str] = frozenset()  # object paths returned by this function
     assigned_calls: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict)  # local -> (callee_label, arg_paths)
+    assigned_call_kwargs: dict[str, dict[str, str]] = field(default_factory=dict)  # local -> {kw: arg_path}
+    var_types: dict[str, str] = field(default_factory=dict)  # AST-extracted variable/param -> concrete type name
     route_path: str = ""  # declared HTTP route path for inline route handlers, if any
 
     def add(
@@ -106,12 +260,14 @@ class Function:
         receiver: str = "",
         uses: Iterable[str] = (),
         arg_paths: tuple[str, ...] = (),
+        kw_paths: dict[str, str] | None = None,
     ) -> None:
         self.calls.append((callee, line, ignored))
         self.before.append(frozenset(made))
         self.labels.append(f"{receiver}.{callee}" if receiver else callee)
         self.uses.append(frozenset(uses))
         self.call_args.append(arg_paths)
+        self.call_kwargs.append(dict(kw_paths or {}))
         made.add(callee)
 
     def least_guarded(self, wanted: object = None, *, by_label: bool = False) -> dict[str, tuple[frozenset[str], int]]:
@@ -199,7 +355,16 @@ class _PythonBody:
                 receiver = _py_path(call.func.value).rpartition(".")[2] or "?"
             uses = _py_paths([*call.args, *(k.value for k in call.keywords), *([call.func.value] if receiver else [])])
             arg_paths = tuple(_py_path(a) for a in call.args)
-            self.fn.add(_py_name(call), call.lineno, call is ignored, made, receiver, uses, arg_paths)
+            kw_paths: dict[str, str] = {}
+            for kw in call.keywords:
+                if kw.arg:
+                    kp = _py_path(kw.value)
+                    if not kp:
+                        sub = _py_paths([kw.value])
+                        kp = max(sub, key=len) if sub else ""
+                    if kp:
+                        kw_paths[kw.arg] = kp
+            self.fn.add(_py_name(call), call.lineno, call is ignored, made, receiver, uses, arg_paths, kw_paths)
         for body in later:
             self.expr(body, set(made))
 
@@ -253,13 +418,17 @@ class _PythonBody:
                             recv = _py_path(val_node.func.value) if isinstance(val_node.func, ast.Attribute) else ""
                             clabel = f"{recv}.{cname}" if recv else cname
                             cargs = tuple(_py_path(a) for a in val_node.args)
-                            if clabel:
-                                self.fn.assigned_calls[name] = (clabel, cargs)
+                            ckw: dict[str, str] = {}
                             for kw in val_node.keywords:
                                 kw_paths = _py_paths([kw.value])
                                 if kw.arg and kw_paths:
+                                    ckw[kw.arg] = _py_path(kw.value) or max(kw_paths, key=len)
                                     self.fn.derived.setdefault(f"{name}.{kw.arg}", set()).update(kw_paths)
                                     self.fn.derived.setdefault(name, set()).update(kw_paths - {name})
+                            if clabel:
+                                self.fn.assigned_calls[name] = (clabel, cargs)
+                                if ckw:
+                                    self.fn.assigned_call_kwargs[name] = ckw
                 self.expr(stmt, made, ignored=stmt.value if isinstance(stmt, ast.Expr) else None)
         return False
 
@@ -287,6 +456,16 @@ def _python_functions(rel: str, text: str) -> list[Function]:
         if owner and raw_params and raw_params[0] in {"self", "cls"}:
             raw_params = raw_params[1:]
         fn = Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno, owner=owner, params=tuple(raw_params))
+        for arg_node in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if arg_node.annotation is not None:
+                ann = _py_path(arg_node.annotation)
+                if ann:
+                    fn.var_types[arg_node.arg] = ann.rsplit(".", 1)[-1]
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.annotation is not None:
+                ann = _py_path(sub.annotation)
+                if ann:
+                    fn.var_types.setdefault(sub.target.id, ann.rsplit(".", 1)[-1])
         made: set[str] = set()
         for decorator in node.decorator_list:
             if _py_name(decorator):
@@ -312,7 +491,13 @@ class _BraceFile:
     def __init__(self, rel: str, text: str) -> None:
         self.rel = rel
         self.raw_text = text
-        self.text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+        masked, var_types = _ts_mask_and_types(rel, text)
+        self.var_types = var_types
+        if masked is not None:
+            self.text = masked
+        else:
+            noise = _RUST_NOISE_RE if rel.endswith(".rs") else _NOISE_RE
+            self.text = noise.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
         self.bare = Path(rel).suffix.lower() in _BARE_CONDITIONS
         self.newlines = [m.start() for m in re.finditer("\n", self.text)]
         self.pairs: dict[int, int] = {}
@@ -331,7 +516,17 @@ class _BraceFile:
         return bisect.bisect_left(self.newlines, pos) + 1
 
     def _head(self, brace: int) -> tuple[int, str]:
-        start = max(self.text.rfind(c, 0, brace) for c in ";{}") + 1
+        pdepth = 0
+        start = 0
+        for idx in range(brace - 1, -1, -1):
+            ch = self.text[idx]
+            if ch == ")":
+                pdepth += 1
+            elif ch == "(":
+                pdepth = max(0, pdepth - 1)
+            elif pdepth == 0 and ch in ";{}":
+                start = idx + 1
+                break
         return start, self.text[start:brace]
 
     def _is_named(self, start: int, head: str) -> bool:
@@ -377,6 +572,7 @@ class _BraceFile:
             handler=not assigned and bool(_HANDLER_RE.search(head)),
             owner=owner,
             params=params,
+            var_types=dict(self.var_types),
             route_path=route_path,
         )
         made: set[str] = set()
@@ -398,10 +594,11 @@ class _BraceFile:
         spans = self.spans.pop(id(fn), [])
         fn.uses = [self._used(at) for at in spans]
         fn.call_args = [self._arg_paths(at) for at in spans]
+        fn.call_kwargs = [self._arg_kwargs(at) for at in spans]
         return end
 
     def _parse_params(self, head: str) -> tuple[str, ...]:
-        """Extract ordered parameter names from a brace-language function signature."""
+        """Extract ordered parameter names (including destructured option-bag fields) from a function signature."""
         end = head.rfind(")")
         if end < 0:
             return ()
@@ -429,6 +626,18 @@ class _BraceFile:
                 buf.clear()
                 if not part:
                     continue
+                # Destructured JS/TS option-bag parameter: `{ docId, workspaceId: wsId }: DeleteInput`
+                if part.startswith("{") and "}" in part:
+                    inner = part[1 : part.index("}")]
+                    for item in inner.split(","):
+                        item = item.split("=", 1)[0].strip()
+                        if not item:
+                            continue
+                        key, _, alias = (piece.strip() for piece in item.partition(":"))
+                        tok = alias or key
+                        if re.fullmatch(r"[\w$]+", tok) and tok not in {"self", "this"}:
+                            out.append(tok)
+                    continue
                 part = part.split("=", 1)[0].strip()
                 # Strip TypeScript/Rust/Python/Kotlin `: Type` annotation
                 if ":" in part and not part.startswith("{"):
@@ -447,6 +656,63 @@ class _BraceFile:
             else:
                 buf.append(ch)
         return tuple(out)
+
+    def _parse_bag_fields(self, raw_bag: str) -> dict[str, str]:
+        """Parse ``{ docId: req.params.id, workspaceId }`` into ``{key: value_path}``."""
+        out: dict[str, str] = {}
+        buf, depth = [], 0
+        for ch in raw_bag + ",":
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            if ch == "," and depth == 0:
+                piece = "".join(buf).strip()
+                buf.clear()
+                if not piece:
+                    continue
+                if ":" in piece and not piece.startswith("..."):
+                    fkey, _, fval = piece.partition(":")
+                    fkey = fkey.strip().strip("\"'")
+                    paths = self._paths(fval)
+                    if re.fullmatch(r"[\w$]+", fkey) and paths:
+                        out[fkey] = max(paths, key=len)
+                elif re.fullmatch(r"[\w$]+", piece) and piece not in _WORDS_NO_OBJECT:
+                    out[piece] = piece
+            else:
+                buf.append(ch)
+        return out
+
+    def _arg_kwargs(self, opened: int) -> dict[str, str]:
+        """Keyword / destructured option-bag argument mappings for the call starting at ``opened``."""
+        if opened < 0:
+            return {}
+        close = self.pairs.get(opened, opened)
+        raw = self.text[opened + 1 : close]
+        if "{" not in raw and ":" not in raw:
+            return {}
+        out: dict[str, str] = {}
+        buf, depth = [], 0
+        for ch in raw + ",":
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            if ch == "," and depth == 0:
+                piece = "".join(buf).strip()
+                buf.clear()
+                if piece.startswith("{") and piece.endswith("}"):
+                    out.update(self._parse_bag_fields(piece[1:-1]))
+                elif ":" in piece and not piece.startswith(("?", "(")):
+                    fkey, _, fval = piece.partition(":")
+                    fkey = fkey.strip()
+                    if re.fullmatch(r"[\w$]+", fkey):
+                        paths = self._paths(fval)
+                        if paths:
+                            out[fkey] = max(paths, key=len)
+            else:
+                buf.append(ch)
+        return out
 
     def _arg_paths(self, opened: int) -> tuple[str, ...]:
         """Positional argument object paths of the call starting at ``opened``."""
@@ -515,6 +781,7 @@ class _BraceFile:
         for lhs, clabel_raw, args_raw in _CALL_ASSIGN_RE.findall(body):
             clabel = re.sub(r"\s|\?", "", clabel_raw).replace("->", ".")
             parts: list[str] = []
+            kw_map: dict[str, str] = {}
             buf: list[str] = []
             depth = 0
             for ch in args_raw + ",":
@@ -525,12 +792,16 @@ class _BraceFile:
                 if ch == "," and depth == 0:
                     piece = "".join(buf).strip()
                     buf.clear()
+                    if piece.startswith("{") and piece.endswith("}"):
+                        kw_map.update(self._parse_bag_fields(piece[1:-1]))
                     cpaths = self._paths(piece)
                     parts.append(max(cpaths, key=len) if cpaths else "")
                 else:
                     buf.append(ch)
             if clabel:
                 fn.assigned_calls[lhs] = (clabel, tuple(parts))
+                if kw_map:
+                    fn.assigned_call_kwargs[lhs] = kw_map
 
     def _skip(self, pos: int) -> int:
         while pos < len(self.text) - 1 and self.text[pos].isspace():
@@ -706,6 +977,9 @@ class CallGraph:
         self.defined: dict[str, list[Function]] = defaultdict(list)
         self.ambiguous: Counter[str] = Counter()
         self._fitting: dict[tuple[str, str, str], bool] = {}
+        self.var_types: dict[str, dict[str, str]] = defaultdict(dict)  # file -> {var_name: type_name}
+        self.points_to: dict[str, set[str]] = defaultdict(set)  # receiver/pointer symbol -> concrete types/callees
+        self.cpg_slices: list[dict[str, Any]] = []  # external/prepass dataflow slices
         self.impls: dict[str, set[str]] = defaultdict(set)  # interface/trait/base -> concrete types
         self.middleware_checks: dict[str, list[tuple[str, tuple[str, ...], str]]] = defaultdict(list)  # file -> [(check, route_params, prefix)]
         pending_mounts: list[tuple[str, str, str, tuple[str, ...], str]] = []  # (from_file, router_ident, check, params, prefix)
@@ -713,6 +987,9 @@ class CallGraph:
         for rel, text, functions in files:
             all_rels.append(rel)
             self.functions += functions
+            for fn in functions:
+                if fn.var_types:
+                    self.var_types[rel].update(fn.var_types)
             self.texts[rel] = text
             self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
             for m in _MIDDLEWARE_USE_RE.finditer(text):
@@ -759,8 +1036,10 @@ class CallGraph:
             for label in dict.fromkeys(fn.labels):
                 receiver, _, name = label.rpartition(".")
                 targets[label] = self.resolve(fn.file, name, receiver, fn.owner)
-                # Interface / trait dispatch: if receiver type is an interface with concrete impls, link them too.
-                if targets[label] is None and receiver and receiver != "?":
+                # Interface / trait dispatch: record concrete impls in extra_callees whenever the receiver is
+                # typed as an interface or unresolved dynamically.
+                recv_type = self.var_types.get(fn.file, {}).get(receiver, "")
+                if receiver and receiver != "?" and (targets[label] is None or recv_type in self.impls):
                     for impl_target in self._resolve_interface(fn.file, name, receiver):
                         if impl_target is not fn and impl_target not in self.extra_callees[id(fn)]:
                             self.extra_callees[id(fn)].append(impl_target)
@@ -798,20 +1077,89 @@ class CallGraph:
                             added += 1
         return added
 
+    def inject_cpg(self, payload: dict[str, Any]) -> int:
+        """Absorb rich CPG/SVF/CodeQL evidence: edges, points-to sets, and parameter/field dataflow slices."""
+        edges: list[tuple[str, str]] = []
+        for pair in payload.get("edges") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                edges.append((str(pair[0]), str(pair[1])))
+            elif isinstance(pair, dict) and pair.get("caller") and pair.get("callee"):
+                edges.append((str(pair["caller"]), str(pair["callee"])))
+        if payload.get("caller") and payload.get("callee"):
+            edges.append((str(payload["caller"]), str(payload["callee"])))
+
+        # Points-to sets: {"repo": ["PostgresDocRepo"], ...}
+        pts = payload.get("pointsTo") or payload.get("points_to") or {}
+        if isinstance(pts, dict):
+            for sym, targets in pts.items():
+                if not sym:
+                    continue
+                vals = [targets] if isinstance(targets, str) else list(targets or ())
+                for tgt in vals:
+                    if isinstance(tgt, str) and tgt:
+                        self.points_to[str(sym)].add(tgt)
+            # Clear fit cache so newly injected points-to sets take effect immediately.
+            self._fitting.clear()
+
+        # Dataflow / taint slices: [{"caller": ..., "callee": ..., "sourceParam": ..., "targetParam": ..., "field": ...}]
+        for key in ("dataflowSlices", "taintPaths", "slices"):
+            for item in payload.get(key) or ():
+                if not isinstance(item, dict):
+                    continue
+                caller = str(item.get("caller") or item.get("source") or "")
+                callee = str(item.get("callee") or item.get("sink") or "")
+                if caller and callee:
+                    edges.append((caller, callee))
+                    self.cpg_slices.append(
+                        {
+                            "caller": caller,
+                            "callee": callee,
+                            "sourceParam": str(item.get("sourceParam") or item.get("param") or ""),
+                            "targetParam": str(item.get("targetParam") or item.get("toParam") or ""),
+                            "field": str(item.get("field") or ""),
+                        }
+                    )
+        added = self.inject_edges(edges)
+        # Re-link interface/points-to callees for receivers whose types just arrived from CPG pointsTo.
+        if pts:
+            for fn in self.functions:
+                for label in dict.fromkeys(fn.labels):
+                    receiver, _, name = label.rpartition(".")
+                    if not receiver or receiver == "?":
+                        continue
+                    for impl_target in self._resolve_interface(fn.file, name, receiver):
+                        if impl_target is not fn and impl_target not in self.extra_callees[id(fn)]:
+                            self.extra_callees[id(fn)].append(impl_target)
+                            self.callers[id(impl_target)].append((fn, f"pts:{label}"))
+                            added += 1
+        return added
+
     def _resolve_interface(self, file: str, name: str, receiver: str) -> list[Function]:
-        """Resolve method calls made on an interface/trait receiver to concrete implementing methods."""
+        """Resolve method calls made on an interface/trait receiver via AST types, CPG points-to, or interface impls."""
         candidates = self.defined.get(name, [])
-        if not candidates or not self.impls:
+        if not candidates:
             return []
-        text = self.texts.get(file, "")
-        matched_ifaces: set[str] = set()
-        named = re.escape(receiver)
-        for iface in self.impls:
-            if iface in text and re.search(rf"\b{named}\b\s*:\s*(?:&?(?:dyn|impl)\s+)?{re.escape(iface)}\b|\b{re.escape(iface)}\b[\s*&]+{named}\b", text):
-                matched_ifaces.add(iface)
-            elif (_parts(iface) - _ROLE_WORDS) and (_parts(iface) - _ROLE_WORDS) & _parts(receiver):
-                matched_ifaces.add(iface)
-        concrete = {c for iface in matched_ifaces for c in self.impls.get(iface, ())}
+        concrete: set[str] = set()
+        # 1. Exact CPG points-to sets take precedence
+        for pt in self.points_to.get(receiver, ()):
+            concrete.add(pt)
+            concrete |= self.impls.get(pt, set())
+        # 2. Tree-sitter AST-extracted type annotations / constructor declarations
+        ast_type = self.var_types.get(file, {}).get(receiver, "")
+        if ast_type:
+            concrete.add(ast_type)
+            concrete |= self.impls.get(ast_type, set())
+        # 3. Declared interface/trait implementations in file text
+        if self.impls:
+            text = self.texts.get(file, "")
+            matched_ifaces: set[str] = set()
+            named = re.escape(receiver)
+            for iface in self.impls:
+                if iface in text and re.search(rf"\b{named}\b\s*:\s*(?:&?(?:dyn|impl)\s+)?{re.escape(iface)}\b|\b{re.escape(iface)}\b[\s*&]+{named}\b", text):
+                    matched_ifaces.add(iface)
+                elif (_parts(iface) - _ROLE_WORDS) and (_parts(iface) - _ROLE_WORDS) & _parts(receiver):
+                    matched_ifaces.add(iface)
+            concrete |= {c for iface in matched_ifaces for c in self.impls.get(iface, ())}
         return [fn for fn in candidates if fn.owner in concrete][:6]
 
     def _fits(self, file: str, receiver: str, fn: Function) -> bool:
@@ -826,6 +1174,17 @@ class CallGraph:
             lines = [line for line in self.imports.get(file, []) if re.search(rf"\b{re.escape(receiver)}\b", line)]
             module = _module(fn.file)
             return receiver in (module, Path(fn.file).parent.name) or any(re.search(rf"\b{re.escape(module)}\b", line) for line in lines)
+        # Prefer exact CPG points-to sets and Tree-sitter AST type annotations over English word stems!
+        if receiver in self.points_to:
+            pts = self.points_to[receiver]
+            if fn.owner in pts or any(fn.owner in self.impls.get(p, ()) for p in pts):
+                return True
+        ast_type = self.var_types.get(file, {}).get(receiver, "")
+        if ast_type:
+            if ast_type == fn.owner or fn.owner in self.impls.get(ast_type, ()):
+                return True
+            if ast_type in self.impls or any(other.owner == ast_type for other in self.functions):
+                return False
         owner = _parts(fn.owner)
         if (owner - _ROLE_WORDS or owner) & _parts(receiver):
             return True

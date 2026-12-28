@@ -81,11 +81,13 @@ def build_afl(spec: TargetSpec, kernel: ProofKernel, oracle_id: OracleId, work_d
 
 
 def _afl_env(work_dir: Path) -> dict[str, str]:
-    return {
+    env = {
         **fuzz_env(work_dir),
         "KRINEON_FUZZ": "",
         "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1:symbolize=0",
         "UBSAN_OPTIONS": "halt_on_error=1:abort_on_error=1:symbolize=0",
+        "MSAN_OPTIONS": "exit_code=86:symbolize=0",
+        "TSAN_OPTIONS": "halt_on_error=1:exitcode=86:symbolize=0",
         "AFL_NO_UI": "1",
         "AFL_NO_AFFINITY": "1",
         "AFL_SKIP_CPUFREQ": "1",
@@ -93,6 +95,7 @@ def _afl_env(work_dir: Path) -> dict[str, str]:
         "AFL_FORKSRV_INIT_TMOUT": "10000",
         "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES": "1",  # a piped core_pattern only delays crash reports
     }
+    return env
 
 
 def _target_command(spec: TargetSpec, binary: Path, file_token: str) -> list[str]:

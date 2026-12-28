@@ -40,6 +40,7 @@ from krineon.discovery import (
     run_composition_analysis,
     run_differential,
     run_opt_differential,
+    run_pipeline_differential,
     run_prepass,
     run_repair_bundle,
     seed_ledger,
@@ -557,6 +558,7 @@ def _cmd_harness(args: argparse.Namespace) -> int:
         cflags=args.cflag,
         sanitizer=args.sanitizer,
         fault_inject=bool(args.fault_inject),
+        threaded=bool(getattr(args, "threaded", False)),
     )
     with CampaignStore(campaign) as store:
         for item in result["registered"]:
@@ -595,12 +597,24 @@ def _cmd_differential(args: argparse.Namespace) -> int:
     kernel = ProofKernel(_kernel_state_dir(args, campaign))
     seeds = [path.read_bytes() for path in args.seed_file]
     with CampaignStore(campaign) as store:
-        if getattr(args, "protocol", ""):
+        if getattr(args, "pipeline", False):
+            if len(args.spec_id) != 2:
+                raise ValueError("--pipeline takes exactly two --spec-id values (proxy then upstream)")
+            result = run_pipeline_differential(
+                store,
+                kernel,
+                args.spec_id[0],
+                args.spec_id[1],
+                seconds=args.seconds,
+                seeds=seeds,
+            )
+        elif getattr(args, "protocol", ""):
             result = probe_protocol_differentials(
                 store,
                 kernel,
                 args.spec_id,
                 protocol=args.protocol,
+                evolve_seconds=float(getattr(args, "evolve_seconds", 1.5)),
             )
         elif getattr(args, "opt_diff", False):
             if len(args.spec_id) != 1:
@@ -1266,6 +1280,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_har.add_argument("--cflag", action="append", default=[], help="extra compiler flag, e.g. --cflag=-DHAVE_X=1")
     p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined", "memory", "thread"])
     p_har.add_argument("--fault-inject", action="store_true", help="also emit deterministic allocation-failure (-fault) targets")
+    p_har.add_argument("--threaded", action="store_true", help="also emit 2-thread TSan barrier concurrency harnesses")
     p_har.add_argument("--state-dir", type=Path)
     p_har.set_defaults(func=_cmd_harness)
 
@@ -1289,7 +1304,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dif = sub.add_parser("differential", help="search for inputs on which targets that should agree do not")
     p_dif.add_argument("--spec-id", action="append", required=True)
     p_dif.add_argument("--opt-diff", action="store_true", help="compare one C/C++ target compiled at -O0 vs -O2")
+    p_dif.add_argument("--pipeline", action="store_true", help="serial Proxy -> Upstream compositional desync testing (2 --spec-id: proxy, upstream)")
     p_dif.add_argument("--protocol", default="", choices=["", "ws", "h2"], help="probe WebSocket or HTTP/2 framing differentials")
+    p_dif.add_argument("--evolve-seconds", type=float, default=1.5, help="evolutionary mutation budget for --protocol ws|h2")
     p_dif.add_argument("--seconds", type=float, default=30.0)
     p_dif.add_argument("--compare", default="output", choices=["output", "status"])
     p_dif.add_argument("--seed-file", action="append", default=[], type=Path)

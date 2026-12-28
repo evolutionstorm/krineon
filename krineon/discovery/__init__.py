@@ -2,6 +2,7 @@
 
 from krineon.discovery.blindspots import run_blindspot_audit
 from krineon.discovery.budgeted_hunt import (
+    export_coverage_frontier,
     extract_seed_tokens,
     probe_compiler_backends,
     run_budgeted_hunt,
@@ -54,7 +55,7 @@ from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.flows import explore_flow, synthesize_flows
-from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential
+from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential, run_pipeline_differential
 from krineon.discovery.variants import run_variants
 from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
 from krineon.discovery.websocket import (
@@ -94,6 +95,7 @@ __all__ = [
     "encode_ws_fragments",
     "exchange_concurrent_frames",
     "exchange_frames",
+    "export_coverage_frontier",
     "extract_seed_tokens",
     "explore_flow",
     "extract_artifact",
@@ -126,6 +128,7 @@ __all__ = [
     "run_composition_analysis",
     "run_differential",
     "run_opt_differential",
+    "run_pipeline_differential",
     "run_prepass",
     "run_repair_bundle",
     "restore_sources",

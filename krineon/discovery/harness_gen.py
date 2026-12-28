@@ -534,8 +534,7 @@ int main(void) {
     (void)kr_take; (void)kr_int;
 @CB_BIND@
 #ifdef KRINEON_FAULT_INJECT
-    kr_alloc_seq = 0; kr_fail_at = 0; kr_fault_armed = 0;
-    if (left) { kr_fail_at = (int)cur[0]; cur++; left--; }
+    kr_read_fault_plan(&cur, &left);
     kr_fault_armed = 1;
 #endif
     { int s = 0; @CREATE@ }
@@ -563,9 +562,10 @@ const char *__asan_default_options(void) { return "allocator_may_return_null=1";
 """
 
 _FAULT_WRAPPER = """const char *__asan_default_options(void);
-const char *__asan_default_options(void) { return "allocator_may_return_null=1"; }
+const char *__asan_default_options(void) { return "allocator_may_return_null=1:alloc_dealloc_mismatch=0:new_delete_type_mismatch=0"; }
 #ifdef KRINEON_FAULT_INJECT
 #ifdef __cplusplus
+#include <new>
 extern "C" {
 #endif
 extern void *__real_malloc(size_t);
@@ -573,17 +573,54 @@ extern void *__real_calloc(size_t, size_t);
 extern void *__real_realloc(void *, size_t);
 static int kr_fault_armed = 0;
 static int kr_fail_at = 0;
+static unsigned char kr_fail_mask = 1;
 static int kr_alloc_seq = 0;
-void krineon_disarm_faults(void) { kr_fault_armed = 0; kr_alloc_seq = 0; kr_fail_at = 0; }
+void krineon_disarm_faults(void) { kr_fault_armed = 0; kr_alloc_seq = 0; kr_fail_at = 0; kr_fail_mask = 1; }
+static void kr_read_fault_plan(const unsigned char **cur, size_t *left) {
+    kr_alloc_seq = 0; kr_fail_at = 0; kr_fail_mask = 1; kr_fault_armed = 0;
+    if (!*left) return;
+    unsigned char b0 = (*cur)[0];
+    if (b0 < 0x80) {
+        kr_fail_at = (int)b0; kr_fail_mask = 1; (*cur)++; (*left)--;
+    } else if (b0 == 0xff && *left >= 4) {
+        kr_fail_at = ((int)(*cur)[1] << 8) | (int)(*cur)[2];
+        kr_fail_mask = (*cur)[3] ? (*cur)[3] : 1;
+        *cur += 4; *left -= 4;
+    } else if (*left >= 3) {
+        kr_fail_at = (((int)(b0 & 0x7f)) << 8) | (int)(*cur)[1];
+        kr_fail_mask = (*cur)[2] ? (*cur)[2] : 1;
+        *cur += 3; *left -= 3;
+    } else {
+        kr_fail_at = (int)(b0 & 0x7f); kr_fail_mask = 1; (*cur)++; (*left)--;
+    }
+}
 static int kr_should_fail(void) {
     if (!kr_fault_armed || kr_fail_at <= 0) return 0;
-    return ++kr_alloc_seq == kr_fail_at;
+    int seq = ++kr_alloc_seq;
+    if (seq < kr_fail_at || seq >= kr_fail_at + 8) return 0;
+    return (kr_fail_mask >> (seq - kr_fail_at)) & 1;
 }
 void *__wrap_malloc(size_t n) { return kr_should_fail() ? NULL : __real_malloc(n); }
 void *__wrap_calloc(size_t c, size_t n) { return kr_should_fail() ? NULL : __real_calloc(c, n); }
 void *__wrap_realloc(void *p, size_t n) { return kr_should_fail() ? NULL : __real_realloc(p, n); }
 #ifdef __cplusplus
 }
+void *operator new(std::size_t n) {
+    if (kr_should_fail()) throw std::bad_alloc();
+    void *p = __real_malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void *operator new[](std::size_t n) { return ::operator new(n); }
+void *operator new(std::size_t n, const std::nothrow_t &) noexcept {
+    if (kr_should_fail()) return nullptr;
+    return __real_malloc(n ? n : 1);
+}
+void *operator new[](std::size_t n, const std::nothrow_t &nt) noexcept { return ::operator new(n, nt); }
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete[](void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
 #endif
 #endif
 """
@@ -919,8 +956,7 @@ int main(void) {
     (void)kr_take; (void)kr_int; (void)ch; (void)clive; (void)cowner;
 @CB_BIND@
 #ifdef KRINEON_FAULT_INJECT
-    kr_alloc_seq = 0; kr_fail_at = 0; kr_fault_armed = 0;
-    if (left) { kr_fail_at = (int)cur[0]; cur++; left--; }
+    kr_read_fault_plan(&cur, &left);
     kr_fault_armed = 1;
 #endif
     { int s = 0; @CREATE@ }
@@ -1238,13 +1274,18 @@ static unsigned char *kr_copy(const unsigned char *data, size_t size, int termin
     kr_fault_armed = 0;
 #endif
     unsigned char *out = static_cast<unsigned char *>(std::malloc(size + (terminate ? 1 : 0) + (size == 0)));
+    if (!out) {
 #ifdef KRINEON_FAULT_INJECT
-    kr_fault_armed = prev_arm;
+        kr_fault_armed = prev_arm;
 #endif
-    if (!out) std::exit(0);
+        std::exit(0);
+    }
     if (size) std::memcpy(out, data, size);
     if (terminate) out[size] = 0;
     kr_ptrs.push_back(out);
+#ifdef KRINEON_FAULT_INJECT
+    kr_fault_armed = prev_arm;
+#endif
     return out;
 }
 
@@ -1278,16 +1319,19 @@ int main(void) {
 @EXTRA_DECL@
     (void)kr_take; (void)kr_int;
 #ifdef KRINEON_FAULT_INJECT
-    kr_alloc_seq = 0; kr_fail_at = 0; kr_fault_armed = 0;
-    if (left) { kr_fail_at = (int)cur[0]; cur++; left--; }
+    kr_read_fault_plan(&cur, &left);
     kr_fault_armed = 1;
 #endif
-    { int s = 0; @CREATE@ }
+    { int s = 0; try { @CREATE@ } catch (const std::bad_alloc &) {} catch (...) {} }
     for (int call = 0; call < CALLS && left >= 2; call++) {
         int op = cur[0] % @COUNT@, s = cur[1] % SLOTS;
         cur += 2; left -= 2;
-        switch (op) {
+        try {
+            switch (op) {
 @CASES@
+            }
+        } catch (const std::bad_alloc &) {
+        } catch (...) {
         }
     }
 #ifdef KRINEON_FAULT_INJECT
@@ -1448,8 +1492,330 @@ def write_cpp_class_harness(api: _Api, cls: CppClass, header_name: str, *, fault
     if has_view:
         assumptions.append("retains returned std::string_view across live-object mutations to expose dangling views")
     if fault_inject:
-        assumptions.append("deterministic ASan+UBSan allocation failure injection via --wrap=malloc/calloc/realloc")
+        assumptions.append("deterministic ASan+UBSan 16-bit/cascading OOM injection via --wrap=malloc + operator new with per-call try/catch(bad_alloc)")
     return Harness(f"{'fault-injected ' if fault_inject else ''}C++ class {cls.qualified_name}", source, assumptions)
+
+
+_THREADED_C_SEQUENCE = r"""/* Generated by krineon harness: 2-thread TSan barrier sequence on @HANDLE@ */
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "@HEADER@"
+
+typedef struct {
+    const unsigned char *cur;
+    size_t left;
+    void *ptrs[512];
+    size_t nptrs;
+} KrThreadBuf;
+
+static unsigned char *kr_tcopy(KrThreadBuf *tb, const unsigned char *data, size_t size, int terminate) {
+    unsigned char *out = (unsigned char *)malloc(size + (terminate ? 1 : 0) + (size == 0));
+    if (!out) return NULL;
+    if (size) memcpy(out, data, size);
+    if (terminate) out[size] = 0;
+    if (tb->nptrs < 512) tb->ptrs[tb->nptrs++] = out;
+    return out;
+}
+
+static unsigned char *kr_ttake(KrThreadBuf *tb, int terminate, size_t *size) {
+    unsigned tag = tb->left ? tb->cur[0] : 0;
+    if (tb->left) { ++tb->cur; --tb->left; }
+    *size = tag;
+    if (*size > tb->left) *size = tb->left;
+    const unsigned char *data = tb->cur;
+    tb->cur += *size; tb->left -= *size;
+    return kr_tcopy(tb, data, *size, terminate);
+}
+
+static long long kr_tint(KrThreadBuf *tb) {
+    unsigned tag = tb->left ? tb->cur[0] : 0;
+    if (tb->left) { ++tb->cur; --tb->left; }
+    if (tag < 0xb0) return (long long)tag - (tag >= 0xa0 ? 0xb0 : 0);
+    long long v = 0;
+    for (unsigned i = 2; i && tb->left; i--) { v = v * 256 + tb->cur[0]; ++tb->cur; --tb->left; }
+    return v;
+}
+
+static @HANDLE@ kr_shared_h;
+static atomic_int kr_go = 0;
+
+static void *kr_worker(void *arg) {
+    KrThreadBuf *tb = (KrThreadBuf *)arg;
+    atomic_fetch_add(&kr_go, 1);
+    while (atomic_load(&kr_go) < 2) sched_yield();
+    for (int step = 0; step < 64 && tb->left >= 1; step++) {
+        int op = tb->cur[0] % @COUNT@;
+        tb->cur++; tb->left--;
+        if (step & 1) sched_yield();
+        switch (op) {
+@CASES@
+        }
+    }
+    for (size_t i = 0; i < tb->nptrs; i++) free(tb->ptrs[i]);
+    return NULL;
+}
+
+int main(void) {
+    static unsigned char raw[1 << 16];
+    size_t total = fread(raw, 1, sizeof raw, stdin);
+    const unsigned char *cur = raw;
+    size_t left = total;
+    (void)kr_ttake; (void)kr_tint;
+@INIT_SHARED@
+    if (!kr_shared_h) return 0;
+    size_t half = left / 2;
+    KrThreadBuf t0 = { cur, half, {0}, 0 };
+    KrThreadBuf t1 = { cur + half, left - half, {0}, 0 };
+    atomic_store(&kr_go, 0);
+    pthread_t th0, th1;
+    if (pthread_create(&th0, NULL, kr_worker, &t0) == 0) {
+        if (pthread_create(&th1, NULL, kr_worker, &t1) == 0) {
+            pthread_join(th1, NULL);
+        } else {
+            atomic_store(&kr_go, 2);
+        }
+        pthread_join(th0, NULL);
+    }
+    @DESTROY_SHARED@
+    return 0;
+}
+"""
+
+
+def write_threaded_harness(api: _Api, handle: str, header_name: str) -> Harness:
+    """2-thread TSan barrier harness executing concurrent operations on one shared C handle."""
+    made, init, destroy = api.constructor(handle), api.unary(handle, _INIT_RE), api.unary(handle, _DESTROY_RE)
+    if destroy is None or (made is None and not (init is not None and handle.endswith("*"))):
+        raise KernelError(f"handle {handle} needs constructor/init and destroy for threaded harness")
+    if made is not None:
+        init_shared = f"    kr_shared_h = {made.name}({', '.join('0' for _ in made.params)});"
+        destroy_shared = f"{destroy.name}(kr_shared_h); kr_shared_h = NULL;"
+    else:
+        assert init is not None
+        base = handle[:-1].strip()
+        init_shared = f"    static {base} kr_obj; kr_shared_h = &kr_obj; {init.name}(kr_shared_h);"
+        destroy_shared = f"{destroy.name}(kr_shared_h); kr_shared_h = NULL;"
+    cases: list[str] = []
+    used: list[str] = []
+    for fn in api.functions.values():
+        if fn in (made, init, destroy) or fn.variadic or _INIT_RE.search(fn.name) or _DESTROY_RE.search(fn.name):
+            continue
+        if sum(t.removeprefix("const ") == handle for t, _ in fn.params) != 1:
+            continue
+        lines: list[str] = []
+        args: list[str] = []
+        ok = True
+        idx = 0
+        while idx < len(fn.params):
+            ctype, name = fn.params[idx]
+            resolved, var = api.resolve(ctype), f"a{idx}"
+            following, next_name = fn.params[idx + 1] if idx + 1 < len(fn.params) else ("", "")
+            if ctype.removeprefix("const ") == handle:
+                args.append("kr_shared_h")
+            elif api.is_bytes(ctype) and resolved.startswith("const "):
+                sized = bool(following) and api.is_size(following, next_name)
+                if not sized and resolved != "const char *":
+                    ok = False
+                    break
+                term = int(not sized or (resolved == "const char *" and not next_name))
+                lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = kr_ttake(tb, {term}, &{var}_sz); if (!{var}) break;")
+                args.append(f"(const void *){var}")
+                if sized:
+                    args.append(f"({following}){var}_sz")
+                    idx += 1
+            elif api.is_int(ctype):
+                lines.append(f"{ctype.replace('const ', '')} {var} = ({ctype.replace('const ', '')})kr_tint(tb);")
+                args.append(var)
+            else:
+                ok = False
+                break
+            idx += 1
+        if ok:
+            call = f"{fn.name}({', '.join(args)});"
+            stmt = call if fn.returns == "void" else f"(void){call}"
+            cases.append(f"        case {len(cases)}: {{ {' '.join(lines)} {stmt} break; }}")
+            used.append(fn.name)
+    if not cases:
+        raise KernelError(f"handle {handle} has no callable operations for threaded harness")
+    source = _THREADED_C_SEQUENCE
+    for key, value in {
+        "HANDLE": handle,
+        "HEADER": header_name,
+        "INIT_SHARED": init_shared,
+        "DESTROY_SHARED": destroy_shared,
+        "COUNT": str(len(cases)),
+        "CASES": "\n".join(cases),
+    }.items():
+        source = source.replace(f"@{key}@", value)
+    return Harness(
+        f"2-thread TSan barrier sequence on {handle}",
+        source,
+        [f"concurrently executes {', '.join(used)} across 2 synchronized pthreads on a shared {handle}"],
+    )
+
+
+_THREADED_CPP_SEQUENCE = r"""/* Generated by krineon harness: 2-thread C++ TSan barrier sequence on @CLASS@ */
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+#include "@HEADER@"
+
+struct KrCppTBuf {
+    const unsigned char *cur;
+    size_t left;
+    std::vector<unsigned char *> ptrs;
+    ~KrCppTBuf() { for (auto *p : ptrs) std::free(p); }
+    unsigned char *take(int term, size_t *sz) {
+        unsigned tag = left ? cur[0] : 0;
+        if (left) { ++cur; --left; }
+        *sz = tag > left ? left : tag;
+        auto *out = static_cast<unsigned char *>(std::malloc(*sz + (term ? 1 : 0) + (*sz == 0)));
+        if (!out) return nullptr;
+        if (*sz) std::memcpy(out, cur, *sz);
+        if (term) out[*sz] = 0;
+        cur += *sz; left -= *sz;
+        ptrs.push_back(out);
+        return out;
+    }
+    long long next_int() {
+        unsigned tag = left ? cur[0] : 0;
+        if (left) { ++cur; --left; }
+        if (tag < 0xb0) return (long long)tag - (tag >= 0xa0 ? 0xb0 : 0);
+        long long v = 0;
+        for (unsigned i = 2; i && left; i--) { v = v * 256 + cur[0]; ++cur; --left; }
+        return v;
+    }
+};
+
+int main(void) {
+    static unsigned char raw[1 << 16];
+    size_t total = std::fread(raw, 1, sizeof raw, stdin);
+    @HOLDER@ obj;
+    try { @CREATE@ } catch (...) { return 0; }
+    if (!obj) return 0;
+    size_t half = total / 2;
+    std::atomic<int> ready{0};
+    auto worker = [&](const unsigned char *buf, size_t len) {
+        KrCppTBuf tb{buf, len, {}};
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+        for (int step = 0; step < 64 && tb.left >= 1; step++) {
+            int op = tb.cur[0] % @COUNT@;
+            tb.cur++; tb.left--;
+            if (step & 1) std::this_thread::yield();
+            try {
+                switch (op) {
+@CASES@
+                }
+            } catch (...) {
+            }
+        }
+    };
+    std::thread t0(worker, raw, half);
+    std::thread t1(worker, raw + half, total - half);
+    t0.join();
+    t1.join();
+    obj.reset();
+    return 0;
+}
+"""
+
+
+def write_cpp_threaded_harness(api: _Api, cls: CppClass, header_name: str) -> Harness:
+    """2-thread C++17 TSan barrier harness executing concurrent methods on one shared C++ object."""
+    holder = f"std::shared_ptr<{cls.qualified_name}>"
+    create = ""
+    for ctor in sorted(cls.constructors, key=len):
+        if not ctor:
+            create = f"obj = std::make_shared<{cls.qualified_name}>();"
+            break
+    if not create:
+        for fac in sorted(cls.static_factories, key=lambda m: len(m.params)):
+            if not fac.params:
+                fcall = f"{cls.qualified_name}::{fac.name}()"
+                if "shared_ptr" in fac.returns:
+                    create = f"obj = {fcall};"
+                elif "unique_ptr" in fac.returns:
+                    create = f"if (auto tmp = {fcall}) obj.reset(tmp.release());"
+                elif fac.returns.endswith("*"):
+                    create = f"obj.reset({fcall});"
+                break
+    if not create:
+        raise KernelError(f"C++ class {cls.qualified_name} needs a 0-arg constructor or factory for threaded harness")
+    cases: list[str] = []
+    used: list[str] = []
+    for method in cls.methods:
+        if _RESOURCE_FN_RE.search(method.name):
+            continue
+        lines: list[str] = []
+        args: list[str] = []
+        ok = True
+        idx = 0
+        while idx < len(method.params):
+            ctype, name = method.params[idx]
+            resolved, var = api.resolve(ctype), f"a{idx}"
+            following, next_name = method.params[idx + 1] if idx + 1 < len(method.params) else ("", "")
+            if _CPP_STR_RE.match(resolved):
+                lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = tb.take(0, &{var}_sz); if (!{var}) break;")
+                args.append(
+                    f"std::string_view(reinterpret_cast<const char *>({var}), {var}_sz)"
+                    if "string_view" in resolved
+                    else f"std::string(reinterpret_cast<const char *>({var}), {var}_sz)"
+                )
+            elif api.is_bytes(ctype) and resolved.startswith("const "):
+                sized = bool(following) and api.is_size(following, next_name)
+                if not sized and resolved != "const char *":
+                    ok = False
+                    break
+                term = int(not sized or (resolved == "const char *" and not next_name))
+                lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = tb.take({term}, &{var}_sz); if (!{var}) break;")
+                cast_ty = "const char *" if "char" in resolved else "const void *"
+                args.append(f"reinterpret_cast<{cast_ty}>({var})")
+                if sized:
+                    args.append(f"static_cast<{following}>({var}_sz)")
+                    idx += 1
+            elif api.is_int(ctype):
+                clean_ty = ctype.replace("const ", "")
+                lines.append(f"{clean_ty} {var} = static_cast<{clean_ty}>(tb.next_int());")
+                args.append(var)
+            else:
+                ok = False
+                break
+            idx += 1
+        if ok:
+            call = f"obj->{method.name}({', '.join(args)});"
+            stmt = call if method.returns == "void" else f"(void){call}"
+            cases.append(f"                case {len(cases)}: {{ {' '.join(lines)} {stmt} break; }}")
+            used.append(method.name)
+    if not cases:
+        raise KernelError(f"C++ class {cls.qualified_name} has no callable methods for threaded harness")
+    source = _THREADED_CPP_SEQUENCE
+    for key, value in {
+        "CLASS": cls.qualified_name,
+        "HOLDER": holder,
+        "CREATE": create,
+        "HEADER": header_name,
+        "COUNT": str(len(cases)),
+        "CASES": "\n".join(cases),
+    }.items():
+        source = source.replace(f"@{key}@", value)
+    return Harness(
+        f"2-thread C++ TSan barrier sequence on {cls.qualified_name}",
+        source,
+        [f"concurrently executes {', '.join(used)} across 2 synchronized std::threads on a shared {cls.qualified_name}"],
+    )
 
 
 def _library_sources(root: Path) -> list[str]:
@@ -1478,6 +1844,7 @@ def generate_library_targets(
     cflags: list[str] | None = None,
     sanitizer: str = "address",
     fault_inject: bool = False,
+    threaded: bool = False,
 ) -> dict[str, Any]:
     """Register one target per supported API function; report every function that was left out."""
     root = source_root.expanduser().resolve()
@@ -1540,10 +1907,19 @@ def generate_library_targets(
             cpp_targets[cname] = (cls, False)
             if fault_inject:
                 cpp_targets[f"{cname}-fault"] = (cls, True)
+    threaded_c: dict[str, str] = {}
+    threaded_cpp: dict[str, CppClass] = {}
+    if not functions and (threaded or sanitizer == "thread"):
+        for name, h in kinds.items():
+            threaded_c[name.replace("sequence-", "threaded-", 1)] = h
+        for qual_name, cls in sorted(api.cpp_classes.items()):
+            threaded_cpp[f"cpp-threaded-{re.sub(r'[^A-Za-z0-9]+', '-', qual_name).strip('-')}"] = cls
+    tsan_flags = ["-fsanitize=thread", "-pthread"]
 
-    for name in [*(functions or sorted(api.functions)), *sequences, *graphs, *cpp_targets]:
-        is_cpp_target = name in cpp_targets
+    for name in [*(functions or sorted(api.functions)), *sequences, *graphs, *cpp_targets, *threaded_c, *threaded_cpp]:
+        is_cpp_target = name in cpp_targets or name in threaded_cpp
         is_fault_target = False
+        is_threaded_target = name in threaded_c or name in threaded_cpp
         try:
             if name in sequences:
                 handle, wide, is_fault_target = sequences[name]
@@ -1551,15 +1927,21 @@ def generate_library_targets(
             elif name in graphs:
                 parent, child, facs, is_fault_target = graphs[name]
                 harness = write_graph_harness(api, parent, child, facs, header_path.name, fault_inject=is_fault_target)
-            elif is_cpp_target:
+            elif name in cpp_targets:
                 cls_obj, is_fault_target = cpp_targets[name]
                 harness = write_cpp_class_harness(api, cls_obj, header_path.name, fault_inject=is_fault_target)
+            elif name in threaded_c:
+                harness = write_threaded_harness(api, threaded_c[name], header_path.name)
+            elif name in threaded_cpp:
+                harness = write_cpp_threaded_harness(api, threaded_cpp[name], header_path.name)
             else:
                 harness = write_harness(api, api.functions[name], header_path.name)
             encoded = base64.b64encode(harness.source.encode("utf-8")).decode("ascii")
             script = _CPP_BUILD_SCRIPT if is_cpp_target else _BUILD_SCRIPT
-            active_san = fault_flags if is_fault_target else san
+            active_san = fault_flags if is_fault_target else (tsan_flags if is_threaded_target else san)
             target_link = [*link, "-lstdc++"] if is_cpp_target and "-lstdc++" not in link else link
+            if is_threaded_target and "-pthread" not in target_link:
+                target_link = [*target_link, "-pthread"]
             spec = TargetSpec(
                 spec_id=f"lib-{re.sub(r'[^A-Za-z0-9]+', '-', header_path.stem)}-{name}",
                 kind=TargetKind.GIT_BUILD,
@@ -1575,7 +1957,7 @@ def generate_library_targets(
                     *target_link,
                     "-lm",
                 ),
-                benign_baseline=b"0\n",
+                benign_baseline=b"" if is_threaded_target else b"0\n",
                 metadata={"harness": {"header": header, "function": name, "assumptions": harness.assumptions}},
             )
             digest = kernel.registry.register(spec)

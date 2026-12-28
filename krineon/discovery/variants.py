@@ -658,10 +658,18 @@ _CHECK_WORDS = frozenset("authorize authorise authenticate authenticated authori
 _NOT_CHECK_FIRST = frozenset("get handle create build make new no on set render".split())
 _NOT_CHECK_LAST = frozenset("error errors exception code route response params type".split())
 _READ_RE = re.compile(r"^_*(?:get|load|read|fetch)", re.IGNORECASE)
+_POLICY_CHECK_RE = re.compile(
+    r"^(?:eval(?:uate)?_?policy|opa_?eval\w*|rego_?(?:eval|query|check)\w*|cedar_?auth\w*|is_?authorized|"
+    r"set_?(?:tenant|org|workspace|rls)(?:_?(?:context|id|scope))?|set_?config|with_?rls|apply_?rls|enforce_?rls|"
+    r"into_?authorized|try_?verify\w*|as_?verified)$",
+    re.IGNORECASE,
+)
 
 
 def _is_check(name: str) -> bool:
-    """True for names that say who may continue: requireAuth, check_permission, canEdit, login_required."""
+    """True for names that say who may continue: requireAuth, check_permission, canEdit, OPA/Cedar/RLS/typestate."""
+    if _POLICY_CHECK_RE.match(name):
+        return True
     words = [word.lower() for word in _WORD_RE.findall(name)]
     if not words or words[0] in _NOT_CHECK_FIRST or words[-1] in _NOT_CHECK_LAST:
         return False
@@ -703,7 +711,8 @@ def compare_paths(
 ) -> dict[str, Any]:
     """Report call paths into a sensitive function that skip a check its other paths make."""
     graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
-    graph.inject_edges(_cpg_edges_from_store(store, source_root))
+    for payload in _cpg_payloads_from_store(store, source_root):
+        graph.inject_cpg(payload)
     file_checks: dict[str, set[str]] = {}
     for file in files:  # router.use(requireAuth) covers the whole file
         used = re.findall(r"\.use\(([^)\n]*)", "\n".join(file.lines))
@@ -833,25 +842,14 @@ class _Checked:
     shown: str  # the object as it came into the function
 
 
-def _cpg_edges_from_store(store: CampaignStore, source_root: Path | None = None) -> list[tuple[str, str]]:
-    """Extract ``(caller, callee)`` call-graph edges from CPG / static-analysis observations or disk exports."""
-    edges: list[tuple[str, str]] = []
-
-    def _absorb(payload: dict[str, Any]) -> None:
-        for pair in payload.get("edges") or ():
-            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
-                edges.append((str(pair[0]), str(pair[1])))
-            elif isinstance(pair, dict) and pair.get("caller") and pair.get("callee"):
-                edges.append((str(pair["caller"]), str(pair["callee"])))
-        if payload.get("caller") and payload.get("callee"):
-            edges.append((str(payload["caller"]), str(payload["callee"])))
-
+def _cpg_payloads_from_store(store: CampaignStore, source_root: Path | None = None) -> list[dict[str, Any]]:
+    """Collect rich CPG / static-analysis payloads (edges, pointsTo, dataflowSlices) from DAG and disk exports."""
+    payloads: list[dict[str, Any]] = []
     for node in list_nodes(store.conn, kind="observation"):
         payload = node.get("payload") or {}
         if payload.get("category") in {"cpg_evidence", "static_analysis"}:
-            _absorb(payload)
+            payloads.append(payload)
 
-    # Also auto-ingest offline CPG JSON exports placed in campaign/cpg/*.json or <source>/.krineon-cpg.json.
     candidates: list[Path] = []
     cpg_dir = store.root / "cpg"
     if cpg_dir.is_dir():
@@ -864,7 +862,21 @@ def _cpg_edges_from_store(store: CampaignStore, source_root: Path | None = None)
         except (OSError, ValueError):
             continue
         if isinstance(doc, dict):
-            _absorb(doc)
+            payloads.append(doc)
+    return payloads
+
+
+def _cpg_edges_from_store(store: CampaignStore, source_root: Path | None = None) -> list[tuple[str, str]]:
+    """Extract ``(caller, callee)`` call-graph edges from CPG / static-analysis observations or disk exports."""
+    edges: list[tuple[str, str]] = []
+    for payload in _cpg_payloads_from_store(store, source_root):
+        for pair in payload.get("edges") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                edges.append((str(pair[0]), str(pair[1])))
+            elif isinstance(pair, dict) and pair.get("caller") and pair.get("callee"):
+                edges.append((str(pair["caller"]), str(pair["callee"])))
+        if payload.get("caller") and payload.get("callee"):
+            edges.append((str(payload["caller"]), str(payload["callee"])))
     return edges
 
 
@@ -1039,31 +1051,147 @@ def _callee_returns_param(fn: Function, param_idx: int) -> bool:
     return False
 
 
-def _propagate_return_taint(graph: CallGraph, file_map: dict[str, _File], fn: Function) -> set[str]:
-    """Wire upward return-value dataflow (``returns_exprs``) from assigned helper calls into ``fn.derived``.
+def _resolve_assigned_callee(graph: CallGraph, fn: Function, clabel: str) -> Function | None:
+    callee = graph.callees.get(id(fn), {}).get(clabel)
+    if callee is None:
+        recv, _, cname = clabel.rpartition(".")
+        callee = graph.resolve(fn.file, cname, recv, fn.owner)
+        if callee is None and recv:
+            impls = graph._resolve_interface(fn.file, cname, recv)
+            if impls:
+                callee = impls[0]
+    return callee if callee is not fn else None
 
-    Returns the set of local variable names verified to tie child and parent inside their loader helper.
+
+def _bind_call_args(
+    target: Function,
+    args: tuple[str, ...],
+    kwargs: dict[str, str],
+    *,
+    cpg_slices: list[dict[str, Any]] | None = None,
+    caller_name: str = "",
+) -> list[tuple[int, str]]:
+    """Map positional, keyword/option-bag, and CPG-slice call arguments to ``(target_param_idx, caller_expr)``."""
+    bound: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+
+    def _push(idx: int, expr: str) -> None:
+        if expr and 0 <= idx < len(target.params) and (idx, expr) not in seen:
+            seen.add((idx, expr))
+            bound.append((idx, expr))
+
+    for cidx, arg in enumerate(args):
+        if arg and cidx < len(target.params):
+            _push(cidx, arg)
+    param_pos = {p: i for i, p in enumerate(target.params)}
+    for k, v in kwargs.items():
+        if not v:
+            continue
+        if k in param_pos:
+            _push(param_pos[k], v)
+        elif len(target.params) == 1:
+            # Target takes a single option-bag/DTO parameter (`opts`, `cmd`, `input`)
+            _push(0, v)
+    for sl in cpg_slices or ():
+        if sl.get("caller") == caller_name and sl.get("callee") == target.name:
+            src_p = str(sl.get("sourceParam") or "")
+            tgt_p = str(sl.get("targetParam") or "")
+            if src_p and tgt_p in param_pos:
+                _push(param_pos[tgt_p], src_p)
+            elif src_p and target.params:
+                _push(0, src_p)
+    return bound
+
+
+def _compute_return_summaries(
+    graph: CallGraph, file_map: dict[str, _File]
+) -> tuple[dict[int, set[int]], dict[int, set[tuple[int, int]]]]:
+    """Multi-hop fixpoint computation of parameter-to-return lineage and loader parent-verification pairs."""
+    param_returns: dict[int, set[int]] = {}
+    verified_pairs: dict[int, set[tuple[int, int]]] = {}
+    for fn in graph.functions:
+        param_returns[id(fn)] = {idx for idx in range(len(fn.params)) if _callee_returns_param(fn, idx)}
+        vp: set[tuple[int, int]] = set()
+        if len(fn.params) >= 2:
+            fobj = file_map.get(fn.file)
+            for ci in range(len(fn.params)):
+                for pi in range(len(fn.params)):
+                    if ci != pi and _callee_ties_parent(fobj, fn, fn.params[ci], fn.params[pi]):
+                        vp.add((ci, pi))
+        verified_pairs[id(fn)] = vp
+
+    for _ in range(8):
+        changed = False
+        for fn in graph.functions:
+            if not fn.assigned_calls:
+                continue
+            for lhs, (clabel, cargs) in fn.assigned_calls.items():
+                callee = _resolve_assigned_callee(graph, fn, clabel)
+                if callee is None:
+                    continue
+                ckw = fn.assigned_call_kwargs.get(lhs, {})
+                bindings = _bind_call_args(callee, cargs, ckw, cpg_slices=graph.cpg_slices, caller_name=fn.name)
+                ret_set = param_returns.get(id(callee), set())
+                vp_set = verified_pairs.get(id(callee), set())
+                # Propagate return taint into fn.derived[lhs]
+                for tidx, arg_expr in bindings:
+                    if tidx in ret_set:
+                        origins = _origins(fn, arg_expr) - {lhs}
+                        before_len = len(fn.derived.get(lhs, ()))
+                        fn.derived.setdefault(lhs, set()).update(origins)
+                        if len(fn.derived[lhs]) > before_len:
+                            changed = True
+                # If lhs flows into fn's return value, propagate transitive param->return and verified pairs!
+                lhs_returned = any(lhs == r or r.startswith(f"{lhs}.") or lhs in _origins(fn, r) for r in fn.returns_exprs)
+                if lhs_returned:
+                    for pidx in range(len(fn.params)):
+                        if pidx not in param_returns[id(fn)] and _callee_returns_param(fn, pidx):
+                            param_returns[id(fn)].add(pidx)
+                            changed = True
+                    # Map callee verified pairs back to fn's parameters
+                    by_tidx = {tidx: arg_expr for tidx, arg_expr in bindings}
+                    for t_ci, t_pi in vp_set:
+                        ca, pa = by_tidx.get(t_ci, ""), by_tidx.get(t_pi, "")
+                        if not ca or not pa:
+                            continue
+                        for f_ci, f_cname in enumerate(fn.params):
+                            if not (f_cname == ca or f_cname in _origins(fn, ca)):
+                                continue
+                            for f_pi, f_pname in enumerate(fn.params):
+                                if f_ci != f_pi and (f_pname == pa or f_pname in _origins(fn, pa)):
+                                    if (f_ci, f_pi) not in verified_pairs[id(fn)]:
+                                        verified_pairs[id(fn)].add((f_ci, f_pi))
+                                        changed = True
+        if not changed:
+            break
+    return param_returns, verified_pairs
+
+
+def _propagate_return_taint(
+    graph: CallGraph,
+    file_map: dict[str, _File],
+    fn: Function,
+    param_returns: dict[int, set[int]] | None = None,
+    verified_pairs: dict[int, set[tuple[int, int]]] | None = None,
+) -> set[str]:
+    """Wire multi-hop upward return-value dataflow from assigned helper calls into ``fn.derived``.
+
+    Returns the set of local variable names verified to tie child and parent inside their loader chain.
     """
+    if param_returns is None or verified_pairs is None:
+        param_returns, verified_pairs = _compute_return_summaries(graph, file_map)
     verified_locals: set[str] = set()
     for lhs, (clabel, cargs) in fn.assigned_calls.items():
-        callee = graph.callees.get(id(fn), {}).get(clabel)
+        callee = _resolve_assigned_callee(graph, fn, clabel)
         if callee is None:
-            _, _, cname = clabel.rpartition(".")
-            callee = graph.resolve(fn.file, cname, clabel.rpartition(".")[0], fn.owner)
-        if callee is None or callee is fn:
             continue
-        # If the helper takes 2+ args and ties arg i to arg j via _callee_ties_parent, lhs is parent-verified!
-        if len(cargs) >= 2 and len(callee.params) >= 2:
-            for ci in range(min(len(cargs), len(callee.params))):
-                for pi in range(min(len(cargs), len(callee.params))):
-                    if ci != pi and _callee_ties_parent(file_map.get(callee.file), callee, callee.params[ci], callee.params[pi]):
-                        verified_locals.add(lhs)
-                        break
-        # Upward return-value taint: if callee returns an object derived from param idx, attach caller's arg origins to lhs!
-        for idx, arg in enumerate(cargs):
-            if not arg or idx >= len(callee.params):
-                continue
-            if _callee_returns_param(callee, idx):
+        ckw = fn.assigned_call_kwargs.get(lhs, {})
+        bindings = _bind_call_args(callee, cargs, ckw, cpg_slices=graph.cpg_slices, caller_name=fn.name)
+        bound_indices = {tidx for tidx, _ in bindings}
+        if any(ci in bound_indices and pi in bound_indices for ci, pi in verified_pairs.get(id(callee), ())):
+            verified_locals.add(lhs)
+        for tidx, arg in bindings:
+            if tidx in param_returns.get(id(callee), ()):
                 arg_origins = _origins(fn, arg)
                 fn.derived.setdefault(lhs, set()).update(arg_origins - {lhs})
     return verified_locals
@@ -1076,9 +1204,9 @@ def _interproc_sinks(
     param_idx: int,
     *,
     parent_idx: int | None = None,
-    max_depth: int = 8,
+    max_depth: int = 10,
 ) -> list[tuple[Function, str, int, bool, list[str]]]:
-    """Follow parameter ``param_idx`` (and optional passed ``parent_idx``) down through callees & callbacks to sinks."""
+    """Follow parameter ``param_idx`` (and optional passed ``parent_idx``) down through callees, kwargs, DTOs, CPG slices, & callbacks."""
     found: list[tuple[Function, str, int, bool, list[str]]] = []
     visited: set[tuple[int, int, int | None]] = set()
     stack: list[tuple[Function, int, int | None, list[str]]] = [(start, param_idx, parent_idx, [start.name])]
@@ -1092,23 +1220,29 @@ def _interproc_sinks(
         # If this callee actually ties the child to the passed parent ID, this path is protected!
         if par_name and _callee_ties_parent(file_map.get(fn.file), fn, pname, par_name):
             continue
-        for at, ((cname, cline, _), uses, label, args) in enumerate(zip(fn.calls, fn.uses, fn.labels, fn.call_args)):
+        kwargs_list = fn.call_kwargs if len(fn.call_kwargs) == len(fn.calls) else [{} for _ in fn.calls]
+        for at, ((cname, cline, _), uses, label, args, kwargs) in enumerate(zip(fn.calls, fn.uses, fn.labels, fn.call_args, kwargs_list)):
             if _is_check(cname):
                 continue
-            origins_hit = any(
-                pname in _origins(fn, u) or u == pname or u.startswith(f"{pname}.") or any(o.startswith(f"{pname}.") for o in _origins(fn, u))
-                for u in uses
-            )
+            def _carries(expr: str, target_p: str) -> bool:
+                if not expr or not target_p:
+                    return False
+                if expr == target_p or expr.startswith(f"{target_p}."):
+                    return True
+                origs = _origins(fn, expr)
+                return target_p in origs or any(o.startswith(f"{target_p}.") for o in origs)
+
+            origins_hit = any(_carries(u, pname) for u in uses) or any(_carries(v, pname) for v in kwargs.values())
             if not origins_hit:
                 continue
             reads = _READS_RE.match(cname) is not None
             if reads or _ACTS_RE.match(cname):
                 callee_checked = any(
-                    _is_check(cn) and any(pname in _origins(fn, cu) for cu in cuses)
+                    _is_check(cn) and any(_carries(cu, pname) for cu in cuses)
                     for (cn, _, _), cuses in zip(fn.calls, fn.uses)
                 )
                 sink_gets_parent = bool(
-                    par_name and any(par_name in _origins(fn, u) or u == par_name or u.startswith(f"{par_name}.") for u in uses)
+                    par_name and (any(_carries(u, par_name) for u in uses) or any(_carries(v, par_name) for v in kwargs.values()))
                 )
                 if not callee_checked and not sink_gets_parent:
                     found.append((fn, cname, cline, reads, [*chain, cname]))
@@ -1121,38 +1255,49 @@ def _interproc_sinks(
                 for t in (direct_target, *graph.extra_callees.get(id(fn), ()))
                 if t is not None and t is not fn and (t.name == cname or label.endswith(f".{t.name}"))
             ]
-            # Check which argument slot carries the parent ID (if forwarded)
-            next_par_idx: int | None = None
-            if par_name:
-                for idx_p, a_p in enumerate(args):
-                    if a_p and (a_p == par_name or par_name in _origins(fn, a_p) or a_p.startswith(f"{par_name}.")):
-                        next_par_idx = idx_p
-                        break
+            # Positional + keyword/option-bag + CPG-slice argument binding for every resolved callee
+            for target in named_targets:
+                bindings = _bind_call_args(target, args, kwargs, cpg_slices=graph.cpg_slices, caller_name=fn.name)
+                next_par_idx = next((ti for ti, expr in bindings if par_name and _carries(expr, par_name)), None)
+                for ti, expr in bindings:
+                    if _carries(expr, pname):
+                        stack.append((target, ti, next_par_idx, [*chain, target.name]))
+            # HOF callback edge: e.g. withTx(purgeRecord, docId, workspaceId)
+            next_pos_par = next((i for i, a in enumerate(args) if par_name and _carries(a, par_name)), None)
             for cidx, arg in enumerate(args):
-                if arg and (
-                    arg == pname
-                    or pname in _origins(fn, arg)
-                    or arg.startswith(f"{pname}.")
-                    or any(o.startswith(f"{pname}.") for o in _origins(fn, arg))
-                ):
-                    for target in named_targets:
-                        stack.append((target, cidx, next_par_idx, [*chain, target.name]))
-                    # HOF callback edge: e.g. withTx(purgeRecord, docId, workspaceId) -> shift args past callback slot
-                    for cb in cb_targets:
-                        if arg == cb.name or arg.endswith(f".{cb.name}"):
-                            continue
-                        cb_pos = next((i for i, a in enumerate(args) if a == cb.name or a.endswith(f".{cb.name}")), -1)
-                        cb_arg_idx = (cidx - 1) if (0 <= cb_pos < cidx) else cidx
-                        cb_par_idx = (
-                            (next_par_idx - 1)
-                            if (next_par_idx is not None and 0 <= cb_pos < next_par_idx)
-                            else next_par_idx
-                        )
-                        stack.append((cb, cb_arg_idx, cb_par_idx, [*chain, cb.name]))
-                    for inj in injected_targets:
-                        if inj not in named_targets and inj.params:
-                            inj_idx = cidx if cidx < len(inj.params) else 0
-                            stack.append((inj, inj_idx, next_par_idx if (next_par_idx is not None and next_par_idx < len(inj.params)) else None, [*chain, inj.name]))
+                if not _carries(arg, pname):
+                    continue
+                for cb in cb_targets:
+                    if arg == cb.name or arg.endswith(f".{cb.name}"):
+                        continue
+                    cb_pos = next((i for i, a in enumerate(args) if a == cb.name or a.endswith(f".{cb.name}")), -1)
+                    cb_arg_idx = (cidx - 1) if (0 <= cb_pos < cidx) else cidx
+                    cb_par_idx = (
+                        (next_pos_par - 1)
+                        if (next_pos_par is not None and 0 <= cb_pos < next_pos_par)
+                        else next_pos_par
+                    )
+                    stack.append((cb, cb_arg_idx, cb_par_idx, [*chain, cb.name]))
+                for inj in injected_targets:
+                    if inj not in named_targets and inj.params:
+                        inj_bindings = _bind_call_args(inj, args, kwargs, cpg_slices=graph.cpg_slices, caller_name=fn.name)
+                        inj_par = next((ti for ti, ex in inj_bindings if par_name and _carries(ex, par_name)), None)
+                        matched_inj = [ti for ti, ex in inj_bindings if _carries(ex, pname)]
+                        for ti in matched_inj or [cidx if cidx < len(inj.params) else 0]:
+                            stack.append((inj, ti, inj_par, [*chain, inj.name]))
+        # Also follow explicit CPG dataflowSlices originating from fn's parameter even when call syntax was dynamic/indirect
+        for sl in graph.cpg_slices:
+            if sl.get("caller") != fn.name:
+                continue
+            src_p = str(sl.get("sourceParam") or "")
+            if src_p and src_p != pname and not src_p.startswith(f"{pname}."):
+                continue
+            for tgt in graph.defined.get(str(sl.get("callee") or ""), ()):
+                if tgt is fn or not tgt.params:
+                    continue
+                tgt_p = str(sl.get("targetParam") or "")
+                ti = tgt.params.index(tgt_p) if tgt_p in tgt.params else 0
+                stack.append((tgt, ti, None, [*chain, tgt.name]))
     return found
 
 
@@ -1161,16 +1306,21 @@ def compare_objects(
 ) -> dict[str, Any]:
     """Report functions that check one object and then use another (directly or across callees/callbacks/DTOs/returns)."""
     graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
-    graph.inject_edges(_cpg_edges_from_store(store, source_root))
+    for payload in _cpg_payloads_from_store(store, source_root):
+        graph.inject_cpg(payload)
     file_map = {file.rel: file for file in files}
+    param_returns, verified_pairs = _compute_return_summaries(graph, file_map)
     leads: list[dict[str, Any]] = []
     for file, fn in ((file, fn) for file in files for fn in file.functions if any(fn.uses)):
-        verified_locals = _propagate_return_taint(graph, file_map, fn)
+        verified_locals = _propagate_return_taint(graph, file_map, fn, param_returns, verified_pairs)
         mw_checks = graph.middleware_checks.get(file.rel, ()) if (fn.handler or not fn.owner) else ()
         objects = _ObjectUse(file, fn, mw_checks)
         if not objects.checked:
             continue
-        for at, ((name, line, _), uses, before, label, args) in enumerate(zip(fn.calls, fn.uses, fn.before, fn.labels, fn.call_args)):
+        kwargs_list = fn.call_kwargs if len(fn.call_kwargs) == len(fn.calls) else [{} for _ in fn.calls]
+        for at, ((name, line, _), uses, before, label, args, kwargs) in enumerate(
+            zip(fn.calls, fn.uses, fn.before, fn.labels, fn.call_args, kwargs_list)
+        ):
             # Use CFG dominance (`before`, entry markers, or matching route middleware checks).
             earlier = [
                 one
@@ -1181,6 +1331,7 @@ def compare_objects(
                 continue
             reads = _READS_RE.match(name) is not None
             is_direct_sink = reads or _ACTS_RE.match(name)
+            direct_emitted = False
             if is_direct_sink:
                 for path in sorted(uses):
                     if "$this$" in path or "_u24" in path or path.split(".")[0] in verified_locals:
@@ -1209,8 +1360,12 @@ def compare_objects(
                             "priority": (60 if parent else 80) - (10 if reads else 0),
                         }
                     )
+                    direct_emitted = True
                     break
-                continue
+                if direct_emitted:
+                    continue
+                # If this call resolved to a defined function in the codebase (e.g., purge_leaf(doc_id=..., workspace_id=...)),
+                # fall through to inter-procedural analysis so we verify whether the callee actually enforces the parent ID!
 
             # Inter-procedural propagation (direct callees, interface impls, CPG edges, AND HOF callbacks).
             direct_target = graph.callees.get(id(fn), {}).get(label)
@@ -1223,21 +1378,24 @@ def compare_objects(
             ]
             if not named_targets and not cb_targets and not injected_targets:
                 continue
-            # Identify if any argument carries a checked parent ID — instead of bailing out optimistically,
-            # propagate parent_idx into the callee chain to verify whether the parent ID is ACTUALLY enforced!
+            # Build (arg_expr, target, target_param_idx, target_parent_idx) tuples across positional, keyword/option-bag, callbacks & CPG edges!
+            dispatches: list[tuple[str, Function, int, int | None]] = []
+            for target in named_targets:
+                bindings = _bind_call_args(target, args, kwargs, cpg_slices=graph.cpg_slices, caller_name=fn.name)
+                t_par_idx = next(
+                    (ti for ti, ex in bindings if any(ex in one.made or one.path in _origins(fn, ex) for one in earlier)),
+                    None,
+                )
+                for ti, ex in bindings:
+                    dispatches.append((ex, target, ti, t_par_idx))
             passed_parent_idx: int | None = None
             for p_idx, p_arg in enumerate(args):
                 if p_arg and any(p_arg in one.made or one.path in _origins(fn, p_arg) for one in earlier):
                     passed_parent_idx = p_idx
                     break
             for cidx, arg in enumerate(args):
-                if not arg or "$this$" in arg or "_u24" in arg or arg.split(".")[0] in verified_locals:
+                if not arg:
                     continue
-                origins = _origins(fn, arg)
-                if any(arg in one.made or one.path in origins for one in earlier):
-                    continue
-                shown = objects.shown(origins, arg)
-                call_triples: list[tuple[Function, int, int | None]] = [(t, cidx, passed_parent_idx) for t in named_targets]
                 for cb in cb_targets:
                     if arg != cb.name and not arg.endswith(f".{cb.name}"):
                         cb_pos = next((i for i, a in enumerate(args) if a == cb.name or a.endswith(f".{cb.name}")), -1)
@@ -1247,39 +1405,56 @@ def compare_objects(
                             if (passed_parent_idx is not None and 0 <= cb_pos < passed_parent_idx)
                             else passed_parent_idx
                         )
-                        call_triples.append((cb, cb_idx, cb_par_idx))
+                        dispatches.append((arg, cb, cb_idx, cb_par_idx))
                 for inj in injected_targets:
                     if inj not in named_targets and inj.params:
-                        inj_idx = cidx if cidx < len(inj.params) else 0
-                        inj_par_idx = passed_parent_idx if (passed_parent_idx is not None and passed_parent_idx < len(inj.params)) else None
-                        call_triples.append((inj, inj_idx, inj_par_idx))
-                for target, target_arg_idx, target_par_idx in call_triples:
-                    for sink_fn, sink_name, sink_line, sink_reads, chain in _interproc_sinks(
-                        graph, file_map, target, target_arg_idx, parent_idx=target_par_idx
-                    ):
-                        other, parent = objects.other_of_same_kind(sink_name, shown, earlier), False
-                        if other is None:
-                            other, parent = objects.parent_of(at, arg, shown, earlier, ignore_call_at=at), True
-                        if other is None:
-                            continue
-                        leads.append(
-                            {
-                                "filePath": fn.file,
-                                "startLine": line,
-                                "function": fn.name,
-                                "sink": sink_name,
-                                "sinkFile": sink_fn.file,
-                                "sinkLine": sink_line,
-                                "chain": [fn.name, *chain],
-                                "rule": other.check,
-                                "checked": other.shown,
-                                "used": shown,
-                                "summary": f"{fn.name} calls {other.check}() for {other.shown}, then reaches {sink_name}() via {' -> '.join(chain)} for {shown}"
-                                + (", and nothing ties the two together" if parent else ""),
-                                "priority": (65 if parent else 80) - (10 if sink_reads else 0),
-                            }
+                        inj_bindings = _bind_call_args(inj, args, kwargs, cpg_slices=graph.cpg_slices, caller_name=fn.name)
+                        inj_par = next(
+                            (ti for ti, ex in inj_bindings if any(ex in one.made or one.path in _origins(fn, ex) for one in earlier)),
+                            passed_parent_idx if (passed_parent_idx is not None and passed_parent_idx < len(inj.params)) else None,
                         )
-                        break
+                        matched = [(ti, ex) for ti, ex in inj_bindings if ex == arg]
+                        if matched:
+                            for ti, ex in matched:
+                                dispatches.append((ex, inj, ti, inj_par))
+                        else:
+                            dispatches.append((arg, inj, cidx if cidx < len(inj.params) else 0, inj_par))
+
+            emitted_for_call = False
+            for arg, target, target_arg_idx, target_par_idx in dispatches:
+                if emitted_for_call or not arg or "$this$" in arg or "_u24" in arg or arg.split(".")[0] in verified_locals:
+                    continue
+                origins = _origins(fn, arg)
+                if any(arg in one.made or one.path in origins for one in earlier):
+                    continue
+                shown = objects.shown(origins, arg)
+                for sink_fn, sink_name, sink_line, sink_reads, chain in _interproc_sinks(
+                    graph, file_map, target, target_arg_idx, parent_idx=target_par_idx
+                ):
+                    other, parent = objects.other_of_same_kind(sink_name, shown, earlier), False
+                    if other is None:
+                        other, parent = objects.parent_of(at, arg, shown, earlier, ignore_call_at=at), True
+                    if other is None:
+                        continue
+                    leads.append(
+                        {
+                            "filePath": fn.file,
+                            "startLine": line,
+                            "function": fn.name,
+                            "sink": sink_name,
+                            "sinkFile": sink_fn.file,
+                            "sinkLine": sink_line,
+                            "chain": [fn.name, *chain],
+                            "rule": other.check,
+                            "checked": other.shown,
+                            "used": shown,
+                            "summary": f"{fn.name} calls {other.check}() for {other.shown}, then reaches {sink_name}() via {' -> '.join(chain)} for {shown}"
+                            + (", and nothing ties the two together" if parent else ""),
+                            "priority": (65 if parent else 80) - (10 if sink_reads else 0),
+                        }
+                    )
+                    emitted_for_call = True
+                    break
     leads.sort(key=lambda item: (-item["priority"], item["filePath"], item["startLine"]))
     kept = [_lead(store, "checked-other-object", "P1", item, f"{item['filePath']}:{item['function']}:{item['summary']}") for item in leads[:max_leads]]
     return {"leads": kept, "leadsDropped": len(leads) - len(kept)}

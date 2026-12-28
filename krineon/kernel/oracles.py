@@ -17,6 +17,9 @@ _ASAN_HEADER_RE = re.compile(
     r"==(\d+)==ERROR:\s*(AddressSanitizer|MemorySanitizer|ThreadSanitizer):\s*"
     r"([A-Za-z0-9_-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?"
 )
+_TSAN_HEADER_RE = re.compile(
+    r"WARNING:\s*ThreadSanitizer:\s*([^\n(]+?)\s*\(pid=(\d+)\)"
+)
 _ASAN_ACCESS_RE = re.compile(
     r"^(READ|WRITE)\s+of\s+size\s+(\d+)\s+at\s+(0x[0-9a-fA-F]+)",
     re.MULTILINE,
@@ -81,15 +84,21 @@ def _eval_asan_fault(telemetry: RawTelemetry) -> OracleEvaluation:
         )
     text = telemetry.asan_private_log.decode("utf-8", "replace")
     header = _ASAN_HEADER_RE.search(text)
-    if header is None:
+    if header is not None:
+        asan_pid = int(header.group(1))
+        sanitizer = header.group(2)
+        bug_class = header.group(3)
+        fault_addr = header.group(4)
+    elif (tsan_hdr := _TSAN_HEADER_RE.search(text)) is not None:
+        asan_pid = int(tsan_hdr.group(2))
+        sanitizer = "ThreadSanitizer"
+        bug_class = re.sub(r"\s+", "-", tsan_hdr.group(1).strip().lower())
+        fault_addr = None
+    else:
         return OracleEvaluation(
             violated=False,
             reason="ASan private log contains no sanitizer error header",
         )
-    asan_pid = int(header.group(1))
-    sanitizer = header.group(2)
-    bug_class = header.group(3)
-    fault_addr = header.group(4)
     if telemetry.target_pid > 0 and asan_pid != telemetry.target_pid:
         return OracleEvaluation(
             violated=False,

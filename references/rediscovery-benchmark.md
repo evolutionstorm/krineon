@@ -4,7 +4,7 @@ A long list of lanes says nothing about results. Measure how much Krineon finds,
 
 ## The built-in suite
 
-`scripts/krineon --compact benchmark [--budget-seconds 8] [--output score.json]` runs fifteen cases. Each has a buggy and a
+`scripts/krineon --compact benchmark [--budget-seconds 8] [--output score.json]` runs seventeen cases. Each has a buggy and a
 fixed twin, and one false confirmation fails the suite.
 
 | Case | Bug | What discovery is given |
@@ -24,9 +24,11 @@ fixed twin, and one false confirmation fails the suite.
 | `sql-precedence-and-protobuf-diff` | multi-line SQL `OR`/`AND` tenant bypass + Protobuf duplicate-field wire diff | source tree + two programs |
 | `oom-rollback-uaf` | rollback UAF after failed second `malloc` under persistent libFuzzer | the library header (`--fault-inject`) |
 | `return-taint-and-protocol-diff` | cross-file router mount + upward return-value IDOR + WebSocket framing diff | source tree + two servers |
+| `multihop-return-taint-and-cpp-oom` | 3-hop fixpoint return-taint + option-bag + OPA check & C++ `operator new` OOM rollback UAF | source tree + C++ header (`--fault-inject`) |
+| `pipeline-desync-and-tsan-race` | serial `Proxy -> Upstream` path desync + 2-thread native TSan data race | two servers + C header (`--threaded`) |
 
 These are small programs written for this test. Passing shows that the parts work together. It does not predict results on
-a real project. `parser-disagreement`, `deep-object-hierarchy`, `nested-encoding-differential`, `deep-passed-parent-idor`, `russian-doll-codec-diff`, `sql-precedence-and-protobuf-diff`, and `return-taint-and-protocol-diff` count leads; `native-call-sequence`, `parent-child-uaf`, and `oom-rollback-uaf` have tier `harness-only`.
+a real project. `parser-disagreement`, `deep-object-hierarchy`, `nested-encoding-differential`, `deep-passed-parent-idor`, `russian-doll-codec-diff`, `sql-precedence-and-protobuf-diff`, `return-taint-and-protocol-diff`, `multihop-return-taint-and-cpp-oom`, and `pipeline-desync-and-tsan-race` combine leads or `harness-only` proofs; `native-call-sequence`, `parent-child-uaf`, and `oom-rollback-uaf` have tier `harness-only`.
 
 ## Your own corpus
 

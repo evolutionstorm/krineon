@@ -181,6 +181,12 @@ _SPRING_ROUTE_RE = re.compile(
 _AUTH_PATH_RE = re.compile(r"(?i)/(?:signup|sign-up|register|login|log-in|auth(?:/(?:login|signup|register))?|sessions?)$")
 _TRIGGER_PATH_RE = re.compile(r"(?i)/(?:jobs?|worker|cron|run|trigger|flush|sync|migrate|webhook|render|process)(?:/|$)")
 _CONSUMER_PATH_RE = re.compile(r"(?i)/(?:admin|audit|export|report|feed|preview|public|search|activity)(?:/|$)")
+_LEDGER_ACT_RE = re.compile(r"(?i)/(?:transfer|withdraw|debit|credit|redeem|spend|claim|allocate|reserve|consume|checkout|pay|purchase)(?:/|$)")
+_LEDGER_READ_RE = re.compile(r"(?i)/(?:balance|balances|wallet|wallets|account|accounts|quota|credits?|inventory|ledger)(?:/|$)")
+_REVOKE_RIVAL_RE = re.compile(r"(?i)\b(?:revoke|cancel|delete|remove|downgrade|suspend|ban|disable|expire|logout|invalidate)\b")
+_STATE_DRIFT_KEYS = frozenset(
+    {"role", "admin", "is_admin", "isAdmin", "permissions", "scope", "tier", "balance", "credits", "quota", "flags", "mask", "status", "active", "revoked"}
+)
 _PARAM_SEG_RE = re.compile(r"(?::([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}|<(?:[A-Za-z_]+:)?([A-Za-z_]\w*)>)")
 _HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 
@@ -438,7 +444,90 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
             flow_doc["triggers"] = triggers
         if consumers:
             flow_doc["consumers"] = consumers
+        # Auto-synthesize conservation / non-negative invariants when financial/ledger/quota routes exist
+        ledger_reads = [
+            _with_auth({"name": f"read {p}", "method": "GET", "path": p})
+            for m, p, _, _ in routes
+            if m == "GET" and _LEDGER_READ_RE.search(p) and _route_params(p) <= captured_params
+        ][:2]
+        ledger_acts = [
+            _with_auth(
+                {
+                    "name": f"act {p}",
+                    "method": m,
+                    "path": p,
+                    "json": sample or {"amount": 50, "quantity": 1, "from": "{phase}", "to": "peer"},
+                }
+            )
+            for m, p, _, sample in routes
+            if m in {"POST", "PUT", "PATCH"} and _LEDGER_ACT_RE.search(p) and _route_params(p) <= captured_params
+        ][:2]
+        if ledger_reads and ledger_acts:
+            invariants: list[dict[str, Any]] = []
+            for act in ledger_acts[:1]:
+                is_transfer = "transfer" in act["path"].lower()
+                invariants.append(
+                    {
+                        "name": f"auto-{'conservation' if is_transfer else 'non-negative'}:{act['path']}",
+                        "mode": "conserved" if is_transfer else "non-negative",
+                        "reads": ledger_reads,
+                        "concurrent": [act, act, act, act],
+                        "pattern": r'"(?:balance|credit|credits|amount|total|quantity|quota|remaining)"\s*:\s*(-?\d+(?:\.\d+)?)',
+                    }
+                )
+            flow_doc["invariants"] = invariants
         flows.append(flow_doc)
+    # Also synthesize a dedicated ledger/quota flow when no standard CRUD group covered the ledger routes
+    ledger_read_all = [
+        (m, p, origin, sample)
+        for m, p, origin, sample in routes
+        if m == "GET" and _LEDGER_READ_RE.search(p) and "{" not in p
+    ]
+    ledger_act_all = [
+        (m, p, origin, sample)
+        for m, p, origin, sample in routes
+        if m in {"POST", "PUT", "PATCH"} and _LEDGER_ACT_RE.search(p) and "{" not in p
+    ]
+    if ledger_read_all and ledger_act_all and not any(f.get("invariants") for f in flows) and len(flows) < max_flows:
+        lr = ledger_read_all[0]
+        la = ledger_act_all[0]
+
+        def _auth_wrap(st: dict[str, Any]) -> dict[str, Any]:
+            return {**st, "headers": dict(auth_headers)} if auth_headers else st
+
+        lsteps: list[dict[str, Any]] = []
+        if auth_entry is not None:
+            lsteps.append(
+                {
+                    "name": "authenticate",
+                    "method": auth_entry[0],
+                    "path": auth_entry[1],
+                    "json": auth_entry[2] or {"user": "{phase}", "username": "{phase}", "password": "pw-{phase}"},
+                    "capture": {"token": r'"(?:token|access_token|jwt)"\s*:\s*"([^"]+)"'},
+                }
+            )
+        act_step = _auth_wrap(
+            {"name": f"act {la[1]}", "method": la[0], "path": la[1], "json": la[3] or {"amount": 50, "quantity": 1}}
+        )
+        read_step = _auth_wrap({"name": f"read {lr[1]}", "method": "GET", "path": lr[1]})
+        lsteps.extend([act_step, read_step])
+        is_transfer = "transfer" in la[1].lower()
+        flows.append(
+            {
+                "name": f"auto-ledger:{la[1]}",
+                "source": la[2],
+                "steps": lsteps,
+                "invariants": [
+                    {
+                        "name": f"auto-{'conservation' if is_transfer else 'non-negative'}:{la[1]}",
+                        "mode": "conserved" if is_transfer else "non-negative",
+                        "reads": [read_step],
+                        "concurrent": [act_step, act_step, act_step, act_step],
+                        "pattern": r'"(?:balance|credit|credits|amount|total|quantity|quota|remaining)"\s*:\s*(-?\d+(?:\.\d+)?)',
+                    }
+                ],
+            }
+        )
     return flows
 
 
@@ -975,6 +1064,97 @@ def explore_flow(
                         invariant_violations.append((inv_name, detail, [f"serial={ref_sum}", f"concurrent={c_sum}"], iw))
                         break
 
+        # State-hash-guided multi-step lifecycle & metamorphic state-drift exploration beyond 1-edit paths
+        lifecycle_bypasses: list[tuple[str, tuple[int, ...], list[str]]] = []
+        state_drifts: list[tuple[str, tuple[int, ...], list[str]]] = []
+
+        def _state_hash(reply: _Reply, vol: set[str]) -> str:
+            cleaned = {k: v for k, v in reply.values.items() if k not in vol}
+            return hashlib.sha256(f"{reply.status}:{sorted(cleaned.items())}".encode("utf-8", "replace")).hexdigest()[:16]
+
+        def _json_scalars(reply: _Reply) -> dict[str, Any]:
+            # Extract typed JSON leaves from the reply body (preserving strings, bools, ints, floats).
+            body_line = reply.text.splitlines()[-1] if reply.text else ""
+            try:
+                parsed = json.loads(body_line)
+            except ValueError:
+                return {}
+            out: dict[str, Any] = {}
+
+            def _walk(val: Any, prefix: str) -> None:
+                if isinstance(val, dict):
+                    for kk, vv in val.items():
+                        _walk(vv, f"{prefix}/{kk}")
+                elif isinstance(val, list):
+                    for idx, vv in enumerate(val[:16]):
+                        _walk(vv, f"{prefix}/{idx}")
+                else:
+                    out[prefix or "/"] = val
+
+            _walk(parsed, "")
+            return out
+
+        def _drift_signals(base_reply: _Reply, cand_reply: _Reply, vol: set[str]) -> list[str]:
+            drifts: list[str] = []
+            base_map = _json_scalars(base_reply)
+            cand_map = _json_scalars(cand_reply)
+            for k, v in cand_map.items():
+                if k in vol:
+                    continue
+                leaf = k.rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+                if leaf not in _STATE_DRIFT_KEYS:
+                    continue
+                bv = base_map.get(k)
+                # Detect privilege/role escalation, negative quota/balance, or unexpected bitmask expansion
+                if leaf in {"admin", "is_admin", "isAdmin"} and bv is False and v is True:
+                    drifts.append(f"{k}: False -> True")
+                elif leaf in {"role", "tier"} and isinstance(v, str) and isinstance(bv, str) and v != bv and any(w in v.lower() for w in ("admin", "owner", "super", "pro", "enterprise")):
+                    drifts.append(f"{k}: {bv!r} -> {v!r}")
+                elif leaf in {"balance", "credits", "quota"} and isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
+                    drifts.append(f"{k}: negative value {v}")
+                elif leaf in {"mask", "flags", "permissions"} and isinstance(v, int) and isinstance(bv, int) and not isinstance(v, bool) and (v & ~bv) != 0:
+                    drifts.append(f"{k}: bitmask expanded {bv} -> {v}")
+            return drifts
+
+        seen_state_hashes: set[str] = {_state_hash(happy[goal], volatile[goal])}
+        rival_indices = list(range(len(listed), len(listed) + len(rivals)))
+        lifecycle_candidates: list[tuple[str, tuple[int, ...], bool]] = []
+        # 1. Complete flow -> revoke/cancel/downgrade rival -> retry goal (non-monotonic lifecycle check)
+        for r_idx in rival_indices:
+            is_revoke = bool(_REVOKE_RIVAL_RE.search(f"{names[r_idx]} {steps[r_idx].get('path', '')} {steps[r_idx].get('method', '')}"))
+            lifecycle_candidates.append((f"post-rival:{names[r_idx]}", (*full, r_idx, goal), is_revoke))
+            # Also try create -> rival -> repeat write -> goal (state-loop restore/re-activation)
+            if writes:
+                w0 = sorted(writes)[0]
+                if w0 < goal:
+                    lifecycle_candidates.append((f"loop:{names[w0]}->{names[r_idx]}->{names[w0]}", (*full[: w0 + 1], r_idx, w0, goal), False))
+        # 2. Multi-step repeat-write loop (create -> write -> write -> goal) for quota/bitmask/balance drift
+        for w_idx in sorted(writes)[:3]:
+            if w_idx < goal:
+                lifecycle_candidates.append((f"double-write-loop:{names[w_idx]}", (*full[: w_idx + 1], w_idx, w_idx, goal), False))
+        # 3. Expand state-hash frontier: if a 2-step sequence reaches a novel state hash, explore one further transition
+        frontier_seqs: list[tuple[str, tuple[int, ...], bool]] = list(lifecycle_candidates)
+        checked_lc: set[tuple[int, ...]] = set()
+        for label, seq, is_revoke in frontier_seqs:
+            if len(replayed) >= max_variants or seq in checked_lc:
+                break
+            checked_lc.add(seq)
+            visit = _visits([seq])[0]
+            end_reply = visit.replies[-1]
+            sh = _state_hash(end_reply, volatile[goal])
+            is_new_state = sh not in seen_state_hashes
+            seen_state_hashes.add(sh)
+            if is_revoke and len(visit.replies) >= 2 and visit.replies[-2].ok and end_reply.like(happy[goal]):
+                lifecycle_bypasses.append((label, seq, [f"goal {names[goal]} still succeeded after {names[seq[-2]]}"]))
+            drifts = _drift_signals(happy[goal], end_reply, volatile[goal])
+            if drifts:
+                state_drifts.append((label, seq, drifts))
+            elif is_new_state and rival_indices and len(seq) <= len(full) + 2 and len(frontier_seqs) < 24:
+                for w_idx in sorted(writes)[:1]:
+                    ext = (*seq, w_idx, goal)
+                    if ext not in checked_lc:
+                        frontier_seqs.append((f"{label}+{names[w_idx]}", ext, False))
+
         parts = ["a stranger"] if any(who.startswith("a visitor") for who, *_ in tests) else []
         parts += ["a second visitor", f"{_VISITORS} visitors at once"] if separate else []
         leak_check = ", ".join(parts) or "not possible: no step sends {phase}, so nothing marks a visitor's data"
@@ -1178,6 +1358,14 @@ def explore_flow(
         findings[-1]["differences"] = diffs
         if iw is not None:
             findings[-1].update(oracleId="web-interference", witness=iw)
+    for label, seq, detail in lifecycle_bypasses:
+        summary = f"non-monotonic lifecycle bypass ({label}): {detail[0]}"
+        _finding("lifecycle-bypass", f"lc:{label}", summary, [steps[i] for i in seq], [names[i] for i in seq], 85)
+        findings[-1]["differences"] = detail[:10]
+    for label, seq, drifts in state_drifts:
+        summary = f"metamorphic state drift ({label}): {drifts[0]}"
+        _finding("metamorphic-state-drift", f"drift:{label}", summary, [steps[i] for i in seq], [names[i] for i in seq], 88)
+        findings[-1]["differences"] = drifts[:10]
     return {
         "stage": "explore-flow",
         "specId": spec_id,
@@ -1189,6 +1377,7 @@ def explore_flow(
         "overlapsChecked": min(wanted, len(checks)),
         "secondOrderChecked": len(consumers),
         "invariantsChecked": len(flow.get("invariants") or []),
+        "uniqueStatesExplored": len(seen_state_hashes),
         "leakCheck": leak_check,
         "findings": findings,
     }

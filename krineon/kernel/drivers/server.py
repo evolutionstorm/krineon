@@ -148,7 +148,12 @@ def _container_command(
 
 
 @contextlib.contextmanager
-def running_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> Iterator[RunningServer]:
+def running_server(
+    request: ExecutionRequest,
+    limits: ContainerLimits | None = None,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> Iterator[RunningServer]:
     """Start the pinned HTTP or TCP server with a verifier-owned boundary and always tear it down."""
     spec = request.target_spec
     if spec.ingress.kind not in {"http-server", "tcp-server"}:
@@ -190,8 +195,9 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
             )
             canary = _guest("canary/trigger")
         port = _CONTAINER_PORT if limits is not None else free_port()
+        upstream_url = str((extra_env or {}).get("UPSTREAM_URL") or "")
         argv = [
-            tok.replace("{port}", str(port))
+            tok.replace("{port}", str(port)).replace("{upstream}", upstream_url)
             for tok in expand_boundary_argv(
                 spec.ingress.argv, allowed_dir=allowed, protected_dir=protected, canary_bin=canary
             )
@@ -202,6 +208,9 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
             "PORT": str(port),
             "ASAN_OPTIONS": f"detect_leaks=0:symbolize=1:abort_on_error=1:log_path={san_prefix}",
             "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
+            "TSAN_OPTIONS": f"halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
+            "MSAN_OPTIONS": f"abort_on_error=1:symbolize=1:log_path={san_prefix}",
+            **(extra_env or {}),
         }
         name = f"krineon-{secrets.token_hex(8)}"
         scheme = "tcp" if spec.ingress.kind == "tcp-server" else "http"

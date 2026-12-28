@@ -32,7 +32,7 @@ from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
 from krineon.discovery.costly import CostlyInputs, libfuzzer_replay, memory_pass
 from krineon.discovery.fuzz_build import fuzz_env, run_group
-from krineon.kernel import ProofKernel, TargetKind, TargetSpec
+from krineon.kernel import OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 from krineon.store import CampaignStore
 
 # How a parameter is filled: (type that the fuzzer makes, expression that turns ``{}`` into the argument).
@@ -272,6 +272,105 @@ def _deep_object_program(
         "    }\n"
         "});\n"
     )
+
+
+def _threaded_object_program(
+    makers: list[tuple[str, list[str]]],
+    shared_methods: list[tuple[str, list[str]]],
+) -> str:
+    """2-thread Arc + Barrier Rust fuzz target calling &self methods concurrently to expose Send/Sync UB."""
+
+    def _step(call: str, types: list[str], *, small: bool = False) -> str:
+        made = [_INPUTS.get(kind, (kind, "{} % 4096" if small and kind == "usize" else "{}")) for kind in types]
+        filled = call.format(", ".join(form.format(f"a{i}") for i, (_, form) in enumerate(made)))
+        if not made:
+            return f"{{ {filled} }}"
+        names, kinds = "".join(f"a{i}, " for i in range(len(made))), "".join(f"{kind}, " for kind, _ in made)
+        return f"match u.arbitrary::<({kinds})>() {{ Ok(({names})) => {{ {filled} }} Err(_) => return }}"
+
+    def _pick(steps: list[str], indent: str) -> str:
+        arms = "".join(f"\n{indent}    {i if i < len(steps) - 1 else '_'} => {step}," for i, step in enumerate(steps))
+        return f"match u.arbitrary::<u8>().unwrap_or(0) % {len(steps)} {{{arms}\n{indent}}}"
+
+    make = _pick([_step(call, types, small=True) for call, types in makers], "    ")
+    op_steps = [
+        _step(f"let _ = shared.{name}({{}});", types, small=bool(_SIZE_RE.search(name))) for name, types in shared_methods
+    ]
+    op_steps.append("{ let _alias = std::sync::Arc::clone(&shared); drop(_alias); }")
+    body = _pick(op_steps, "                ")
+    return (
+        "#![no_main]\n#![allow(unused_mut, unused_variables, unused_must_use, unreachable_patterns, clippy::all)]\n"
+        "libfuzzer_sys::fuzz_target!(|data: &[u8]| {\n"
+        "    if data.len() < 4 { return; }\n"
+        "    let mut u = libfuzzer_sys::arbitrary::Unstructured::new(&data[..data.len().min(64)]);\n"
+        f"    let Some(obj) = ({make}) else {{ return }};\n"
+        "    let shared = std::sync::Arc::new(obj);\n"
+        "    let barrier = std::sync::Barrier::new(2);\n"
+        "    let mid = data.len() / 2;\n"
+        "    std::thread::scope(|sc| {\n"
+        "        for slice in [&data[..mid], &data[mid..]] {\n"
+        "            let shared = std::sync::Arc::clone(&shared);\n"
+        "            let barrier = &barrier;\n"
+        "            sc.spawn(move || {\n"
+        "                barrier.wait();\n"
+        "                let mut u = libfuzzer_sys::arbitrary::Unstructured::new(slice);\n"
+        "                for _ in 0..24 {\n"
+        "                    if u.is_empty() { return; }\n"
+        "                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n"
+        f"                        {body}\n"
+        "                    }));\n"
+        "                }\n"
+        "            });\n"
+        "        }\n"
+        "    });\n"
+        "});\n"
+    )
+
+
+def _threaded_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
+    """Generate 2-thread concurrent &self targets for public types that expose shared-reference methods."""
+    text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
+    inner = [(start, end, m[1]) for start, end, m in _spans(text, _MOD_RE) if m[2] == "{"]
+    impls = _spans(text, _IMPL_RE)
+    public_types = list(dict.fromkeys(_TYPE_RE.findall(text)))
+
+    for kind in public_types:
+        blocks = [(start, end, m) for start, end, m in impls if m[3] == kind and not re.search(r"[A-Z]", m[1] or "")]
+        blocks = [b for b in blocks if not any(start < b[0] < end for start, end in hidden)]
+        if not blocks:
+            continue
+        path = module + "".join(f"::{name}" for start, end, name in inner if start < blocks[0][0] < end) + f"::{kind}"
+        makers: list[tuple[str, list[str]]] = []
+        shared_methods: list[tuple[str, list[str]]] = []
+        if any(kind in pair for pair in _DEFAULT_RE.findall(text)):
+            makers.append((f"Some(<{path} as Default>::default())", []))
+        for start, end, block in blocks:
+            if block[2]:
+                continue
+            for match in _FN_RE.finditer(text, start, end):
+                close = _closing(text, match.end() - 1)
+                raw, name = text[match.end() : close], match[2]
+                if _SKIP_RE.search(name):
+                    continue
+                receiver = re.match(r"\s*(&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:mut\s+)?self\s*(,|$)", raw)
+                rest_raw = raw[receiver.end() :] if receiver else raw
+                result = re.sub(r"\s|<'\w+>", "", re.split(r"[{;]|\bwhere\b", text[close + 1 :], maxsplit=1)[0]).removeprefix("->")
+                if not receiver:
+                    types = _types(rest_raw, match[3] or "")
+                    if types is not None:
+                        form = re.fullmatch(rf"(?:(?:\w+::)*(Option|Result)<)?(?:Self|{kind})(?:,.*)?>?", result)
+                        if form:
+                            before, after = {"Result": ("", ".ok()"), "Option": ("", "")}.get(form[1] or "", ("Some(", ")"))
+                            makers.append((f"{before}{path}::{name}({{}}){after}", types))
+                    continue
+                # Only immutable `&self` methods can be called concurrently across threads via Arc<T>.
+                if receiver[1] and "mut" not in receiver[1]:
+                    types = _types(rest_raw, match[3] or "")
+                    if types is not None:
+                        shared_methods.append((name, types))
+        if makers and shared_methods:
+            yield f"{kind}::threaded_methods", _threaded_object_program(makers[:8], shared_methods[:32]), path
 
 
 def _leave_out(program: Path, log: str) -> bool:
@@ -603,6 +702,7 @@ def prepare_rust_targets(root: Path) -> list[RustTarget]:
                     source, module, crate_types=crate_types, crate_child_methods=crate_child_methods
                 )
             ]
+            wanted += [(label, program, path, False) for label, program, path in _threaded_objects(source, module)]
             for label, program, tested, may_panic in wanted:
                 if names is not None and re.split(r"::|_(?:from_str|try_from)$", label)[0] not in names:
                     continue
@@ -677,6 +777,51 @@ def parse_miri_ub(log: str, root: Path) -> list[tuple[str, str, int]]:
     return hits
 
 
+def build_miri_corpus_test(crate_name: str, target_source: str, seed_paths: list[Path]) -> str | None:
+    """Synthesize a standalone Rust #[test] that replays fuzzer corpus seeds under ``cargo miri test``."""
+    # Extract single &[u8] or &str fuzz_target! body (skipping libfuzzer_sys::arbitrary::Unstructured targets
+    # when the crate itself does not depend on arbitrary, while supporting direct &[u8] / &str entrypoints).
+    m = re.search(r"libfuzzer_sys::fuzz_target!\(\s*\|(\w+)\s*:\s*(&\[u8\]|&str)\|\s*\{(.*)\}\s*\)\s*;", target_source, re.DOTALL)
+    if not m or "libfuzzer_sys::" in m.group(3):
+        return None
+    arg_name, arg_ty, body = m.group(1), m.group(2), m.group(3).strip()
+    # Replace crate prefix cleanly if needed; target_source already uses `crate_name::...`
+    encoded_seeds: list[str] = []
+    for p in seed_paths[:16]:
+        try:
+            raw = p.read_bytes()[:4096]
+        except OSError:
+            continue
+        encoded_seeds.append("[" + ", ".join(str(b) for b in raw) + "]")
+    if not encoded_seeds:
+        encoded_seeds.append("[0, 1, 2, 3]")
+    seed_lines = "\n".join(f"        &{arr}[..]," for arr in encoded_seeds)
+    call_block = (
+        f"        if let Ok({arg_name}) = std::str::from_utf8(seed) {{\n"
+        f"            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
+        f"                {body}\n"
+        f"            }}));\n"
+        f"        }}"
+        if arg_ty == "&str"
+        else f"        let {arg_name}: &[u8] = seed;\n"
+        f"        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
+        f"            {body}\n"
+        f"        }}));"
+    )
+    return (
+        f"// Auto-generated by krineon for Miri corpus replay on {crate_name}\n"
+        "#[test]\n"
+        "fn krineon_miri_corpus_replay() {\n"
+        "    let seeds: &[&[u8]] = &[\n"
+        f"{seed_lines}\n"
+        "    ];\n"
+        "    for seed in seeds {\n"
+        f"{call_block}\n"
+        "    }\n"
+        "}\n"
+    )
+
+
 class RustHunt:
     """The cargo-fuzz targets of one source tree, tried in turn over the rounds of a hunt."""
 
@@ -684,6 +829,7 @@ class RustHunt:
 
     def __init__(self, store: CampaignStore, kernel: ProofKernel, spec: TargetSpec, work_dir: Path, tools: RustTools) -> None:
         self.store, self.spec, self.work_dir, self.tools = store, spec, work_dir, tools
+        self.kernel = kernel
         self.root = (work_dir / "rust-src").resolve()
         kernel._materialize_source(spec, self.root)
         self.out = work_dir / "rust-out"
@@ -704,6 +850,80 @@ class RustHunt:
         self.costly = CostlyInputs(store, spec.spec_id)
         self._next = 0
         self._miri_ran = False
+        self._miri_replayed_targets: set[str] = set()
+
+    def run_miri_corpus_replay(self, target: RustTarget, corpus_dir: Path, *, timeout: int = 90) -> list[dict[str, Any]]:
+        """Replay discovered cargo-fuzz corpus frontier seeds directly under ``cargo miri test``."""
+        if target.key in self._miri_replayed_targets:
+            return []
+        code, _ = run_group([self.tools.cargo, "miri", "--version"], cwd=self.root, env=self.env, timeout=15)
+        if code != 0:
+            return []
+        fuzz_folder = self.root / target.fuzz_dir
+        crate_dir = fuzz_folder.parent
+        target_rs = fuzz_folder / "fuzz_targets" / f"{target.name}.rs"
+        if not target_rs.is_file() or not (crate_dir / "Cargo.toml").is_file():
+            return []
+        has_unsafe = any(
+            "unsafe" in rs.read_text(encoding="utf-8", errors="replace")
+            for rs in crate_dir.rglob("*.rs")
+            if rs.is_file() and not rs.is_symlink() and _FUZZ_DIR not in rs.parts
+        )
+        if not has_unsafe:
+            return []
+        seeds = sorted((p for p in corpus_dir.iterdir() if p.is_file()), key=lambda p: (p.stat().st_size, p.name))[:16]
+        if not seeds:
+            return []
+        manifest = _manifest(crate_dir / "Cargo.toml")
+        crate_name = str(((manifest.get("lib") or {}).get("name")) or ((manifest.get("package") or {}).get("name") or "")).replace("-", "_")
+        test_code = build_miri_corpus_test(crate_name, target_rs.read_text(encoding="utf-8", errors="replace"), seeds)
+        if not test_code:
+            return []
+        self._miri_replayed_targets.add(target.key)
+        tests_dir = crate_dir / "tests"
+        created_dir = not tests_dir.exists()
+        tests_dir.mkdir(exist_ok=True)
+        replay_file = tests_dir / "krineon_miri_corpus_replay.rs"
+        leads: list[dict[str, Any]] = []
+        try:
+            replay_file.write_text(test_code, encoding="utf-8")
+            _, log = run_group(
+                [self.tools.cargo, "miri", "test", "--offline", "--test", "krineon_miri_corpus_replay", "--target-dir", str(self.out / "miri")],
+                cwd=crate_dir,
+                env=self.env,
+                timeout=timeout,
+                log_path=self.work_dir / f"miri-replay-{target.name}.log",
+            )
+            for message, file_path, line in parse_miri_ub(log, self.root):
+                place = f"{file_path}:{line}" if file_path else re.sub(r"\d+", "N", message)
+                node_id = f"LEAD-MIRI-CORPUS-{hashlib.sha256(f'{target.key}:{place}'.encode()).hexdigest()[:16]}"
+                if node_id in self.known:
+                    continue
+                self.known.add(node_id)
+                payload = {
+                    "stage": "hunt",
+                    "ruleId": "rust-miri-corpus-ub",
+                    "oracleId": "asan-fault",
+                    "specId": self.spec.spec_id,
+                    "title": f"Rust Miri corpus replay detected UB in {target.tests or target.name}",
+                    "summary": message,
+                    "filePath": file_path or None,
+                    "startLine": line or None,
+                    "priority": 96,
+                    "seedsReplayed": len(seeds),
+                    "nextStep": "minimize failing corpus seed under cargo miri test to isolate Stacked/Tree Borrows UB",
+                }
+                blob = self.store.put_blob(log[-8192:].encode("utf-8", "replace"))
+                self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
+                leads.append({"leadId": node_id, "summary": message, "filePath": file_path, "startLine": line})
+        finally:
+            replay_file.unlink(missing_ok=True)
+            if created_dir:
+                try:
+                    tests_dir.rmdir()
+                except OSError:
+                    pass
+        return leads
 
     def run_miri_pass(self, *, timeout: int = 120) -> list[dict[str, Any]]:
         """Run ``cargo miri test --offline`` on crates containing ``unsafe`` blocks when Miri is installed."""
@@ -792,7 +1012,7 @@ class RustHunt:
 
     def round(self, *, seconds: int, workers: int) -> dict[str, Any]:
         """Fuzz one target after another. Building is slow and not part of the time asked for."""
-        entry: dict[str, Any] = {"executions": 0, "maxCov": 0, "functions": [], "otherArtifacts": {}, "leads": []}
+        entry: dict[str, Any] = {"executions": 0, "maxCov": 0, "functions": [], "otherArtifacts": {}, "leads": [], "verdicts": []}
         if not self._miri_ran:
             entry["leads"] += self.run_miri_pass(timeout=min(120, max(30, seconds * 2)))
         count, batch, looked = max(1, seconds // 10), [], 0
@@ -841,8 +1061,13 @@ class RustHunt:
             env = {**fuzz_env(binary.parent, symbolize=True), "RUST_BACKTRACE": "1"}
             _, log = run_group([str(binary), "-detect_leaks=0", str(artifact)], cwd=self.root, env=env, timeout=30, log_path=binary.parent / "replay.log")
             message, file_path, line = _classify(log, self.root)
-            if message and (lead := self._lead(target, message, file_path, line, artifact.read_bytes())):
+            raw_bytes = artifact.read_bytes()
+            if message and (lead := self._lead(target, message, file_path, line, raw_bytes)):
                 entry["leads"].append(lead)
+                if message.startswith("AddressSanitizer:"):
+                    if promoted := self._promote_memory_fault(target, message, raw_bytes):
+                        entry.setdefault("verdicts", []).append(promoted)
+        entry["leads"] += self.run_miri_corpus_replay(target, corpus, timeout=min(90, max(20, share * 2)))
         env = fuzz_env(binary.parent, symbolize=True)
         entry["leads"] += self.costly.leads(
             [p for p in new if not p.name.startswith("crash-")],
@@ -884,3 +1109,25 @@ class RustHunt:
         blob = self.store.put_blob(raw)
         self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
         return {"leadId": node_id, "summary": payload["summary"], "filePath": file_path, "startLine": line, "inputSha256": blob}
+
+    def _promote_memory_fault(self, target: RustTarget, message: str, raw: bytes) -> dict[str, Any] | None:
+        """Promote a genuine Rust AddressSanitizer memory fault to a ProofKernel verdict when reproducible."""
+        if self.spec.ingress.kind not in {"stdin", "file"}:
+            return None
+        try:
+            receipt = self.kernel.verify(self.spec.spec_id, OracleId.ASAN_FAULT, raw, repetitions=2).to_dict()
+        except Exception:
+            return None
+        verdict_row = self.store.record_receipt(receipt)
+        if receipt.get("status") != VerdictStatus.CONFIRMED.value:
+            return None
+        w_sha = self.store.put_blob(raw)
+        return {
+            "verdictId": verdict_row["id"],
+            "specId": self.spec.spec_id,
+            "oracleId": OracleId.ASAN_FAULT.value,
+            "witnessSha256": w_sha,
+            "crashSignature": f"rust:{target.name}:{message[:80]}",
+            "proofTier": receipt.get("proofTier"),
+            "derivationSha256": receipt.get("derivationSha256"),
+        }
