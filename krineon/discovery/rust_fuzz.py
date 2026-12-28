@@ -32,7 +32,7 @@ from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
 from krineon.discovery.costly import CostlyInputs, libfuzzer_replay, memory_pass
 from krineon.discovery.fuzz_build import fuzz_env, run_group
-from krineon.kernel import OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
+from krineon.kernel import IngressSpec, OracleId, ProofKernel, TargetKind, TargetSpec, VerdictStatus
 from krineon.store import CampaignStore
 
 # How a parameter is filled: (type that the fuzzer makes, expression that turns ``{}`` into the argument).
@@ -58,7 +58,7 @@ _SIZE_RE = re.compile(r"capacity|reserve|resize|alloc|repeat|fill")
 _PANICS_RE = re.compile(r"///[ \t]*#+[ \t]*Panics\b")
 _PANIC_RE = re.compile(r"^thread '[^\n]*' (?:\(\d+\) )?panicked at ([^\n]*?):(\d+):\d+:\n(.*?)\n(?:stack backtrace:|note: |==\d+==|\n)", re.MULTILINE | re.DOTALL)
 _OLD_PANIC_RE = re.compile(r"^thread '[^\n]*' panicked at '(.*?)', ([^\s:]+):(\d+):\d+$", re.MULTILINE | re.DOTALL)
-_FAULT_RE = re.compile(r"ERROR: AddressSanitizer: ([\w-]+)")
+_FAULT_RE = re.compile(r"(?:ERROR:\s*(AddressSanitizer|MemorySanitizer|ThreadSanitizer):\s*([\w-]+)|WARNING:\s*(ThreadSanitizer):\s*([^\n(]+))")
 _FRAME_RE = re.compile(r"^\s+(?:at |#\d+ 0x[0-9a-f]+ in .*? )(\S+\.rs):(\d+)", re.MULTILINE)
 _COV_RE = re.compile(r"\bcov:\s*(\d+)\b")
 _EXECS_RE = re.compile(r"^#(\d+)[:\s]", re.MULTILINE)
@@ -713,7 +713,7 @@ def prepare_rust_targets(root: Path) -> list[RustTarget]:
                 generated.append(RustTarget(fuzz_dir.relative_to(root).as_posix(), target, tested, may_panic, generated=True))
         if not bins:
             continue
-        (fuzz_dir / "fuzz_targets").mkdir(parents=True)
+        (fuzz_dir / "fuzz_targets").mkdir(parents=True, exist_ok=True)
         for target, program in bins:
             (fuzz_dir / "fuzz_targets" / f"{target}.rs").write_text(program, encoding="utf-8")
         (fuzz_dir / "Cargo.toml").write_text(
@@ -739,7 +739,9 @@ def _classify(log: str, root: Path) -> tuple[str, str, int]:
         message = "panic: " + " ".join(old[1].split())
         places.append((old[2], old[3]))
     elif fault:
-        message = f"AddressSanitizer: {fault[1]}"
+        san = fault[1] or fault[3] or "AddressSanitizer"
+        kind = re.sub(r"\s+", "-", (fault[2] or fault[4] or "fault").strip())
+        message = f"{san}: {kind}"
     else:
         return "", "", 0
     own_code = []
@@ -777,15 +779,112 @@ def parse_miri_ub(log: str, root: Path) -> list[tuple[str, str, int]]:
     return hits
 
 
+_MIRI_UNSTRUCTURED_SHIM = r"""
+mod kr_unstructured {
+    pub struct Unstructured<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Unstructured<'a> {
+        pub fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+        pub fn is_empty(&self) -> bool { self.pos >= self.data.len() }
+        pub fn next_byte(&mut self) -> Result<u8, ()> {
+            if self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                self.pos += 1;
+                Ok(b)
+            } else {
+                Err(())
+            }
+        }
+        pub fn take_slice(&mut self, max_len: usize) -> Result<&'a [u8], ()> {
+            let len = (self.next_byte()? as usize).min(max_len).min(self.data.len() - self.pos);
+            let out = &self.data[self.pos..self.pos + len];
+            self.pos += len;
+            Ok(out)
+        }
+        pub fn arbitrary<T: KrArbitrary<'a>>(&mut self) -> Result<T, ()> {
+            T::kr_arbitrary(self)
+        }
+    }
+    pub trait KrArbitrary<'a>: Sized {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()>;
+    }
+    impl<'a> KrArbitrary<'a> for bool {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((u.next_byte()? & 1) != 0) }
+    }
+    impl<'a> KrArbitrary<'a> for u8 {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { u.next_byte() }
+    }
+    impl<'a> KrArbitrary<'a> for i8 {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok(u.next_byte()? as i8) }
+    }
+    impl<'a> KrArbitrary<'a> for char {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((u.next_byte()? & 0x7f) as char) }
+    }
+    macro_rules! impl_int {
+        ($($t:ty),*) => {$(
+            impl<'a> KrArbitrary<'a> for $t {
+                fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> {
+                    let mut buf = [0u8; std::mem::size_of::<$t>()];
+                    for slot in &mut buf { *slot = u.next_byte().unwrap_or(0); }
+                    Ok(<$t>::from_le_bytes(buf))
+                }
+            }
+        )*};
+    }
+    impl_int!(u16, u32, u64, u128, usize, i16, i32, i64, i128, isize, f32, f64);
+    impl<'a> KrArbitrary<'a> for &'a [u8] {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { u.take_slice(64) }
+    }
+    impl<'a> KrArbitrary<'a> for &'a str {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> {
+            let s = u.take_slice(64)?;
+            Ok(std::str::from_utf8(s).unwrap_or(""))
+        }
+    }
+    impl<'a> KrArbitrary<'a> for Vec<u8> {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok(u.take_slice(64)?.to_vec()) }
+    }
+    impl<'a> KrArbitrary<'a> for String {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> {
+            Ok(String::from_utf8_lossy(u.take_slice(64)?).into_owned())
+        }
+    }
+    impl<'a, T: KrArbitrary<'a>> KrArbitrary<'a> for Option<T> {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> {
+            if bool::kr_arbitrary(u)? { Ok(Some(T::kr_arbitrary(u)?)) } else { Ok(None) }
+        }
+    }
+    impl<'a, A: KrArbitrary<'a>> KrArbitrary<'a> for (A,) {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((A::kr_arbitrary(u)?,)) }
+    }
+    impl<'a, A: KrArbitrary<'a>, B: KrArbitrary<'a>> KrArbitrary<'a> for (A, B) {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((A::kr_arbitrary(u)?, B::kr_arbitrary(u)?)) }
+    }
+    impl<'a, A: KrArbitrary<'a>, B: KrArbitrary<'a>, C: KrArbitrary<'a>> KrArbitrary<'a> for (A, B, C) {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((A::kr_arbitrary(u)?, B::kr_arbitrary(u)?, C::kr_arbitrary(u)?)) }
+    }
+    impl<'a, A: KrArbitrary<'a>, B: KrArbitrary<'a>, C: KrArbitrary<'a>, D: KrArbitrary<'a>> KrArbitrary<'a> for (A, B, C, D) {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((A::kr_arbitrary(u)?, B::kr_arbitrary(u)?, C::kr_arbitrary(u)?, D::kr_arbitrary(u)?)) }
+    }
+    impl<'a, A: KrArbitrary<'a>, B: KrArbitrary<'a>, C: KrArbitrary<'a>, D: KrArbitrary<'a>, E: KrArbitrary<'a>> KrArbitrary<'a> for (A, B, C, D, E) {
+        fn kr_arbitrary(u: &mut Unstructured<'a>) -> Result<Self, ()> { Ok((A::kr_arbitrary(u)?, B::kr_arbitrary(u)?, C::kr_arbitrary(u)?, D::kr_arbitrary(u)?, E::kr_arbitrary(u)?)) }
+    }
+}
+"""
+
+
 def build_miri_corpus_test(crate_name: str, target_source: str, seed_paths: list[Path]) -> str | None:
-    """Synthesize a standalone Rust #[test] that replays fuzzer corpus seeds under ``cargo miri test``."""
-    # Extract single &[u8] or &str fuzz_target! body (skipping libfuzzer_sys::arbitrary::Unstructured targets
-    # when the crate itself does not depend on arbitrary, while supporting direct &[u8] / &str entrypoints).
-    m = re.search(r"libfuzzer_sys::fuzz_target!\(\s*\|(\w+)\s*:\s*(&\[u8\]|&str)\|\s*\{(.*)\}\s*\)\s*;", target_source, re.DOTALL)
-    if not m or "libfuzzer_sys::" in m.group(3):
+    """Synthesize a zero-dependency Rust #[test] replaying corpus seeds (including Unstructured stateful targets) under Miri."""
+    m = re.search(r"libfuzzer_sys::fuzz_target!\(\s*\|(\w+)\s*:\s*([^|]+)\|\s*\{(.*)\}\s*\)\s*;", target_source, re.DOTALL)
+    if not m:
         return None
-    arg_name, arg_ty, body = m.group(1), m.group(2), m.group(3).strip()
-    # Replace crate prefix cleanly if needed; target_source already uses `crate_name::...`
+    arg_name, arg_ty, raw_body = m.group(1), m.group(2).strip(), m.group(3).strip()
+    body = raw_body.replace("libfuzzer_sys::arbitrary::Unstructured", "kr_unstructured::Unstructured")
+    if "libfuzzer_sys::" in body:
+        return None
+    needs_shim = ("kr_unstructured::Unstructured" in body) or arg_ty not in {"&[u8]", "&str"}
     encoded_seeds: list[str] = []
     for p in seed_paths[:16]:
         try:
@@ -796,20 +895,35 @@ def build_miri_corpus_test(crate_name: str, target_source: str, seed_paths: list
     if not encoded_seeds:
         encoded_seeds.append("[0, 1, 2, 3]")
     seed_lines = "\n".join(f"        &{arr}[..]," for arr in encoded_seeds)
-    call_block = (
-        f"        if let Ok({arg_name}) = std::str::from_utf8(seed) {{\n"
-        f"            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
-        f"                {body}\n"
-        f"            }}));\n"
-        f"        }}"
-        if arg_ty == "&str"
-        else f"        let {arg_name}: &[u8] = seed;\n"
-        f"        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
-        f"            {body}\n"
-        f"        }}));"
-    )
+    if arg_ty == "&str":
+        call_block = (
+            f"        if let Ok({arg_name}) = std::str::from_utf8(seed) {{\n"
+            f"            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
+            f"                {body}\n"
+            f"            }}));\n"
+            f"        }}"
+        )
+    elif arg_ty == "&[u8]":
+        call_block = (
+            f"        let {arg_name}: &[u8] = seed;\n"
+            f"        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
+            f"            {body}\n"
+            f"        }}));"
+        )
+    else:
+        call_block = (
+            f"        let mut __kr_u = kr_unstructured::Unstructured::new(seed);\n"
+            f"        if let Ok({arg_name}) = __kr_u.arbitrary::<{arg_ty}>() {{\n"
+            f"            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
+            f"                {body}\n"
+            f"            }}));\n"
+            f"        }}"
+        )
+    shim = _MIRI_UNSTRUCTURED_SHIM if needs_shim else ""
     return (
         f"// Auto-generated by krineon for Miri corpus replay on {crate_name}\n"
+        "#![allow(unused_mut, unused_variables, unused_must_use, unreachable_patterns, dead_code, clippy::all)]\n"
+        f"{shim}\n"
         "#[test]\n"
         "fn krineon_miri_corpus_replay() {\n"
         "    let seeds: &[&[u8]] = &[\n"
@@ -980,17 +1094,34 @@ class RustHunt:
         if target.key in self.binaries:
             return self.binaries[target.key]
         folder = self.root / target.fuzz_dir
-        for _ in range(_MAX_REPAIRS):
-            code, log = run_group(
-                [self.tools.cargo, "fuzz", "build", "--fuzz-dir", str(folder), "--target-dir", str(self.out), target.name],
-                cwd=folder,
-                env=self.env,
-                timeout=900,
-                log_path=self.work_dir / "cargo-fuzz.log",
-            )
-            if code == 0 or not target.generated or not _leave_out(folder / "fuzz_targets" / f"{target.name}.rs", log):
+        is_threaded = target.name.endswith("threaded_methods")
+        # For 2-thread concurrency targets, try ThreadSanitizer first so non-crashing Sync/UnsafeCell races are caught!
+        san_modes = (["--sanitizer=thread"], []) if is_threaded else ([],)
+        code, log, built = 1, "", None
+        for san_args in san_modes:
+            for _ in range(_MAX_REPAIRS):
+                code, log = run_group(
+                    [
+                        self.tools.cargo,
+                        "fuzz",
+                        "build",
+                        *san_args,
+                        "--fuzz-dir",
+                        str(folder),
+                        "--target-dir",
+                        str(self.out),
+                        target.name,
+                    ],
+                    cwd=folder,
+                    env=self.env,
+                    timeout=900,
+                    log_path=self.work_dir / "cargo-fuzz.log",
+                )
+                if code == 0 or not target.generated or not _leave_out(folder / "fuzz_targets" / f"{target.name}.rs", log):
+                    break
+            built = next((p for p in self.out.glob(f"*/release/{target.name}") if p.is_file()), None)
+            if code == 0 and built is not None:
                 break
-        built = next((p for p in self.out.glob(f"*/release/{target.name}") if p.is_file()), None)
         if code != 0 or built is None:
             errors = re.findall(r"^error(?:\[E\d+\])?: .*$", log, re.MULTILINE)
             reason = " ".join((errors[0] if errors else log).split())[-300:]
@@ -1064,8 +1195,8 @@ class RustHunt:
             raw_bytes = artifact.read_bytes()
             if message and (lead := self._lead(target, message, file_path, line, raw_bytes)):
                 entry["leads"].append(lead)
-                if message.startswith("AddressSanitizer:"):
-                    if promoted := self._promote_memory_fault(target, message, raw_bytes):
+                if message.startswith(("AddressSanitizer:", "MemorySanitizer:", "ThreadSanitizer:")):
+                    if promoted := self._promote_memory_fault(target, message, raw_bytes, harness_binary=binary):
                         entry.setdefault("verdicts", []).append(promoted)
         entry["leads"] += self.run_miri_corpus_replay(target, corpus, timeout=min(90, max(20, share * 2)))
         env = fuzz_env(binary.parent, symbolize=True)
@@ -1086,7 +1217,7 @@ class RustHunt:
         if node_id in self.known:
             return None
         self.known.add(node_id)
-        memory = kind == "AddressSanitizer"
+        memory = kind in {"AddressSanitizer", "MemorySanitizer", "ThreadSanitizer"}
         overflow = re.search(r"attempt to .* with overflow", message) is not None
         payload = {
             "stage": "hunt",
@@ -1110,12 +1241,47 @@ class RustHunt:
         self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
         return {"leadId": node_id, "summary": payload["summary"], "filePath": file_path, "startLine": line, "inputSha256": blob}
 
-    def _promote_memory_fault(self, target: RustTarget, message: str, raw: bytes) -> dict[str, Any] | None:
-        """Promote a genuine Rust AddressSanitizer memory fault to a ProofKernel verdict when reproducible."""
-        if self.spec.ingress.kind not in {"stdin", "file"}:
+    def _promote_memory_fault(
+        self,
+        target: RustTarget,
+        message: str,
+        raw: bytes,
+        *,
+        harness_binary: Path | None = None,
+    ) -> dict[str, Any] | None:
+        """Promote a genuine Rust ASan/TSan/MSan fault to a ProofKernel verdict.
+
+        Verifies against the compiled cargo-fuzz harness binary as a ``harness-only`` TargetSpec
+        (handling library crates and ``Unstructured`` targets accurately) and falls back to the
+        stock target spec if no harness binary was provided.
+        """
+        verify_spec_id = self.spec.spec_id
+        if harness_binary is not None and harness_binary.is_file():
+            safe_name = re.sub(r"[^A-Za-z0-9_-]+", "-", target.name).strip("-")[:40] or "fuzz"
+            verify_spec_id = f"{self.spec.spec_id}-rust-{safe_name}"
+            harness_spec = TargetSpec(
+                spec_id=verify_spec_id,
+                kind=TargetKind.GIT_BUILD,
+                source_uri=self.spec.source_uri,
+                revision=self.spec.revision,
+                ingress=IngressSpec(
+                    kind="file",
+                    argv=("-detect_leaks=0",),
+                    custom_harness=True,
+                    library_entrypoint=True,
+                ),
+                build_command=("sh", "-c", "cp \"$1\" \"$2/target\" && chmod +x \"$2/target\"", "krineon-rust-harness", str(harness_binary.resolve()), "{out}"),
+                benign_baseline=b"",
+                metadata={"harness": {"language": "rust", "target": target.name, "tests": target.tests}},
+            )
+            try:
+                self.kernel.registry.register(harness_spec)
+            except Exception:
+                verify_spec_id = self.spec.spec_id
+        elif self.spec.ingress.kind not in {"stdin", "file"}:
             return None
         try:
-            receipt = self.kernel.verify(self.spec.spec_id, OracleId.ASAN_FAULT, raw, repetitions=2).to_dict()
+            receipt = self.kernel.verify(verify_spec_id, OracleId.ASAN_FAULT, raw, repetitions=2).to_dict()
         except Exception:
             return None
         verdict_row = self.store.record_receipt(receipt)
@@ -1124,7 +1290,7 @@ class RustHunt:
         w_sha = self.store.put_blob(raw)
         return {
             "verdictId": verdict_row["id"],
-            "specId": self.spec.spec_id,
+            "specId": verify_spec_id,
             "oracleId": OracleId.ASAN_FAULT.value,
             "witnessSha256": w_sha,
             "crashSignature": f"rust:{target.name}:{message[:80]}",

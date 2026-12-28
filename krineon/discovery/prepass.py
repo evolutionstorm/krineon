@@ -187,21 +187,88 @@ def _run_optional_semgrep(source_root: Path, timeout: float = 3.0) -> list[dict[
     return leads
 
 
+def _run_optional_external_cpg(root: Path, cpg_dir: Path, *, timeout: float = 2.0) -> tuple[dict[str, Any] | None, str]:
+    """Invoke installed Joern or SVF binaries (bounded) to enrich the unified prepass CPG."""
+    joern_parse = shutil.which("joern-parse")
+    joern_bin = shutil.which("joern")
+    if joern_parse and joern_bin:
+        cpg_bin = cpg_dir / "joern.cpg.bin"
+        try:
+            p1 = subprocess.run(
+                [joern_parse, str(root), "-o", str(cpg_bin)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max(1.0, timeout),
+            )
+            if p1.returncode == 0 and cpg_bin.is_file():
+                script = (
+                    'importCpg("' + str(cpg_bin).replace("\\", "/") + '");'
+                    'val es = cpg.call.flatMap(c => c.method.name :: Nil).l;'
+                    'println("{" + "\\"edges\\":[" + cpg.call.take(500).map(c => "[\\"" + c.method.name + "\\",\\"" + c.name + "\\"]").l.distinct.mkString(",") + "]}");'
+                )
+                p2 = subprocess.run(
+                    [joern_bin, "--eval", script],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=max(1.0, timeout),
+                )
+                for line in reversed(p2.stdout.splitlines()):
+                    if line.strip().startswith("{") and '"edges"' in line:
+                        return json.loads(line.strip()), "joern"
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+    wpa = shutil.which("wpa")
+    if wpa:
+        bc_files = sorted(root.rglob("*.bc"))[:1]
+        if bc_files:
+            try:
+                p = subprocess.run(
+                    [wpa, "-ander", "-dump-callgraph", str(bc_files[0])],
+                    cwd=str(cpg_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=max(1.0, timeout),
+                )
+                dot = cpg_dir / "callgraph_final.dot"
+                if p.returncode == 0 and dot.is_file():
+                    dot_txt = dot.read_text(encoding="utf-8", errors="replace")
+                    labels = dict(re.findall(r'(Node0x[0-9a-f]+)\s*\[[^\]]*label="\{([^}|"]+)', dot_txt))
+                    edges = [
+                        [labels[src], labels[dst]]
+                        for src, dst in re.findall(r"(Node0x[0-9a-f]+)(?::\w+)?\s*->\s*(Node0x[0-9a-f]+)", dot_txt)
+                        if src in labels and dst in labels and labels[src] != labels[dst]
+                    ]
+                    if edges:
+                        return {"edges": edges[:500]}, "svf-wpa"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return None, ""
+
+
 def _build_unified_cpg_artifact(
     store: CampaignStore,
     root: Path,
     indexed_sources: list[tuple[str, str]],
     *,
-    budget_seconds: float = 1.5,
+    priority_rels: set[str] | None = None,
+    enable_external: bool = False,
+    budget_seconds: float = 1.8,
 ) -> dict[str, Any]:
-    """Build a unified Tree-sitter + CallGraph CPG export (edges, pointsTo, dataflowSlices) directly inside prepass."""
+    """Build a unified Tree-sitter + CallGraph (+ optional Joern/SVF) CPG export directly inside prepass."""
     deadline = time.monotonic() + budget_seconds
+    pri = priority_rels or set()
+    ordered = sorted(indexed_sources, key=lambda item: (item[0] not in pri, item[0]))
     parsed: list[tuple[str, str, list[Any]]] = []
-    for rel, text in indexed_sources[:250]:
+    for rel, text in ordered[:1500]:
         if time.monotonic() >= deadline:
             break
         parsed.append((rel, text, source_functions(rel, text)))
     graph = CallGraph(parsed)
+    cpg_dir = store.root / "cpg"
+    cpg_dir.mkdir(parents=True, exist_ok=True)
     # Auto-ingest any repo-local .krineon-cpg.json if present so downstream stages get a single merged CPG.
     local_cpg = root / ".krineon-cpg.json"
     if local_cpg.is_file():
@@ -211,6 +278,11 @@ def _build_unified_cpg_artifact(
                 graph.inject_cpg(doc)
         except (OSError, ValueError):
             pass
+    ext_tool = ""
+    if enable_external:
+        ext_doc, ext_tool = _run_optional_external_cpg(root, cpg_dir, timeout=max(1.0, min(2.0, deadline - time.monotonic() + 1.0)))
+        if ext_doc:
+            graph.inject_cpg(ext_doc)
 
     edges: list[list[str]] = []
     seen_edges: set[tuple[str, str]] = set()
@@ -224,19 +296,18 @@ def _build_unified_cpg_artifact(
             if target is not None and target is not fn and (fn.name, target.name) not in seen_edges:
                 seen_edges.add((fn.name, target.name))
                 edges.append([fn.name, target.name])
-        # Emit parameter/kwarg dataflow slices into callees for downstream variants/compose consumption
         kwargs_list = fn.call_kwargs if len(fn.call_kwargs) == len(fn.calls) else [{} for _ in fn.calls]
         for label, args, kwargs in zip(fn.labels, fn.call_args, kwargs_list):
             target = graph.callees.get(id(fn), {}).get(label)
             if target is None or target is fn or not target.params:
                 continue
             for idx, arg in enumerate(args):
-                if arg and idx < len(target.params) and len(slices) < 400:
+                if arg and idx < len(target.params) and len(slices) < 600:
                     slices.append(
                         {"caller": fn.name, "callee": target.name, "sourceParam": arg, "targetParam": target.params[idx]}
                     )
             for k, v in kwargs.items():
-                if v and k in target.params and len(slices) < 400:
+                if v and k in target.params and len(slices) < 600:
                     slices.append({"caller": fn.name, "callee": target.name, "sourceParam": v, "targetParam": k})
     for iface, impls in graph.impls.items():
         points_to.setdefault(iface, set()).update(impls)
@@ -245,14 +316,13 @@ def _build_unified_cpg_artifact(
 
     cpg_payload: dict[str, Any] = {
         "category": "cpg_evidence",
-        "generator": "krineon-prepass-treesitter",
-        "edges": edges[:1000],
-        "pointsTo": {k: sorted(v) for k, v in sorted(points_to.items())[:500]},
-        "dataflowSlices": slices[:400],
+        "generator": f"krineon-prepass-treesitter+{ext_tool}" if ext_tool else "krineon-prepass-treesitter",
+        "edges": edges[:2000],
+        "pointsTo": {k: sorted(v) for k, v in sorted(points_to.items())[:800]},
+        "dataflowSlices": slices[:600],
         "functionsIndexed": len(graph.functions),
+        "filesIndexed": len(parsed),
     }
-    cpg_dir = store.root / "cpg"
-    cpg_dir.mkdir(parents=True, exist_ok=True)
     out_path = cpg_dir / "prepass-cpg.json"
     out_path.write_text(json.dumps(cpg_payload, indent=2), encoding="utf-8")
     digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
@@ -265,10 +335,12 @@ def _build_unified_cpg_artifact(
     )
     return {
         "artifact": str(out_path),
+        "filesIndexed": len(parsed),
         "functions": len(graph.functions),
         "edges": len(cpg_payload["edges"]),
         "pointsToSymbols": len(cpg_payload["pointsTo"]),
         "dataflowSlices": len(cpg_payload["dataflowSlices"]),
+        "externalCpgTool": ext_tool or None,
     }
 
 
@@ -358,7 +430,7 @@ def run_prepass(
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if len(indexed_sources) < 250 and len(text) <= 262_144:
+        if len(indexed_sources) < max_files and len(text) <= 262_144:
             indexed_sources.append((rel, text))
         for idx, line_text in enumerate(text.splitlines(), 1):
             for suffixes, rule_id, oracle_hint, pattern, description in _STRUCTURAL_RULES:
@@ -374,11 +446,14 @@ def run_prepass(
                         }
                     )
 
+    priority_rels = {str(h.get("filePath") or "") for h in structural_hits}
     cpg_summary = _build_unified_cpg_artifact(
         store,
         root,
         indexed_sources,
-        budget_seconds=max(0.3, min(1.5, 3.0 - (time.monotonic() - started))),
+        priority_rels=priority_rels,
+        enable_external=enable_external_scanners,
+        budget_seconds=max(0.4, min(2.0, 3.2 - (time.monotonic() - started))),
     )
     structural_hits.extend(_ingest_sarif_leads(root))
     external_analyzers = {

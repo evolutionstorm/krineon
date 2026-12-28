@@ -81,6 +81,38 @@ static unsigned char kr_base_fd[KR_FD_SCAN];
 static char kr_args[KR_ARGC + 1][KR_ARG_MAX];
 static char kr_input_path[1024];
 
+#if defined(KRINEON_WRAP) && defined(__linux__)
+struct KrCovMod { uint8_t *start; size_t len; uint8_t *shm; };
+static KrCovMod kr_cov_mods[128];
+static size_t kr_cov_nmods = 0;
+
+static void kr_cov_flush_child(void) {
+    if (getpid() == kr_pid) return;
+    for (size_t m = 0; m < kr_cov_nmods; m++) {
+        if (kr_cov_mods[m].shm && kr_cov_mods[m].start) {
+            memcpy(kr_cov_mods[m].shm, kr_cov_mods[m].start, kr_cov_mods[m].len);
+        }
+    }
+}
+
+static void kr_cov_merge_parent(void) {
+    for (size_t m = 0; m < kr_cov_nmods; m++) {
+        uint8_t *dst = kr_cov_mods[m].start;
+        uint8_t *src = kr_cov_mods[m].shm;
+        if (!dst || !src) continue;
+        for (size_t i = 0; i < kr_cov_mods[m].len; i++) {
+            if (src[i]) {
+                unsigned v = (unsigned)dst[i] + (unsigned)src[i];
+                dst[i] = (uint8_t)(v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+#else
+static void kr_cov_flush_child(void) {}
+static void kr_cov_merge_parent(void) {}
+#endif
+
 /* Only the fuzzing thread of the fuzzing process may unwind into the driver. */
 static void kr_unwind(void) {
     if (kr_active && getpid() == kr_pid && pthread_equal(pthread_self(), kr_thread)) {
@@ -97,11 +129,26 @@ int __real_main(int, char **, char **);
 [[noreturn]] void __real__exit(int);
 [[noreturn]] void __real_abort(void);
 [[noreturn]] void __real___assert_fail(const char *, const char *, unsigned, const char *);
+void __real___sanitizer_cov_8bit_counters_init(uint8_t *, uint8_t *) __attribute__((weak));
+void __wrap___sanitizer_cov_8bit_counters_init(uint8_t *start, uint8_t *stop) {
+#ifdef __linux__
+    if (start && stop && stop > start && kr_cov_nmods < 128) {
+        size_t len = (size_t)(stop - start);
+        void *shm = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        kr_cov_mods[kr_cov_nmods].start = start;
+        kr_cov_mods[kr_cov_nmods].len = len;
+        kr_cov_mods[kr_cov_nmods].shm = (shm == MAP_FAILED) ? NULL : (uint8_t *)shm;
+        kr_cov_nmods++;
+    }
+#endif
+    if (__real___sanitizer_cov_8bit_counters_init) __real___sanitizer_cov_8bit_counters_init(start, stop);
+}
 int LLVMFuzzerRunDriver(int *, char ***, int (*)(const uint8_t *, size_t));
-[[noreturn]] void __wrap_exit(int code) { kr_unwind(); __real_exit(code); }
-[[noreturn]] void __wrap__exit(int code) { kr_unwind(); __real__exit(code); }
-[[noreturn]] void __wrap_abort(void) { kr_unwind(); __real_abort(); }
+[[noreturn]] void __wrap_exit(int code) { kr_cov_flush_child(); kr_unwind(); __real_exit(code); }
+[[noreturn]] void __wrap__exit(int code) { kr_cov_flush_child(); kr_unwind(); __real__exit(code); }
+[[noreturn]] void __wrap_abort(void) { kr_cov_flush_child(); kr_unwind(); __real_abort(); }
 [[noreturn]] void __wrap___assert_fail(const char *e, const char *f, unsigned l, const char *fn) {
+    kr_cov_flush_child();
     kr_unwind();
     __real___assert_fail(e, f, l, fn);
 }
@@ -218,17 +265,30 @@ static int kr_one_input(const uint8_t *data, size_t size) {
     }
     if (kr_fork_isolate) {
         fflush(NULL);
+#if defined(KRINEON_WRAP) && defined(__linux__)
+        for (size_t m = 0; m < kr_cov_nmods; m++) {
+            if (kr_cov_mods[m].shm) memset(kr_cov_mods[m].shm, 0, kr_cov_mods[m].len);
+        }
+#endif
         pid_t child = fork();
         if (child == 0) {
+#if defined(KRINEON_WRAP) && defined(__linux__)
+            for (size_t m = 0; m < kr_cov_nmods; m++) {
+                if (kr_cov_mods[m].start) memset(kr_cov_mods[m].start, 0, kr_cov_mods[m].len);
+            }
+#endif
             try {
                 int rc = KR_TARGET_MAIN(argc, argv);
+                kr_cov_flush_child();
                 _exit(rc & 0x7f);
             } catch (...) {
+                kr_cov_flush_child();
                 _exit(0);
             }
         } else if (child > 0) {
             int status = 0;
             waitpid(child, &status, 0);
+            kr_cov_merge_parent();
             kr_cleanup();
             if (WIFSIGNALED(status)) {
                 int sig = WTERMSIG(status);
@@ -276,13 +336,21 @@ if not query:
     compile_only = any(a in ("-c", "-S", "-E", "-M", "-MM", "-fsyntax-only", "-r") for a in args)
     shared = "-shared" in args
     own_fuzzer = any(a.startswith("-fsanitize=") and "fuzzer" in a[11:].split(",") for a in args)
+    if cfg.get("strip_sanitizers"):
+        args = [
+            a
+            for a in args
+            if not a.startswith(("-fsanitize=", "-fno-sanitize-recover", "-fsanitize-coverage=", "-Wl,--wrap="))
+            and a != "-DKRINEON_FAULT_INJECT"
+        ]
     if shared:
         args = [a for a in args if a not in ("-Wl,--no-undefined", "-Wl,-z,defs")]
     head, tail = [], list(cfg["compile"])
-    if cfg["driver"] and not compile_only and not shared and not own_fuzzer:
-        head = [cfg["driver"]]
-        if any(a.startswith("-x") for a in args):
-            tail += ["-x", "none"]
+    if not compile_only and not shared and not own_fuzzer:
+        if cfg["driver"]:
+            head = [cfg["driver"]]
+            if any(a.startswith("-x") for a in args):
+                tail += ["-x", "none"]
         tail += cfg["link"]
     args = head + args + tail
 os.execv(tool, [tool, *args])
@@ -448,7 +516,7 @@ def _write_shims(work_dir: Path, *, cc: str, cxx: str, driver: Path, runtime: Pa
             "-Wno-unused-command-line-argument",
         ],
         "link": [
-            "-Wl,--wrap=main,--wrap=exit,--wrap=_exit,--wrap=abort,--wrap=__assert_fail",
+            "-Wl,--wrap=main,--wrap=exit,--wrap=_exit,--wrap=abort,--wrap=__assert_fail,--wrap=__sanitizer_cov_8bit_counters_init",
             str(runtime),
             "-lstdc++",
             "-lm",

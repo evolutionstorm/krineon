@@ -621,6 +621,31 @@ void operator delete(void *p) noexcept { std::free(p); }
 void operator delete[](void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
+#if __cplusplus >= 201703L
+static void *kr_aligned_alloc(std::size_t n, std::align_val_t al) noexcept {
+    std::size_t a = static_cast<std::size_t>(al);
+    if (a < sizeof(void *)) a = sizeof(void *);
+    void *p = nullptr;
+    if (posix_memalign(&p, a, n ? n : 1) != 0) return nullptr;
+    return p;
+}
+void *operator new(std::size_t n, std::align_val_t al) {
+    if (kr_should_fail()) throw std::bad_alloc();
+    void *p = kr_aligned_alloc(n, al);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void *operator new[](std::size_t n, std::align_val_t al) { return ::operator new(n, al); }
+void *operator new(std::size_t n, std::align_val_t al, const std::nothrow_t &) noexcept {
+    if (kr_should_fail()) return nullptr;
+    return kr_aligned_alloc(n, al);
+}
+void *operator new[](std::size_t n, std::align_val_t al, const std::nothrow_t &nt) noexcept { return ::operator new(n, al, nt); }
+void operator delete(void *p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void *p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void *p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+#endif
 #endif
 #endif
 """
@@ -1702,10 +1727,11 @@ struct KrCppTBuf {
 int main(void) {
     static unsigned char raw[1 << 16];
     size_t total = std::fread(raw, 1, sizeof raw, stdin);
+    KrCppTBuf init_tb{raw, total, {}};
     @HOLDER@ obj;
     try { @CREATE@ } catch (...) { return 0; }
     if (!obj) return 0;
-    size_t half = total / 2;
+    size_t half = init_tb.left / 2;
     std::atomic<int> ready{0};
     auto worker = [&](const unsigned char *buf, size_t len) {
         KrCppTBuf tb{buf, len, {}};
@@ -1723,8 +1749,8 @@ int main(void) {
             }
         }
     };
-    std::thread t0(worker, raw, half);
-    std::thread t1(worker, raw + half, total - half);
+    std::thread t0(worker, init_tb.cur, half);
+    std::thread t1(worker, init_tb.cur + half, init_tb.left - half);
     t0.join();
     t1.join();
     obj.reset();
@@ -1733,72 +1759,88 @@ int main(void) {
 """
 
 
+def _cpp_tbuf_args(
+    api: _Api, params: tuple[tuple[str, str], ...], tb_var: str, *, fail_stmt: str = "break;"
+) -> tuple[list[str], list[str]] | None:
+    """Build argument setup lines and expressions reading from a ``KrCppTBuf`` instance."""
+    lines: list[str] = []
+    args: list[str] = []
+    idx = 0
+    while idx < len(params):
+        ctype, name = params[idx]
+        resolved, var = api.resolve(ctype), f"a{idx}"
+        following, next_name = params[idx + 1] if idx + 1 < len(params) else ("", "")
+        if _CPP_STR_RE.match(resolved):
+            lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = {tb_var}.take(0, &{var}_sz); if (!{var}) {fail_stmt}")
+            args.append(
+                f"std::string_view(reinterpret_cast<const char *>({var}), {var}_sz)"
+                if "string_view" in resolved
+                else f"std::string(reinterpret_cast<const char *>({var}), {var}_sz)"
+            )
+        elif api.is_bytes(ctype) and resolved.startswith("const "):
+            sized = bool(following) and api.is_size(following, next_name)
+            if not sized and resolved != "const char *":
+                return None
+            term = int(not sized or (resolved == "const char *" and not next_name))
+            lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = {tb_var}.take({term}, &{var}_sz); if (!{var}) {fail_stmt}")
+            cast_ty = "const char *" if "char" in resolved else "const void *"
+            args.append(f"reinterpret_cast<{cast_ty}>({var})")
+            if sized:
+                args.append(f"static_cast<{following}>({var}_sz)")
+                idx += 1
+        elif api.is_int(ctype):
+            clean_ty = ctype.replace("const ", "")
+            lines.append(f"{clean_ty} {var} = static_cast<{clean_ty}>({tb_var}.next_int());")
+            args.append(var)
+        else:
+            return None
+        idx += 1
+    return lines, args
+
+
 def write_cpp_threaded_harness(api: _Api, cls: CppClass, header_name: str) -> Harness:
-    """2-thread C++17 TSan barrier harness executing concurrent methods on one shared C++ object."""
+    """2-thread C++17 TSan barrier harness supporting parameterized constructors, static factories, and concurrent methods."""
     holder = f"std::shared_ptr<{cls.qualified_name}>"
     create = ""
     for ctor in sorted(cls.constructors, key=len):
-        if not ctor:
-            create = f"obj = std::make_shared<{cls.qualified_name}>();"
+        built = _cpp_tbuf_args(api, ctor, "init_tb", fail_stmt="return 0;")
+        if built is not None:
+            clines, cargs = built
+            create = f"{' '.join(clines)} obj = std::make_shared<{cls.qualified_name}>({', '.join(cargs)});"
             break
     if not create:
         for fac in sorted(cls.static_factories, key=lambda m: len(m.params)):
-            if not fac.params:
-                fcall = f"{cls.qualified_name}::{fac.name}()"
-                if "shared_ptr" in fac.returns:
-                    create = f"obj = {fcall};"
-                elif "unique_ptr" in fac.returns:
-                    create = f"if (auto tmp = {fcall}) obj.reset(tmp.release());"
-                elif fac.returns.endswith("*"):
-                    create = f"obj.reset({fcall});"
-                break
+            built = _cpp_tbuf_args(api, fac.params, "init_tb", fail_stmt="return 0;")
+            if built is None:
+                continue
+            flines, fargs = built
+            fcall = f"{cls.qualified_name}::{fac.name}({', '.join(fargs)})"
+            if "shared_ptr" in fac.returns:
+                create = f"{' '.join(flines)} obj = {fcall};"
+            elif "unique_ptr" in fac.returns:
+                create = f"{' '.join(flines)} if (auto tmp = {fcall}) obj.reset(tmp.release());"
+            elif fac.returns.endswith("*"):
+                create = f"{' '.join(flines)} obj.reset({fcall});"
+            elif "optional" in fac.returns:
+                create = f"{' '.join(flines)} if (auto tmp = {fcall}) obj = std::make_shared<{cls.qualified_name}>(std::move(*tmp));"
+            else:
+                create = f"{' '.join(flines)} obj = std::make_shared<{cls.qualified_name}>({fcall});"
+            break
     if not create:
-        raise KernelError(f"C++ class {cls.qualified_name} needs a 0-arg constructor or factory for threaded harness")
+        raise KernelError(f"C++ class {cls.qualified_name} has no supported constructor or factory for threaded harness")
     cases: list[str] = []
     used: list[str] = []
     for method in cls.methods:
         if _RESOURCE_FN_RE.search(method.name):
             continue
-        lines: list[str] = []
-        args: list[str] = []
-        ok = True
-        idx = 0
-        while idx < len(method.params):
-            ctype, name = method.params[idx]
-            resolved, var = api.resolve(ctype), f"a{idx}"
-            following, next_name = method.params[idx + 1] if idx + 1 < len(method.params) else ("", "")
-            if _CPP_STR_RE.match(resolved):
-                lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = tb.take(0, &{var}_sz); if (!{var}) break;")
-                args.append(
-                    f"std::string_view(reinterpret_cast<const char *>({var}), {var}_sz)"
-                    if "string_view" in resolved
-                    else f"std::string(reinterpret_cast<const char *>({var}), {var}_sz)"
-                )
-            elif api.is_bytes(ctype) and resolved.startswith("const "):
-                sized = bool(following) and api.is_size(following, next_name)
-                if not sized and resolved != "const char *":
-                    ok = False
-                    break
-                term = int(not sized or (resolved == "const char *" and not next_name))
-                lines.append(f"size_t {var}_sz = 0; unsigned char *{var} = tb.take({term}, &{var}_sz); if (!{var}) break;")
-                cast_ty = "const char *" if "char" in resolved else "const void *"
-                args.append(f"reinterpret_cast<{cast_ty}>({var})")
-                if sized:
-                    args.append(f"static_cast<{following}>({var}_sz)")
-                    idx += 1
-            elif api.is_int(ctype):
-                clean_ty = ctype.replace("const ", "")
-                lines.append(f"{clean_ty} {var} = static_cast<{clean_ty}>(tb.next_int());")
-                args.append(var)
-            else:
-                ok = False
-                break
-            idx += 1
-        if ok:
-            call = f"obj->{method.name}({', '.join(args)});"
-            stmt = call if method.returns == "void" else f"(void){call}"
-            cases.append(f"                case {len(cases)}: {{ {' '.join(lines)} {stmt} break; }}")
-            used.append(method.name)
+        built = _cpp_tbuf_args(api, method.params, "tb", fail_stmt="break;")
+        if built is None:
+            continue
+        lines, args = built
+        call = f"obj->{method.name}({', '.join(args)});"
+        stmt = call if method.returns == "void" else f"(void){call}"
+        cases.append(f"                case {len(cases)}: {{ {' '.join(lines)} {stmt} break; }}")
+        used.append(method.name)
     if not cases:
         raise KernelError(f"C++ class {cls.qualified_name} has no callable methods for threaded harness")
     source = _THREADED_CPP_SEQUENCE

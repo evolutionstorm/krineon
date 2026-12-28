@@ -44,6 +44,8 @@ from krineon.discovery.fuzz_build import (
     MAX_INPUT_BYTES,
     CrashSignature,
     FuzzBuild,
+    _target_build,
+    _write_shim_dir,
     build_fuzzer,
     fuzz_env,
     run_group,
@@ -170,6 +172,7 @@ class _TargetState:
     best_cov: int = 0
     symcc_tried: set[str] = field(default_factory=set)
     fork_isolate: bool = False
+    prefer_afl: bool = False
     frontier_exported: bool = False
 
     @property
@@ -573,8 +576,8 @@ def solve_guard_seeds(
     return seeds
 
 
-def _symcc_round(state: _TargetState, *, max_seeds: int = 8) -> list[bytes]:
-    """Run SymCC concolic execution on untried corpus frontier seeds (C/C++/CMake, up to 64 files)."""
+def _symcc_round(state: _TargetState, kernel: ProofKernel | None = None, *, max_seeds: int = 8) -> list[bytes]:
+    """Run SymCC concolic execution on untried corpus frontier seeds via ``spec.build_command`` shims (any size C/C++/CMake)."""
     symcc = shutil.which("symcc")
     sympp = shutil.which("sym++") or symcc
     if not symcc or state.spec.kind != TargetKind.GIT_BUILD:
@@ -590,40 +593,48 @@ def _symcc_round(state: _TargetState, *, max_seeds: int = 8) -> list[bytes]:
     out_dir = sym_dir / "out"
     sym_dir.mkdir(exist_ok=True)
     out_dir.mkdir(exist_ok=True)
-    native_files = [
-        p
-        for p in sorted(src_root.rglob("*"))
-        if p.is_file()
-        and not p.is_symlink()
-        and p.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
-        and not is_cleanroom_excluded(p.relative_to(src_root))
-        and not ({"test", "tests", "example", "examples", "fuzz"} & {part.lower() for part in p.relative_to(src_root).parts})
-    ]
-    if not native_files or len(native_files) > 64:
-        return []
-    sym_bin = sym_dir / "sym_target"
+    sym_bin = sym_dir / "out-build" / "target"
+    if not sym_bin.is_file() and kernel is not None:
+        sym_src = sym_dir / "src"
+        sym_out = sym_dir / "out-build"
+        if not sym_src.exists():
+            try:
+                kernel._materialize_source(state.spec, sym_src)
+                sym_out.mkdir(parents=True, exist_ok=True)
+                shim_root = sym_dir / "shim-root"
+                shim_root.mkdir(exist_ok=True)
+                shim_dir = _write_shim_dir(
+                    shim_root,
+                    {"cc": symcc, "cxx": sympp or symcc, "driver": "", "compile": ["-O1", "-g", "-Wno-error"], "link": [], "strip_sanitizers": True},
+                )
+                _target_build(state.spec, kernel, sym_src, sym_out, shim_dir)
+            except Exception:
+                pass
     if not sym_bin.is_file():
+        sym_bin = sym_dir / "sym_target"
+    if not sym_bin.is_file():
+        native_files = [
+            p
+            for p in sorted(src_root.rglob("*"))
+            if p.is_file()
+            and not p.is_symlink()
+            and p.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
+            and not is_cleanroom_excluded(p.relative_to(src_root))
+            and not ({"test", "tests", "example", "examples", "fuzz"} & {part.lower() for part in p.relative_to(src_root).parts})
+        ]
+        if not native_files or len(native_files) > 64:
+            return []
         has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in native_files)
         compiler = sympp if has_cpp else symcc
         includes = [f"-I{src_root / d}" for d in (".", "include", "src") if (src_root / d).is_dir()]
         extra = ["-std=c++17", "-lstdc++"] if has_cpp else []
-        code, _ = run_group(
+        run_group(
             [compiler, *includes, *extra, *(str(p) for p in native_files), "-o", str(sym_bin), "-lm"],
             cwd=src_root,
             env={**os.environ, "CC": symcc, "CXX": sympp or symcc},
             timeout=60,
             log_path=sym_dir / "build.log",
         )
-        if code != 0 or not sym_bin.is_file():
-            if (src_root / "CMakeLists.txt").is_file() and (cmake := shutil.which("cmake")):
-                cbuild = sym_dir / "cmake-build"
-                cenv = {**os.environ, "CC": symcc, "CXX": sympp or symcc}
-                rc1, _ = run_group([cmake, "-S", str(src_root), "-B", str(cbuild)], cwd=sym_dir, env=cenv, timeout=45, log_path=sym_dir / "cmake.log")
-                if rc1 == 0:
-                    run_group([cmake, "--build", str(cbuild), "-j2"], cwd=sym_dir, env=cenv, timeout=60, log_path=sym_dir / "cmake-build.log")
-                    exes = [p for p in cbuild.rglob("*") if p.is_file() and os.access(p, os.X_OK) and not p.suffix]
-                    if exes:
-                        sym_bin = exes[0]
         if not sym_bin.is_file():
             return []
     found: list[bytes] = []
@@ -632,9 +643,9 @@ def _symcc_round(state: _TargetState, *, max_seeds: int = 8) -> list[bytes]:
         state.symcc_tried.add(seed.name)
         env = {**os.environ, "SYMCC_OUTPUT_DIR": str(out_dir), "SYMCC_INPUT_FILE": str(seed)}
         if state.spec.ingress.kind == "file":
-            run_group([str(sym_bin), str(seed)], cwd=sym_dir, env=env, timeout=15, log_path=sym_dir / "sym.log")
+            run_group([str(sym_bin), *state.spec.ingress.argv, str(seed)], cwd=sym_dir, env=env, timeout=15, log_path=sym_dir / "sym.log")
         else:
-            run_group([str(sym_bin)], cwd=sym_dir, env=env, timeout=15, log_path=sym_dir / "sym.log", stdin=seed)
+            run_group([str(sym_bin), *state.spec.ingress.argv], cwd=sym_dir, env=env, timeout=15, log_path=sym_dir / "sym.log", stdin=seed)
         for cand in sorted(out_dir.iterdir()):
             if cand.is_file() and len(found) < max_seeds:
                 raw = cand.read_bytes()
@@ -685,129 +696,148 @@ def export_coverage_frontier(
     llvm_profdata = shutil.which("llvm-profdata")
     llvm_cov = shutil.which("llvm-cov")
 
-    # 1. Real llvm-cov line/branch execution profile over current corpus frontier
+    # 1. Real llvm-cov line/branch execution profile built via spec.build_command compiler shims (works on harness & CMake/Make builds of any size!)
     if clang and llvm_profdata and llvm_cov and state.spec.ingress.kind in {"stdin", "file"}:
         cov_dir = state.work_dir / "cov"
         cov_src = cov_dir / "src"
+        cov_out = cov_dir / "out"
         cov_dir.mkdir(parents=True, exist_ok=True)
+        cov_out.mkdir(parents=True, exist_ok=True)
         try:
             kernel._materialize_source(state.spec, cov_src)
-            c_files = [
-                p
-                for p in sorted(cov_src.rglob("*"))
-                if p.is_file()
-                and not p.is_symlink()
-                and p.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
-                and not is_cleanroom_excluded(p.relative_to(cov_src), exclude_markdown=True)
-                and not ({"test", "tests", "example", "examples", "fuzz"} & {part.lower() for part in p.relative_to(cov_src).parts})
-            ]
-            cov_bin = cov_dir / "cov_target"
-            if c_files and len(c_files) <= 48:
-                has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in c_files)
-                cc = (clangxx or clang) if has_cpp else clang
-                includes = [f"-I{cov_src / d}" for d in (".", "include", "src") if (cov_src / d).is_dir()]
-                extra = ["-std=c++17", "-lstdc++"] if has_cpp else []
-                rc, _ = run_group(
-                    [cc, "-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", *includes, *extra, *(str(p) for p in c_files), "-o", str(cov_bin), "-lm"],
-                    cwd=cov_src,
-                    env=os.environ.copy(),
-                    timeout=30,
-                    log_path=cov_dir / "compile.log",
+            cov_bin = cov_out / "target"
+            try:
+                shim_root = cov_dir / "shim-root"
+                shim_root.mkdir(exist_ok=True)
+                shim_dir = _write_shim_dir(
+                    shim_root,
+                    {
+                        "cc": clang,
+                        "cxx": clangxx or clang,
+                        "driver": "",
+                        "compile": ["-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", "-Wno-error", "-Wno-unused-command-line-argument"],
+                        "link": ["-fprofile-instr-generate"],
+                        "strip_sanitizers": True,
+                    },
                 )
-                if rc == 0 and cov_bin.is_file():
-                    prof_dir = cov_dir / "prof"
-                    prof_dir.mkdir(exist_ok=True)
-                    seeds = sorted((p for p in state.corpus_dir.iterdir() if p.is_file()), key=lambda p: (p.stat().st_size, p.name))[:32]
-                    if not seeds:
-                        s0 = cov_dir / "seed0"
-                        s0.write_bytes(state.spec.benign_baseline or b"ok\n")
-                        seeds = [s0]
-                    for idx, seed in enumerate(seeds):
-                        profraw = prof_dir / f"s{idx}.profraw"
-                        penv = {**os.environ, "LLVM_PROFILE_FILE": str(profraw)}
-                        argv = [str(cov_bin), *state.spec.ingress.argv]
-                        if state.spec.ingress.kind == "file":
-                            argv.append(str(seed))
-                            run_group(argv, cwd=cov_dir, env=penv, timeout=3, log_path=cov_dir / "run.log")
-                        else:
-                            run_group(argv, cwd=cov_dir, env=penv, timeout=3, log_path=cov_dir / "run.log", stdin=seed)
-                    raws = sorted(prof_dir.glob("*.profraw"))
-                    profdata = cov_dir / "merged.profdata"
-                    if raws:
-                        mrc, _ = run_group(
-                            [llvm_profdata, "merge", "-sparse", *(str(r) for r in raws), "-o", str(profdata)],
-                            cwd=cov_dir,
-                            env=os.environ.copy(),
-                            timeout=15,
-                            log_path=cov_dir / "merge.log",
+                _target_build(state.spec, kernel, cov_src, cov_out, shim_dir)
+            except Exception:
+                pass
+            if not cov_bin.is_file():
+                c_files = [
+                    p
+                    for p in sorted(cov_src.rglob("*"))
+                    if p.is_file()
+                    and not p.is_symlink()
+                    and p.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
+                    and not is_cleanroom_excluded(p.relative_to(cov_src), exclude_markdown=True)
+                    and not ({"test", "tests", "example", "examples", "fuzz"} & {part.lower() for part in p.relative_to(cov_src).parts})
+                ]
+                if c_files and len(c_files) <= 48:
+                    has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in c_files)
+                    cc = (clangxx or clang) if has_cpp else clang
+                    includes = [f"-I{cov_src / d}" for d in (".", "include", "src") if (cov_src / d).is_dir()]
+                    extra = ["-std=c++17", "-lstdc++"] if has_cpp else []
+                    run_group(
+                        [cc, "-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", *includes, *extra, *(str(p) for p in c_files), "-o", str(cov_bin), "-lm"],
+                        cwd=cov_src,
+                        env=os.environ.copy(),
+                        timeout=30,
+                        log_path=cov_dir / "compile.log",
+                    )
+            if cov_bin.is_file():
+                prof_dir = cov_dir / "prof"
+                prof_dir.mkdir(exist_ok=True)
+                seeds = sorted((p for p in state.corpus_dir.iterdir() if p.is_file()), key=lambda p: (p.stat().st_size, p.name))[:32]
+                if not seeds:
+                    s0 = cov_dir / "seed0"
+                    s0.write_bytes(state.spec.benign_baseline or b"ok\n")
+                    seeds = [s0]
+                for idx, seed in enumerate(seeds):
+                    profraw = prof_dir / f"s{idx}.profraw"
+                    penv = {**os.environ, "LLVM_PROFILE_FILE": str(profraw)}
+                    argv = [str(cov_bin), *state.spec.ingress.argv]
+                    if state.spec.ingress.kind == "file":
+                        argv.append(str(seed))
+                        run_group(argv, cwd=cov_dir, env=penv, timeout=3, log_path=cov_dir / "run.log")
+                    else:
+                        run_group(argv, cwd=cov_dir, env=penv, timeout=3, log_path=cov_dir / "run.log", stdin=seed)
+                raws = sorted(prof_dir.glob("*.profraw"))
+                profdata = cov_dir / "merged.profdata"
+                if raws:
+                    mrc, _ = run_group(
+                        [llvm_profdata, "merge", "-sparse", *(str(r) for r in raws), "-o", str(profdata)],
+                        cwd=cov_dir,
+                        env=os.environ.copy(),
+                        timeout=15,
+                        log_path=cov_dir / "merge.log",
+                    )
+                    if mrc == 0 and profdata.is_file():
+                        proc = subprocess.run(
+                            [llvm_cov, "export", str(cov_bin), f"-instr-profile={profdata}"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=20,
                         )
-                        if mrc == 0 and profdata.is_file():
-                            proc = subprocess.run(
-                                [llvm_cov, "export", str(cov_bin), f"-instr-profile={profdata}"],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                                timeout=20,
-                            )
-                            if proc.returncode == 0 and proc.stdout.strip():
-                                doc = json.loads(proc.stdout)
-                                for datum in doc.get("data") or ():
-                                    for fobj in datum.get("files") or ():
-                                        fpath = Path(str(fobj.get("filename") or ""))
-                                        if not fpath.is_file():
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            doc = json.loads(proc.stdout)
+                            for datum in doc.get("data") or ():
+                                for fobj in datum.get("files") or ():
+                                    fpath = Path(str(fobj.get("filename") or ""))
+                                    if not fpath.is_file() or fpath.name.startswith("krineon_harness."):
+                                        continue
+                                    try:
+                                        rel = fpath.resolve().relative_to(cov_src.resolve()).as_posix()
+                                    except ValueError:
+                                        continue
+                                    lines_txt = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                                    line_max: dict[int, int] = {}
+                                    line_zero_branch: set[int] = set()
+                                    cur_ln, cur_cnt, cur_has = 1, 0, False
+                                    for seg in fobj.get("segments") or ():
+                                        if len(seg) < 5:
                                             continue
-                                        try:
-                                            rel = fpath.resolve().relative_to(cov_src.resolve()).as_posix()
-                                        except ValueError:
+                                        sln, cnt, has_cnt, is_entry = int(seg[0]), int(seg[2]), bool(seg[3]), bool(seg[4])
+                                        if cur_has:
+                                            for fill_ln in range(cur_ln, sln):
+                                                line_max[fill_ln] = max(line_max.get(fill_ln, 0), cur_cnt)
+                                        if has_cnt:
+                                            line_max[sln] = max(line_max.get(sln, 0), cnt)
+                                            if cnt == 0 and is_entry:
+                                                line_zero_branch.add(sln)
+                                        cur_ln, cur_cnt, cur_has = sln, cnt, has_cnt
+                                    for ln in sorted(line_max):
+                                        if len(blockers) >= max_blockers:
+                                            break
+                                        if line_max[ln] <= 0 or ln > len(lines_txt):
                                             continue
-                                        lines_txt = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                                        # Expand run-length-encoded llvm-cov segments [line, col, count, hasCount, isRegionEntry, isGap]
-                                        line_max: dict[int, int] = {}
-                                        line_zero_branch: set[int] = set()
-                                        cur_ln, cur_cnt, cur_has = 1, 0, False
-                                        for seg in fobj.get("segments") or ():
-                                            if len(seg) < 5:
-                                                continue
-                                            sln, cnt, has_cnt, is_entry = int(seg[0]), int(seg[2]), bool(seg[3]), bool(seg[4])
-                                            if cur_has:
-                                                for fill_ln in range(cur_ln, sln):
-                                                    line_max[fill_ln] = max(line_max.get(fill_ln, 0), cur_cnt)
-                                            if has_cnt:
-                                                line_max[sln] = max(line_max.get(sln, 0), cnt)
-                                                if cnt == 0 and is_entry:
-                                                    line_zero_branch.add(sln)
-                                            cur_ln, cur_cnt, cur_has = sln, cnt, has_cnt
-                                        for ln in sorted(line_max):
-                                            if len(blockers) >= max_blockers:
-                                                break
-                                            if line_max[ln] <= 0 or ln > len(lines_txt):
-                                                continue
-                                            src_line = lines_txt[ln - 1].strip()
-                                            if not _FRONTIER_PRED_RE.match(src_line):
-                                                continue
-                                            unreached_ln = next(
-                                                (
-                                                    cand
-                                                    for cand in range(ln + 1, min(len(lines_txt), ln + 4) + 1)
-                                                    if line_max.get(cand, -1) == 0 and lines_txt[cand - 1].strip() not in {"", "{", "}"}
-                                                ),
-                                                0,
+                                        src_line = lines_txt[ln - 1].strip()
+                                        if not _FRONTIER_PRED_RE.match(src_line):
+                                            continue
+                                        unreached_ln = next(
+                                            (
+                                                cand
+                                                for cand in range(ln + 1, min(len(lines_txt), ln + 4) + 1)
+                                                if line_max.get(cand, -1) == 0 and lines_txt[cand - 1].strip() not in {"", "{", "}"}
+                                            ),
+                                            0,
+                                        )
+                                        if not unreached_ln and ln in line_zero_branch:
+                                            unreached_ln = min(len(lines_txt), ln + 1) if ln < len(lines_txt) and line_max.get(ln + 1, -1) == 0 else ln
+                                        if unreached_ln:
+                                            blockers.append(
+                                                {
+                                                    "source": "llvm-cov",
+                                                    "filePath": rel,
+                                                    "startLine": ln,
+                                                    "unreachedLine": unreached_ln,
+                                                    "reachedCount": line_max[ln],
+                                                    "blockingPredicate": src_line[:220],
+                                                    "unreachedSnippet": lines_txt[unreached_ln - 1].strip()[:180],
+                                                    "suggestedGrammarHint": _grammar_hint_for_predicate(src_line),
+                                                }
                                             )
-                                            if not unreached_ln and ln in line_zero_branch:
-                                                unreached_ln = min(len(lines_txt), ln + 1) if ln < len(lines_txt) and line_max.get(ln + 1, -1) == 0 else ln
-                                            if unreached_ln:
-                                                blockers.append(
-                                                    {
-                                                        "source": "llvm-cov",
-                                                        "filePath": rel,
-                                                        "startLine": ln,
-                                                        "unreachedLine": unreached_ln,
-                                                        "reachedCount": line_max[ln],
-                                                        "blockingPredicate": src_line[:220],
-                                                        "unreachedSnippet": lines_txt[unreached_ln - 1].strip()[:180],
-                                                        "suggestedGrammarHint": _grammar_hint_for_predicate(src_line),
-                                                    }
-                                                )
         except Exception:
             pass
 
@@ -962,9 +992,11 @@ def _dictionary(state: _TargetState) -> Path | None:
 def _search_round(state: _TargetState, *, seconds: int, workers: int, max_len: int | None) -> dict[str, Any]:
     """Run every engine that could be built at the same time, on one corpus."""
     dictionary = _dictionary(state)
+    use_libfuzzer = state.fuzz.binary is not None and not (state.prefer_afl and state.afl.binary is not None)
     with ThreadPoolExecutor(3) as pool:
         fuzz = afl = None
-        if state.fuzz.binary is not None:
+        if use_libfuzzer:
+            assert state.fuzz.binary is not None
             memory = pool.submit(
                 memory_pass,
                 state.fuzz.binary,
@@ -1305,7 +1337,7 @@ def run_budgeted_hunt(
                 and (state.fuzz.binary is not None or state.afl.binary is not None)
                 and state.spec.kind == TargetKind.GIT_BUILD
             ):
-                solved_seeds = _symcc_round(state)
+                solved_seeds = _symcc_round(state, kernel)
                 if solved_seeds:
                     write_corpus(state.corpus_dir, solved_seeds)
                     save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)
@@ -1367,6 +1399,8 @@ def run_budgeted_hunt(
                     )
                     if receipt.get("status") == VerdictStatus.REFUTED.value and state.fuzz.binary is not None and not state.fork_isolate:
                         state.fork_isolate = True
+                        if state.afl.binary is not None:
+                            state.prefer_afl = True
                         entry["forkIsolationEnabled"] = True
                     if receipt.get("status") == VerdictStatus.NOT_VERIFIED.value:
                         _warn(f"{spec_id}: a witness could not be verified: {str(receipt.get('reason'))[:300]}")

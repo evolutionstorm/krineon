@@ -65,6 +65,19 @@ _TS_TYPED_CONTAINERS = frozenset(
 )
 _TS_IDENT_TYPES = frozenset({"identifier", "field_identifier", "shorthand_property_identifier_pattern"})
 _TS_TYPE_TYPES = frozenset({"type_identifier", "qualified_type", "scoped_type_identifier"})
+_TS_FN_SCOPE_TYPES = frozenset(
+    {
+        "function_definition",
+        "function_declaration",
+        "method_definition",
+        "method_declaration",
+        "function_item",
+        "arrow_function",
+        "function_expression",
+        "closure_expression",
+        "func_literal",
+    }
+)
 
 
 def _get_ts_parser(suffix: str) -> Any | None:
@@ -81,19 +94,23 @@ def _get_ts_parser(suffix: str) -> Any | None:
     return _TS_PARSERS[lang]
 
 
-def _ts_mask_and_types(rel: str, text: str) -> tuple[str | None, dict[str, str]]:
-    """Use Tree-sitter to mask comments/strings/regexes (preserving Rust lifetimes) and extract variable types."""
+def _ts_mask_and_types(rel: str, text: str) -> tuple[str | None, dict[str, str], list[tuple[int, int, dict[str, str]]]]:
+    """Use Tree-sitter to mask comments/strings/regexes (preserving Rust lifetimes) and extract function-scoped var types.
+
+    Returns ``(masked_text, file_level_var_types, [(start_line, end_line, fn_var_types), ...])``.
+    """
     suffix = Path(rel).suffix.lower()
     parser = _get_ts_parser(suffix)
     if parser is None or len(text) > 262_144:
-        return None, {}
+        return None, {}, []
     raw = text.encode("utf-8", errors="surrogateescape")
     try:
         tree = parser.parse(raw)
     except Exception:
-        return None, {}
+        return None, {}, []
     buf = bytearray(raw)
-    var_types: dict[str, str] = {}
+    file_var_types: dict[str, str] = {}
+    scoped_map: dict[tuple[int, int], dict[str, str]] = {}
 
     def _mask_span(start: int, end: int) -> None:
         for i in range(max(0, start), min(len(buf), end)):
@@ -111,23 +128,27 @@ def _ts_mask_and_types(rel: str, text: str) -> tuple[str | None, dict[str, str]]
                     stack_n.append((ch, depth + 1))
         return ""
 
-    stack = [tree.root_node]
+    # Track enclosing function (start_line, end_line) on the traversal stack so local/param types stay function-scoped!
+    stack: list[tuple[Any, tuple[int, int] | None]] = [(tree.root_node, None)]
     while stack:
-        node = stack.pop()
+        node, fn_span = stack.pop()
         ntype = node.type
         if ntype in _TS_MASK_TYPES:
             _mask_span(node.start_byte, node.end_byte)
             continue
         if ntype == "template_string":
-            # Mask template literal text while keeping ${...} substitutions visible for call/object tracking.
             pos = node.start_byte
             for ch in node.children:
                 if ch.type == "template_substitution":
                     _mask_span(pos, ch.start_byte)
-                    stack.append(ch)
+                    stack.append((ch, fn_span))
                     pos = ch.end_byte
             _mask_span(pos, node.end_byte)
             continue
+        next_span = fn_span
+        if ntype in _TS_FN_SCOPE_TYPES:
+            next_span = (node.start_point[0] + 1, node.end_point[0] + 1)
+            scoped_map.setdefault(next_span, {})
         if ntype in _TS_TYPED_CONTAINERS:
             vname = ""
             tname = ""
@@ -156,10 +177,13 @@ def _ts_mask_and_types(rel: str, text: str) -> tuple[str | None, dict[str, str]]
             if vname and tname and vname not in KEYWORDS and vname not in {"self", "this"}:
                 clean_t = tname.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
                 if re.fullmatch(r"[A-Za-z_]\w*", clean_t):
-                    var_types.setdefault(vname, clean_t)
+                    target_dict = scoped_map.setdefault(next_span, {}) if next_span is not None else file_var_types
+                    target_dict.setdefault(vname, clean_t)
         if node.children:
-            stack.extend(reversed(node.children))
-    return buf.decode("utf-8", errors="surrogateescape"), var_types
+            for ch in reversed(node.children):
+                stack.append((ch, next_span))
+    scoped_list = [(s, e, vt) for (s, e), vt in sorted(scoped_map.items()) if vt]
+    return buf.decode("utf-8", errors="surrogateescape"), file_var_types, scoped_list
 
 
 _RUST_NOISE_RE = re.compile(
@@ -491,8 +515,9 @@ class _BraceFile:
     def __init__(self, rel: str, text: str) -> None:
         self.rel = rel
         self.raw_text = text
-        masked, var_types = _ts_mask_and_types(rel, text)
-        self.var_types = var_types
+        masked, file_var_types, scoped_var_types = _ts_mask_and_types(rel, text)
+        self.file_var_types = file_var_types
+        self.scoped_var_types = scoped_var_types
         if masked is not None:
             self.text = masked
         else:
@@ -564,15 +589,25 @@ class _BraceFile:
         raw_head = self.raw_text[start:brace]
         rmatch = _ROUTE_MOUNT_PATH_RE.search(raw_head)
         route_path = rmatch.group(1) if rmatch else ""
+        end_line = self.line(end)
+        fn_var_types = dict(self.file_var_types)
+        # Apply enclosing/matching AST function-scoped variable types (widest-to-innermost) without leaking sibling scopes.
+        matching_scopes = [
+            (e - s, vt)
+            for s, e, vt in self.scoped_var_types
+            if s <= line + 1 and e >= end_line - 1
+        ]
+        for _, vt in sorted(matching_scopes, key=lambda item: -item[0]):
+            fn_var_types.update(vt)
         fn = Function(
             name,
             self.rel,
             line,
-            end=self.line(end),
+            end=end_line,
             handler=not assigned and bool(_HANDLER_RE.search(head)),
             owner=owner,
             params=params,
-            var_types=dict(self.var_types),
+            var_types=fn_var_types,
             route_path=route_path,
         )
         made: set[str] = set()
@@ -976,8 +1011,8 @@ class CallGraph:
         self.texts: dict[str, str] = {}
         self.defined: dict[str, list[Function]] = defaultdict(list)
         self.ambiguous: Counter[str] = Counter()
-        self._fitting: dict[tuple[str, str, str], bool] = {}
-        self.var_types: dict[str, dict[str, str]] = defaultdict(dict)  # file -> {var_name: type_name}
+        self._fitting: dict[tuple[str, int, str, str], bool] = {}
+        self.var_types: dict[str, dict[str, str]] = defaultdict(dict)  # file -> unambiguous file-wide var_types
         self.points_to: dict[str, set[str]] = defaultdict(set)  # receiver/pointer symbol -> concrete types/callees
         self.cpg_slices: list[dict[str, Any]] = []  # external/prepass dataflow slices
         self.impls: dict[str, set[str]] = defaultdict(set)  # interface/trait/base -> concrete types
@@ -987,9 +1022,14 @@ class CallGraph:
         for rel, text, functions in files:
             all_rels.append(rel)
             self.functions += functions
+            # Only record a variable type at file level if functions in this file don't disagree on its type.
+            seen_types: dict[str, set[str]] = defaultdict(set)
             for fn in functions:
-                if fn.var_types:
-                    self.var_types[rel].update(fn.var_types)
+                for vn, vt in fn.var_types.items():
+                    seen_types[vn].add(vt)
+            for vn, vts in seen_types.items():
+                if len(vts) == 1:
+                    self.var_types[rel][vn] = next(iter(vts))
             self.texts[rel] = text
             self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
             for m in _MIDDLEWARE_USE_RE.finditer(text):
@@ -1035,12 +1075,12 @@ class CallGraph:
             targets: dict[str, Function | None] = {}
             for label in dict.fromkeys(fn.labels):
                 receiver, _, name = label.rpartition(".")
-                targets[label] = self.resolve(fn.file, name, receiver, fn.owner)
+                targets[label] = self.resolve(fn.file, name, receiver, fn.owner, caller=fn)
                 # Interface / trait dispatch: record concrete impls in extra_callees whenever the receiver is
                 # typed as an interface or unresolved dynamically.
-                recv_type = self.var_types.get(fn.file, {}).get(receiver, "")
+                recv_type = fn.var_types.get(receiver) or self.var_types.get(fn.file, {}).get(receiver, "")
                 if receiver and receiver != "?" and (targets[label] is None or recv_type in self.impls):
-                    for impl_target in self._resolve_interface(fn.file, name, receiver):
+                    for impl_target in self._resolve_interface(fn.file, name, receiver, caller=fn):
                         if impl_target is not fn and impl_target not in self.extra_callees[id(fn)]:
                             self.extra_callees[id(fn)].append(impl_target)
                             self.callers[id(impl_target)].append((fn, label))
@@ -1127,15 +1167,15 @@ class CallGraph:
                     receiver, _, name = label.rpartition(".")
                     if not receiver or receiver == "?":
                         continue
-                    for impl_target in self._resolve_interface(fn.file, name, receiver):
+                    for impl_target in self._resolve_interface(fn.file, name, receiver, caller=fn):
                         if impl_target is not fn and impl_target not in self.extra_callees[id(fn)]:
                             self.extra_callees[id(fn)].append(impl_target)
                             self.callers[id(impl_target)].append((fn, f"pts:{label}"))
                             added += 1
         return added
 
-    def _resolve_interface(self, file: str, name: str, receiver: str) -> list[Function]:
-        """Resolve method calls made on an interface/trait receiver via AST types, CPG points-to, or interface impls."""
+    def _resolve_interface(self, file: str, name: str, receiver: str, *, caller: Function | None = None) -> list[Function]:
+        """Resolve method calls made on an interface/trait receiver via function-scoped AST types, CPG points-to, or interface impls."""
         candidates = self.defined.get(name, [])
         if not candidates:
             return []
@@ -1144,13 +1184,13 @@ class CallGraph:
         for pt in self.points_to.get(receiver, ()):
             concrete.add(pt)
             concrete |= self.impls.get(pt, set())
-        # 2. Tree-sitter AST-extracted type annotations / constructor declarations
-        ast_type = self.var_types.get(file, {}).get(receiver, "")
+        # 2. Function-scoped Tree-sitter AST type annotations (falls back to unambiguous file-level type)
+        ast_type = (caller.var_types.get(receiver, "") if caller is not None else "") or self.var_types.get(file, {}).get(receiver, "")
         if ast_type:
             concrete.add(ast_type)
             concrete |= self.impls.get(ast_type, set())
-        # 3. Declared interface/trait implementations in file text
-        if self.impls:
+        # 3. Declared interface/trait implementations in file text (only if caller didn't bind receiver to a concrete non-interface type)
+        if self.impls and (not ast_type or ast_type in self.impls):
             text = self.texts.get(file, "")
             matched_ifaces: set[str] = set()
             named = re.escape(receiver)
@@ -1162,24 +1202,24 @@ class CallGraph:
             concrete |= {c for iface in matched_ifaces for c in self.impls.get(iface, ())}
         return [fn for fn in candidates if fn.owner in concrete][:6]
 
-    def _fits(self, file: str, receiver: str, fn: Function) -> bool:
-        key = (file, receiver, fn.owner or fn.file)
+    def _fits(self, file: str, receiver: str, fn: Function, *, caller: Function | None = None) -> bool:
+        key = (file, id(caller) if caller is not None else 0, receiver, fn.owner or fn.file)
         if key not in self._fitting:
-            self._fitting[key] = self._may_be(file, receiver, fn)
+            self._fitting[key] = self._may_be(file, receiver, fn, caller=caller)
         return self._fitting[key]
 
-    def _may_be(self, file: str, receiver: str, fn: Function) -> bool:
-        """Whether an object called ``receiver`` in ``file`` may be what ``fn`` is a method of, or a module that has it."""
+    def _may_be(self, file: str, receiver: str, fn: Function, *, caller: Function | None = None) -> bool:
+        """Whether an object called ``receiver`` inside ``caller`` may be what ``fn`` is a method of, or a module that has it."""
         if not fn.owner:
             lines = [line for line in self.imports.get(file, []) if re.search(rf"\b{re.escape(receiver)}\b", line)]
             module = _module(fn.file)
             return receiver in (module, Path(fn.file).parent.name) or any(re.search(rf"\b{re.escape(module)}\b", line) for line in lines)
-        # Prefer exact CPG points-to sets and Tree-sitter AST type annotations over English word stems!
+        # Prefer exact CPG points-to sets and function-scoped Tree-sitter AST type annotations over English word stems!
         if receiver in self.points_to:
             pts = self.points_to[receiver]
             if fn.owner in pts or any(fn.owner in self.impls.get(p, ()) for p in pts):
                 return True
-        ast_type = self.var_types.get(file, {}).get(receiver, "")
+        ast_type = (caller.var_types.get(receiver, "") if caller is not None else "") or self.var_types.get(file, {}).get(receiver, "")
         if ast_type:
             if ast_type == fn.owner or fn.owner in self.impls.get(ast_type, ()):
                 return True
@@ -1193,7 +1233,9 @@ class CallGraph:
         named, kind = re.escape(receiver), re.escape(fn.owner)  # store := NewStore(), Store store, store: Store
         return bool(re.search(rf"\b{named}\b\s*(?::=|[:=])[^\n;]*{kind}\b|\b{kind}\b(?:<[^<>\n]*>)?[\s*&]+{named}\b", self.texts.get(file, "")))
 
-    def resolve(self, file: str, name: str, receiver: str | None = None, owner: str = "") -> Function | None:
+    def resolve(
+        self, file: str, name: str, receiver: str | None = None, owner: str = "", *, caller: Function | None = None
+    ) -> Function | None:
         """The function that ``name`` means inside ``file``, or None when that is not certain.
 
         ``receiver`` is the object it is called on, empty for a plain call and None when it is unknown.
@@ -1206,7 +1248,7 @@ class CallGraph:
         elif receiver in _SELF and owner:
             found = [fn for fn in found if fn.owner == owner and fn.file == file] or [fn for fn in found if fn.owner]
         elif receiver:
-            fitting = [fn for fn in found if self._fits(file, receiver, fn)]
+            fitting = [fn for fn in found if self._fits(file, receiver, fn, caller=caller)]
             common = len(_NAME_PARTS_RE.findall(name)) < 2
             if fitting or common or len(found) > 1:
                 found = fitting

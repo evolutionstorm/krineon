@@ -310,6 +310,54 @@ class _LiveHttpTarget:
         body = " ".join(reply.body[:65536].split())
         return _Outcome(status, body if status == "accept" else "")
 
+    def observe_keepalive_pair(self, first_wire: bytes, second_wire: bytes) -> tuple[str, str]:
+        """Send two HTTP/1.1 requests over one persistent socket and a follow-up on a fresh socket."""
+        with self._lock:
+            srv = self._ensure()
+            same_conn_tail = b""
+            try:
+                sock = srv.connect(2.0)
+            except OSError:
+                return "", ""
+            try:
+                sock.settimeout(0.8)
+                sock.sendall(first_wire)
+                chunks: list[bytes] = []
+                deadline = time.monotonic() + 0.6
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        if b"\r\n\r\n" in b"".join(chunks):
+                            break
+                    except OSError:
+                        break
+                try:
+                    sock.sendall(second_wire)
+                    sock.settimeout(0.8)
+                    tail_chunks: list[bytes] = []
+                    t_end = time.monotonic() + 0.6
+                    while time.monotonic() < t_end:
+                        try:
+                            chunk = sock.recv(65536)
+                            if not chunk:
+                                break
+                            tail_chunks.append(chunk)
+                        except OSError:
+                            break
+                    same_conn_tail = b"".join(tail_chunks)
+                except OSError:
+                    pass
+            finally:
+                sock.close()
+            # Also send the benign follow-up on a fresh client socket to catch shared backend pool drift
+            fresh_reply = exchange(srv.connect, second_wire, method="GET", timeout=2.0)
+        same_text = " ".join(same_conn_tail.decode("utf-8", "replace")[:65536].split())
+        fresh_text = " ".join(fresh_reply.body[:65536].split())
+        return same_text, fresh_text
+
     def restart(self) -> None:
         with self._lock:
             self._server = None
@@ -585,6 +633,7 @@ def run_pipeline_differential(
     paths: list[str] | None = None,
     seconds: float = 20.0,
     seeds: list[bytes] | None = None,
+    keepalive_pairs: list[tuple[bytes, bytes]] | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
     """Compositional serial pipeline differential testing: ``Proxy (f) -> Upstream (g)`` vs direct ``Upstream (g)``.
@@ -707,7 +756,76 @@ def run_pipeline_differential(
                             )
                             break
 
-            # 3. Also test custom/odd seeds for pipeline body/header transformation desyncs
+            # 3. Persistent keep-alive connection-reuse framing differential checks (shared socket / backend pool isolation)
+            ka_followup = b"GET /__krineon_public_baseline__ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ka_cases: list[tuple[str, bytes, bytes]] = []
+            for p_idx, (first_w, second_w) in enumerate(keepalive_pairs or ()):
+                ka_cases.append((f"keepalive-custom-{p_idx}", first_w, second_w))
+            for p, up_canonical in protected[:2]:
+                # Benign RFC-9112 pipelined keep-alive probe checking whether request boundaries leak across reused sockets
+                tail_req = f"GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
+                chunked_hdr = (
+                    b"POST /__krineon_ka_probe__ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                    + f"Content-Length: {len(tail_req) + 5}\r\n".encode("ascii")
+                    + b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                    + tail_req
+                )
+                ka_cases.append((f"keepalive-dual-framing:{p}", chunked_hdr, ka_followup))
+                dup_cl_hdr = (
+                    b"POST /__krineon_ka_probe__ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                    + b"Content-Length: 0\r\n"
+                    + f"Content-Length: {len(tail_req)}\r\n\r\n".encode("ascii")
+                    + tail_req
+                )
+                ka_cases.append((f"keepalive-dup-length:{p}", dup_cl_hdr, ka_followup))
+            expected_targets = {p: up_can.output for p, up_can in protected if up_can.output}
+            for kname, first_w, second_w in ka_cases:
+                if time.monotonic() >= deadline:
+                    break
+                same_txt, fresh_txt = px_srv.observe_keepalive_pair(first_w, second_w)
+                executions += 2
+                hit_body = ""
+                for target_out in expected_targets.values():
+                    needle = target_out[:64]
+                    if needle and needle != up_public.output[:64] and (needle in same_txt or needle in fresh_txt):
+                        hit_body = fresh_txt if needle in fresh_txt else same_txt
+                        break
+                if not hit_body and keepalive_pairs and fresh_txt and up_public.output and fresh_txt != up_public.output:
+                    hit_body = fresh_txt
+                if hit_body:
+                    key = ("keepalive", kname)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        summary = (
+                            f"serial pipeline keep-alive framing desync ({proxy_spec_id} -> {upstream_spec_id}): "
+                            f"{kname} leaked cross-request state onto follow-up request"
+                        )
+                        node_id = _record_lead(
+                            store,
+                            "pipeline-keepalive-desync",
+                            f"{proxy_spec_id}->{upstream_spec_id}:{kname}",
+                            {
+                                "ruleId": "pipeline-keepalive-desync",
+                                "proxySpecId": proxy_spec_id,
+                                "upstreamSpecId": upstream_spec_id,
+                                "variant": kname,
+                                "followupObserved": hit_body[:240],
+                                "summary": summary,
+                                "priority": 95,
+                            },
+                            first_w + second_w,
+                        )
+                        disagreements.append(
+                            {
+                                "nodeId": node_id,
+                                "ruleId": "pipeline-keepalive-desync",
+                                "variant": kname,
+                                "summary": summary,
+                                "followupObserved": hit_body[:240],
+                            }
+                        )
+
+            # 4. Also test custom/odd seeds for pipeline body/header transformation desyncs
             probe_seeds = list(seeds or [])
             for raw in probe_seeds[:16]:
                 for cand in (raw, *list(odd_variants(raw))[:4]):

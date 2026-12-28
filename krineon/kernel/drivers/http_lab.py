@@ -617,11 +617,118 @@ def _obs_signature(reply: HttpReply, phase: str) -> tuple[int, str, dict[str, st
     return reply.status, shape, leaves
 
 
+def _typed_json_leaves(value: Any, path: str = "") -> dict[str, Any]:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            out.update(_typed_json_leaves(v, f"{path}/{k}"))
+        return out
+    if isinstance(value, list):
+        out = {}
+        for idx, v in enumerate(value[:16]):
+            out.update(_typed_json_leaves(v, f"{path}/{idx}"))
+        return out
+    return {path or "/": value}
+
+
 def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
-    """Compare all unique serial permutations of requests against overlapped execution on a disposable http-server."""
-    cfg = _section(plan, "interferenceCheck", "concurrentSteps", "observeSteps")
+    """Compare serial permutations vs overlapped execution, or verify lifecycle-bypass / metamorphic state-drift."""
+    raw_cfg = plan.get("interferenceCheck")
+    if not isinstance(raw_cfg, dict):
+        raise KernelError("interferenceCheck must be a JSON object")
     if not lab:
         raise KernelError("interferenceCheck only runs on a disposable http-server lab target")
+    mode = str(raw_cfg.get("mode") or "serializability")
+    if mode == "lifecycle":
+        cfg = _section(plan, "interferenceCheck", "setupSteps", "revokeStep", "goalStep")
+        setup, revoke_step, goal_step = cfg["setupSteps"], cfg["revokeStep"], cfg["goalStep"]
+        if not isinstance(setup, list) or len(setup) > 10 or not isinstance(revoke_step, dict) or not isinstance(goal_step, dict):
+            raise KernelError("interferenceCheck(lifecycle) requires setupSteps, revokeStep, and goalStep")
+        phase = secrets.token_hex(6)
+        known = {**tokens, "{phase}": phase}
+        jars: dict[str, dict[str, str]] = {}
+        _run_visitor_steps(setup, send, known, jars)
+        base_r = _run_visitor_steps([goal_step], send, known, jars)[0]
+        rev_r = _run_visitor_steps([revoke_step], send, known, jars)[0]
+        after_r = _run_visitor_steps([goal_step], send, known, jars)[0]
+        base_ok = 200 <= base_r.status < 400
+        rev_ok = 200 <= rev_r.status < 400
+        after_ok = 200 <= after_r.status < 400
+        return {
+            "mode": "lifecycle",
+            "serialStable": base_ok and rev_ok,
+            "interferenceObserved": base_ok and rev_ok and after_ok,
+            "baselineStatus": base_r.status,
+            "revokeStatus": rev_r.status,
+            "afterRevokeStatus": after_r.status,
+        }
+    if mode == "drift":
+        cfg = _section(plan, "interferenceCheck", "baselineSteps", "driftedSteps", "observeStep")
+        base_steps, drift_steps, obs_step = cfg["baselineSteps"], cfg["driftedSteps"], cfg["observeStep"]
+        if not isinstance(base_steps, list) or not isinstance(drift_steps, list) or not isinstance(obs_step, dict):
+            raise KernelError("interferenceCheck(drift) requires baselineSteps, driftedSteps, and observeStep")
+        watch = frozenset(
+            cfg.get("watchFields")
+            or (
+                "role",
+                "admin",
+                "is_admin",
+                "isAdmin",
+                "permissions",
+                "scope",
+                "tier",
+                "balance",
+                "credits",
+                "quota",
+                "flags",
+                "mask",
+            )
+        )
+
+        def _run_seq(seq: list[dict[str, Any]]) -> tuple[HttpReply, dict[str, Any]]:
+            phase = secrets.token_hex(6)
+            known = {**tokens, "{phase}": phase}
+            jars: dict[str, dict[str, str]] = {}
+            _run_visitor_steps(seq, send, known, jars)
+            rep = _run_visitor_steps([obs_step], send, known, jars)[0]
+            try:
+                leaves = _typed_json_leaves(json.loads(rep.body))
+            except ValueError:
+                leaves = {}
+            return rep, leaves
+
+        b1_rep, b1 = _run_seq(base_steps)
+        b2_rep, b2 = _run_seq(base_steps)
+        volatile = {k for k in b1.keys() | b2.keys() if b1.get(k) != b2.get(k)}
+        stable = (200 <= b1_rep.status < 400) and (b1_rep.status == b2_rep.status)
+        d_rep, dm = _run_seq(drift_steps)
+        drifts: list[str] = []
+        if stable and 200 <= d_rep.status < 400:
+            for k, v in dm.items():
+                if k in volatile:
+                    continue
+                leaf = k.rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+                if leaf not in watch:
+                    continue
+                bv = b1.get(k)
+                if leaf in {"admin", "is_admin", "isAdmin"} and bv is False and v is True:
+                    drifts.append(f"{k}: False -> True")
+                elif leaf in {"role", "tier"} and isinstance(v, str) and isinstance(bv, str) and v != bv and any(w in v.lower() for w in ("admin", "owner", "super", "pro", "enterprise")):
+                    drifts.append(f"{k}: {bv!r} -> {v!r}")
+                elif leaf in {"balance", "credits", "quota"} and isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
+                    drifts.append(f"{k}: negative value {v}")
+                elif leaf in {"mask", "flags", "permissions"} and isinstance(v, int) and isinstance(bv, int) and not isinstance(v, bool) and (v & ~bv) != 0:
+                    drifts.append(f"{k}: bitmask expanded {bv} -> {v}")
+        return {
+            "mode": "drift",
+            "serialStable": stable,
+            "interferenceObserved": bool(drifts),
+            "drifts": drifts[:10],
+            "baselineStatus": b1_rep.status,
+            "driftedStatus": d_rep.status,
+        }
+
+    cfg = _section(plan, "interferenceCheck", "concurrentSteps", "observeSteps")
     setup = cfg.get("setupSteps") or []
     group = cfg["concurrentSteps"]
     observe = cfg["observeSteps"]

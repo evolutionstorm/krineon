@@ -435,11 +435,32 @@ def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str,
             for m, p, _, _ in routes
             if m == "GET" and _CONSUMER_PATH_RE.search(p) and _route_params(p) <= captured_params
         ][:3]
+        # Auto-populate rivals (DELETE /{id}, /revoke, /cancel, /downgrade, /suspend, /logout) for lifecycle-bypass & race checks
+        step_keys = {(str(s.get("method") or "").upper(), str(s.get("path") or "")) for s in steps}
+        rivals: list[dict[str, Any]] = []
+        seen_rivals: set[tuple[str, str]] = set()
+        for m, p, _, sample in routes:
+            if len(rivals) >= 6:
+                break
+            if (m, p) in seen_rivals or not (_route_params(p) <= captured_params):
+                continue
+            is_item_delete = m == "DELETE" and p.startswith(base)
+            is_revoke_route = m in {"POST", "PUT", "PATCH", "DELETE"} and bool(_REVOKE_RIVAL_RE.search(p)) and (
+                p.startswith(base) or "{" not in p
+            )
+            if (is_item_delete and (m, p) not in step_keys) or is_revoke_route:
+                seen_rivals.add((m, p))
+                rstep: dict[str, Any] = _with_auth({"name": f"rival {m.lower()} {p}", "method": m, "path": p})
+                if m in {"POST", "PUT", "PATCH"}:
+                    rstep["json"] = sample or {}
+                rivals.append(rstep)
         flow_doc: dict[str, Any] = {
             "name": f"auto:{base}",
             "source": items[0][2],
             "steps": steps[:10],
         }
+        if rivals:
+            flow_doc["rivals"] = rivals
         if triggers:
             flow_doc["triggers"] = triggers
         if consumers:
@@ -1362,10 +1383,34 @@ def explore_flow(
         summary = f"non-monotonic lifecycle bypass ({label}): {detail[0]}"
         _finding("lifecycle-bypass", f"lc:{label}", summary, [steps[i] for i in seq], [names[i] for i in seq], 85)
         findings[-1]["differences"] = detail[:10]
+        if len(seq) >= 3:
+            findings[-1].update(
+                oracleId="web-interference",
+                witness={
+                    "interferenceCheck": {
+                        "mode": "lifecycle",
+                        "setupSteps": [_clean_step(idx) for idx in full[:-1]],
+                        "revokeStep": _clean_step(seq[-2]),
+                        "goalStep": _clean_step(goal),
+                    }
+                },
+            )
     for label, seq, drifts in state_drifts:
         summary = f"metamorphic state drift ({label}): {drifts[0]}"
         _finding("metamorphic-state-drift", f"drift:{label}", summary, [steps[i] for i in seq], [names[i] for i in seq], 88)
         findings[-1]["differences"] = drifts[:10]
+        if len(seq) >= 2:
+            findings[-1].update(
+                oracleId="web-interference",
+                witness={
+                    "interferenceCheck": {
+                        "mode": "drift",
+                        "baselineSteps": [_clean_step(idx) for idx in full[:-1]],
+                        "driftedSteps": [_clean_step(idx) for idx in seq[:-1]],
+                        "observeStep": _clean_step(goal),
+                    }
+                },
+            )
     return {
         "stage": "explore-flow",
         "specId": spec_id,

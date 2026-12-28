@@ -148,24 +148,32 @@ def decode_ws_frame(raw: bytes) -> dict[str, Any]:
     """Decode one complete RFC 6455 WebSocket frame."""
     if len(raw) < 2:
         raise WebSocketDiscoveryError("WebSocket frame truncated")
+    fin = bool(raw[0] & 0x80)
+    rsv = (raw[0] >> 4) & 0x07
     opcode = raw[0] & 0x0F
     masked = bool(raw[1] & 0x80)
     length = raw[1] & 0x7F
     idx = 2
     if length == 126:
+        if len(raw) < idx + 2:
+            raise WebSocketDiscoveryError("WebSocket 16-bit length truncated")
         length = int.from_bytes(raw[idx : idx + 2], "big")
         idx += 2
     elif length == 127:
+        if len(raw) < idx + 8:
+            raise WebSocketDiscoveryError("WebSocket 64-bit length truncated")
         length = int.from_bytes(raw[idx : idx + 8], "big")
         idx += 8
     mask_key = b""
     if masked:
+        if len(raw) < idx + 4:
+            raise WebSocketDiscoveryError("WebSocket mask truncated")
         mask_key = raw[idx : idx + 4]
         idx += 4
     body = raw[idx : idx + length]
     if masked:
         body = bytes(b ^ mask_key[i % 4] for i, b in enumerate(body))
-    return {"opcode": opcode, "masked": masked, "payload": body}
+    return {"fin": fin, "rsv": rsv, "opcode": opcode, "masked": masked, "payload": body}
 
 
 def _read_exact(sock: socket.socket, size: int, pending: bytearray) -> bytes:
@@ -460,92 +468,178 @@ def _hpack_literal(name: bytes, value: bytes) -> bytes:
     return b"\x00" + bytes([len(name) & 0x7F]) + name + bytes([len(value) & 0x7F]) + value
 
 
+def _parse_h2_frames(wire: bytes) -> list[tuple[int, int, int, bytes]]:
+    """Decode an HTTP/2 wire buffer (after the 24-byte preface) into ``[(type, flags, stream_id, payload), ...]``."""
+    off = len(H2_CLIENT_PREFACE) if wire.startswith(H2_CLIENT_PREFACE) else 0
+    out: list[tuple[int, int, int, bytes]] = []
+    while off + 9 <= len(wire):
+        f = decode_h2_frame(wire[off:])
+        out.append((f["type"], f["flags"], f["streamId"], f["payload"]))
+        off += 9 + f["length"]
+    return out
+
+
+def _encode_h2_frames(frames: list[tuple[int, int, int, bytes]]) -> bytes:
+    """Serialize structured HTTP/2 frame tuples back onto the wire with client preface."""
+    return H2_CLIENT_PREFACE + b"".join(encode_h2_frame(ft, pl, flags=fl, stream_id=sid) for ft, fl, sid, pl in frames)
+
+
 def _mutate_ws_frames(frames: list[bytes], rng: random.Random, payload: bytes) -> tuple[str, list[bytes]]:
-    """Apply one evolutionary WebSocket framing/compression/masking mutation."""
+    """Compositionally mutate an existing WebSocket frontier frame sequence ``frames``."""
+    cur = list(frames) if frames else [encode_ws_frame(payload, mask=b"\x11\x22\x33\x44")]
     mask = bytes(rng.getrandbits(8) for _ in range(4))
     choice = rng.randrange(7)
     if choice == 0:
-        # Fragment with interleaved control frame (ping/pong) and varied split point
-        split = max(1, rng.randrange(1, max(2, len(payload))))
-        ctrl = rng.choice([b"", b"kr", b"\x00" * 4])
-        return "ws-evo-frag-interleave", encode_ws_fragments(payload, chunk_size=split, mask=mask, interleave_ping=ctrl)
+        # Split an existing data frame from `cur` into two fragments, preserving its opcode/RSV bits!
+        idx = rng.randrange(len(cur))
+        try:
+            dec = decode_ws_frame(cur[idx])
+            pl = dec["payload"]
+            if len(pl) >= 2:
+                mid = rng.randrange(1, len(pl))
+                f1 = encode_ws_frame(pl[:mid], opcode=dec["opcode"], mask=mask if dec["masked"] else None, fin=False, rsv=dec["rsv"])
+                f2 = encode_ws_frame(pl[mid:], opcode=0x0, mask=mask if rng.random() < 0.7 else None, fin=dec["fin"], rsv=0)
+                return "ws-evo-split-parent", [*cur[:idx], f1, f2, *cur[idx + 1 :]]
+        except WebSocketDiscoveryError:
+            pass
     if choice == 1:
-        # RSV1 permessage-deflate valid or truncated compressed frame
-        comp = _raw_deflate(payload)
-        if rng.random() < 0.5 and len(comp) > 2:
-            comp = comp[:-1]
-        return "ws-evo-deflate", [encode_ws_frame(comp, mask=mask, rsv=0x4)]
+        # Interleave a control frame (PING/PONG) inside the existing frame sequence
+        pos = rng.randrange(0, len(cur) + 1)
+        ctrl_op = rng.choice([0x9, 0xA])
+        ctrl_pl = rng.choice([b"kr", b"", b"A" * 130])
+        ctrl = encode_ws_frame(ctrl_pl, opcode=ctrl_op, mask=mask, fin=True)
+        return "ws-evo-interleave-ctrl", [*cur[:pos], ctrl, *cur[pos:]]
     if choice == 2:
-        # Flip FIN/RSV/opcode bits on an existing frame
-        mutated = [bytearray(f) for f in frames if len(f) >= 2]
+        # Compress an existing frame's payload with raw DEFLATE + RSV1 (or truncate deflate tail)
+        idx = rng.randrange(len(cur))
+        try:
+            dec = decode_ws_frame(cur[idx])
+            comp = _raw_deflate(dec["payload"] or payload)
+            if rng.random() < 0.4 and len(comp) > 2:
+                comp = comp[:-1]
+            repl = encode_ws_frame(comp, opcode=dec["opcode"], mask=mask if dec["masked"] else None, fin=dec["fin"], rsv=dec["rsv"] | 0x4)
+            return "ws-evo-deflate-parent", [*cur[:idx], repl, *cur[idx + 1 :]]
+        except WebSocketDiscoveryError:
+            pass
+    if choice == 3:
+        # Flip FIN/RSV/opcode bits on one frame of `cur`
+        mutated = [bytearray(f) for f in cur if len(f) >= 2]
         if mutated:
             pick = mutated[rng.randrange(len(mutated))]
             pick[0] ^= rng.choice([0x80, 0x40, 0x20, 0x10, 0x01, 0x08, 0x09])
             return "ws-evo-header-bitflip", [bytes(f) for f in mutated]
-    if choice == 3:
-        # Non-minimal 16-bit extended payload length encoding (len < 126 encoded with marker 126)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        return "ws-evo-nonminimal-len", [bytes([0x81, 0x80 | 126]) + struct.pack("!H", len(payload)) + mask + masked]
     if choice == 4:
-        # Continuation frame without initial data frame (opcode=0)
-        return "ws-evo-orphan-cont", [encode_ws_frame(payload, opcode=0x0, mask=mask, fin=True)]
+        # Re-encode one frame of `cur` with non-minimal 16-bit extended payload length
+        idx = rng.randrange(len(cur))
+        try:
+            dec = decode_ws_frame(cur[idx])
+            pl = dec["payload"]
+            b0 = (0x80 if dec["fin"] else 0) | ((dec["rsv"] & 0x7) << 4) | (dec["opcode"] & 0xF)
+            masked_pl = bytes(b ^ mask[i % 4] for i, b in enumerate(pl))
+            re_enc = bytes([b0, 0x80 | 126]) + struct.pack("!H", len(pl)) + mask + masked_pl
+            return "ws-evo-nonminimal-len", [*cur[:idx], re_enc, *cur[idx + 1 :]]
+        except WebSocketDiscoveryError:
+            pass
     if choice == 5:
-        # Oversized control frame (RFC 6455 forbids control payloads > 125 bytes)
-        return "ws-evo-oversized-ctrl", [encode_ws_frame(b"A" * 130, opcode=0x9, mask=mask, fin=True)]
-    # Mixed masked + unmasked continuation split
-    mid = max(1, len(payload) // 2)
-    return "ws-evo-mixed-mask", [
-        encode_ws_frame(payload[:mid], opcode=0x1, mask=mask, fin=False),
-        encode_ws_frame(payload[mid:], opcode=0x0, mask=None, fin=True),
-    ]
+        # Toggle client masking on one frame of `cur`
+        idx = rng.randrange(len(cur))
+        try:
+            dec = decode_ws_frame(cur[idx])
+            toggled = encode_ws_frame(dec["payload"], opcode=dec["opcode"], mask=None if dec["masked"] else mask, fin=dec["fin"], rsv=dec["rsv"])
+            return "ws-evo-toggle-mask", [*cur[:idx], toggled, *cur[idx + 1 :]]
+        except WebSocketDiscoveryError:
+            pass
+    # Prepend or rewrite an orphan continuation frame onto `cur`
+    orphan = encode_ws_frame(payload[:4], opcode=0x0, mask=mask, fin=rng.choice([True, False]))
+    return "ws-evo-prepend-cont", [orphan, *cur[:4]]
 
 
 def _mutate_h2_wire(wire: bytes, rng: random.Random, base_hdr: bytes) -> tuple[str, bytes]:
-    """Apply one evolutionary HTTP/2 framing/HPACK/stream-state mutation."""
-    settings = encode_h2_frame(0x4, b"", flags=0, stream_id=0)
+    """Compositionally mutate an existing HTTP/2 frontier frame list parsed from ``wire``."""
+    frames = _parse_h2_frames(wire)
+    if not frames:
+        frames = [(0x4, 0, 0, b""), (0x1, 0x5, 1, base_hdr)]
+    hdr_indices = [i for i, (ft, _, _, _) in enumerate(frames) if ft in {0x1, 0x9}]
     choice = rng.randrange(8)
-    if choice == 0:
-        # Duplicate :path or :authority pseudo-headers via literal HPACK
-        smuggled = base_hdr + _hpack_literal(b":path", rng.choice([b"/admin", b"/../admin", b"/internal"]))
-        return "h2-evo-dup-pseudo", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x1, smuggled, flags=0x5, stream_id=1)
-    if choice == 1:
-        # Split HPACK block across N CONTINUATION frames with injected control/bad flags
-        chunk = rng.choice([2, 3, 5])
-        block = base_hdr + _hpack_literal(b"transfer-encoding", b"chunked")
-        cont = encode_h2_continuation_split(block, stream_id=1, chunk_size=chunk)
-        return "h2-evo-hpack-te-split", H2_CLIENT_PREFACE + settings + cont
-    if choice == 2:
-        # PADDED HEADERS with invalid pad_len >= payload length
-        pad_len = len(base_hdr) + rng.choice([1, 4, 32])
-        padded = bytes([pad_len & 0xFF]) + base_hdr
-        return "h2-evo-overpad", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x1, padded, flags=0x0D, stream_id=1)
-    if choice == 3:
-        # Even client-initiated stream ID (RFC 9113 requires odd stream IDs from clients)
-        sid = rng.choice([2, 4, 0])
-        return "h2-evo-even-stream", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x1, base_hdr, flags=0x5, stream_id=sid)
+
+    if choice == 0 and hdr_indices:
+        # Splice an extra literal HPACK header onto an existing HEADERS/CONTINUATION frame in `frames`!
+        idx = rng.choice(hdr_indices)
+        ft, fl, sid, pl = frames[idx]
+        extra_hdr = rng.choice(
+            [
+                _hpack_literal(b":path", rng.choice([b"/alt", b"/../alt", b"/check"])),
+                _hpack_literal(b"x-custom-dup", b"1"),
+                _hpack_literal(b"content-length", b"0"),
+                _hpack_literal(b"transfer-encoding", b"chunked"),
+            ]
+        )
+        frames[idx] = (ft, fl, sid, pl + extra_hdr)
+        return "h2-evo-splice-hpack", _encode_h2_frames(frames)
+
+    if choice == 1 and hdr_indices:
+        # Split an existing HEADERS/CONTINUATION frame in `frames` into two frames (preserving existing flags/HPACK)!
+        idx = rng.choice(hdr_indices)
+        ft, fl, sid, pl = frames[idx]
+        if len(pl) >= 2:
+            mid = rng.randrange(1, len(pl))
+            first = (ft, fl & ~0x4, sid, pl[:mid])
+            second = (0x9, fl & 0x4, sid, pl[mid:])
+            frames[idx : idx + 1] = [first, second]
+            return "h2-evo-split-cont", _encode_h2_frames(frames)
+
+    if choice == 2 and hdr_indices:
+        # Wrap an existing HEADERS frame with PADDED flag & over-length pad_len (composes with spliced HPACK!)
+        idx = rng.choice(hdr_indices)
+        ft, fl, sid, pl = frames[idx]
+        if ft == 0x1:
+            pad_len = (len(pl) + rng.choice([1, 4, 16])) & 0xFF
+            frames[idx] = (ft, fl | 0x08, sid, bytes([pad_len]) + pl)
+            return "h2-evo-overpad-parent", _encode_h2_frames(frames)
+
+    if choice == 3 and hdr_indices:
+        # Mutate the stream ID of an existing header frame (0, even stream 2/4, or incremented odd stream)
+        idx = rng.choice(hdr_indices)
+        ft, fl, sid, pl = frames[idx]
+        new_sid = rng.choice([0, 2, 4, sid + 2])
+        frames[idx] = (ft, fl, new_sid, pl)
+        return "h2-evo-stream-id", _encode_h2_frames(frames)
+
     if choice == 4:
-        # Interleaved PING / WINDOW_UPDATE between unclosed HEADERS and CONTINUATION (forbidden by RFC 9113)
-        h0 = encode_h2_frame(0x1, base_hdr[:4], flags=0x0, stream_id=1)
-        interloper = encode_h2_frame(0x6, b"\x00" * 8, flags=0x0, stream_id=0)
-        c1 = encode_h2_frame(0x9, base_hdr[4:], flags=0x4, stream_id=1)
-        return "h2-evo-interleaved-cont", H2_CLIENT_PREFACE + settings + h0 + interloper + c1
-    if choice == 5:
-        # Zero-increment WINDOW_UPDATE (protocol error) followed by valid HEADERS
-        wu = encode_h2_frame(0x8, struct.pack(">I", 0), flags=0x0, stream_id=rng.choice([0, 1]))
-        return "h2-evo-zero-window", H2_CLIENT_PREFACE + settings + wu + encode_h2_frame(0x1, base_hdr, flags=0x5, stream_id=1)
-    if choice == 6:
-        # Conflicting Content-Length + DATA body mismatch smuggling
-        hdr_cl = base_hdr + _hpack_literal(b"content-length", b"0")
-        h = encode_h2_frame(0x1, hdr_cl, flags=0x4, stream_id=1)
-        d = encode_h2_frame(0x0, b'{"admin":true}', flags=0x1, stream_id=1)
-        return "h2-evo-cl-data-desync", H2_CLIENT_PREFACE + settings + h + d
-    # Mutate flags or stream bits on an existing frontier wire buffer after the 24-byte preface
+        # Insert an interleaved control frame (PING, WINDOW_UPDATE=0, or PRIORITY) inside `frames`
+        pos = rng.randrange(1, len(frames) + 1)
+        ins = rng.choice(
+            [
+                (0x6, 0x0, 0, b"\x00" * 8),
+                (0x8, 0x0, rng.choice([0, 1]), struct.pack(">I", 0)),
+                (0x2, 0x0, 1, struct.pack(">IB", 1, 16)),
+            ]
+        )
+        frames.insert(pos, ins)
+        return "h2-evo-insert-ctrl", _encode_h2_frames(frames[:12])
+
+    if choice == 5 and hdr_indices:
+        # Toggle END_STREAM / END_HEADERS / PADDED flags on an existing frame in `frames`
+        idx = rng.choice(hdr_indices)
+        ft, fl, sid, pl = frames[idx]
+        frames[idx] = (ft, fl ^ rng.choice([0x1, 0x4, 0x8]), sid, pl)
+        return "h2-evo-toggle-flags", _encode_h2_frames(frames)
+
+    if choice == 6 and hdr_indices:
+        # Append a DATA frame onto the existing header frame's stream (composes with CL header mutations!)
+        idx = rng.choice(hdr_indices)
+        ft, fl, sid, pl = frames[idx]
+        frames[idx] = (ft, fl & ~0x1, sid, pl)
+        frames.append((0x0, 0x1, sid or 1, b'{"probe":1}'))
+        return "h2-evo-append-data", _encode_h2_frames(frames[:12])
+
+    # Fallback raw bitflip on an existing frame payload/header byte after the 24-byte preface
     if len(wire) > 33:
         mut = bytearray(wire)
         pos = rng.randrange(24, len(mut))
         mut[pos] ^= 1 << rng.randrange(8)
         return "h2-evo-bitflip", bytes(mut)
-    return "h2-evo-priority-self", H2_CLIENT_PREFACE + settings + encode_h2_frame(0x2, struct.pack(">IB", 1, 16), flags=0, stream_id=1) + encode_h2_frame(0x1, base_hdr, flags=0x5, stream_id=1)
+    return "h2-evo-frame-copy", _encode_h2_frames(frames)
 
 
 def probe_protocol_differentials(
