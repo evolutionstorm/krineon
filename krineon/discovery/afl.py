@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from krineon.discovery.costly import TIMED_OUT, Replay
 from krineon.discovery.fuzz_build import (
     _SHIM_NAMES,
     CrashSignature,
@@ -154,6 +155,24 @@ def afl_round(
         "corpusAdded": added,
         **({} if stats else {"error": " ".join(re.sub(r"\x1b\[[0-9;?]*\w", "", log).split())[-300:]}),
     }
+
+
+def afl_replay(build: AflBuild, spec: TargetSpec, work_dir: Path) -> Replay:
+    """Run one input in the AFL++ build with a time limit."""
+
+    def _replay(path: Path, seconds: int) -> str:
+        assert build.binary is not None
+        code, log = run_group(
+            _target_command(spec, build.binary, str(path)),
+            cwd=work_dir,
+            env=_afl_env(work_dir),
+            timeout=seconds,
+            log_path=work_dir / "costly.log",
+            stdin=path if spec.ingress.kind == "stdin" else None,
+        )
+        return TIMED_OUT if code is None else log
+
+    return _replay
 
 
 def triage_afl_crash(build: AflBuild, spec: TargetSpec, artifact: Path, work_dir: Path) -> CrashSignature:

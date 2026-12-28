@@ -63,6 +63,7 @@ class HuntLoopTests(unittest.TestCase):
         oracle: OracleId = OracleId.ASAN_FAULT,
         minutes: float = 0.15,
         rounds: int = 1,
+        engine: str = "libfuzzer",  # AFL++ would hide a problem in it (tests/test_hunt_engines.py)
         **kwargs: Any,
     ) -> dict[str, Any]:
         src = self.root / "src"
@@ -85,7 +86,7 @@ class HuntLoopTests(unittest.TestCase):
                 store,
                 self.kernel,
                 ["t"],
-                engine="libfuzzer",  # AFL++ would hide a problem in it (tests/test_hunt_engines.py)
+                engine=engine,
                 oracle_id=oracle,
                 budget_minutes=minutes,
                 max_rounds=rounds,
@@ -193,6 +194,30 @@ class HuntLoopTests(unittest.TestCase):
         report = self.hunt({"app.c": app}, minutes=0.25)
         # Several distinct timeouts prove that fuzzing resumed after the first one.
         self.assertGreaterEqual(report["rounds"][0]["otherArtifacts"].get("timeout", 0), 2, report)
+
+    def test_a_slow_input_becomes_a_lead(self) -> None:
+        app = c_target(bad_header="if (b[0] == 'Z') spin(b); return 0;")
+        app = app.replace("int main(", "static void spin(const unsigned char *b) {\n    for (;;) out += b[1];\n}\nint main(")
+        report = self.hunt({"app.c": app}, minutes=0.2)
+        self.assertEqual([lead["filePath"] for lead in report["leads"]], ["app.c"], report)
+        self.assertIn("takes over 5 seconds in spin", report["leads"][0]["summary"])
+
+    def test_a_memory_heavy_input_becomes_a_lead(self) -> None:
+        hungry = "if (b[0] == 77 && n > 3) { char *volatile p = malloc((size_t) 3 << 30); if (p) { p[n] = 1; out = p[n]; free(p); } } return 0;"
+        report = self.hunt({"app.c": c_target(bad_header=hungry)}, minutes=0.2)
+        self.assertEqual([lead["filePath"] for lead in report["leads"]], ["app.c"], report)
+        self.assertIn("takes 3072 MB of memory at once in main", report["leads"][0]["summary"])
+
+    def test_a_target_that_is_always_slow_gives_no_lead(self) -> None:
+        app = c_target().replace("static unsigned char b[8192];", "static unsigned char b[8192]; for (;;) {}")
+        self.assertEqual(self.hunt({"app.c": app}, minutes=0.1)["leads"], [])
+
+    def test_slow_inputs_that_only_aflpp_found(self) -> None:
+        if not shutil.which("afl-fuzz"):
+            self.skipTest("AFL++ is not installed")
+        app = c_target(bad_header="if (n > 1 && b[0] == 'Z') for (;;) {} return 0;")
+        report = self.hunt({"app.c": app}, minutes=0.3, engine="afl")
+        self.assertTrue([lead for lead in report["leads"] if "takes over 5 seconds" in lead["summary"]], report)
 
     def test_uninstrumentable_build_falls_back_loudly(self) -> None:
         compiler = shutil.which("clang")

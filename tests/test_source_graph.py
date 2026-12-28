@@ -225,6 +225,10 @@ class DiscoveryPrecisionTests(unittest.TestCase):
             "request parts": "function f(req) { requireOwner(req.params.id); deleteNote(req.body.id) }",
             "another check name": "function f(teamA, teamB) { this.enforceOwner(teamA); needsRole(teamA); removeTeam(teamB) }",
             "object call": "function f(user, source, target) { checkAccess(user, source.account); target.account.updateLimit(5) }",
+            "names with the same last word": "function f(alphaTeam, betaTeam) { checkTeamAccess(alphaTeam); deleteTeam(betaTeam) }",
+            "a read": "function f(req) { checkUserAccess(req.session.userId); return getPrivateKey(req.query.userId) }",
+            "a child": "function f(req) { checkWorkspaceAccess(req.params.workspaceId); deleteDocument(req.body.docId) }",
+            "a child that is read": "function f(workspaceId, docId) { requireMember(workspaceId); const doc = getDocument(docId); return doc }",
             "unpacked": "function f(req) { const { teamId } = req.params; const { teamId: other } = req.body; requireRole(teamId); removeTeam(other) }",
         }
         for name in ("enforce_role", "needsMembership", "_is_owner", "_hasAccess", "canEdit", "login_required", "assertTenant"):
@@ -234,6 +238,18 @@ class DiscoveryPrecisionTests(unittest.TestCase):
             "made from it": "function f(req) { const project = load(req.params.id); checkAccess(req.user, project); deleteProject(req.params.id) }",
             "a user check": "function f(req) { requireAuth(req.user); deleteProject(req.params.id) }",
             "both checked": "function f(a, projectA, projectB) { checkAccess(projectA); checkAccess(projectB); moveProject(projectA); deleteProject(projectB) }",
+            "an admin": "function f(req) { requireAdmin(req.session.userId); deleteUser(req.params.userId) }",
+            "a role of the visitor": "function f(req) { checkUserRole(req.session.userId); getUser(req.params.userId) }",
+            "two users": "function f(currentUser, targetUser) { checkAccess(currentUser); updateUser(targetUser) }",
+            "a new one": "function f(parentFolder, newFolder) { checkAccess(parentFolder); createFolder(newFolder) }",
+            "scoped": "function f(req) { checkWorkspaceAccess(req.params.workspaceId); deleteDocument(req.params.workspaceId, req.body.docId) }",
+            "compared": "function f(req) {\n const doc = getDocument(req.body.docId)\n checkWorkspaceAccess(req.params.workspaceId)\n"
+            " if (doc.workspaceId !== req.params.workspaceId) throw 1\n deleteDocument(req.body.docId)\n}",
+            "tied by a call": "function f(req) { checkWorkspaceAccess(req.params.workspaceId); ensureLinked(req.params.workspaceId, req.body.docId); deleteDocument(req.body.docId) }",
+            "checked after the read": "function f(workspaceId, docId) { requireMember(workspaceId); const doc = getDocument(docId); checkDocAccess(doc); return doc }",
+            "a shared word": "function f(authorizationType, registerType) { isAuthorizationTest(authorizationType); setNumberOfVoters(registerType) }",
+            "decompiled names": "function f($this$from_u24lambda_u240, $this$from_u24lambda_u241) { requireAuth($this$from_u24lambda_u240); getNonce($this$from_u24lambda_u241) }",
+            "not from outside": "function f(workspaceId) { requireMember(workspaceId); getTemplate(settings.templateId) }",
             "id of the object": "function f(org, orgId) { checkAccess(org); deleteOrg(orgId) }",
         }
         for expected, cases in ((1, wrong), (0, right)):

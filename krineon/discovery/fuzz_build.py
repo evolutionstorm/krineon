@@ -566,7 +566,7 @@ def classify_crash(log: str) -> CrashSignature:
 def triage_crash(binary: Path, artifact: Path, work_dir: Path) -> CrashSignature:
     """Replay one crash artifact in a fresh fuzzer process and classify it."""
     _, log = run_group(
-        [str(binary), "-close_fd_mask=1", str(artifact)],
+        [str(binary), "-close_fd_mask=1", "-detect_leaks=0", str(artifact)],
         cwd=work_dir,
         env=fuzz_env(work_dir, symbolize=True),
         timeout=20,

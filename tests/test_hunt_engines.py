@@ -199,6 +199,82 @@ class GoTests(EngineCase):
         parse = next(n["payload"] for n in list_nodes(self.store.conn, kind="lead") if n["payload"]["function"] == "Parse")
         self.assertEqual((parse["filePath"], parse["startLine"]), ("shapes.go", 9))
 
+    def go(self, code: str, minutes: float, test: str = "") -> dict[str, Any]:
+        files = {"go_dot_mod": "module shapes\n\ngo 1.22\n", "shapes_dot_go": "package shapes\n" + code}
+        self.target("go", "build", ".", **files, **({"shapes_test_dot_go": test} if test else {}))
+        return run_budgeted_hunt(self.store, self.kernel, ["t"], budget_minutes=minutes, max_rounds=1)
+
+    def test_fuzzing_goes_on_behind_the_first_panic(self) -> None:
+        code = """func Parse(b []byte) byte {
+	if len(b) == 3 {
+		return b[len(b)]
+	}
+	if len(b) > 5 && b[0] == 'G' {
+		return b[len(b)+1]
+	}
+	return 0
+}
+"""
+        own = """package shapes_test
+
+import ("testing"; "shapes")
+
+func FuzzOwn(f *testing.F) { f.Fuzz(func(t *testing.T, b []byte) { shapes.Parse(b) }) }
+"""
+        for test in ("", own):
+            with self.subTest(own=bool(test)):
+                report = self.go(code, 0.25, test)
+                self.assertEqual({(lead["filePath"], lead["startLine"]) for lead in report["leads"]}, {("shapes.go", 4), ("shapes.go", 7)}, report)
+
+    def test_goroutines_that_race(self) -> None:
+        code = """import "sync"
+
+func Sum(b []byte) int {
+	var all sync.WaitGroup
+	var lock sync.Mutex
+	total := 0
+	for _, c := range b {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			LOCK
+			total += int(c)
+			UNLOCK
+		}()
+	}
+	all.Wait()
+	return total
+}
+"""
+        report = self.go(code.replace("UNLOCK", "").replace("LOCK", "_ = &lock"), 0.2)
+        self.assertEqual([(lead["summary"], lead["filePath"], lead["startLine"]) for lead in report["leads"]], [(".: Sum: data race", "shapes.go", 13)], report)
+
+    def test_goroutines_with_a_lock_are_silent(self) -> None:
+        code = """import "sync"
+
+func Sum(b []byte) int {
+	var all sync.WaitGroup
+	var lock sync.Mutex
+	total := 0
+	for _, c := range b {
+		all.Add(1)
+		go func() { defer all.Done(); lock.Lock(); defer lock.Unlock(); total += int(c) }()
+	}
+	all.Wait()
+	return total
+}
+"""
+        report = self.go(code, 0.2)
+        self.assertEqual((report["leads"], report["warnings"]), ([], []), report)
+
+    def test_slow_and_memory_heavy_go_inputs(self) -> None:
+        slow = "func Wait(b []byte) int {\n\tn := 0\n\tfor len(b) > 4 && b[0] != 0 {\n\t\tn++\n\t}\n\treturn n\n}\n"
+        heavy = "var Kept []byte\n\nfunc Table(b []byte) {\n\tif len(b) > 4 {\n\t\tKept = make([]byte, int(b[1])<<24)\n\t}\n}\n"
+        for code, expected in ((slow, ".: Wait: an input takes over 6 seconds"), (heavy, ".: Table: memory-heavy input: ")):
+            with self.subTest(expected):
+                report = self.go(code, 0.2)
+                self.assertEqual([lead["summary"][: len(expected)] for lead in report["leads"]], [expected], report)
+
     def test_only_understood_functions_are_generated(self) -> None:
         self.target("true", go_dot_mod="module shapes\n", shapes_dot_go=GO_CODE)
         self.assertEqual([t.tests for t in prepare_go_targets(self.src)], ["Parse", "Count"])

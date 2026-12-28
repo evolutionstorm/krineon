@@ -618,7 +618,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v1.1 https://github.com/evolutionstorm/krineon.git
+git clone --branch v1.2 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```
@@ -638,10 +638,10 @@ each suggestion and decides.
 | `prepass`, `compose` | Reads manifests, routes, service files and dangerous calls, and links the ones that could feed each other |
 | `variants` | Looks for 15 known root causes, call paths that skip a check, checks of the wrong object, and siblings of a known bug ([guide](references/variant-patterns.md)) |
 | `mine-invariants` | Finds code that skips a check most similar code makes |
-| `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, Go modules with Go's own fuzzer, and Rust crates with `cargo-fuzz`. Other languages only get blind mutation |
+| `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, Go modules with Go's own fuzzer, and Rust crates with `cargo-fuzz`. Slow and memory-heavy inputs become leads too. Other languages only get blind mutation |
 | `harness` | Writes fuzz targets for a C library from its header, for single calls and for call sequences |
-| `differential` | Searches for inputs on which two programs disagree, including odd JSON, numbers and Unicode |
-| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, switches users, and looks for data that leaks to the next user |
+| `differential` | Searches for inputs on which two programs disagree, including odd JSON, numbers and Unicode, and groups them by the field that differs |
+| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, switches users, and looks for data that leaks to the next user or to one at the same moment |
 | `ingest-artifact`, `inventory-interfaces` | Unpacks packages safely and lists the interfaces they describe |
 
 The source commands read text and simple structure, not full program semantics. They miss

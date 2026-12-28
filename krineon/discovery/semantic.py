@@ -31,6 +31,7 @@ from typing import Any
 from krineon.discovery.budgeted_hunt import extract_seed_tokens
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.corpus import load_corpus
+from krineon.discovery.disagreement import differing_parts
 from krineon.discovery.odd_inputs import OddForms
 from krineon.discovery.source_graph import BRACE_SUFFIXES, Function, source_functions
 from krineon.kernel import KernelError, ProofKernel, TargetKind, TargetSpec
@@ -180,6 +181,13 @@ def _observe(binary: Path, spec: TargetSpec, data: bytes, scratch: Path) -> _Out
     return _Outcome(status, " ".join(out[:65536].decode("utf-8", "replace").split()) if status == "accept" else "")
 
 
+_WORD_RE = re.compile(r"[^\W\d]\w*")
+_MAX_FORMS = 5
+_MAX_REPORTED = 20
+# Fields that decide who may do what: a disagreement about one of them is read first.
+_DECIDES_RE = re.compile(r"(?i)role|admin|user|owner|perm|scope|allow|den(?:y|ied)|grant|auth|tenant|group|access|sub\b|aud\b|:yes-no")
+
+
 def _shape(text: str) -> str:
     return re.sub(r"[A-Za-z]+", "a", re.sub(r"\d+", "0", text))[:80]
 
@@ -221,6 +229,10 @@ def run_differential(
     search is guided by differences in behavior and works for any language. Each input in the
     pool is first tried in its odd forms (``odd_inputs``): two equal JSON keys, unusual numbers,
     look-alike letters, path and line-ending variants.
+
+    A disagreement is named after the fields that differ (``disagreement``). One that only combines
+    fields which were already reported on their own is a repeat. Inputs of another form that end in the
+    same disagreement are kept in ``alsoSeen``, since they may have another cause.
     """
     if len(set(spec_ids)) < 2:
         raise KernelError("differential testing needs at least two different targets")
@@ -242,22 +254,23 @@ def run_differential(
         def _outcomes(data: bytes) -> tuple[_Outcome, ...]:
             return tuple(_observe(b, s, data, root) for b, s in zip(binaries, specs))
 
-        def _label(outcomes: tuple[_Outcome, ...]) -> str:
-            """Name of the disagreement, or '' when all targets agree."""
+        def _parts(outcomes: tuple[_Outcome, ...], data: bytes) -> frozenset[str]:
+            """What the targets disagree about, empty when they all agree."""
             statuses = [o.status for o in outcomes]
             if len(set(statuses)) > 1:
-                return "status:" + "/".join(statuses)
-            if compare == "output" and len({o.output for o in outcomes}) > 1:
-                return "output:" + " | ".join(_shape(o.output) for o in outcomes)
-            return ""
+                return frozenset({"status:" + "/".join(statuses)})
+            if compare == "status" or len({o.output for o in outcomes}) == 1:
+                return frozenset()
+            sent = set(_WORD_RE.findall(data.decode("utf-8", "replace")))
+            return frozenset().union(*(differing_parts(outcomes[0].output, o.output, lambda word: word in known or word not in sent) for o in outcomes[1:]))
 
-        def _minimize(data: bytes, label: str) -> bytes:
-            size, budget = max(1, len(data) // 2), 200
-            while size and budget > 0:
+        def _minimize(data: bytes, parts: frozenset[str], budget: int) -> bytes:
+            size = max(1, len(data) // 2)
+            while size and budget > 0 and time.monotonic() < stop:
                 pos = 0
-                while pos < len(data) and budget > 0:
+                while pos < len(data) and budget > 0 and time.monotonic() < stop:
                     shorter, budget = data[:pos] + data[pos + size :], budget - 1
-                    if _label(_outcomes(shorter)) == label:
+                    if _parts(_outcomes(shorter), shorter) == parts:
                         data = shorter
                     else:
                         pos += size
@@ -270,8 +283,9 @@ def run_differential(
         queue = list(dict.fromkeys(corpus))
         inputs = list(queue)
         odd = OddForms(inputs)
-        behaviors: set[tuple[tuple[str, str], ...]] = set()
-        found: dict[str, bytes] = {}
+        known = {word for data in [*queue, *tokens] for word in _WORD_RE.findall(data.decode("utf-8", "replace"))}
+        behaviors: set[tuple[Any, ...]] = set()
+        found: dict[frozenset[str], dict[str, bytes]] = {}  # what differs -> form of the input -> shortest input
         executions = 0
         deadline = time.monotonic() + max(1.0, seconds)
         while time.monotonic() < deadline:
@@ -279,30 +293,48 @@ def run_differential(
             batch += [_mutate(rng, inputs, tokens) for _ in range(32 - len(batch))]
             for data, outcomes in zip(batch, pool.map(_outcomes, batch)):
                 executions += 1
-                behavior = tuple((o.status, _shape(o.output)) for o in outcomes)
+                parts = _parts(outcomes, data)
+                behavior = (parts, *((o.status, _shape(o.output)) for o in outcomes))
                 if behavior not in behaviors and len(behaviors) < 5000:
                     behaviors.add(behavior)
                     inputs.append(data)
-                label = _label(outcomes)
-                if label and (label not in found or len(data) < len(found[label])) and len(found) < 200:
-                    found[label] = data
+                if parts and (parts in found or len(found) < 400):
+                    forms, form = found.setdefault(parts, {}), _shape(data.decode("utf-8", "replace"))
+                    if len(data) < len(forms.get(form, data + b" ")):
+                        forms[form] = data
+                    if len(forms) > _MAX_FORMS:
+                        del forms[max(forms, key=lambda f: (len(forms[f]), f))]
 
-        def _confirm(item: tuple[str, bytes]) -> tuple[str, bytes | None]:
-            label, data = item
-            if any(_label(_outcomes(data)) != label for _ in range(2)):
-                return label, None  # nondeterministic output is not a disagreement
-            return label, _minimize(data, label)
+        def _confirm(item: tuple[frozenset[str], bytes, int]) -> bytes | None:
+            parts, data, budget = item
+            if any(_parts(_outcomes(data), data) != parts for _ in range(2)):
+                return None  # nondeterministic output is not a disagreement
+            return _minimize(data, parts, budget)
 
         disagreements: list[dict[str, Any]] = []
-        shortest = sorted(found.items(), key=lambda kv: (kv[0].startswith("output"), len(kv[1]), kv[0]))[:20]
-        for label, data in pool.map(_confirm, shortest):
-            if data is None:
-                continue
-            shown = {s.spec_id: {"status": o.status, "output": o.output[:200]} for s, o in zip(specs, _outcomes(data))}
-            item: dict[str, Any] = {"class": label, "witnessHex": data[:512].hex(), "bytes": len(data), "outcomes": shown}
-            payload = {**item, "priority": 70, "summary": f"{' and '.join(shown)} disagree ({label[:120]})"}
-            item["nodeId"] = _record_lead(store, "parser-differential", f"{sorted(shown)}:{label}", payload, data)
-            disagreements.append(item)
+        stop = time.monotonic() + max(15.0, seconds)  # shortening the inputs takes no longer than finding them
+        reported: set[str] = set()
+        for wanted in sorted({len(parts) for parts in found}):  # single fields first: they explain the combinations
+            left = [(p, sorted(f.values(), key=len)) for p, f in found.items() if len(p) == wanted and not p <= reported]
+            left = sorted(left, key=lambda item: (len(item[1][0]), sorted(item[0])))[: _MAX_REPORTED - len(disagreements)]
+            tasks = [(parts, data, 200 if n == 0 else 60) for parts, inputs_ in left for n, data in enumerate(inputs_)]
+            results: dict[frozenset[str], list[bytes]] = defaultdict(list)
+            for (parts, _, _), short in zip(tasks, pool.map(_confirm, tasks)):
+                if short is not None:
+                    results[parts].append(short)
+            for parts, inputs_ in results.items():
+                by_form = {_shape(data.decode("utf-8", "replace")): data for data in sorted(inputs_, key=len, reverse=True)}
+                data, *others = sorted(by_form.values(), key=len)
+                reported |= parts
+                label = next(iter(parts)) if parts and next(iter(parts)).startswith("status:") else "output:" + ", ".join(sorted(parts))
+                shown = {s.spec_id: {"status": o.status, "output": o.output[:200]} for s, o in zip(specs, _outcomes(data))}
+                item: dict[str, Any] = {"class": label, "witnessHex": data[:512].hex(), "bytes": len(data), "outcomes": shown}
+                item["alsoSeen"] = [other[:512].hex() for other in others]
+                priority = 85 if _DECIDES_RE.search(label) else 70
+                payload = {**item, "priority": priority, "summary": f"{' and '.join(shown)} disagree ({label[:120]})"}
+                item["nodeId"] = _record_lead(store, "parser-differential", f"{sorted(shown)}:{label}", payload, data)
+                disagreements.append(item)
+        disagreements.sort(key=lambda item: (not item["class"].startswith("status:"), not _DECIDES_RE.search(item["class"]), item["bytes"]))
     return {
         "stage": "differential",
         "targets": [s.spec_id for s in specs],

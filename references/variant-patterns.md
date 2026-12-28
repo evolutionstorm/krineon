@@ -15,7 +15,7 @@ $K variants --source "$RO_SRC" --like src/a.py:42       # functions like a known
   matched (`controlSeen`). It is not hidden: read whether that control covers this case.
 - **Path comparison.** An `unchecked-path` lead is a route into a sensitive function that skips an identity check which another route makes. Large
   frameworks produce many harmless ones, so on those start from a function you care about with `--sink`.
-- **Other object.** A `checked-other-object` lead is a function that checks one object and then changes another of the same kind, such as
+- **Other object.** A `checked-other-object` lead is a function that checks one object and then uses another of the same kind, or checks a parent (`workspaceId`) and then uses a child (`docId`) that nothing ties to it. The second form has a lower priority: the query behind it may still filter by the parent. Example of the first:
   `requireOwner(req.params.id)` before `deleteNote(req.body.id)`.
 - **Siblings.** Run `--like` after every confirmed finding, before you write it up.
 - **Pattern summary.** `signals`, `no-signal` or `not-applicable` for each pattern. `no-signal` means no text matched. It is not a review, and no scan output can close a ledger cell.

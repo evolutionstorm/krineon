@@ -6,7 +6,9 @@ another user and sent together, and then lets a second visitor use the same runn
   - a step that is refused after N uses is sent more than N times at once (a limit that a race beats)
   - two different steps are sent at once. Their joint result must be the result of one order or the
     other, whatever the server does: anything else means that they interfered
-  - the second visitor must not receive what only the first one sent
+  - a read that is sent while another step runs must show the state before or after that step
+  - the next visitor, a stranger and visitors at the same moment must not receive what belongs to another one,
+    also when they ask for it with the ID that the other one was given
 
 Every finding is a lead, never a verdict. Zero imports from legacy ``scripts/``.
 """
@@ -18,18 +20,19 @@ import itertools
 import json
 import re
 import secrets
+import string
 import tempfile
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from krineon.discovery.semantic import _record_lead
 from krineon.kernel import ExecutionRequest, KernelError, ProofKernel, TargetKind
 from krineon.kernel.captures import capture_from_replies, plan_captures, plan_tokens
-from krineon.kernel.drivers.http_lab import HttpReply, build_request, exchange, send_group
+from krineon.kernel.drivers.http_lab import HttpReply, build_request, exchange, quote_path, send_group, substitute
 from krineon.kernel.drivers.server import running_server
 from krineon.store import CampaignStore
 
@@ -38,6 +41,9 @@ _VARIABLE_RE = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{1
 _LIMIT_PROBE = 24  # requests in sequence before a step counts as unlimited
 _EXTRA_RACERS = 8  # requests beyond the limit in a race
 _PAIR_RACES = 5
+_VISITORS = 4  # how many use the server at the same moment
+_READERS = 6  # reads spread over the time that a write takes
+_SECRET_LENGTH = 20  # a random value this long may be meant as the only key to an object
 _MIN_MARKER = 6  # a shorter value turns up by chance
 
 Order = tuple[Any, ...]  # step numbers; a nested tuple is sent at the same moment
@@ -106,6 +112,50 @@ class _Visit:
     replies: list[_Reply]
     captured: set[str]
     phase: str
+    tokens: dict[str, str] = field(default_factory=dict)  # everything it was given, as later steps use it
+    took: list[float] = field(default_factory=list)  # seconds for each reply
+
+
+class _Session:
+    """One visitor: a name that nobody else has, and the cookies and captures of each of its users."""
+
+    def __init__(self) -> None:
+        self.phase = secrets.token_hex(6)
+        self.shared: dict[str, str] = {"{phase}": self.phase}
+        self.own: dict[str, dict[str, str]] = defaultdict(dict)
+        self.cookies: dict[str, dict[str, str]] = defaultdict(dict)
+        self.replies: list[_Reply] = []
+        self.took: list[float] = []
+
+    def request(self, step: dict[str, Any], actor: str) -> dict[str, Any]:
+        return {"step": step, "tokens": {**self.shared, **self.own[actor]}, "cookies": dict(self.cookies[actor])}
+
+    def receive(self, rules: Any, actor: str, reply: HttpReply, seconds: float) -> None:
+        self.replies.append(_signature(reply))
+        self.took.append(seconds)
+        for name, value in reply.headers:
+            if name.lower() == "set-cookie" and "=" in value:
+                key, _, rest = value.partition("=")
+                self.cookies[actor][key.strip()] = rest.split(";", 1)[0]
+        captured = plan_tokens(capture_from_replies(rules, [reply]))
+        self.shared.update(captured)
+        self.own[actor].update(captured)
+
+    def visit(self) -> _Visit:
+        return _Visit(self.replies, {v for k, v in self.shared.items() if k != "{phase}"}, self.phase, dict(self.shared), self.took)
+
+
+def _names_any(value: Any, tokens: Iterable[str]) -> bool:
+    text = json.dumps(value)
+    return any(token in text for token in tokens)
+
+
+def _scramble(value: str) -> str:
+    """Another value of the same form, which nobody was given."""
+    pools = (string.digits, string.ascii_lowercase, string.ascii_uppercase)
+    hexadecimal = re.fullmatch(r"[0-9a-f-]+", value) is not None and re.search("[a-f]", value) is not None
+    out = "".join(secrets.choice("0123456789abcdef" if hexadecimal and c != "-" else next((p for p in pools if c in p), c)) for c in value)
+    return out if out != value else out + "9"
 
 
 def explore_flow(
@@ -118,7 +168,8 @@ def explore_flow(
     The last step is the goal. Captured values are available to later steps as ``{token}``. Steps with
     ``"as": "bob"`` have their own cookies and captures, and every step is then also sent by the other users.
     ``rivals`` are requests outside the normal use, such as a cancellation, that are sent together with its steps.
-    ``{phase}`` is a fresh random name for every visitor. With it and a later GET step that captures a number,
+    ``{phase}`` is a fresh random name for every visitor. Use it in the first step of each user, so that
+    several visitors can be told apart. With it and a later GET step that captures a number,
     a step that races comes with a ``limitCheck`` witness for ``web-limit-bypass``.
     """
     spec = kernel.registry.get(spec_id)
@@ -147,10 +198,16 @@ def explore_flow(
         kernel._materialize_source(spec, src)
         binary = kernel._run_build(spec, src, out)
 
-        def _visits(orders: list[Order], swap: tuple[int, str] | None = None) -> list[_Visit]:
-            """Let one visitor after another send ``orders`` to one server. ``swap`` sends a step as another user."""
+        lent: dict[int, bool] = {}  # step -> True to ask with the first visitor's IDs, False with made-up ones
+
+        def _visits(orders: list[Order], swap: tuple[int, str] | None = None, together: str = "", spread: float = 0.0) -> list[_Visit]:
+            """Let one visitor after another send ``orders`` to one server. ``swap`` sends a step as another user.
+
+            With ``together`` they come at the same moment: "step" keeps them in step, "stagger" one step apart.
+            ``spread`` sends the later requests of a group over that many seconds instead of at once.
+            """
             replayed.extend(orders)
-            nonce = hashlib.sha256(repr((orders, swap)).encode()).hexdigest()[:32]
+            nonce = hashlib.sha256(repr((orders, swap, together)).encode()).hexdigest()[:32]
             request = ExecutionRequest(spec, src, binary, b"{}", nonce)
             with running_server(request) as server:
 
@@ -165,32 +222,40 @@ def explore_flow(
                         raise KernelError(f"server did not start: {server.log().decode('utf-8', 'replace')[-300:]}")
                     time.sleep(0.05)
 
-                def _visit(order: Order) -> _Visit:
-                    phase = secrets.token_hex(6)
-                    shared: dict[str, str] = {"{phase}": phase}
-                    own: dict[str, dict[str, str]] = defaultdict(dict)
-                    cookies: dict[str, dict[str, str]] = defaultdict(dict)
-                    seen: list[_Reply] = []
-                    for item in order:
-                        group = item if isinstance(item, tuple) else (item,)
-                        who = [swap[1] if swap and swap[0] == i else actors[i] for i in group]
-                        ready = [
-                            {"step": steps[i], "tokens": {**shared, **own[actor]}, "cookies": dict(cookies[actor])}
-                            for i, actor in zip(group, who)
-                        ]
-                        replies = send_group(ready, lambda one: _send(one["step"], one["tokens"], one["cookies"]))
-                        for i, actor, reply in zip(group, who, replies):
-                            seen.append(_signature(reply))
-                            for name, value in reply.headers:
-                                if name.lower() == "set-cookie" and "=" in value:
-                                    key, _, rest = value.partition("=")
-                                    cookies[actor][key.strip()] = rest.split(";", 1)[0]
-                            captured = plan_tokens(capture_from_replies(rules[i], [reply]))
-                            shared.update(captured)
-                            own[actor].update(captured)
-                    return _Visit(seen, {v for k, v in shared.items() if k != "{phase}"}, phase)
+                sessions = [_Session() for _ in orders]
 
-                return [_visit(order) for order in orders]
+                def _round(sent: list[tuple[_Session, int]]) -> None:
+                    ready, who = [], []
+                    for session, i in sent:
+                        actor = swap[1] if swap and swap[0] == i else actors[i]
+                        one = session.request(steps[i], actor)
+                        if i in lent:  # its IDs are the first visitor's, its login stays its own
+                            given = {k: v if lent[i] else _scramble(v) for k, v in sessions[0].shared.items()}
+                            asked = {k: v for k, v in one["step"].items() if k not in {"headers", "as", "capture"}}
+                            one = {**one, "step": {**substitute(asked, given), "path": substitute(str(asked.get("path") or "/"), given, encode=quote_path)}}
+                            if headers := steps[i].get("headers"):
+                                one["step"]["headers"] = headers
+                        ready.append({**one, "wait": spread * len(ready) / max(1, len(sent) - 1) if ready else 0.0})
+                        who.append(actor)
+
+                    def _timed(one: dict[str, Any]) -> tuple[HttpReply, float]:
+                        time.sleep(one["wait"])
+                        begun = time.monotonic()
+                        return _send(one["step"], one["tokens"], one["cookies"]), time.monotonic() - begun
+
+                    for (session, i), actor, (reply, seconds) in zip(sent, who, send_group(ready, _timed)):
+                        session.receive(rules[i], actor, reply, seconds)
+
+                if not together:
+                    for session, order in zip(sessions, orders):
+                        for item in order:
+                            _round([(session, i) for i in (item if isinstance(item, tuple) else (item,))])
+                else:
+                    late = 1 if together == "stagger" else 0
+                    for tick in range(max(len(order) + late * n for n, order in enumerate(orders))):
+                        now = [(s, order[tick - late * n]) for n, (s, order) in enumerate(zip(sessions, orders)) if 0 <= tick - late * n < len(order)]
+                        _round(now)
+                return [session.visit() for session in sessions]
 
         def _play(order: Order, swap: tuple[int, str] | None = None) -> list[_Reply]:
             return _visits([order], swap)[0].replies
@@ -277,46 +342,139 @@ def explore_flow(
 
         reads = [i for i in full if not is_write[i]]
         interfering: list[tuple[tuple[int, ...], Order, list[str]]] = []
+        halfway: list[tuple[int, int, Order, list[str]]] = []
+
+        def _dirty_read(w: int, r: int) -> tuple[Order, list[str]] | None:
+            """Read ``r`` over and over while ``w`` runs. Each answer must be the one before it or the one after it."""
+            prefix = (*full[:w], *full[w + 1 : r])
+            orders = ((*prefix, w, r), (*prefix, r, w))
+
+            def _serial() -> list[_Reply]:
+                after, first = pool.map(lambda order: _visits([order])[0], orders)
+                took.append(after.took[len(prefix)])
+                return [after.replies[-1], first.replies[-2]]
+
+            took: list[float] = []
+            runs = [_serial(), _serial()]
+            overlap = (*prefix, (w, *[r] * _READERS))
+            for _ in range(_PAIR_RACES):
+                replies = _visits([overlap], spread=max(took))[0].replies[len(prefix) + 1 :]
+
+                def _odd(unstable: set[tuple[int, str]]) -> list[str]:
+                    for reply in replies:
+                        if reply.status in {0, 429, 503}:
+                            continue  # refused or lost, not a view of the state
+                        found = [_differences([state], [reply], unstable) for run in runs for state in run]
+                        if all(found):
+                            return min(found, key=len)
+                    return []
+
+                if not _odd(set()):
+                    continue
+                runs.append(_serial())
+                pairs_ = [(a, b) for column in zip(*runs) for a, b in itertools.combinations(column, 2)]
+                unstable = {(0, k) for a, b in pairs_ for k in a.values.keys() | b.values.keys() if a.values.get(k) != b.values.get(k)}
+                if all(a.like(b) for a, b in pairs_) and (wrong := _odd(unstable)):
+                    return overlap, wrong
+            return None
+
         extra = range(len(listed), len(steps))
         active = [i for i in full if (i in writes or i == goal) and not steps[i].get("optional")]
         pairs = [(i, rival, full[:i]) for rival in extra for i in active]
         pairs += [(i, j, (*full[:i], *full[i + 1 : j])) for i, j in itertools.combinations([i for i in active if i in writes], 2)]
         # Many copies of one step, where no limit stops them: a counter that loses updates shows it.
         copies = [i for i in active if i in writes and i not in limits and happy[i].ok]
-        wanted = max(1, max_variants // 12)
-        skipped += max(0, len(pairs) + len(copies) - wanted)
-        checks = [((i, j), prefix, max(k for k in (i, j) if k <= goal)) for i, j, prefix in pairs] + [((i,) * _EXTRA_RACERS, full[:i], i) for i in copies]
-        for group, prefix, last in checks[:wanted]:
+        checks: list[tuple[str, tuple[int, ...], Order, int]] = []
+        kinds = [
+            [("order", (i, j), prefix, max(k for k in (i, j) if k <= goal)) for i, j, prefix in pairs],
+            [("order", (i,) * _EXTRA_RACERS, full[:i], i) for i in copies],
+            [
+                ("read", (w, r), (), r)
+                for w in active if w in writes and happy[w].ok
+                for r in reads if r > w and not _names_any(steps[r], [f"{{{rule.name}" for rule in rules[w]])
+            ],
+        ]  # fmt: skip
+        for row in itertools.zip_longest(*kinds):  # every kind gets its share when there are too many
+            checks += [check for check in row if check is not None]
+        wanted = max(1, max_variants // 4)
+        skipped += max(0, len(checks) - wanted)
+        for sort, group, prefix, last in checks[:wanted]:
+            if sort == "read":
+                if hit := _dirty_read(*group):
+                    halfway.append((*group, *hit))
+                continue
             rest = full[last + 1 :] or tuple(k for k in reads if k not in group)
             if rest and (hit := _interference(prefix, group, rest)):
                 interfering.append((group, *hit))
 
-        # A second visitor on the same running server must not receive what only the first one sent.
+        # Nobody may receive what belongs to another visitor of the same running server.
         sends_phase = [i for i in full if "{phase}" in json.dumps({k: v for k, v in steps[i].items() if k != "capture"})]
         separate = bool(sends_phase) and set(first.values()) <= set(sends_phase)
         leaks: list[tuple[int, str, str]] = []
-        leak_check = "a stranger and a second visitor" if separate else "a stranger only: use {phase} in each user's first step"
-        if not sends_phase:
-            leak_check = "not possible: no step sends {phase}, so nothing marks a visitor's data"
-        else:
-            stranger = len(steps)  # the same reads again, sent without a login
-            captured = {f"{{{rule.name}}}" for group in rules for rule in group}
-            open_reads = [i for i in reads if not any(token in json.dumps(steps[i]) for token in captured)]
-            for i in open_reads:
-                hidden = {k: v for k, v in steps[i].items() if k not in {"as", "capture"}}
-                hidden["headers"] = {k: v for k, v in (steps[i].get("headers") or {}).items() if k.lower() not in {"cookie", "authorization"}}
-                steps.append(hidden)
-                actors.append("\0stranger")
-                rules.append(())
-            strangers = tuple(range(stranger, stranger + len(open_reads)))
-            tests: list[tuple[str, Order, list[int]]] = [("a visitor without a login", strangers, open_reads)] if strangers else []
-            if separate:
-                tests.append(("the next visitor", full, list(full)))
-            for (who, order, numbers), (one, two) in zip(tests, pool.map(lambda test: _visits([full, test[1]]), tests)):
-                marks = {one.phase} | {v for v in one.captured - two.captured if len(v) >= _MIN_MARKER}
-                for i, reply in zip(numbers, two.replies):
-                    if mark := next((m for m in sorted(marks) if m in reply.text), None):
-                        leaks.append((i, who, mark))
+        borrowed: list[tuple[int, str, bool]] = []  # read, who asked, and whether its ID is long and random
+        given = [f"{{{rule.name}" for group in rules for rule in group]
+
+        def _extra_step(i: int, *, stranger: bool, ids: bool | None = None) -> int:
+            """The same read once more: without a login, or with IDs that belong to somebody else."""
+            step = {k: v for k, v in steps[i].items() if k not in {"as", "capture"}}
+            if stranger:  # a header may carry the login in any name, when its value was captured
+                kept = {k: v for k, v in (step.get("headers") or {}).items() if k.lower() not in {"cookie", "authorization"}}
+                step["headers"] = {k: v for k, v in kept.items() if not _names_any(v, given)}
+            steps.append(step)
+            actors.append("\0stranger" if stranger else actors[i])
+            rules.append(())
+            if ids is not None:
+                lent[len(steps) - 1] = ids
+            return len(steps) - 1
+
+        def _asks(i: int) -> dict[str, Any]:
+            return {k: v for k, v in steps[i].items() if k not in {"headers", "as", "capture", "name"}}
+
+        open_reads = [i for i in reads if not _names_any(_asks(i), given)]
+        with_ids = [i for i in reads if _names_any(_asks(i), [*given, "{phase}"])]
+        openly = [_extra_step(i, stranger=True) for i in open_reads]
+        tests: list[tuple[str, Order, list[int], list[int]]] = []  # who, what they send, open reads, and where borrowed ones start
+        for who, stranger in (("a visitor without a login", True), ("the next visitor", False)):
+            if not (separate or (stranger and (sends_phase or with_ids))):
+                continue  # nothing would tell one visitor's data from another's
+            asked = [_extra_step(i, stranger=stranger, ids=ids) for i in with_ids for ids in (True, False)]
+            lead_in = openly if stranger else full
+            if lead_in or asked:
+                tests.append((who, (*lead_in, *asked), open_reads if stranger else list(full), with_ids))
+        visits = pool.map(lambda test: _visits([full, test[1], full]), tests)
+        for (who, _, numbers, asked_for), (one, two, three) in zip(tests, visits):
+            personal = {v for v in one.captured - three.captured if v}
+            marks = {v for v in personal if len(v) >= _MIN_MARKER} | ({one.phase} if sends_phase else set())
+            for i, reply in zip(numbers, two.replies):
+                if mark := next((m for m in sorted(marks) if m in reply.text), None):
+                    leaks.append((i, who, mark))
+            tail = two.replies[len(two.replies) - 2 * len(asked_for) :]
+            for n, i in enumerate(asked_for):
+                real, made_up = tail[2 * n], tail[2 * n + 1]
+                used = {one.tokens[token] for token in one.tokens if token in json.dumps(_asks(i))}
+                if not used & (personal | {one.phase}) or not (real.ok and real.like(one.replies[i])):
+                    continue  # refused, or an object that everybody has
+                echoed = {key for key, value in real.values.items() if any(v in value for v in used)}
+                if made_up.like(real) and not made_up.changes(real, echoed):
+                    continue  # the same answer for any ID, so it says nothing about this one
+                borrowed.append((i, who, any(len(v) >= _SECRET_LENGTH for v in used & personal)))
+        if separate:
+            seen_before = {i for i, _, _ in leaks}
+            crowded = [*full, *[i for i in full if i in reads] * 3]
+            for together in ("step", "stagger", "step"):
+                crowd = _visits([tuple(crowded)] * _VISITORS, together=together)
+                for n, visitor in enumerate(crowd):
+                    others_ = [v for m, v in enumerate(crowd) if m != n]
+                    marks = {v.phase for v in others_} | {c for v in others_ for c in v.captured - visitor.captured if len(c) >= _MIN_MARKER}
+                    for i, reply in zip(crowded, visitor.replies):
+                        if i not in seen_before and (mark := next((m for m in sorted(marks) if m in reply.text), None)):
+                            seen_before.add(i)
+                            leaks.append((i, "a visitor at the same moment", mark))
+        parts = ["a stranger"] if any(who.startswith("a visitor") for who, *_ in tests) else []
+        parts += ["a second visitor", f"{_VISITORS} visitors at once"] if separate else []
+        leak_check = ", ".join(parts) or "not possible: no step sends {phase}, so nothing marks a visitor's data"
+        if parts and not separate:
+            leak_check += ". Use {phase} in the first step of each user to compare several visitors"
 
     findings: list[dict[str, Any]] = []
 
@@ -389,10 +547,22 @@ def explore_flow(
         _finding("steps-interfere", f"overlap:{what}", summary, plan, sequence, 80)
         findings[-1]["differences"] = wrong[:10]
     for i, who, mark in leaks:
-        summary = f"{who} receives data of the visitor before them from {names[i]}"
+        whose = "another visitor" if "same moment" in who else "the visitor before them"
+        summary = f"{who} receives data of {whose} from {names[i]}"
         sequence = [*names[: len(listed)], f"{names[i]} by {who}"]
         _finding("visitor-data-leak", f"leak:{names[i]}:{who}", summary, [*steps[: len(listed)], steps[i]], sequence, 85)
         findings[-1]["leakedValue"] = mark
+    for i, who, secret in borrowed:
+        summary = f"{who} can read {names[i]} with the ID that another visitor was given"
+        summary += ", which is long and random: check whether knowing it is meant to be enough" if secret else ""
+        sequence = [*names[: len(listed)], f"{names[i]} by {who}"]
+        _finding("foreign-object-read", f"object:{names[i]}:{who}", summary, [*steps[: len(listed)], steps[i]], sequence, 55 if secret else 85)
+    for w, r, overlap, wrong in halfway:
+        summary = f"{names[r]} during {names[w]} shows a state that is neither the one before nor the one after ({wrong[0]})"
+        plan = [{"parallel": [steps[i] for i in item]} if isinstance(item, tuple) else steps[item] for item in overlap]
+        sequence = [f"{names[w]} + {names[r]}" if isinstance(item, tuple) else names[item] for item in overlap]
+        _finding("dirty-read", f"dirty:{names[w]}:{names[r]}", summary, plan, sequence, 65)
+        findings[-1]["differences"] = wrong[:10]
     for (i, other), replies in as_other.items():
         if replies[i].like(happy[i]) and happy[i].ok and not steps[i].get("optional"):
             summary = f"{other or 'an anonymous user'} can do {names[i]}, a step of {actors[i] or 'an anonymous user'}"

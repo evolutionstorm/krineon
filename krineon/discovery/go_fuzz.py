@@ -6,6 +6,11 @@ can be proved with ``web-dos``, a broken check with the matching web or boundary
 
 A fuzz function is generated for an exported function that takes at least one ``[]byte``,
 ``string`` or ``io.Reader`` and otherwise only plain values. Anything else is skipped.
+
+Go stops at the first failure. Every fuzz function therefore gets a guard in the working copy, which
+lets a panic pass when its place is already known, and fuzzing goes on until the time is used up. The
+guard also reports inputs that take seconds or allocate hundreds of megabytes. A module that starts
+goroutines is fuzzed with the race detector for half of the time.
 Zero imports from legacy ``scripts/``.
 """
 
@@ -37,7 +42,68 @@ _FRAME_RE = re.compile(r"^\s+(\S+\.go):(\d+)", re.MULTILINE)
 _CORPUS_RE = re.compile(r"Failing input written to (testdata/fuzz/\S+)")
 _EXECS_RE = re.compile(r"execs: (\d+)")
 _INTERESTING_RE = re.compile(r"new interesting: \d+ \(total: (\d+)\)")
+_ELAPSED_RE = re.compile(r"fuzz: elapsed: (?:(\d+)m)?(\d+)s")
+_OWN_BODY_RE = re.compile(r"(\.Fuzz\(\s*func\(\s*([A-Za-z]\w*)\s+\*testing\.T\b[^{}]*\)\s*\{)")
+_GOROUTINE_RE = re.compile(r"^\s*go\s+(?:func\b|[\w.]+\()", re.MULTILINE)
+_NO_RACE_RE = re.compile(r"-race requires cgo|C compiler|race is not supported|-race is only supported|exec: \"(?:gcc|clang|cc)\"")
+_RACE = "WARNING: DATA RACE"
 _GENERATED = "krineon_generated_fuzz_test.go"
+_HANG_SECONDS = 6
+_MAX_RUNS = 12  # of one function in one round
+_GUARD = """package %s
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/metrics"
+	"strings"
+	"testing"
+	"time"
+)
+
+type krineonMark struct {
+	at    time.Time
+	bytes uint64
+}
+
+func krineonNow() krineonMark {
+	s := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
+	metrics.Read(s)
+	return krineonMark{time.Now(), s[0].Value.Uint64()}
+}
+
+func krineonGuard(t *testing.T, start krineonMark) {
+	failure := recover()
+	if failure == nil {
+		if t.Failed() || t.Skipped() || os.Getenv("KRINEON_COSTS") == "" {
+			return
+		}
+		now := krineonNow()
+		if spent := now.at.Sub(start.at); spent > time.Second {
+			t.Error(fmt.Sprintf("krineon: slow input: %%.1f seconds", spent.Seconds()))
+		} else if used := (now.bytes - start.bytes) >> 20; used >= 512 {
+			t.Error(fmt.Sprintf("krineon: memory-heavy input: %%d MB", used))
+		}
+		return
+	}
+	calls := make([]uintptr, 64)
+	frames := runtime.CallersFrames(calls[:runtime.Callers(2, calls)])
+	for {
+		frame, more := frames.Next()
+		if strings.HasPrefix(frame.File, os.Getenv("KRINEON_ROOT")+"/") && !strings.HasSuffix(frame.File, "_test.go") {
+			if strings.Contains(os.Getenv("KRINEON_KNOWN"), fmt.Sprintf("|%%s:%%d|", frame.File, frame.Line)) {
+				return
+			}
+			break
+		}
+		if !more {
+			break
+		}
+	}
+	panic(failure)
+}
+"""
 
 
 @dataclass(frozen=True)
@@ -76,7 +142,7 @@ def _generate(name: str, types: list[str]) -> str:
     seed = ", ".join(seeds.get(t, f"{t}(0)") for t in plain)
     params = ", ".join(f"a{i} {t}" for i, t in enumerate(plain))
     args = ", ".join(f"bytes.NewReader(a{i})" if t == "io.Reader" else f"a{i}" for i, t in enumerate(types))
-    return f"func FuzzKrineon{name}(f *testing.F) {{\n\tf.Add({seed})\n\tf.Fuzz(func(t *testing.T, {params}) {{ {name}({args}) }})\n}}\n"
+    return f"func FuzzKrineon{name}(f *testing.F) {{\n\tf.Add({seed})\n\tf.Fuzz(func(t *testing.T, {params}) {{ defer krineonGuard(t, krineonNow()); {name}({args}) }})\n}}\n"
 
 
 def prepare_go_targets(root: Path) -> list[GoTarget]:
@@ -95,30 +161,43 @@ def prepare_go_targets(root: Path) -> list[GoTarget]:
         package = folder.relative_to(root).as_posix()
         existing = [name for path, text in texts.items() if path.name.endswith("_test.go") for name in _FUZZ_RE.findall(text)]
         found += [GoTarget(package, name, "") for name in existing]
+        guarded: set[str] = set()
+        for path, text in texts.items():
+            if path.name.endswith("_test.go") and (package_name := _PACKAGE_RE.search(text)):
+                changed = _OWN_BODY_RE.sub(r"\1 defer krineonGuard(\2, krineonNow());", text)
+                if changed != text:
+                    path.write_text(changed, encoding="utf-8")
+                    guarded.add(package_name[1])
         sources = [t for p, t in texts.items() if not p.name.endswith("_test.go") and not is_cleanroom_excluded(p.relative_to(root))]
         names = {m[1] for t in sources if (m := _PACKAGE_RE.search(t))}
-        if len(names) != 1:
-            continue
         bodies: list[str] = []
-        for name, raw in (match for text in sources for match in _FUNC_RE.findall(text)):
+        for name, raw in (match for text in sources for match in _FUNC_RE.findall(text)) if len(names) == 1 else ():
             types = _parameters(raw)
             if types and not _SKIP_RE.search(name):
                 bodies.append(_generate(name, types))
                 generated.append(GoTarget(package, f"FuzzKrineon{name}", name))
         if bodies:
             imports = '"testing"' if not any("bytes.NewReader" in b for b in bodies) else '"bytes"\n\t"testing"'
+            guarded |= names
             text = f"package {names.pop()}\n\nimport (\n\t{imports}\n)\n\n" + "\n".join(bodies)
             (folder / _GENERATED).write_text(text, encoding="utf-8")
+        for name in guarded:
+            (folder / f"krineon_{name}_guard_test.go").write_text(_GUARD % name, encoding="utf-8")
     return found + generated
 
 
 def _classify(log: str, root: Path) -> tuple[str, str, int]:
     """``(message, file, line)`` of the first failure, preferring a frame in the module's own code."""
-    failure = _FAILURE_RE.search(log)
-    if failure is None:
+    if _RACE in log:
+        message, report = "data race", log[log.index(_RACE) :].split("Goroutine ")[0]
+    elif failure := _FAILURE_RE.search(log):
+        message, report = " ".join(failure[1].split())[:300], log[failure.end() :]
+        message = re.sub(r"^\S+_test\.go:\d+: (?=krineon: )", "", message)
+        if "test timed out" in message:  # only the goroutine that is still busy says where
+            report = report[max(0, report.find("[running]:"), report.find("[runnable]:")) :] if message else report
+    else:
         return "", "", 0
-    message = " ".join(failure[1].split())[:300]
-    for path, line in _FRAME_RE.findall(log[failure.end() :]):
+    for path, line in _FRAME_RE.findall(report):
         name = Path(path)
         if name.is_absolute() and root in name.parents and not path.endswith("_test.go"):
             return message, name.relative_to(root).as_posix(), int(line)
@@ -138,7 +217,14 @@ class GoHunt:
         out = work_dir / "go-out"
         out.mkdir()
         self.env = {"GOFLAGS": "-buildvcs=false", **kernel._build_env(spec, self.root, out), "GOTOOLCHAIN": "local"}
+        self.env["KRINEON_ROOT"] = str(self.root)
         self.targets = prepare_go_targets(self.root)
+        sources = (p for p in self.root.rglob("*.go") if not p.name.endswith("_test.go") and "vendor" not in p.parts)
+        self.concurrent = any(_GOROUTINE_RE.search(p.read_text(encoding="utf-8", errors="replace")) for p in sources)
+        self.known: dict[str, set[str]] = {}  # function -> places where it panics
+        self.no_costs: set[str] = set()
+        self.no_race: set[str] = set()
+        self.notes: list[str] = []
         self.broken: dict[str, str] = {}
         self._next = 0
 
@@ -151,46 +237,106 @@ class GoHunt:
         self._next += len(batch)
         for target in batch:
             share = max(1, seconds // len(batch))
-            command = ["go", "test", "-run=^$", f"-fuzz=^{target.function}$", f"-fuzztime={share}s", f"-parallel={max(1, workers)}"]
-            _, log = run_group(
-                [*command, f"./{target.package}"],
-                cwd=self.root,
-                env=self.env,
-                timeout=share + 180,
-                log_path=self.work_dir / "go-fuzz.log",
-            )
             key = f"{target.package}:{target.function}"
+            entry["functions"].append(key)
+            if self.concurrent and share >= 4 and key not in self.no_race:
+                share -= self._fuzz(target, key, share // 2, workers, entry, race=True)
+            if key not in self.broken:
+                self._fuzz(target, key, max(1, share), workers, entry, race=False)
+        if self.notes:
+            entry["notes"] = list(self.notes)
+        return entry
+
+    def _go_test(self, target: GoTarget, key: str, options: list[str], *, race: bool, timeout: float) -> str:
+        env = {**self.env, "KRINEON_KNOWN": f"|{'|'.join(sorted(self.known.get(key, ())))}|"}
+        env["KRINEON_COSTS"] = "" if key in self.no_costs or race else "1"  # the race detector is slow itself
+        command = ["go", "test", *(["-race"] if race else []), *options, f"./{target.package}"]
+        if race:
+            env["CGO_ENABLED"] = "1"
+        return run_group(command, cwd=self.root, env=env, timeout=timeout, log_path=self.work_dir / "go-fuzz.log")[1]
+
+    def _fuzz(self, target: GoTarget, key: str, seconds: int, workers: int, entry: dict[str, Any], *, race: bool) -> int:
+        """Fuzz one function until the time is used up, past the failures that can be passed. Return the seconds used."""
+        left = seconds
+        for _ in range(_MAX_RUNS):
+            options = ["-run=^$", f"-fuzz=^{target.function}$", f"-fuzztime={left}s", "-fuzzminimizetime=3s", f"-parallel={max(1, workers)}"]
+            log = self._go_test(target, key, options, race=race, timeout=left + 180)
+            if race and _NO_RACE_RE.search(log):
+                self.no_race.update(f"{t.package}:{t.function}" for t in self.targets)
+                self.notes.append("the module starts goroutines, but Go's race detector needs a C compiler, so races were not looked for")
+                return 0
             executions = max(map(int, _EXECS_RE.findall(log)), default=0)
             entry["executions"] += executions
             entry["maxCov"] = max([entry["maxCov"], *map(int, _INTERESTING_RE.findall(log))])
-            entry["functions"].append(key)
-            message, file_path, line = _classify(log, self.root)
+            left -= max([1, *(int(m or 0) * 60 + int(s) for m, s in _ELAPSED_RE.findall(log))])
             written = _CORPUS_RE.search(log)
-            if message and (written or executions):
-                entry["leads"].append(self._lead(target, message, file_path, line, written[1] if written else "", log))
-                self.broken[key] = message  # Go stops at the first failure, so the next round looks elsewhere
-            elif not executions:
-                self.broken[key] = " ".join(log.split())[-300:]
-        return entry
+            message, file_path, line = _classify(log, self.root)
+            if not (written or (message and executions)):
+                if not executions:
+                    self.broken[key] = message or " ".join(log.split())[-300:]
+                break
+            goes_on = self._failure(target, key, log, written[1] if written else "", entry, race=race)
+            if not goes_on or left < 1:
+                break
+        return seconds - max(0, left)
 
-    def _lead(self, target: GoTarget, message: str, file_path: str, line: int, corpus: str, log: str) -> dict[str, Any]:
+    def _failure(self, target: GoTarget, key: str, log: str, corpus: str, entry: dict[str, Any], *, race: bool) -> bool:
+        """Record what went wrong. False when the function would only fail in the same way again."""
         artifact = self.root / target.package / corpus
         raw = artifact.read_bytes() if corpus and artifact.is_file() else log.encode("utf-8")
+        message, file_path, line = _classify(log, self.root)
+        special = "race detected" in log or "krineon: " in message or "hung or terminated" in log or not message
+        if corpus and special:  # run this input alone: the report of a worker process is not passed on
+            case = f"-run=^{target.function}$/^{re.escape(Path(corpus).name)}$"
+            count = "-count=5" if race else "-count=1"
+            again = self._go_test(target, key, [case, count, f"-timeout={_HANG_SECONDS}s"], race=race, timeout=90)
+            if "krineon: " in message and not re.search(r"krineon: |test timed out", again):
+                artifact.unlink(missing_ok=True)
+                return True  # it was only slow because the machine was busy
+            replayed = _classify(again, self.root)
+            message, file_path, line = replayed if replayed[0] else (message, file_path, line)
+        artifact.unlink(missing_ok=True) if corpus else None  # Go would start the next run with it, and fail
+        message = message or "the fuzzing process ended without a report"
+        lead = self._lead(target, message, file_path, line, raw)
+        entry["leads"].append(lead)
+        if message.startswith("data race"):
+            self.no_race.add(key)
+            return False
+        if message.startswith("krineon: "):
+            self.no_costs.add(key)
+            return True
+        place = f"{self.root / file_path}:{line}"
+        if message.startswith("panic: ") and "test timed out" not in message and file_path and place not in self.known.setdefault(key, set()):
+            self.known[key].add(place)
+            return True
+        self.broken[key] = message
+        return False
+
+    def _lead(self, target: GoTarget, message: str, file_path: str, line: int, raw: bytes) -> dict[str, Any]:
         what = target.tests or target.function
-        fingerprint = re.sub(r"\b(?:0x[0-9a-f]+|\d+)\b", "N", message)
+        slow = "slow input" in message or "test timed out" in message
+        costly = slow or "memory-heavy input" in message
+        race = message == "data race"
+        if "test timed out" in message:
+            message = f"an input takes over {_HANG_SECONDS} seconds"
+        fingerprint = re.sub(r"\b(?:0x[0-9a-f]+|\d+(?:\.\d+)?)\b", "N", message) + ("" if file_path else f":{target.package}:{what}")
         node_id = f"LEAD-GO-{hashlib.sha256(f'{file_path}:{line}:{fingerprint}'.encode()).hexdigest()[:16]}"
         payload = {
             "stage": "hunt",
-            "ruleId": "go-fuzz-failure",
+            "ruleId": "go-fuzz-race" if race else "fuzz-slow-input" if slow else "fuzz-memory-heavy-input" if costly else "go-fuzz-failure",
             "oracleId": "semantic-review",
             "specId": self.spec.spec_id,
-            "title": f"{what} fails on fuzzed input",
-            "summary": f"{target.package}: {what}: {message}",
+            "title": f"{what} may be open to denial of service" if costly else f"{what} fails on fuzzed input",
+            "summary": f"{target.package}: {what}: {message.removeprefix('krineon: ')}",
             "filePath": file_path or None,
             "startLine": line or None,
             "function": what,
-            "priority": 70,
-            "nextStep": "show who can send this input, then prove the effect: web-dos if it ends a server",
+            "priority": 65 if costly else 75 if race else 70,
+            "nextStep": "check what the value decides, such as a balance or a permission, and race two requests on it with web-race"
+            if race
+            else "check that the size limit in front of it lets this input through, then prove the effect on a server with web-dos"
+            if costly
+            else "show who can send this input, then prove the effect: web-dos if it ends a server",
         }
         blob = self.store.put_blob(raw)
         self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)

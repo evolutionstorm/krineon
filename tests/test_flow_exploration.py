@@ -22,7 +22,7 @@ import contextlib, json, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SAFE = sys.argv[1] == "safe"
 guard = threading.Lock()
-money, hits, orders, last = {}, {}, {}, {}
+money, hits, orders, last, purse, docs = {}, {}, {}, {}, {}, []
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def out(self, status, **body):
@@ -52,6 +52,20 @@ class H(BaseHTTPRequestHandler):
                 if orders.get(key + "/sent"): return self.out(409)
                 time.sleep(0.05); orders[key] = "cancelled"; return self.out(200, ok=True)
             if kind == "order": return self.out(200, state=orders.get(key, "open"), sent=bool(orders.get(key + "/sent")))
+            if kind == "new":
+                docs.append(user); return self.out(200, doc=len(docs))
+            if kind == "doc":
+                owner = docs[int(key) - 1] if key.isdigit() and 0 < int(key) <= len(docs) else None
+                if not owner: return self.out(404)
+                return self.out(200, text="note of " + owner) if user == owner or not SAFE else self.out(403)
+            if kind == "page": return self.out(200, page=key, text="for everybody")
+            if kind == "whoami":  # the name waits in a place that all requests share
+                here = {} if SAFE else last
+                here["now"] = user; time.sleep(0.02)
+                return self.out(200, name=here["now"])
+            if kind == "move":
+                time.sleep(0.03); purse[key] = (70, 0); time.sleep(0.15); purse[key] = (70, 30); return self.out(200, ok=True)
+            if kind == "purse": return self.out(200, a=purse.get(key, (100, 0))[0], b=purse.get(key, (100, 0))[1])
             if kind == "me":
                 if user: last["name"] = user
                 return self.out(200, name=user if SAFE else last.get("name", ""))
@@ -124,9 +138,32 @@ class FlowExplorationTests(unittest.TestCase):
         self.assertIn("a visitor without a login receives data of the visitor before them from me", found["visitor-data-leak"]["summary"], report)
         report, found = self.explore("safe", *flow)
         self.assertNotIn("visitor-data-leak", found)
-        self.assertEqual(report["leakCheck"], "a stranger and a second visitor")
+        self.assertEqual(report["leakCheck"], "a stranger, a second visitor, 4 visitors at once")
         report, _ = self.explore("safe", post("in", "/in/alice"), flow[1])
         self.assertIn("not possible", report["leakCheck"])
+
+    def test_an_object_of_the_visitor_before(self) -> None:
+        new = post("new", "/new", capture={"doc": r'"doc": (\d+)'})
+        flow = (post("in", "/in/{phase}"), new, {"name": "read", "path": "/doc/{doc}"})
+        report, found = self.explore("weak", *flow)
+        summaries = [f["summary"] for f in report["findings"] if f["ruleId"] == "foreign-object-read"]
+        self.assertEqual(len(summaries), 2, report)
+        self.assertIn("a visitor without a login can read read with the ID that another visitor was given", summaries)
+        self.assertNotIn("foreign-object-read", self.explore("safe", *flow)[1])
+        # A page that answers the same for every ID belongs to nobody.
+        self.assertNotIn("foreign-object-read", self.explore("weak", *flow[:2], {"name": "page", "path": "/page/{doc}"})[1])
+
+    def test_visitors_at_the_same_moment(self) -> None:
+        flow = (post("in", "/in/{phase}"), {"name": "whoami", "path": "/whoami"})
+        report, found = self.explore("weak", *flow)
+        self.assertIn("a visitor at the same moment receives data of another visitor from whoami", found["visitor-data-leak"]["summary"], report)
+        self.assertNotIn("visitor-data-leak", self.explore("safe", *flow)[1])
+
+    def test_a_read_in_the_middle_of_a_write(self) -> None:
+        flow = (post("move", "/move/{phase}"), {"name": "purse", "path": "/purse/{phase}"})
+        report, found = self.explore("weak", *flow)
+        self.assertIn("purse during move shows a state that is neither", found["dirty-read"]["summary"], report)
+        self.assertNotIn("dirty-read", self.explore("safe", *flow)[1])
 
     def test_malformed_flows_are_refused(self) -> None:
         step = {"path": "/"}

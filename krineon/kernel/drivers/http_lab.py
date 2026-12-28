@@ -143,7 +143,7 @@ def send_group(group: list[dict[str, Any]], send: Callable[[dict[str, Any]], _T]
         return list(pool.map(_released, group))
 
 
-def _quote(value: str) -> str:
+def quote_path(value: str) -> str:
     return urllib.parse.quote(value, safe="", errors="surrogateescape")
 
 
@@ -160,7 +160,7 @@ def build_request(
     if "parallel" in step:
         raise KernelError("parallel groups are only allowed in steps and actorSteps")
     method = str(step.get("method") or "GET").upper()
-    path = substitute(str(step.get("path") or "/"), tokens, encode=_quote)
+    path = substitute(str(step.get("path") or "/"), tokens, encode=quote_path)
     if not method.isalpha() or not path.startswith("/") or re.search(r"[\s\x00-\x1f]", path):
         raise KernelError(f"invalid http step request line: {method} {path!r}")
     headers = {"Host": host, "Connection": "close", "Accept-Encoding": "identity"}
@@ -326,7 +326,7 @@ def _xss_check(plan: dict[str, Any], send: Send, render: Callable[[str, str], st
     tokens = {"{xssPayload}": f"document.documentElement.dataset.krineon={left}*{right}"}
     for step in cfg.get("storeSteps") or []:
         send({**step, "__tokens__": tokens}, actor)
-    path = substitute(str(cfg["visitPath"]), tokens, encode=_quote)
+    path = substitute(str(cfg["visitPath"]), tokens, encode=quote_path)
     mark = _XSS_MARK_RE.search(render(path, victim))
     return {"executed": bool(mark) and int(mark.group(1)) == left * right, "victimPrincipal": victim}
 

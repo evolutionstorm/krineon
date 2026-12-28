@@ -21,6 +21,7 @@ import subprocess
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -751,6 +752,12 @@ _SIDES = frozenset(
     "a b from to source target src dst dest destination origin old other another first second left right parent child current".split()
 )
 _ACTS_RE = re.compile(_SENSITIVE_RE.pattern.replace("|download|load|fetch|read|get", "|move|download"), re.IGNORECASE)
+_READS_RE = re.compile(r"^_*(?:do|handle)?_?(?:get|load|read|fetch|find|lookup|query|select|retrieve|list|view|show)(?=[A-Z_])", re.IGNORECASE)
+# Who acts, rather than what is acted on. A check of the visitor says nothing about which object is allowed.
+_WHO = frozenset("user users me self session auth token admin actor viewer principal caller identity login credentials role permission".split())
+_ROLE_WORDS = frozenset("admin auth authenticated login logged role roles permission permissions authenticate authorized".split())
+_NEW_WORDS = frozenset("new next updated default created".split())
+_COMPARES_RE = re.compile(r"[!=]==?|\b(?:equals?|includes|contains|belongs\w*|in)\b")
 
 
 def _object_words(path: str) -> tuple[frozenset[str], frozenset[str]]:
@@ -775,46 +782,138 @@ def _origins(fn: Function, path: str) -> set[str]:
     return seen
 
 
-def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int = 25) -> dict[str, Any]:
-    """Report functions that check one object and then act on another one of the same kind."""
-    leads: list[dict[str, Any]] = []
-    for fn in (fn for file in files for fn in file.functions):
-        checked: list[tuple[str, str, set[str]]] = []  # check, object, what the object was made from
-        for (name, line, _), uses in zip(fn.calls, fn.uses):
+@dataclass(frozen=True)
+class _Checked:
+    at: int  # position among the calls of the function
+    check: str
+    path: str
+    made: frozenset[str]  # the object and what it was made from
+    shown: str  # the object as it came into the function
+
+
+class _ObjectUse:
+    """The objects that one function checks, and what it does with others."""
+
+    def __init__(self, file: _File, fn: Function) -> None:
+        self.file, self.fn = file, fn
+        self.checked: list[_Checked] = []
+        for at, ((name, _, _), uses) in enumerate(zip(fn.calls, fn.uses)):
             if _is_check(name):
-                checked += [(name, path, _origins(fn, path)) for path in sorted(uses)]
-                continue
-            if not checked or not _ACTS_RE.match(name):
+                for path in sorted(uses):
+                    made = frozenset(_origins(fn, path))
+                    self.checked.append(_Checked(at, name, path, made, self.shown(made, "")))
+
+    def shown(self, origins: Iterable[str], default: str) -> str:
+        return min((o for o in origins if o not in self.fn.derived), default=default)
+
+    @cached_property
+    def text(self) -> str:
+        return "\n".join(self.file.lines[max(0, self.fn.line - 1) : self.fn.end])
+
+    def comes_in(self, path: str) -> bool:
+        """The caller or the visitor chose it: a part of a request, or a parameter."""
+        if "." in path:
+            return bool({w.lower() for w in _WORD_RE.findall(path.rpartition(".")[0])} & _REQUEST_PARTS)
+        return re.search(rf"\b{re.escape(path)}\b", re.split(r"\{\s*$|=>|:\s*$", self.text, maxsplit=1, flags=re.MULTILINE)[0]) is not None
+
+    def other_of_same_kind(self, act: str, shown: str, checked: list[_Checked]) -> _Checked | None:
+        """A checked object of the same kind as ``shown`` when every such object is clearly another one."""
+        kind, which = _object_words(shown)
+        rivals = []
+        for one in checked:
+            other_kind, other = _object_words(one.shown)
+            origin = {w.lower() for w in _WORD_RE.findall(one.shown)}
+            if kind and kind <= other_kind and kind & _WHO and origin & {"session", "current"}:
+                # checkUserAccess(session.userId) is about that user. requireAdmin(session.userId) is about everybody.
+                about = {w.lower() for w in _WORD_RE.findall(one.check)}
+                rivals.append((one, "session" in origin and bool(about & kind) and not about & _ROLE_WORDS and bool(which)))
+            elif kind and kind == other_kind:
+                rivals.append((one, bool(which and other and which != other)))
+            elif self._siblings(shown, one.shown, f"{one.check} {act}"):
+                rivals.append((one, True))
+        return rivals[-1][0] if rivals and all(differs for _, differs in rivals) else None
+
+    def _siblings(self, one: str, two: str, calls: str) -> bool:
+        """Two parameters such as alphaTeam and betaTeam, when the check or the action is about a team."""
+        names = [[w.lower() for w in _WORD_RE.findall(name)] for name in (one, two)]
+        names = [words[:-1] if words and words[-1] in _ID_WORDS else words for words in names]
+        if "." in one + two or min(map(len, names)) < 2 or names[0][-1] != names[1][-1] or names[0] == names[1]:
+            return False
+        if names[0][-1] not in {w.lower() for w in _WORD_RE.findall(calls)}:
+            return False
+        return not {names[0][-1]} & _WHO and not set(names[0] + names[1]) & _NEW_WORDS and self.comes_in(one) and self.comes_in(two)
+
+    def parent_of(self, at: int, path: str, shown: str, checked: list[_Checked]) -> _Checked | None:
+        """The checked object when ``shown`` names something of another kind that nothing ties to it."""
+        kind, _ = _object_words(shown)
+        if not kind or not self._is_id(shown) or not self.comes_in(shown):
+            return None
+        parents = []
+        for one in checked:
+            parent, _ = _object_words(one.shown)
+            if parent and not parent & (_WHO | kind) and self._is_id(one.shown) and self.comes_in(one.shown):
+                parents.append((one, parent))
+        if not parents or len(parents) != len([c for c in checked if not _object_words(c.shown)[0] & _WHO and _object_words(c.shown)[0]]):
+            return None  # something else was checked as well, which may be what allows this
+        origins = _origins(self.fn, path)
+        for one, parent in parents:
+            for (_, _, _), uses in zip(self.fn.calls, self.fn.uses):
+                made = [_origins(self.fn, use) for use in uses]
+                if any(one.made & m for m in made) and any(path in m or shown in m or (origins - {path.split(".")[0]}) & m for m in made):
+                    return None  # one call gets both, so it can tell whether they belong together
+            words = "|".join(map(re.escape, parent))
+            owned = re.compile(rf"(\w+)\s*[?!]?(?:\.|\[['\"])\s*_?(?:{words})", re.IGNORECASE)
+            for line in self.text.splitlines():
+                if _COMPARES_RE.search(line) and any(m[1].lower() not in _REQUEST_PARTS for m in owned.finditer(line)):
+                    return None  # doc.workspaceId !== workspaceId
+        named = {w.lower() for w in _WORD_RE.findall(" ".join(self.fn.labels[at].split(".")))}
+        return parents[-1][0] if not named & set().union(*(parent for _, parent in parents)) else None
+
+    @staticmethod
+    def _is_id(path: str) -> bool:
+        words = [w.lower() for w in _WORD_RE.findall(path)]
+        return bool(words) and words[-1] in _ID_WORDS - {"name", "number", "ref"}
+
+
+def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int = 25) -> dict[str, Any]:
+    """Report functions that check one object and then use another one that the check does not cover."""
+    leads: list[dict[str, Any]] = []
+    for file, fn in ((file, fn) for file in files for fn in file.functions if any(fn.uses)):
+        objects = _ObjectUse(file, fn)
+        for at, ((name, line, _), uses) in enumerate(zip(fn.calls, fn.uses)):
+            earlier = [one for one in objects.checked if one.at < at]
+            reads = _READS_RE.match(name) is not None
+            if not earlier or _is_check(name) or not (reads or _ACTS_RE.match(name)):
                 continue
             for path in sorted(uses):
+                if "$this$" in path or "_u24" in path:
+                    continue  # a decompiler made this name up
                 origins = _origins(fn, path)
-                if any(path in made or one in origins for _, one, made in checked):
+                # What was read may still be checked afterwards, before it is given to anybody.
+                if any(path in one.made or one.path in origins for one in (objects.checked if reads else earlier)):
                     continue  # the check covers this object, or one that it was made from
-                shown = min((o for o in origins if o not in fn.derived), default=path)  # as it came in
-                kind, which = _object_words(shown)
-                rivals = []
-                for check, _, made in checked:
-                    seen = min((o for o in made if o not in fn.derived), default="")
-                    other_kind, other = _object_words(seen)
-                    if kind and kind == other_kind:
-                        rivals.append((check, seen, bool(which and other and which != other)))
-                if rivals and all(differs for _, _, differs in rivals):
-                    check, seen, _ = rivals[-1]
-                    leads.append(
-                        {
-                            "filePath": fn.file,
-                            "startLine": line,
-                            "function": fn.name,
-                            "sink": name,
-                            "rule": check,
-                            "checked": seen,
-                            "used": shown,
-                            "summary": f"{fn.name} calls {check}() for {seen}, then {name}() for {shown}",
-                            "priority": 80,
-                        }
-                    )
-                    break
-    leads.sort(key=lambda item: (item["filePath"], item["startLine"]))
+                shown = objects.shown(origins, path)
+                other, parent = objects.other_of_same_kind(name, shown, earlier), False
+                if other is None:
+                    other, parent = objects.parent_of(at, path, shown, earlier), True
+                if other is None:
+                    continue
+                leads.append(
+                    {
+                        "filePath": fn.file,
+                        "startLine": line,
+                        "function": fn.name,
+                        "sink": name,
+                        "rule": other.check,
+                        "checked": other.shown,
+                        "used": shown,
+                        "summary": f"{fn.name} calls {other.check}() for {other.shown}, then {name}() for {shown}"
+                        + (", and nothing ties the two together" if parent else ""),
+                        "priority": (60 if parent else 80) - (10 if reads else 0),
+                    }
+                )
+                break
+    leads.sort(key=lambda item: (-item["priority"], item["filePath"], item["startLine"]))
     kept = [_lead(store, "checked-other-object", "P1", item, f"{item['filePath']}:{item['function']}:{item['summary']}") for item in leads[:max_leads]]
     return {"leads": kept, "leadsDropped": len(leads) - len(kept)}
 

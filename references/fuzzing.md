@@ -7,8 +7,8 @@
 | Target | Engines |
 |---|---|
 | C and C++ on stdin or a file | libFuzzer in one long process and AFL++ with a fresh start per input, on one shared corpus |
-| Go module | native `go test` fuzzing: the module's own `FuzzXxx` functions and generated ones |
-| Rust crate | `cargo-fuzz`: the project's own targets and generated ones |
+| Go module | native `go test` fuzzing: the module's own `FuzzXxx` functions and generated ones, with the race detector when it starts goroutines |
+| Rust crate | `cargo-fuzz`: the project's own targets, and generated ones for functions and for the methods of a type |
 | Everything else | blind mutation |
 
 - libFuzzer is fast. AFL++ finds bugs in programs that keep state or exit after one input. Choose one with

@@ -16,6 +16,7 @@ if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
 from krineon.discovery import explore_flow, generate_library_targets, mine_invariants, run_budgeted_hunt, run_differential
+from krineon.discovery.disagreement import differing_parts
 from krineon.discovery.odd_inputs import OddForms, odd_variants
 from krineon.kernel import IngressSpec, KernelError, ProofKernel, TargetKind, TargetSpec
 from krineon.store import CampaignStore, list_nodes
@@ -233,6 +234,35 @@ class SemanticDiscoveryTests(unittest.TestCase):
     def test_differential_sends_look_alike_letters(self) -> None:
         folded = "unicodedata.normalize('NFKC', raw.decode()).strip().lower() == 'admin'"
         self.disagree("raw.decode().strip().lower() == 'admin'", folded, b"admin")
+
+    def test_a_harmless_difference_does_not_hide_another_field(self) -> None:
+        body = "json.dumps({'role': str(json.loads(raw).get('role'))[:5], 'id': json.loads(raw).get('id')})"
+        lossy = "json.dumps((lambda d: {'role': str(d.get('role'))[:5], 'id': d.get('id')})(json.loads(raw, parse_int=lambda s: int(float(s)), object_pairs_hook=lambda p: dict(reversed(p)))))"
+        head = "#!/usr/bin/env python3\nimport sys, json\nraw = sys.stdin.buffer.read()\ntry:\n    print({})\nexcept Exception:\n    sys.exit(1)\n"
+        names = [self.script_target(name, head.replace("{}", code, 1), IngressSpec(kind="stdin")) for name, code in (("one", body), ("other", lossy))]
+        report = run_differential(self.store, self.kernel, names, seconds=6, seeds=[b'{"role":"user","id":7}'])
+        classes = [d["class"] for d in report["disagreements"]]
+        self.assertTrue(any(c.startswith("output:role:") for c in classes), classes)
+        self.assertTrue(any(c.startswith("output:id:") for c in classes), classes)
+        self.assertTrue(classes[0].startswith("output:role:"), classes)
+        self.assertFalse([c for c in classes if "," in c], "a combination of reported fields is a repeat")
+
+    def test_names_of_differences(self) -> None:
+        for one, two, expected in (
+            ('{"role":"user"}', '{"role":"admin"}', {"role:text"}),
+            ('{"id":1,"a":{"b":[true]}}', '{"id":2,"a":{"b":[false]}}', {"id:number", "a.b[]:yes-no"}),
+            ('{"id":9007199254740993}', '{"id":9007199254740992}', {"id:precision"}),
+            ('{"id":"1"}', '{"id":1}', {"id:type"}),
+            ('{"x9":1}', "{}", {"*:missing"}),
+            ('{"a":1}', '{"a": 1}', {"value:format"}),
+            ("role=user uid=1000", "role=user uid=0", {"uid:number"}),
+            ("role user", "role user admin", {"user:missing"}),
+            ("name İ", "name i̇", {"name:case"}),
+            ("ok", "ok", set()),
+            ("12", "10", {"value:number"}),
+        ):
+            with self.subTest(one=one, two=two):
+                self.assertEqual(differing_parts(one, two, lambda name: name != "x9"), expected)
 
     def test_odd_forms(self) -> None:
         forms = set(odd_variants(b'{"role":"user","id":7}'))

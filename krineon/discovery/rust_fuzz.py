@@ -9,6 +9,9 @@ A target is generated for a public function that takes at least one ``&[u8]``, `
 similar and otherwise only plain values, for a ``FromStr`` and for a ``TryFrom<&[u8]>``. Each one is a
 program of its own, so that one which does not compile costs nothing but itself.
 
+A type gets one program for its methods: the input picks a constructor and then up to 32 calls with
+their arguments, all on the same object. Methods that are documented to panic are left out.
+
 Nothing is downloaded: crates come from the local cargo cache. Zero imports from legacy ``scripts/``.
 """
 
@@ -20,12 +23,14 @@ import re
 import shutil
 import subprocess
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
+from krineon.discovery.costly import CostlyInputs, libfuzzer_replay, memory_pass
 from krineon.discovery.fuzz_build import fuzz_env, run_group
 from krineon.kernel import ProofKernel, TargetKind, TargetSpec
 from krineon.store import CampaignStore
@@ -42,11 +47,14 @@ _NOISE_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"
 _FN_RE = re.compile(r"(?m)^([ \t]*)pub\s+(?:const\s+)?fn\s+(\w+)\s*(<(?:[^<>()]|<[^<>()]*>)*>)?\s*\(")
 _IMPL_RE = re.compile(r"(?m)^[ \t]*impl(\s*<[^{};]*?>)?\s+(?:(FromStr|(?:\w+::)+FromStr|TryFrom\s*<\s*&\s*(?:'\w+\s+)?(?:\[u8\]|str)\s*>)\s+for\s+)?(\w+)(?:<\s*'\w+\s*>)?\s*(?:where[^{};]*)?\{")
 _TYPE_RE = re.compile(r"(?m)^[ \t]*pub\s+(?:struct|enum)\s+(\w+)")
+_DEFAULT_RE = re.compile(r"(?m)^[ \t]*impl\s+(?:\w+::)*Default\s+for\s+(\w+)\s*\{|#\[derive\([^)]*\bDefault\b[^)]*\)\]\s*(?:#\[[^\n]*\]\s*)*pub\s+struct\s+(\w+)\s*[{;(]")
 _MOD_RE = re.compile(r"(?m)^[ \t]*pub\s+mod\s+(\w+)\s*([;{])")
 _USE_RE = re.compile(r"(?m)^[ \t]*pub\s+use\s+(?:self::|crate::)?(\w+)::(\*|\w+|\{[^{};]*\})\s*;")
 _PRIVATE_MOD_RE = re.compile(r"(?m)^[ \t]*(?:(?:pub\([^)]*\)\s+)?mod\s+\w+|macro_rules!\s*\w+)\s*\{")
 # Functions that touch the machine make bad fuzz targets.
 _SKIP_RE = re.compile(r"(?:^|_)(?:open|exec|execute|run|remove|delete|write|save|listen|bind|dial|connect|serve|spawn|file|dir|path|command|panic|exit|kill|main|env)(?:_|$)")
+# A size that the caller chooses is not an input, and a huge one is the caller's mistake.
+_SIZE_RE = re.compile(r"capacity|reserve|resize|alloc|repeat|fill")
 _PANICS_RE = re.compile(r"///[ \t]*#+[ \t]*Panics\b")
 _PANIC_RE = re.compile(r"^thread '[^\n]*' (?:\(\d+\) )?panicked at ([^\n]*?):(\d+):\d+:\n(.*?)\n(?:stack backtrace:|note: |==\d+==|\n)", re.MULTILINE | re.DOTALL)
 _OLD_PANIC_RE = re.compile(r"^thread '[^\n]*' panicked at '(.*?)', ([^\s:]+):(\d+):\d+$", re.MULTILINE | re.DOTALL)
@@ -57,6 +65,7 @@ _EXECS_RE = re.compile(r"^#(\d+)[:\s]", re.MULTILINE)
 _C_BUILD_RE = re.compile(r"(?:^|[/\s])(?:clang|gcc|cc|g\+\+|c\+\+|clang\+\+)(?:-\d+)?(?:\s|$)")
 _FUZZ_DIR = "krineon-fuzz"
 _MAX_REPLAYS = 40
+_MAX_REPAIRS = 4
 
 
 @dataclass(frozen=True)
@@ -72,6 +81,7 @@ class RustTarget:
     name: str
     tests: str = ""  # the public function a generated target calls, or ""
     may_panic: bool = False  # its documentation says so
+    generated: bool = False
 
     @property
     def key(self) -> str:
@@ -120,7 +130,7 @@ def _split(raw: str) -> list[str]:
     return [part.strip() for part in [*parts, raw[start:]] if part.strip()]
 
 
-def _parameters(raw: str, generics: str = "") -> list[str] | None:
+def _types(raw: str, generics: str = "") -> list[str] | None:
     """Parameter types in order and without spaces, or None when one of them is not understood."""
     bounds = {name: f"impl{bound}" for name, bound in re.findall(r"(\w+)\s*:\s*([\w:]+(?:<[^<>]*>)?)", generics)}
     types: list[str] = []
@@ -132,7 +142,13 @@ def _parameters(raw: str, generics: str = "") -> list[str] | None:
         if kind not in _PLAIN and kind not in _INPUTS:
             return None
         types.append(kind)
-    return types if _INPUTS.keys() & set(types) else None
+    return types
+
+
+def _parameters(raw: str, generics: str = "") -> list[str] | None:
+    """The same, for a function that is worth fuzzing on its own: one parameter has to be free-form input."""
+    types = _types(raw, generics)
+    return types if types and _INPUTS.keys() & set(types) else None
 
 
 def _program(call: str, types: list[str]) -> str:
@@ -147,6 +163,44 @@ def _program(call: str, types: list[str]) -> str:
     return f"#![no_main]\nlibfuzzer_sys::fuzz_target!(|{head}| {{\n    {body}\n}});\n"
 
 
+def _object_program(makers: list[tuple[str, list[str]]], methods: list[tuple[str, list[str]]]) -> str:
+    """A program that makes one object and calls the methods that the input picks."""
+
+    def _step(call: str, types: list[str], *, small: bool = False) -> str:
+        made = [_INPUTS.get(kind, (kind, "{} % 4096" if small and kind == "usize" else "{}")) for kind in types]
+        filled = call.format(", ".join(form.format(f"a{i}") for i, (_, form) in enumerate(made)))
+        if not made:
+            return f"{{ {filled} }}"
+        names, kinds = "".join(f"a{i}, " for i in range(len(made))), "".join(f"{kind}, " for kind, _ in made)
+        return f"match u.arbitrary::<({kinds})>() {{ Ok(({names})) => {{ {filled} }} Err(_) => return }}"
+
+    def _pick(steps: list[str], indent: str) -> str:
+        arms = "".join(f"\n{indent}    {i if i < len(steps) - 1 else '_'} => {step}," for i, step in enumerate(steps))
+        return f"match u.arbitrary::<u8>().unwrap_or(0) % {len(steps)} {{{arms}\n{indent}}}"
+
+    make = _pick([_step(call, types, small=True) for call, types in makers], "    ")
+    steps = _pick([_step(f"let _ = it.{name}({{}});", types, small=bool(_SIZE_RE.search(name))) for name, types in methods], "        ")
+    return (
+        "#![no_main]\n#![allow(unused_mut, unused_variables, unused_must_use, unreachable_patterns, clippy::all)]\n"
+        "libfuzzer_sys::fuzz_target!(|data: &[u8]| {\n    let mut u = libfuzzer_sys::arbitrary::Unstructured::new(data);\n"
+        f"    let made = {make};\n    let Some(mut it) = made else {{ return }};\n"
+        f"    for _ in 0..32 {{\n        if u.is_empty() {{ return }}\n        {steps}\n    }}\n}});\n"
+    )
+
+
+def _leave_out(program: Path, log: str) -> bool:
+    """Empty the calls of a generated program that the compiler refused. False when that would not help."""
+    lines = program.read_text(encoding="utf-8").split("\n")
+    errors = re.findall(rf"^error[^\n]*\n(?:[^\n]*\n)??\s*--> [^\n]*{re.escape(program.name)}:(\d+):", log, re.MULTILINE)
+    changed = False
+    for number in {int(n) - 1 for n in errors}:
+        if arm := re.match(r"(\s*(?:\d+|_) => )(?!\{\},|return,)", lines[number] if number < len(lines) else ""):
+            lines[number] = arm[1] + ("{}," if "let _ = it." in lines[number] else "return,")
+            changed = True
+    program.write_text("\n".join(lines), encoding="utf-8")
+    return changed
+
+
 def _spans(text: str, pattern: re.Pattern[str]) -> list[tuple[int, int, re.Match[str]]]:
     """Where the block of every match starts and ends."""
     found = []
@@ -159,6 +213,58 @@ def _spans(text: str, pattern: re.Pattern[str]) -> list[tuple[int, int, re.Match
                 break
         found.append((match.end() - 1, end, match))
     return found
+
+
+def _objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
+    """``(name, program, path)`` for every public type that can be made and has methods to call."""
+    text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
+    inner = [(start, end, m[1]) for start, end, m in _spans(text, _MOD_RE) if m[2] == "{"]
+    impls = _spans(text, _IMPL_RE)
+    for kind in dict.fromkeys(_TYPE_RE.findall(text)):
+        blocks = [(start, end, m) for start, end, m in impls if m[3] == kind and not re.search(r"[A-Z]", m[1] or "")]
+        blocks = [b for b in blocks if not any(start < b[0] < end for start, end in hidden)]
+        if not blocks:
+            continue
+        path = module + "".join(f"::{name}" for start, end, name in inner if start < blocks[0][0] < end) + f"::{kind}"
+        makers: list[tuple[str, list[str]]] = []
+        methods: list[tuple[str, list[str]]] = []
+        if any(kind in pair for pair in _DEFAULT_RE.findall(text)):
+            makers.append((f"Some(<{path} as Default>::default())", []))
+        for start, end, block in blocks:
+            if block[2]:
+                if "FromStr" in block[2]:
+                    makers.append((f"<{path} as std::str::FromStr>::from_str({{}}).ok()", ["&str"]))
+                else:
+                    makers.append((f"{path}::try_from({{}}).ok()", ["&str" if "str" in block[2] else "&[u8]"]))
+                continue
+            for match in _FN_RE.finditer(text, start, end):
+                close = _closing(text, match.end() - 1)
+                raw, name = text[match.end() : close], match[2]
+                receiver = re.match(r"\s*(&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:mut\s+)?self\s*(,|$)", raw)
+                types = _types(raw[receiver.end() :] if receiver else raw, match[3] or "")
+                if types is None or _SKIP_RE.search(name) or _PANICS_RE.search(_notes(source, match.start())):
+                    continue
+                if receiver:
+                    if receiver[1]:
+                        methods.append((name, types))
+                    continue
+                result = re.sub(r"\s|<'\w+>", "", re.split(r"[{;]|\bwhere\b", text[close + 1 :], maxsplit=1)[0]).removeprefix("->")
+                form = re.fullmatch(rf"(?:(?:\w+::)*(Option|Result)<)?(?:Self|{kind})(?:,.*)?>?", result)
+                if form:
+                    before, after = {"Result": ("", ".ok()"), "Option": ("", "")}.get(form[1] or "", ("Some(", ")"))
+                    makers.append((f"{before}{path}::{name}({{}}){after}", types))
+        free = any(_INPUTS.keys() & set(types) for _, types in [*makers, *methods])
+        if makers and methods and free:
+            yield f"{kind}::methods", _object_program(makers[:16], methods[:64]), path
+
+
+def _notes(source: str, at: int) -> str:
+    """The documentation and attributes right above ``at``."""
+    start = at = source.rfind("\n", 0, at) + 1
+    while start and source[(above := source.rfind("\n", 0, start - 1) + 1) : start].lstrip().startswith(("///", "#[")):
+        start = above
+    return source[start:at]
 
 
 def _calls(source: str, module: str) -> Iterator[tuple[str, str, list[str], bool]]:
@@ -191,9 +297,8 @@ def _calls(source: str, module: str) -> Iterator[tuple[str, str, list[str], bool
             continue  # a type that is private or generic
         if owner is None and match[1] and not inner:
             continue  # inside something that is not understood, such as a macro
-        notes = re.search(r"(?:^[ \t]*(?:///|#\[)[^\n]*\n)*\Z", source[: match.start()], re.MULTILINE)
         label = f"{owner[3]}::{name}" if owner else name
-        yield label, f"{place}::{label}({{}})", types, bool(notes and _PANICS_RE.search(notes[0]))
+        yield label, f"{place}::{label}({{}})", types, bool(_PANICS_RE.search(_notes(source, match.start())))
 
 
 def _closing(text: str, opened: int) -> int:
@@ -258,14 +363,17 @@ def prepare_rust_targets(root: Path) -> list[RustTarget]:
         crate = str(library.get("name") or name.replace("-", "_"))
         fuzz_dir, bins, used = folder / _FUZZ_DIR, [], set()
         for file, module, names in _modules(entry, crate):
-            for label, call, types, may_panic in _calls(file.read_text(encoding="utf-8", errors="replace"), module):
+            source = file.read_text(encoding="utf-8", errors="replace")
+            wanted = [(label, _program(call, types), call.partition("(")[0], may_panic) for label, call, types, may_panic in _calls(source, module)]
+            wanted += [(label, program, path, False) for label, program, path in _objects(source, module)]
+            for label, program, tested, may_panic in wanted:
                 if names is not None and re.split(r"::|_(?:from_str|try_from)$", label)[0] not in names:
                     continue
                 base = re.sub(r"\W+", "_", f"{module.partition('::')[2]}_{label}").strip("_").lower()
                 target = next(n for n in (base, *(f"{base}_{i}" for i in range(2, 9999))) if n not in used)
                 used.add(target)
-                bins.append((target, _program(call, types)))
-                generated.append(RustTarget(fuzz_dir.relative_to(root).as_posix(), target, call.partition("(")[0], may_panic))
+                bins.append((target, program))
+                generated.append(RustTarget(fuzz_dir.relative_to(root).as_posix(), target, tested, may_panic, generated=True))
         if not bins:
             continue
         (fuzz_dir / "fuzz_targets").mkdir(parents=True)
@@ -330,19 +438,23 @@ class RustHunt:
         self.digests: dict[str, dict[str, str]] = {}
         self.replayed: set[Path] = set()
         self.known: set[str] = set()
+        self.costly = CostlyInputs(store, spec.spec_id)
         self._next = 0
 
     def _build(self, target: RustTarget) -> Path | None:
         if target.key in self.binaries:
             return self.binaries[target.key]
         folder = self.root / target.fuzz_dir
-        code, log = run_group(
-            [self.tools.cargo, "fuzz", "build", "--fuzz-dir", str(folder), "--target-dir", str(self.out), target.name],
-            cwd=folder,
-            env=self.env,
-            timeout=900,
-            log_path=self.work_dir / "cargo-fuzz.log",
-        )
+        for _ in range(_MAX_REPAIRS):
+            code, log = run_group(
+                [self.tools.cargo, "fuzz", "build", "--fuzz-dir", str(folder), "--target-dir", str(self.out), target.name],
+                cwd=folder,
+                env=self.env,
+                timeout=900,
+                log_path=self.work_dir / "cargo-fuzz.log",
+            )
+            if code == 0 or not target.generated or not _leave_out(folder / "fuzz_targets" / f"{target.name}.rs", log):
+                break
         built = next((p for p in self.out.glob(f"*/release/{target.name}") if p.is_file()), None)
         if code != 0 or built is None:
             errors = re.findall(r"^error(?:\[E\d+\])?: .*$", log, re.MULTILINE)
@@ -378,16 +490,21 @@ class RustHunt:
 
     def _fuzz(self, target: RustTarget, binary: Path, share: int, workers: int, entry: dict[str, Any]) -> None:
         corpus, crashes = binary.parent / "corpus", binary.parent / "crashes"
-        _, log = run_group(
-            [
-                str(binary), str(corpus), f"-artifact_prefix={crashes}/", f"-max_total_time={share}", f"-fork={max(1, workers)}",
-                "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", "-timeout=2", "-use_value_profile=1", "-detect_leaks=0",
-            ],  # fmt: skip
-            cwd=binary.parent,
-            env=fuzz_env(binary.parent),
-            timeout=share + 60,
-            log_path=binary.parent / "fuzz.log",
-        )
+        env = fuzz_env(binary.parent)
+        with ThreadPoolExecutor(1) as pool:
+            memory = pool.submit(memory_pass, binary, corpus, crashes, seconds=share, max_len=None, work_dir=binary.parent, env=env)
+            _, log = run_group(
+                [
+                    str(binary), str(corpus), f"-artifact_prefix={crashes}/", f"-max_total_time={share}", f"-fork={max(1, workers)}",
+                    "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", "-timeout=2", "-report_slow_units=1",
+                    "-use_value_profile=1", "-detect_leaks=0",
+                ],  # fmt: skip
+                cwd=binary.parent,
+                env=env,
+                timeout=share + 60,
+                log_path=binary.parent / "fuzz.log",
+            )
+            memory.result()
         executions = max(map(int, _EXECS_RE.findall(log)), default=0)
         entry["executions"] += executions
         entry["maxCov"] = max([entry["maxCov"], *map(int, _COV_RE.findall(log))])
@@ -405,10 +522,19 @@ class RustHunt:
                 continue
             replays += 1
             env = {**fuzz_env(binary.parent, symbolize=True), "RUST_BACKTRACE": "1"}
-            _, log = run_group([str(binary), str(artifact)], cwd=self.root, env=env, timeout=30, log_path=binary.parent / "replay.log")
+            _, log = run_group([str(binary), "-detect_leaks=0", str(artifact)], cwd=self.root, env=env, timeout=30, log_path=binary.parent / "replay.log")
             message, file_path, line = _classify(log, self.root)
             if message and (lead := self._lead(target, message, file_path, line, artifact.read_bytes())):
                 entry["leads"].append(lead)
+        env = fuzz_env(binary.parent, symbolize=True)
+        entry["leads"] += self.costly.leads(
+            [p for p in new if not p.name.startswith("crash-")],
+            libfuzzer_replay(binary, cwd=self.root, env=env, log_path=binary.parent / "costly.log"),
+            what=target.tests or target.name,
+            ordinary=self.spec.benign_baseline or b"ok\n",
+            root=self.root,
+            work_dir=binary.parent,
+        )
 
     def _lead(self, target: RustTarget, message: str, file_path: str, line: int, raw: bytes) -> dict[str, Any] | None:
         what = target.tests or target.name
@@ -431,7 +557,7 @@ class RustHunt:
             "startLine": line or None,
             "function": what,
             "documentedPanic": target.may_panic,
-            "priority": 90 if memory else 40 if target.may_panic or overflow else 70,
+            "priority": 90 if memory else 40 if target.may_panic else 70,
             "nextStep": "reproduce it through the registered target with asan-fault"
             if memory
             else "a release build wraps here instead of panicking: check what the wrong value is used for"

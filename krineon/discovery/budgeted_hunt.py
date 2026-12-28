@@ -32,9 +32,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from krineon.discovery.afl import CRASH_PREFIX, MIN_SECONDS, AflBuild, afl_round, build_afl, triage_afl_crash
+from krineon.discovery.afl import CRASH_PREFIX, MIN_SECONDS, AflBuild, afl_replay, afl_round, build_afl, triage_afl_crash
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.corpus import load_corpus, save_corpus, write_corpus
+from krineon.discovery.costly import CostlyInputs, libfuzzer_replay, memory_pass
 from krineon.discovery.fuzz_build import (
     MAX_INPUT_BYTES,
     CrashSignature,
@@ -149,6 +150,7 @@ class _TargetState:
     work_dir: Path
     fuzz: FuzzBuild = field(default_factory=FuzzBuild)
     afl: AflBuild = field(default_factory=AflBuild)
+    costly: CostlyInputs | None = None
     native: GoHunt | RustHunt | None = None  # the language's own fuzzer, which records leads itself
     tokens: list[bytes] = field(default_factory=list)
     lead_files: list[str] = field(default_factory=list)
@@ -224,6 +226,7 @@ def _prepare_target(
             state.fuzz = fuzz.result() if fuzz else FuzzBuild(reasons=["libFuzzer was not asked for"])
             state.afl = afl.result() if afl else AflBuild()
     if state.fuzz.binary is not None or state.afl.binary is not None:
+        state.costly = CostlyInputs(store, spec.spec_id)
         seeds = [spec.benign_baseline or b"ok\n", *load_corpus(store, spec.spec_id)]
         write_corpus(state.corpus_dir, seeds)
         return state
@@ -253,9 +256,19 @@ def _dictionary(state: _TargetState) -> Path | None:
 def _search_round(state: _TargetState, *, seconds: int, workers: int, max_len: int | None) -> dict[str, Any]:
     """Run every engine that could be built at the same time, on one corpus."""
     dictionary = _dictionary(state)
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(3) as pool:
         fuzz = afl = None
         if state.fuzz.binary is not None:
+            memory = pool.submit(
+                memory_pass,
+                state.fuzz.binary,
+                state.corpus_dir,
+                state.crash_dir,
+                seconds=seconds,
+                max_len=max_len,
+                work_dir=state.work_dir,
+                env=fuzz_env(state.work_dir),
+            )
             fuzz = pool.submit(_fuzz_round, state, seconds=seconds, workers=workers, max_len=max_len)
         if state.afl.binary is not None and (seconds >= MIN_SECONDS or fuzz is None):
             afl = pool.submit(
@@ -270,6 +283,8 @@ def _search_round(state: _TargetState, *, seconds: int, workers: int, max_len: i
                 dictionary=dictionary,
             )
         stats = fuzz.result() if fuzz else {"maxCov": 0, "executions": 0, "logTail": ""}
+        if fuzz is not None:
+            memory.result()
         if afl is not None:
             stats["afl"] = afl.result()
             if fuzz is None:  # AFL++ alone: its numbers are the round's numbers
@@ -295,6 +310,7 @@ def _fuzz_round(state: _TargetState, *, seconds: int, workers: int, max_len: int
         "-ignore_timeouts=1",
         "-ignore_ooms=1",
         "-timeout=2",
+        "-report_slow_units=1",
         "-use_value_profile=1",
         "-detect_leaks=0",
         "-close_fd_mask=3",
@@ -322,8 +338,8 @@ def _fuzz_round(state: _TargetState, *, seconds: int, workers: int, max_len: int
 
 def _collect_witnesses(
     store: CampaignStore, state: _TargetState, oracle_id: OracleId
-) -> tuple[list[tuple[bytes, str]], dict[str, int]]:
-    """Triage new artifacts; return one witness per new signature plus counts of the rest."""
+) -> tuple[list[tuple[bytes, str]], dict[str, int], list[dict[str, Any]]]:
+    """Triage new artifacts; return one witness per new signature, counts of the rest, and leads for costly inputs."""
     counts: dict[str, int] = {}
 
     def _triage(path: Path) -> CrashSignature:
@@ -340,6 +356,22 @@ def _collect_witnesses(
             counts[label] = counts.get(label, 0) + 1
             state.processed_artifacts.add(path.name)
             store.put_blob(path.read_bytes())
+    leads: list[dict[str, Any]] = []
+    if state.costly is not None:
+        spec, build = state.spec, state.fuzz.binary
+        if build is not None:
+            env = fuzz_env(state.work_dir, symbolize=True)
+            replay = libfuzzer_replay(build, cwd=state.work_dir, env=env, log_path=state.work_dir / "costly.log")
+        else:
+            replay = afl_replay(state.afl, spec, state.work_dir)
+        leads = state.costly.leads(
+            [p for p in fresh if p not in crashes],
+            replay,
+            what=spec.spec_id,
+            ordinary=spec.benign_baseline or b"ok\n",
+            root=(state.work_dir / "fuzz" / "src").resolve(),
+            work_dir=state.work_dir,
+        )
     # One shallow bug can produce hundreds of small duplicates: alternate small and large inputs
     # so the triage cap cannot starve a bug that needs a longer input.
     half = (len(crashes) + 1) // 2
@@ -364,7 +396,7 @@ def _collect_witnesses(
         counts["untriaged"] = len(crashes) - len(batch)
     witnesses = state.pending[:_MAX_SUBMISSIONS_PER_ROUND]
     state.pending = state.pending[_MAX_SUBMISSIONS_PER_ROUND:]
-    return witnesses, counts
+    return witnesses, counts, leads
 
 
 def _generate_structured_candidates(
@@ -519,6 +551,8 @@ def run_budgeted_hunt(
                 budget_left -= max(1, int(share))  # the time spent fuzzing, without the builds
                 leads.update((lead["leadId"], lead) for lead in stats["leads"])
                 entry.update(driverMode=state.native.mode, **stats)
+                for note in stats.get("notes", []):
+                    _warn(f"{spec_id}: {note}")
                 for name, reason in state.native.broken.items():
                     if not any(reason in str(lead["summary"]) for lead in leads.values()):
                         _warn(f"{spec_id}: {name} did not run: {reason}")
@@ -537,7 +571,8 @@ def run_budgeted_hunt(
                     _warn(f"{spec_id}: round executed only {stats['executions']} inputs: {log_tail}")
                 save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)
                 corpus_digests.update(state.corpus_digests.values())
-                witnesses, entry["otherArtifacts"] = _collect_witnesses(store, state, oracle_id)
+                witnesses, entry["otherArtifacts"], costly = _collect_witnesses(store, state, oracle_id)
+                leads.update((lead["leadId"], lead) for lead in costly)
             else:
                 tried, hits, error = _run_targetspec_mutation_round(
                     state, kernel, oracle_id, round_idx=round_idx, deadline=search_started + max(2.0, share)
