@@ -27,11 +27,9 @@ evidence, and promotion gates. Improving the built-in semantic tooling reduces
 manual model work; it is not a prerequisite for the methodology to produce
 high-quality results.
 
-For shipped binaries, generated bundles, JavaScript or Electron packages, and
-other artifacts that source alone cannot explain, Krineon can consume evidence
-from an existing local REA installation. It binds the evidence to unchanged
-artifact and tool hashes, preserves REA coverage and unknowns, and turns the
-result into source-versus-artifact hypotheses rather than findings.
+For shipped binaries, generated bundles and Electron packages, you can run REA
+separately and record what it shows as facts for a lead. Krineon does not run it. See
+[REA evidence](references/rea.md).
 
 ## Requirements
 
@@ -39,16 +37,15 @@ Install these core components:
 
 - Git
 - Python 3.10 or later
-- OpenSSL
-- PyYAML for strict `krineon-web` Markdown metadata parsing
+- OpenSSL, for signed verdicts
 - Codex, OpenCode, OMP (Oh My Pi), or Antigravity (`agy` CLI / Antigravity 2.0 / IDE)
 - The target source code or a repository URL
 - A disposable local environment for dynamic testing, when needed
 
 Krineon works best with Codex and GPT-5.6 Sol at `max` reasoning effort.
-Program rules and scope intake are optional for source-only campaigns. A
-`web-app` campaign requires a versioned application contract and remains
-offline until authorization is explicitly confirmed.
+Program rules and scope intake are optional for source-only campaigns. For a deployed
+web application you register the exact origins, methods and paths first, and requests
+outside them are refused.
 
 ### Helper tools for maximum coverage
 
@@ -200,15 +197,15 @@ install Xcode command-line tools, LLDB, `atos`, `codesign`, `lipo`, `otool`, and
 
 | Tool | What it adds | Use it for |
 | --- | --- | --- |
-| Chrome or Chromium | Real browser sessions, CDP evidence, browser-generated headers, and client artifact collection | Authenticated and browser-only behavior |
+| Chrome or Chromium | A real browser that shows whether injected script runs | The `web-xss` oracle |
 | Playwright | Optional browser fixture and compatibility support | Owned browser test environments |
 | Burp Suite MCP | Filtered proxy history, exact requests, and Repeater preparation | Authorized manual and agent-assisted web testing |
-| Nuclei | Bounded supporting checks against broker-created, credential-free fixtures | Reviewed templates only |
-| ffuf | Bounded candidate validation derived from observed routes | Approved endpoint discovery only |
+| Nuclei | Template checks that you run yourself | Leads only; Krineon installs it but does not run it |
+| ffuf | Endpoint discovery that you run yourself | Approved targets only; Krineon installs it but does not run it |
 
 Burp Suite MCP must already be enabled in Codex, OpenCode, OMP, or Antigravity. Krineon
-does not install or configure Burp, bypass bot protection, or grant tools more
-scope than the signed campaign contract.
+does not install, configure or limit Burp. The coordinating agent must keep its
+calls inside the agreed scope ([guide](references/burp-mcp.md)).
 
 ### Application and SDK fixtures
 
@@ -227,8 +224,7 @@ Krineon normalizes the common `aarch64` and `armx64` aliases to the canonical
 Apple architecture name, `arm64`.
 
 On macOS, install Xcode and its command-line tools before you build native
-targets. Krineon records Mach-O architecture evidence and validates Chromium's
-Darwin Seatbelt sandbox without relying on Linux `/proc`. See
+targets. See
 [macOS arm64 campaigns](references/macos-arm64.md).
 
 ## Setup for Codex, OpenCode, OMP, and Antigravity
@@ -553,143 +549,50 @@ Execute the complete Krineon lifecycle:
 ## Test a web application
 
 Use Krineon only on applications and accounts that you own or are explicitly
-authorized to test.
+authorized to test. There are two ways to register one. For a full test use both: a local copy
+of the application can also be registered as a `web-contract` on `http://127.0.0.1`.
+
+| | Lab server | Running application |
+| --- | --- | --- |
+| Target | Krineon builds and starts it, new for every run | Runs somewhere already |
+| Register as | `git-build` or `oci-image` with `http-server` ingress | `web-contract` with allowed origins, methods, paths and a request cap |
+| Can prove | command execution, denial of service, request smuggling, beaten limits, cache poisoning, SQL injection, XSS | reads and changes across users, cache poisoning, SQL injection, XSS, and SSRF if it runs on the same machine |
+| Accounts | made by the test itself | your own test accounts |
 
 ### Before you begin
 
-Prepare the following information:
+- Read the program rules. Write down the exact origins, prohibited actions and request limits.
+- Have two test accounts for tests between users, with records you can lose.
+- Put their tokens or cookies in `principals.json` in the Verifier's state directory, with
+  mode `600` ([format](references/profile-web.md)). Never put them in a prompt, witness or note.
+  Witnesses only name the user, and stored replies are redacted.
+- Krineon does not log in for you. It sends the headers and cookies you supply.
 
-- The program rules and exact in-scope URL.
-- Any documented request limits and prohibited actions.
-- At least one owned test account; two are recommended for authorization or
-  tenant-isolation testing.
-- Disposable test records owned by those accounts.
-- Optional redacted HTTP requests, HAR files, or Burp exports.
-- Optionally, an already-enabled Burp Suite MCP connection exposed by Codex,
-  OpenCode, OMP, or Antigravity. Keep Burp target approval enabled and use a dedicated
-  project containing only authorized traffic.
+### Run it
 
-Do not paste passwords, cookies, API keys, or bearer tokens into the prompt.
-Import them through Krineon's private secret prompt, environment reference, or
-owner-only secret file. Krineon accepts username/password pairs, bearer tokens,
-API keys, cookies, and existing browser sessions. The campaign contract keeps
-only `secret://` references; raw values stay out of worker prompts, command
-arguments, CDP logs, and structured retained evidence. Screenshots remain
-bounded evidence and may show ordinary account UI, so use dedicated test
-identities without sensitive personal data.
+Start your client in the target's directory and name the task, for example
+`$krineon Test this authorized web application under the supplied rules.` The agent then:
 
-For a username/password account, select `form-login` in the owned-account
-manifest and reference one private username secret and one private password
-secret. Krineon opens the admitted application in real Chromium, finds an
-unambiguous same-origin login form or login link, fills it with native browser
-events, handles one-page and username-then-password flows, submits it, verifies
-an observable session transition, and continues
-the signed workflow in that browser session. Optional selector and success-path
-overrides handle forms that cannot be identified unambiguously. Bearer tokens,
-API keys, cookies, and supplied browser sessions are injected only on the exact
-origins and paths assigned to that identity.
+1. registers the target and lists its entry points with `coverage seed`;
+2. looks for candidates with `compose`, `variants`, `mine-invariants` and `explore-flow`;
+3. writes each candidate as a list of HTTP requests, the witness;
+4. runs `verify` with the oracle that fits, and records what it could not prove with `record-lead`;
+5. decides every entry point and bug class, until `finish` exits 0.
 
-When program rules, exact origins, and verified owned-account details are all
-available, Krineon activates owned full-test mode. The retained contract then
-authorizes all bounded, in-scope methods and workflows on those accounts,
-including state changes, uploads, browser actions, WebSockets, credential
-lifecycle checks, cache/parser experiments, and small paired-concurrency tests.
-Krineon does not pause for separate approval of each verb or hypothesis.
-POST, PUT, PATCH, and DELETE are enabled by default for exact-scope operations
-on owned disposable fixtures. Krineon creates and signs those workflows itself,
-verifies the resulting server state, and runs their cleanup without asking for
-method-by-method confirmation.
-Its primary objective is novel, target-specific zero-day mechanism discovery.
-It treats authentication and authorization as baseline coverage and one
-possible chain family, keeping that family below roughly one fifth of active
-exploration whenever producer-consumer, parser, workflow, cache, browser,
-integration, storage, asynchronous, protocol, native, or execution-boundary
-work is ready.
+`explore-flow` works on lab servers. It skips, reorders, repeats and overlaps the steps of a
+normal use, and sends each step as another user.
 
-The first approved Chromium journey retains the production client artifacts.
-When REA is installed, Krineon immediately runs its bounded JavaScript
-application analysis on those artifacts before deeper workflow experiments.
-This recovers module, dynamic-load, API, permission, and WebSocket-handler
-relationships that are otherwise hidden in generated bundles. REA output is
-planning evidence, not a finding: Krineon confirms each useful relationship
-against source or an independent runtime observation.
+### Know the limits
 
-WebSockets receive a dedicated state-machine lane. Every browser-observed
-channel automatically produces bounded experiments for handshake identity,
-Origin and subprotocol binding, per-message tenant and resource authorization,
-logout and revocation of existing channels, reconnect behavior, replay and
-ordering, alternate consumers, and binary-frame parser disagreements. These
-tests use only verified owned identities and resources and are capped at two
-connections and sixteen small frames per connection. They are not load tests.
+- Krineon enforces origins, methods, path prefixes and the number of requests **per run**. It keeps
+  no total budget, does not clean up on a running application and cannot tell whose data it touches. The agent and you must.
+- `verify` sends the witness several times, so it must be safe to repeat.
+- It does not click through a browser. Chromium is used only to check for XSS.
+- Nothing tests WebSocket messages automatically. `scripts/web_websocket_broker.py` is a small
+  client library for your own scripts.
 
-### Start the campaign
-
-Open the authorized target in Codex, OpenCode, OMP, or Antigravity as described above.
-Attach the program rules and optional request files, then invoke the client’s
-skill form:
-
-```text
-Codex: $krineon Test this authorized web application under the supplied rules.
-OpenCode: @krineon Test this authorized web application under the supplied rules.
-OMP: /skill:krineon Test this authorized web application under the supplied rules.
-Antigravity: Use the krineon skill to test this authorized web application under the supplied rules.
-```
-
-Krineon creates an offline plan first, then binds the supplied rules and owned
-accounts to an exact signed contract and immediately starts the eligible
-research lanes. It automatically signs each bounded workflow and continues
-through failed hypotheses without another user confirmation. It uses only
-owned accounts and disposable data. Every candidate still requires an enforcing
-negative control, authoritative readback, cleanup, and independent replay before
-reporting.
-
-Once signed in, Krineon can execute the browser workflow itself, including
-navigation, clicks and double-clicks, focus and hover states, filling and
-selecting fields, checking options, bounded key presses, submitting forms,
-waiting for application state, and preserving cookies and storage for the rest
-of that audit run. It inventories visible interactive controls and uses them to
-generate subsequent signed workflows, so the researcher does not need to drive
-the browser. Mutating actions
-remain bounded by the campaign's exact origins, action policies, request budget,
-fixture ownership, and cleanup contract. They do not require the researcher to
-manually operate the browser.
-
-### Verify the generated contract
-
-The generated contract must contain:
-
-- Only the intended origins, paths, and HTTP methods.
-- The correct account, role, tenant, and resource ownership for each identity.
-- Small request, time, concurrency, and data limits.
-- Cleanup steps for every state-changing action.
-- Stop conditions for third-party data, authentication ambiguity, bot
-  challenges, unexpected effects, or exhausted limits.
-
-If any item is missing or incorrect, Krineon must correct the contract before
-traffic. Once the program rules and owned-account manifest agree, no further
-per-experiment user approval is required.
-
-### Run and verify the test
-
-Krineon chooses controlled HTTP replay or real Chrome based on the behavior
-being tested. It changes one relevant variable while keeping the target build,
-account state, and test data stable.
-
-A valid result must include all of the following:
-
-1. A legitimate baseline that demonstrates the expected workflow.
-2. An enforcing negative control that distinguishes the suspected mechanism.
-3. A prohibited server-visible effect verified through authoritative readback.
-4. Successful cleanup of every disposable change.
-5. A fresh replay by a different reviewer identity with new credential
-   bindings and rebuilt fixtures.
-
-Treat missing telemetry, authentication uncertainty, challenge pages,
-deployment changes, or cleanup failures as inconclusive. A status code,
-scanner match, screenshot, or unusual response is not a finding by itself.
-
-See [Web application campaigns](references/web-app.md) for the complete
-contract, evidence, browser, business-logic, cache, and replay specifications.
+A status code, scanner match or odd reply is not a finding. See
+[web applications](references/profile-web.md) and [HTTP requests and framing](references/http-protocol-harness.md).
 
 ## Update Krineon
 
@@ -711,166 +614,92 @@ campaign, and then update.
 
 ## What Krineon does
 
-Krineon runs the following campaign:
+Krineon has two halves. Discovery suggests bugs and may be wrong. The Proof Kernel runs
+each suggestion and decides.
 
-1. Pins the source, runtime, build, and deployed artifact. It also records a
-   supplied authorization boundary, but source-only analysis does not require
-   an `AUTHORIZATION.md` file.
-2. Builds one canonical architecture knowledge base for components, identities,
-   resources, dependencies, entrypoints, trust boundaries, and generated
-   artifacts. A hash-bound coverage ledger accounts for every production source
-   file without treating file count as research depth.
-3. Builds an evidence-linked semantic IR for attacker-controlled values,
-   function-scoped def-use, aliases and property mutations, control candidates,
-   cross-module calls, request representation changes, authority, ownership,
-   lifetime, source maps, and runtime identity.
-4. Maintains one evidence-bound state-machine inventory from the first analysis
-   pass. A bounded, language-neutral extractor seeds unpromoted candidates from
-   any pinned source tree; agents then resolve scope, data flow, guards,
-   ownership, identity, and runtime behavior. The inventory records explicit
-   and implicit states, invariants, guarded transitions, retry behavior,
-   cancellation, object generations, shared state, and concurrency
-   interleavings. Invalid states advance only when a complete source path or
-   controlled runtime witness proves reachability.
-5. Moves campaigns through machine-enforced architecture, threat-model,
-   planning, research, reconciliation, adversarial-review, production-critic,
-   confirmation, replay, and reporting stages. Partial and blocked stages retain
-   their exact reason.
-6. Reconciles immutable source, runtime, browser, and fuzzing observations by
-   mechanism and generates competing explanations. Runtime experiments require
-   coordinator-owned baseline, enforcing-negative, positive, and automatic
-   interpretation contracts.
-7. Models each primitive as a typed capability and marks a connection feasible,
-   unknown, or impossible. A chain exists only when one execution satisfies
-   context, object generation, state, lifetime, ordering, deployment, and
-   acquisition conditions together.
-8. Treats login, cache priming, ownership transfer, worker reuse, allocation,
-   release, reallocation, and victim reads as bounded, history-preserving state
-   sequences. Browser and HTTP sessions are bound to exact actors, tenants,
-   roles, and permission generations.
-9. Launches independent research routes and prevents one approach family from
-   consuming all worker capacity.
-10. Promotes leads through observation, source-supported mechanism, runtime
-   differential, verified primitive, compatible chain edge, and complete
-   terminal. Every hypothesis receives an explicit disposition. Per-mechanism
-   work limits and evidence expiry keep the active frontier bounded.
-11. Rebuilds a versioned campaign-wide capability graph and assigns its
-   highest-value missing-link experiment by boundary relevance, uncertainty,
-   shared usefulness, and measured cost.
-12. Activates lane context from measured source, tool, artifact, browser, MCP,
-    and authorization capabilities. Missing capabilities keep a lane visible
-    for planning without granting execution authority.
-13. Compares evidence-bound fingerprints across independent observers and
-    one-dimensional scope changes. Disagreements create controlled experiments,
-    not version or vulnerability verdicts.
-14. Requires separate adversarial and production-viability reviews. Reviewers
-    receive role-isolated context without the originator's verdict, and source
-    citations remain bound to exact revision, file, line, and snippet hashes.
-15. Tests promising chains against supported release or production-equivalent
-    builds in an owned environment.
-16. Feeds coverage plateaus, invariant observations, and minimized stack
-   clusters back into the next harness, grammar, or replay decision.
-17. Requires coordinator-signed experiments, recomputed raw observations, an
-   enforcing negative control, and fresh-process adversarial replay.
-18. Produces a source-audit report package only when complete Critical/RCE
-    impact is demonstrated. The separate web profile uses program-defined High
-    or Critical impact and application-specific invariant gates.
+### Discovery: leads
 
-The optional execution runtime binds each recipe to exact target hashes, an
-exact container image digest, resource limits, an active external-agent session,
-and primary plus separate-observer assertions. Arbitrary sandbox commands have no
-network. Approved web traffic continues to use the signed HTTP or browser
-broker rather than inheriting a worker's shell authority.
+| Command | What it does |
+| --- | --- |
+| `prepass`, `compose` | Reads manifests, routes, service files and dangerous calls, and links the ones that could feed each other |
+| `variants` | Looks for 15 known root causes, call paths that skip a check, and siblings of a known bug ([guide](references/variant-patterns.md)) |
+| `mine-invariants` | Finds code that skips a check most similar code makes |
+| `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, and Go modules with Go's own fuzzer. Other languages only get blind mutation |
+| `harness` | Writes fuzz targets for a C library from its header, for single calls and for call sequences |
+| `differential` | Searches for inputs on which two programs disagree |
+| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, and switches users |
+| `ingest-artifact`, `inventory-interfaces` | Unpacks packages safely and lists the interfaces they describe |
 
-When a route fails, Krineon records the enforcing mechanism and creates a new
-task only when the source supports a different bypass or composition. It does
-not turn a crash, static-analysis match, or incomplete primitive into a finding.
+The source commands read text and simple structure, not full program semantics. They miss
+dynamic calls, framework magic and unusual names. Most of the reasoning about a target is still
+done by the agent or by you. An empty result never means that a target is safe.
+
+### Proof Kernel: verdicts
+
+`verify` takes a registered target, an oracle and a witness, which is only data. It then:
+
+1. builds the pinned source, or uses the pinned image or approved origin;
+2. runs a harmless input, which must not trigger the oracle;
+3. runs the witness several times with fresh random values. All runs must trigger it, or an
+   agreed number for an intermittent bug;
+4. with a patch: applies it, rebuilds, and requires the pinned tests to pass and the bug to be gone;
+5. records the result with a tier that says how realistic the setup was: `stock-ingress`,
+   `library-api`, `harness-only` or `non-default-config`.
+
+There are 18 oracles, for memory errors, file and command boundaries, kernel faults and web bugs.
+A bug that none of them can observe stays a lead.
+
+`chain verify` runs several bugs together and removes each one in turn, to show that every link
+is needed ([guide](references/chains.md)).
+
+### Around it
+
+- One database and one blob store per campaign hold leads, verdicts, reviews and reports.
+- The coverage ledger lists each entry point against each bug class. `finish` refuses until every
+  cell is decided with evidence or a reason ([guide](references/bug-classes.md)).
+- `review` records a second person's result. A refuted or withdrawn finding leaves the reports,
+  and so does everything that depends on it. The outcome `not-reproduced` alone does not remove it.
+- `export` writes SARIF or Markdown. `repair` checks a patch and looks for similar code.
+- `benchmark` runs seven small cases with known answers ([guide](references/rediscovery-benchmark.md)).
+- `scripts/krineon tool` lists helpers for static analysis, long fuzzing campaigns and crash triage.
 
 ## Research coverage
 
-Krineon includes focused support for these targets and techniques:
+| Target | Support |
+| --- | --- |
+| C and C++ programs and C libraries | Best: fuzzing, harnesses, sanitizer oracles, patch checks |
+| Web applications and APIs | Good for a local copy, narrower for a deployed one |
+| Go | Fuzzing. Panics are leads, because no oracle covers them |
+| Linux kernel | Verifies a witness in an offline VM. You bring the witness and the image |
+| Chrome, V8, workerd | Verifies on builds you register. Fuzzilli runs through a helper, and the check in a real browser is manual |
+| Services, proxies, control planes | `compose`, chains and the command and file oracles |
+| Rust, Java, Python, JavaScript and others | Source leads, blind mutation, and the oracles for commands, files and web effects |
+| C++ library APIs, CI systems, mobile and desktop apps, AI assistants | Leads only, unless the effect is one an oracle can see |
 
-- General source-code and dependency audits
-- Authorized web applications with multi-identity HTTP workflows, typed
-  security oracles, shared budgets, controlled CDP discovery, and admitted
-  Nuclei templates
-- Next.js, React, and Node.js production artifacts
-- Raw HTTP, cache, authentication, routing, and protocol differentials
-- Chrome and V8 release, sanitizer, debug, and owned-page browser replay
-- Signed build provenance with live sanitizer and REPRL capability checks
-- workerd GC, handle, reentry, cancellation, ArrayBuffer, and IoContext oracles
-- Capability-conditioned Trailmark, Joern, Fraunhofer AISEC CPG, SVF,
-  PhASAR, Pysa, Infer, Go call-graph, Z3, and cppcheck analysis
-- Tree-sitter-assisted structural analysis
-- AFL++, libFuzzer, and Fuzzilli campaigns
-- Variant analysis over 15 root-cause patterns, unchecked call paths, and
-  siblings of a confirmed finding ([guide](references/variant-patterns.md))
-- Generated harnesses for C library APIs, majority-rule invariant mining,
-  differential testing, and HTTP flow exploration
-  ([discovery card](references/profile-discovery.md))
-- Disposable HTTP servers with oracles for server-side RCE, denial of service,
-  cache poisoning, request smuggling, SQL injection, and XSS
-  ([web card](references/profile-web.md))
-- N-of-M verdicts for intermittent bugs
-- V8, Istanbul, and source-map-aware JavaScript coverage
-- First-fault crash clustering, minimization, and bounded replay
-- Evidence-linked semantic IR and automatic runtime feedback
-- Canonical architecture knowledge, production-source coverage, immutable
-  observation reconciliation, production criticism, and hash-bound citations
-- Role-isolated architect, researcher, reviewer, replayer, and reporter context
-- Actor-, tenant-, role-, and permission-version-bound web sessions
-- Offline per-task Docker recipes, correlated tool events, and immutable
-  content-addressed runtime artifacts
-- Fresh-agent runtime replay with a separate observer process
-- Authenticated, loopback-only, read-only operator workbench
-- Real-Chromium session discovery with browser-generated request context
-- Value-free response-to-request traffic learning with draft-only four-action
-  workflow and forbidden-terminal composition triage
-- Exact JSON, target, framing, multipart, and archive parser-differential pairs
-  with local-lab enforcement metadata and no automatic vulnerability verdict
-- Broker-contained external Chromium journeys with declarative approved actions
-- Offline identity, resource, lifecycle, and trust-representation mapping
-- Business-rule coverage by actor, resource, action, and state
-- Typed observation subscriptions with coordinator-reviewed experiment proposals
-- Trust-tiered observation ancestry and poisoning-resistant policy separation
-- Cost-aware independent verifier and heterogeneous per-role model routing
-- Volatility-aware scheduling, persistent verified cleanup, owned OOB receipts,
-  and provider/tool health telemetry
+The files in `profiles/` and many templates in `assets/` are checklists for agents. No command reads them.
 
 ## Finding requirements
 
-Krineon promotes a finding only when the retained evidence proves all of these
-conditions:
+Krineon enforces these:
 
-- The tested source and runtime artifacts are pinned and hashed.
-- An attacker controls the input at the real ingress.
-- Every conditional between ingress and impact has a concrete, verified
-  outcome.
-- The chain runs against a supported release or production-equivalent build.
-- The proof uses a harmless real terminal instead of a synthetic callback.
-- For source/framework campaigns, the result does not depend on an
-  application-authored unsafe sink. In the web profile, the application's own
-  broken check or unsafe sink can be the defect.
-- The positive case differs from the negative control only in the disputed
-  condition.
-- A different agent reproduces the result from the retained artifacts.
-- The reviewer challenges both a hypothesis assumption and a possible observer
-  failure using a different machine-checked assertion.
-- The report states every deployment and attacker precondition.
+- The harmless input is clean and the witness triggers the oracle in fresh runs.
+- `verify` calls a finding `reportable` only with a sign-off that names a reviewer and severity and confirms
+  the scope (`--policy-reviewer`, `--policy-severity`, `--confirm-scope`), and only for the tier `stock-ingress`
+  unless you allow another.
+- A finding that needs the user to clone or download untrusted code, or that affects only a development server, is
+  rejected, once the target, the notes or a flag says so.
+- Exports contain confirmed verdicts only, unless you pass `--include-all`, and never refuted, withdrawn or stale ones.
 
-Findings that require a user to clone or download untrusted code/repositories,
-findings that impact only a development server (`vite dev`, `next dev`,
-`webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/__open-in-editor`),
-debug-only behavior, prose-only reasoning, and manually asserted success values
-are unconditionally rejected and cannot pass target registration, verification,
-promotion, or report export.
+These are up to you. Nothing checks them:
 
-State-changing web tasks declare durable resource leases for identity/session
-refresh, owned objects, workflow instances, cache namespaces, browser profiles,
-and receiver/callback correlation. Shared reads may coexist. Mutations are
-serialized. A timeout, lost worker, or unverified cleanup blocks the affected
-namespace until a coordinator records authoritative recovery evidence; a new
-worker cannot infer recovery from lease expiry alone.
+- The impact is real for this program, and every precondition is in the report.
+- A second person reproduced it. Record that with `review`, because it is optional and `export` does not wait for it.
+- The tested version is current, and the setup matches a supported deployment.
+- Isolation: without a container or VM, the target runs unprotected on your machine. Set `KRINEON_SANDBOX=require` to
+  refuse that. Verdicts are signed only by a Verifier service under a separate user, and are otherwise marked
+  `local-unisolated`.
+
+Read [pre-filing](references/pre-filing.md) before you submit anything.
 
 ## Safety
 
