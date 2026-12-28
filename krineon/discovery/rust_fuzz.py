@@ -192,6 +192,8 @@ def _deep_object_program(
     makers: list[tuple[str, list[str]]],
     methods: list[tuple[str, str, list[str], str]],
     child_methods: dict[str, list[tuple[str, list[str]]]] | None = None,
+    *,
+    catch_panics: bool = False,
 ) -> str:
     """2-slot stateful Rust fuzz target supporting &Self pairs, consuming self, # Panics, and returned child handles."""
     child_methods = child_methods or {}
@@ -249,7 +251,12 @@ def _deep_object_program(
             call = f"if let Some(ch) = child_{ci}.as_mut() {{{{ let _ = ch.{cname}({{}}); }}}}"
             arms.append(_step(call, ctypes, small=bool(_SIZE_RE.search(cname))))
 
-    body_pick = _pick(arms, "        ")
+    body_pick = _pick(arms, "            " if catch_panics else "        ")
+    step_body = (
+        f"        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n            {body_pick}\n        }}));"
+        if catch_panics
+        else f"        {body_pick}"
+    )
     return (
         "#![no_main]\n#![allow(unused_mut, unused_variables, unused_must_use, unreachable_patterns, clippy::all)]\n"
         "libfuzzer_sys::fuzz_target!(|data: &[u8]| {\n"
@@ -261,7 +268,7 @@ def _deep_object_program(
         "    for _ in 0..48 {\n"
         "        if u.is_empty() { return; }\n"
         "        let s = (u.arbitrary::<u8>().unwrap_or(0) & 1) as usize;\n"
-        f"        {body_pick}\n"
+        f"{step_body}\n"
         "    }\n"
         "});\n"
     )
@@ -339,15 +346,14 @@ def _objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
             yield f"{kind}::methods", _object_program(makers[:16], methods[:64]), path
 
 
-def _deep_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
-    """Deep 2-slot targets for types that have consuming self, &Self pairs, child handles, or # Panics methods."""
+def _collect_type_index(source: str, module: str) -> tuple[dict[str, str], dict[str, list[tuple[str, list[str]]]]]:
+    """Collect public type paths and callable &self/&mut self methods across one Rust source file."""
     text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
     hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
     inner = [(start, end, m[1]) for start, end, m in _spans(text, _MOD_RE) if m[2] == "{"]
     impls = _spans(text, _IMPL_RE)
     public_types = list(dict.fromkeys(_TYPE_RE.findall(text)))
 
-    # Collect simple &self/&mut self methods for potential child handle types
     child_methods: dict[str, list[tuple[str, list[str]]]] = {}
     type_paths: dict[str, str] = {}
     for kind in public_types:
@@ -372,16 +378,36 @@ def _deep_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
                     cm.append((name, types))
         if cm:
             child_methods[path] = cm
+    return type_paths, child_methods
+
+
+def _deep_objects(
+    source: str,
+    module: str,
+    *,
+    crate_types: dict[str, str] | None = None,
+    crate_child_methods: dict[str, list[tuple[str, list[str]]]] | None = None,
+) -> Iterator[tuple[str, str, str]]:
+    """Deep 2-slot targets split cleanly between non-panicking methods and catch_unwind-wrapped # Panics methods."""
+    text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    hidden = [(start, end) for start, end, _ in _spans(text, _PRIVATE_MOD_RE)]
+    impls = _spans(text, _IMPL_RE)
+    public_types = list(dict.fromkeys(_TYPE_RE.findall(text)))
+
+    local_types, local_child_methods = _collect_type_index(source, module)
+    type_paths: dict[str, str] = {**(crate_types or {}), **local_types}
+    child_methods: dict[str, list[tuple[str, list[str]]]] = {**(crate_child_methods or {}), **local_child_methods}
 
     for kind in public_types:
         blocks = [(start, end, m) for start, end, m in impls if m[3] == kind and not re.search(r"[A-Z]", m[1] or "")]
         blocks = [b for b in blocks if not any(start < b[0] < end for start, end in hidden)]
-        if not blocks:
+        if not blocks or kind not in local_types:
             continue
-        path = type_paths[kind]
+        path = local_types[kind]
         makers: list[tuple[str, list[str]]] = []
-        methods: list[tuple[str, str, list[str], str]] = []
-        has_extra = False
+        clean_methods: list[tuple[str, str, list[str], str]] = []
+        panic_methods: list[tuple[str, str, list[str], str]] = []
+        has_clean_extra = False
         if any(kind in pair for pair in _DEFAULT_RE.findall(text)):
             makers.append((f"Some(<{path} as Default>::default())", []))
         for start, end, block in blocks:
@@ -410,6 +436,7 @@ def _deep_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
                     continue
 
                 is_panicking = bool(_PANICS_RE.search(_notes(source, match.start())))
+                bucket = panic_methods if is_panicking else clean_methods
                 parts = _split(rest_raw)
                 # Detect two-object method taking &Self / &Kind as first param
                 if receiver[1] and parts:
@@ -417,17 +444,19 @@ def _deep_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
                     if first_ty in {f"&{kind}", "&Self"}:
                         tail_types = _types(", ".join(parts[1:]), match[3] or "")
                         if tail_types is not None:
-                            methods.append(("pair_ref", name, tail_types, ""))
-                            has_extra = True
+                            bucket.append(("pair_ref", name, tail_types, ""))
+                            if not is_panicking:
+                                has_clean_extra = True
                             continue
                 types = _types(rest_raw, match[3] or "")
                 if types is None:
                     continue
                 if not receiver[1]:
-                    methods.append(("consume", name, types, ""))
-                    has_extra = True
+                    bucket.append(("consume", name, types, ""))
+                    if not is_panicking:
+                        has_clean_extra = True
                     continue
-                # Check if method returns another public handle type (Parent -> Child)
+                # Check if method returns another public handle type (Parent -> Child, including cross-file)
                 ret_child = ""
                 mode = "ref"
                 for other_kind, other_path in type_paths.items():
@@ -437,14 +466,19 @@ def _deep_objects(source: str, module: str) -> Iterator[tuple[str, str, str]]:
                     if cmatch:
                         ret_child = other_path
                         mode = {"Option": "ref_opt_child", "Result": "ref_res_child"}.get(cmatch[1] or "", "ref")
-                        has_extra = True
+                        if not is_panicking:
+                            has_clean_extra = True
                         break
-                if is_panicking:
-                    has_extra = True
-                methods.append((mode, name, types, ret_child))
-        free = any(_INPUTS.keys() & set(t) for _, t in makers) or any(_INPUTS.keys() & set(t) for _, _, t, _ in methods)
-        if has_extra and makers and methods and free:
-            yield f"{kind}::deep_methods", _deep_object_program(makers[:16], methods[:64], child_methods), path
+                bucket.append((mode, name, types, ret_child))
+        if not makers:
+            continue
+        clean_free = any(_INPUTS.keys() & set(t) for _, t in makers) or any(_INPUTS.keys() & set(t) for _, _, t, _ in clean_methods)
+        if has_clean_extra and clean_methods and clean_free:
+            yield f"{kind}::deep_methods", _deep_object_program(makers[:16], clean_methods[:64], child_methods, catch_panics=False), path
+        all_methods = [*clean_methods, *panic_methods]
+        all_free = clean_free or any(_INPUTS.keys() & set(t) for _, _, t, _ in panic_methods)
+        if panic_methods and all_free:
+            yield f"{kind}::deep_methods_panics", _deep_object_program(makers[:16], all_methods[:64], child_methods, catch_panics=True), path
 
 
 def _notes(source: str, at: int) -> str:
@@ -550,11 +584,25 @@ def prepare_rust_targets(root: Path) -> list[RustTarget]:
             continue
         crate = str(library.get("name") or name.replace("-", "_"))
         fuzz_dir, bins, used = folder / _FUZZ_DIR, [], set()
-        for file, module, names in _modules(entry, crate):
-            source = file.read_text(encoding="utf-8", errors="replace")
+        mod_entries = list(_modules(entry, crate))
+        crate_types: dict[str, str] = {}
+        crate_child_methods: dict[str, list[tuple[str, list[str]]]] = {}
+        sources_cache: list[tuple[Path, str, frozenset[str] | None, str]] = []
+        for file, module, names in mod_entries:
+            src_txt = file.read_text(encoding="utf-8", errors="replace")
+            sources_cache.append((file, module, names, src_txt))
+            tp, cm = _collect_type_index(src_txt, module)
+            crate_types.update(tp)
+            crate_child_methods.update(cm)
+        for file, module, names, source in sources_cache:
             wanted = [(label, _program(call, types), call.partition("(")[0], may_panic) for label, call, types, may_panic in _calls(source, module)]
             wanted += [(label, program, path, False) for label, program, path in _objects(source, module)]
-            wanted += [(label, program, path, True) for label, program, path in _deep_objects(source, module)]
+            wanted += [
+                (label, program, path, label.endswith("_panics"))
+                for label, program, path in _deep_objects(
+                    source, module, crate_types=crate_types, crate_child_methods=crate_child_methods
+                )
+            ]
             for label, program, tested, may_panic in wanted:
                 if names is not None and re.split(r"::|_(?:from_str|try_from)$", label)[0] not in names:
                     continue
@@ -603,6 +651,32 @@ def _classify(log: str, root: Path) -> tuple[str, str, int]:
     return (message[:300], *own_code[0]) if own_code else (message[:300], "", 0)
 
 
+_MIRI_UB_RE = re.compile(r"error:\s*Undefined Behavior:\s*([^\n]+)", re.IGNORECASE)
+_MIRI_LOC_RE = re.compile(r"-->\s*([^:\s]+\.rs):(\d+):\d+")
+
+
+def parse_miri_ub(log: str, root: Path) -> list[tuple[str, str, int]]:
+    """Extract ``(message, file_path, line)`` findings from ``cargo miri`` stderr output."""
+    hits: list[tuple[str, str, int]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for match in _MIRI_UB_RE.finditer(log):
+        msg = "Undefined Behavior: " + " ".join(match.group(1).split())[:260]
+        window = log[match.end() : match.end() + 500]
+        file_path, line = "", 0
+        for loc in _MIRI_LOC_RE.finditer(window):
+            cand = Path(os.path.normpath(root / loc.group(1)))
+            if cand.is_relative_to(root):
+                file_path, line = cand.relative_to(root).as_posix(), int(loc.group(2))
+                break
+        if not file_path and (first := _MIRI_LOC_RE.search(window)):
+            file_path, line = first.group(1), int(first.group(2))
+        key = (msg, file_path, line)
+        if key not in seen:
+            seen.add(key)
+            hits.append(key)
+    return hits
+
+
 class RustHunt:
     """The cargo-fuzz targets of one source tree, tried in turn over the rounds of a hunt."""
 
@@ -629,6 +703,58 @@ class RustHunt:
         self.known: set[str] = set()
         self.costly = CostlyInputs(store, spec.spec_id)
         self._next = 0
+        self._miri_ran = False
+
+    def run_miri_pass(self, *, timeout: int = 120) -> list[dict[str, Any]]:
+        """Run ``cargo miri test --offline`` on crates containing ``unsafe`` blocks when Miri is installed."""
+        if self._miri_ran:
+            return []
+        self._miri_ran = True
+        code, _ = run_group([self.tools.cargo, "miri", "--version"], cwd=self.root, env=self.env, timeout=15)
+        if code != 0:
+            return []
+        leads: list[dict[str, Any]] = []
+        for manifest in sorted(self.root.rglob("Cargo.toml")):
+            folder = manifest.parent
+            rel = folder.relative_to(self.root)
+            if manifest.is_symlink() or {"target", "vendor", _FUZZ_DIR} & set(rel.parts):
+                continue
+            has_unsafe = any(
+                "unsafe" in rs.read_text(encoding="utf-8", errors="replace")
+                for rs in folder.rglob("*.rs")
+                if rs.is_file() and not rs.is_symlink() and _FUZZ_DIR not in rs.parts
+            )
+            if not has_unsafe:
+                continue
+            _, log = run_group(
+                [self.tools.cargo, "miri", "test", "--offline", "--target-dir", str(self.out / "miri")],
+                cwd=folder,
+                env=self.env,
+                timeout=timeout,
+                log_path=self.work_dir / "miri.log",
+            )
+            for message, file_path, line in parse_miri_ub(log, self.root):
+                place = f"{file_path}:{line}" if file_path else re.sub(r"\d+", "N", message)
+                node_id = f"LEAD-MIRI-{hashlib.sha256(place.encode()).hexdigest()[:16]}"
+                if node_id in self.known:
+                    continue
+                self.known.add(node_id)
+                payload = {
+                    "stage": "hunt",
+                    "ruleId": "rust-miri-ub",
+                    "oracleId": "asan-fault",
+                    "specId": self.spec.spec_id,
+                    "title": "Rust Miri detected Stacked/Tree Borrows or memory UB",
+                    "summary": message,
+                    "filePath": file_path or None,
+                    "startLine": line or None,
+                    "priority": 95,
+                    "nextStep": "reproduce under cargo miri test or with release optimizations to confirm UB impact",
+                }
+                blob = self.store.put_blob(log[-8192:].encode("utf-8", "replace"))
+                self.store.upsert_node(node_id, "lead", fingerprint=node_id, payload=payload, blob_sha256=blob)
+                leads.append({"leadId": node_id, "summary": message, "filePath": file_path, "startLine": line})
+        return leads
 
     def _build(self, target: RustTarget) -> Path | None:
         if target.key in self.binaries:
@@ -667,6 +793,8 @@ class RustHunt:
     def round(self, *, seconds: int, workers: int) -> dict[str, Any]:
         """Fuzz one target after another. Building is slow and not part of the time asked for."""
         entry: dict[str, Any] = {"executions": 0, "maxCov": 0, "functions": [], "otherArtifacts": {}, "leads": []}
+        if not self._miri_ran:
+            entry["leads"] += self.run_miri_pass(timeout=min(120, max(30, seconds * 2)))
         count, batch, looked = max(1, seconds // 10), [], 0
         while len(batch) < count and looked < len(self.targets):
             target = self.targets[self._next % len(self.targets)]

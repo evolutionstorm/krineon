@@ -5,6 +5,7 @@ from krineon.discovery.budgeted_hunt import (
     extract_seed_tokens,
     probe_compiler_backends,
     run_budgeted_hunt,
+    solve_guard_seeds,
 )
 from krineon.discovery.artifacts import (
     ArtifactError,
@@ -52,14 +53,20 @@ from krineon.discovery.hydrate import (
 from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
-from krineon.discovery.flows import explore_flow
+from krineon.discovery.flows import explore_flow, synthesize_flows
 from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential
 from krineon.discovery.variants import run_variants
 from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
 from krineon.discovery.websocket import (
+    H2_CLIENT_PREFACE,
     WebSocketDiscoveryError,
+    decode_h2_frame,
     decode_ws_frame,
+    encode_h2_continuation_split,
+    encode_h2_frame,
     encode_ws_frame,
+    encode_ws_fragments,
+    exchange_concurrent_frames,
     exchange_frames,
     read_frame,
 )
@@ -72,13 +79,19 @@ __all__ = [
     "TOOL_AUTHORITY_CAPABILITIES",
     "ArtifactError",
     "ArtifactLimits",
+    "H2_CLIENT_PREFACE",
     "WebSocketDiscoveryError",
     "build_source_call_graph",
     "cleanroom_search",
+    "decode_h2_frame",
     "decode_ws_frame",
     "discover_c_functions",
     "discover_surfaces",
+    "encode_h2_continuation_split",
+    "encode_h2_frame",
     "encode_ws_frame",
+    "encode_ws_fragments",
+    "exchange_concurrent_frames",
     "exchange_frames",
     "extract_seed_tokens",
     "explore_flow",
@@ -115,6 +128,8 @@ __all__ = [
     "run_repair_bundle",
     "restore_sources",
     "seed_ledger",
+    "solve_guard_seeds",
+    "synthesize_flows",
     "run_variants",
     "sweep_sibling_variants",
     "verify_isolated_checkout",

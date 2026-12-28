@@ -47,6 +47,15 @@ _IMPLEMENTS_RE = re.compile(
     r"\bclass\s+([A-Za-z_]\w*)\b[^;{}()]*\b(?:implements|extends)\s+([A-Za-z_][\w,\s<>]*)\{"
     r"|\bimpl\b(?:\s*<[^{}]*?>)?\s+(?:\w+::)*([A-Za-z_]\w*)(?:<[^{}]*>)?\s+for\s+(?:\w+::)*([A-Za-z_]\w*)"
 )
+_MIDDLEWARE_USE_RE = re.compile(
+    r"""\b(?:router|app|server|mux)\.(?:use|all)\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_$][\w$]*)\b"""
+)
+_ROUTE_PARAM_RE = re.compile(r":([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}")
+_ANNOTATION_RE = re.compile(r"@(PreAuthorize|Secured|RolesAllowed|UseGuards|RequirePermissions|LoginRequired)\b")
+_OBJ_LIT_RE = re.compile(
+    r"(?:\b(?:const|let|var)\s+)?\b([A-Za-z_$][\w$]*)\s*=\s*\{([^{};\n]{1,300})\}"
+)
+_RETURN_STMT_RE = re.compile(r"\breturn\s+([^;\n}]+)")
 _PARAM_NAME_RE = re.compile(r"([A-Za-z_$][\w$]*)\s*(?:=[^,]*)?$")
 _GO_METHOD_RE = re.compile(r"\bfunc\s*\(\s*\w*\s*\*?\s*([A-Za-z_]\w*)[^)]*\)\s*\w+\s*\(")
 _CPP_METHOD_RE = re.compile(r"\b([A-Za-z_]\w*)(?:<[^<>]*>)?::~?\w+\s*\(")
@@ -78,6 +87,7 @@ class Function:
     derived: dict[str, set[str]] = field(default_factory=dict)  # local name -> the objects it was made from
     params: tuple[str, ...] = ()  # ordered parameter names of this function
     call_args: list[tuple[str, ...]] = field(default_factory=list)  # positional argument object paths per call
+    returns_exprs: frozenset[str] = frozenset()  # object paths returned by this function
 
     def add(
         self,
@@ -256,6 +266,11 @@ def _python_functions(rel: str, text: str) -> list[Function]:
         injected = [n for d in (*node.args.defaults, *node.args.kw_defaults) if d for n in ast.walk(d)]
         fn.markers = set(made) | {_py_name(n) for n in injected if isinstance(n, (ast.Name, ast.Attribute))}
         _PythonBody(fn).block(node.body, made)
+        ret_paths: set[str] = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Return) and sub.value is not None:
+                ret_paths |= _py_paths([sub.value])
+        fn.returns_exprs = frozenset(ret_paths)
         found.append(fn)
     return found
 
@@ -328,10 +343,17 @@ class _BraceFile:
             for marker in _IDENT_RE.findall(head[head.find("(") + 1 : head.rfind("(")]):
                 if marker not in KEYWORDS:
                     self._add(fn, marker, line, False, made, "", -1)
+        for ann in _ANNOTATION_RE.findall(self.text[max(0, start - 200) : start + len(head)]):
+            made.add(ann)
         fn.markers = made | outer
         self.found.append(fn)
         self._block(brace + 1, end, fn, made)
-        self._derive(fn, self.text[brace:end])
+        body_text = self.text[brace:end]
+        self._derive(fn, body_text)
+        ret_paths: set[str] = set()
+        for m in _RETURN_STMT_RE.finditer(body_text):
+            ret_paths |= self._paths(m[1])
+        fn.returns_exprs = frozenset(ret_paths)
         spans = self.spans.pop(id(fn), [])
         fn.uses = [self._used(at) for at in spans]
         fn.call_args = [self._arg_paths(at) for at in spans]
@@ -437,6 +459,18 @@ class _BraceFile:
                 key, _, local = (piece.strip() for piece in part.split("=")[0].partition(":"))
                 if source and re.fullmatch(r"[\w$]+", local or key):
                     fn.derived.setdefault(local or key, set()).add(f"{source}.{key}")
+        for obj_name, fields_raw in _OBJ_LIT_RE.findall(body):  # const cmd = { docId: req.params.docId }
+            for field_part in filter(None, (item.strip() for item in fields_raw.split(","))):
+                if ":" in field_part:
+                    fkey, _, fval = field_part.partition(":")
+                    fkey = fkey.strip().strip("\"'")
+                    fpaths = self._paths(fval)
+                else:
+                    fkey = field_part.strip()
+                    fpaths = {fkey} if re.fullmatch(r"[\w$]+", fkey) else set()
+                if fkey and fpaths:
+                    fn.derived.setdefault(f"{obj_name}.{fkey}", set()).update(fpaths - {f"{obj_name}.{fkey}"})
+                    fn.derived.setdefault(obj_name, set()).update(fpaths - {obj_name})
 
     def _skip(self, pos: int) -> int:
         while pos < len(self.text) - 1 and self.text[pos].isspace():
@@ -613,10 +647,15 @@ class CallGraph:
         self.ambiguous: Counter[str] = Counter()
         self._fitting: dict[tuple[str, str, str], bool] = {}
         self.impls: dict[str, set[str]] = defaultdict(set)  # interface/trait/base -> concrete types
+        self.middleware_checks: dict[str, list[tuple[str, tuple[str, ...]]]] = defaultdict(list)  # file -> [(check, route_params)]
         for rel, text, functions in files:
             self.functions += functions
             self.texts[rel] = text
             self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
+            for m in _MIDDLEWARE_USE_RE.finditer(text):
+                route_params = tuple(p1 or p2 for p1, p2 in _ROUTE_PARAM_RE.findall(m[1]))
+                if route_params:
+                    self.middleware_checks[rel].append((m[2], route_params))
             for m in _IMPLEMENTS_RE.finditer(text):
                 if m[1] and m[2]:
                     for base in re.findall(r"[A-Za-z_]\w*", re.sub(r"<[^<>]*>", "", m[2])):
@@ -630,6 +669,8 @@ class CallGraph:
         self.callers: dict[int, list[tuple[Function, str]]] = defaultdict(list)  # id(callee) -> (caller, label used)
         self.callees: dict[int, dict[str, Function | None]] = {}  # id(caller) -> label -> callee
         self.extra_callees: dict[int, list[Function]] = defaultdict(list)  # indirect / interface / callback edges
+        self.callback_edges: dict[int, dict[int, list[Function]]] = defaultdict(lambda: defaultdict(list))  # id(caller) -> call_idx -> [cb]
+        self.injected_callees: dict[int, list[Function]] = defaultdict(list)  # external CPG/SVF/CodeQL edges
         for fn in self.functions:
             targets: dict[str, Function | None] = {}
             for label in dict.fromkeys(fn.labels):
@@ -642,17 +683,37 @@ class CallGraph:
                             self.extra_callees[id(fn)].append(impl_target)
                             self.callers[id(impl_target)].append((fn, label))
             # Higher-order wrapper / callback arguments: e.g., withAuth(deleteDoc), bus.on('del', handleDelete)
-            for args in fn.call_args:
+            for call_idx, args in enumerate(fn.call_args):
                 for arg in args:
                     if arg and "." not in arg and arg in self.defined:
                         cb = self.resolve(fn.file, arg, "", fn.owner)
-                        if cb is not None and cb is not fn and cb not in targets.values() and cb not in self.extra_callees[id(fn)]:
-                            self.extra_callees[id(fn)].append(cb)
-                            self.callers[id(cb)].append((fn, f"cb:{arg}"))
+                        if cb is not None and cb is not fn:
+                            if cb not in self.callback_edges[id(fn)][call_idx]:
+                                self.callback_edges[id(fn)][call_idx].append(cb)
+                            if cb not in targets.values() and cb not in self.extra_callees[id(fn)]:
+                                self.extra_callees[id(fn)].append(cb)
+                                self.callers[id(cb)].append((fn, f"cb:{arg}"))
             self.callees[id(fn)] = targets
             for label, target in targets.items():
                 if target is not None and target is not fn:
                     self.callers[id(target)].append((fn, label))
+
+    def inject_edges(self, edges: Iterable[tuple[str, str]]) -> int:
+        """Merge external CPG/SVF/PhASAR/CodeQL ``(caller_name, callee_name)`` edges into the call graph."""
+        added = 0
+        for caller_name, callee_name in edges:
+            callers = self.defined.get(caller_name, [])
+            callees = self.defined.get(callee_name, [])
+            for caller in callers:
+                for callee in callees:
+                    if caller is not callee:
+                        if callee not in self.injected_callees[id(caller)]:
+                            self.injected_callees[id(caller)].append(callee)
+                        if callee not in self.extra_callees[id(caller)]:
+                            self.extra_callees[id(caller)].append(callee)
+                            self.callers[id(callee)].append((caller, f"cpg:{callee_name}"))
+                            added += 1
+        return added
 
     def _resolve_interface(self, file: str, name: str, receiver: str) -> list[Function]:
         """Resolve method calls made on an interface/trait receiver to concrete implementing methods."""

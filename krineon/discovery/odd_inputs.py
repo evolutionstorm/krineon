@@ -9,13 +9,19 @@ from __future__ import annotations
 
 import base64
 import gzip
+import io
 import json
 import re
+import struct
 import unicodedata
 import urllib.parse
+import warnings
+import zipfile
 import zlib
 from collections import deque
 from typing import Callable, Iterator
+
+_MAX_DEPTH = 3
 
 _PAIR_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"(\s*:\s*)("(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)'
@@ -152,8 +158,39 @@ def _take(gen: Iterator[str], limit: int) -> list[str]:
     return out
 
 
-def _nested(text: str) -> Iterator[str]:
-    """Peel and re-wrap nested encodings (JWT, Base64/Base64url, percent-encoding, HTTP multipart)."""
+def _graphql(text: str) -> Iterator[str]:
+    """GraphQL parser & authorization-boundary mutations (aliased duplication, fragment cycles, array batching)."""
+    stripped = text.strip()
+    is_gql_text = bool(re.search(r"\b(?:query|mutation|fragment)\b", stripped)) and "{" in stripped
+    is_gql_json = stripped.startswith("{") and bool(re.search(r'"query"\s*:\s*"', stripped))
+    if not (is_gql_text or is_gql_json):
+        return
+    if is_gql_json:
+        # JSON array batching often bypasses single-operation rate limits or authz hooks.
+        yield f"[{stripped},{stripped}]"
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("query"), str):
+            q = obj["query"]
+            for mut_q in _take(_graphql(q), 6):
+                yield json.dumps({**obj, "query": mut_q}, separators=(",", ":"))
+        return
+    # Duplicate first selected field under two aliases (batched single-request execution)
+    m = re.search(r"\{\s*([A-Za-z_]\w*)\b", stripped)
+    if m:
+        field = m.group(1)
+        yield stripped[: m.start(1)] + f"kr_a: {field} kr_b: {field}" + stripped[m.end(1) :]
+        yield stripped[: m.start(1)] + f"__typename {field}" + stripped[m.end(1) :]
+    yield stripped + " fragment KrA on Query { ...KrB } fragment KrB on Query { ...KrA }"
+    yield "{ __schema { types { name } } }"
+
+
+def _nested(text: str, *, _depth: int = 0) -> Iterator[str]:
+    """Peel and re-wrap nested encodings up to ``_MAX_DEPTH`` (JWT, Base64/url, percent-encoding, multipart)."""
+    if _depth >= _MAX_DEPTH:
+        return
     jwt_spans: list[tuple[int, int]] = []
     for match in list(_JWT_RE.finditer(text))[:3]:
         jwt_spans.append(match.span())
@@ -216,6 +253,24 @@ def _nested(text: str) -> Iterator[str]:
         enc_fn = base64.urlsafe_b64encode if urlsafe else base64.b64encode
         if enc_fn(raw).decode("ascii").rstrip("=") != tok.rstrip("="):
             continue
+        before, after = text[:start], text[end:]
+        had_pad = tok.endswith("=")
+
+        # Binary or compressed payload carried inside Base64 (e.g. Base64(gzip(JSON)), Base64(protobuf/DER))
+        is_bin_codec = _is_compressed(raw) or _looks_binary_schema(raw)
+        if is_bin_codec:
+            b64_sites += 1
+            emitted_bin = 0
+            for mut_raw in _binary_variants(raw, _depth=_depth + 1):
+                re_enc = enc_fn(mut_raw).decode("ascii")
+                if not had_pad:
+                    re_enc = re_enc.rstrip("=")
+                yield f"{before}{re_enc}{after}"
+                emitted_bin += 1
+                if emitted_bin >= 12:
+                    break
+            continue
+
         try:
             inner = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -223,16 +278,17 @@ def _nested(text: str) -> Iterator[str]:
         if not any(ch in _STRUCT_CHARS for ch in inner) or any(ord(ch) < 9 or (13 < ord(ch) < 32) for ch in inner):
             continue
         b64_sites += 1
-        before, after = text[:start], text[end:]
-        had_pad = tok.endswith("=")
         # Toggle padding on the outer token itself
         toggled = enc_fn(raw).decode("ascii")
         toggled = toggled.rstrip("=") if had_pad else toggled
         if toggled != tok:
             yield f"{before}{toggled}{after}"
-        inner_gens = [_json(inner), _paths(inner), _numbers(inner), _unicode(inner)]
+        inner_gens: list[Iterator[str]] = [_json(inner), _paths(inner), _numbers(inner), _unicode(inner)]
+        if _depth + 1 < _MAX_DEPTH:
+            inner_gens.insert(0, _nested(inner, _depth=_depth + 1))
         emitted = 0
-        while inner_gens and emitted < 16:
+        limit = 16 if _depth == 0 else 8
+        while inner_gens and emitted < limit:
             for gen in list(inner_gens):
                 mut = next(gen, None)
                 if mut is None:
@@ -243,14 +299,17 @@ def _nested(text: str) -> Iterator[str]:
                     re_enc = re_enc.rstrip("=")
                 yield f"{before}{re_enc}{after}"
                 emitted += 1
-                if emitted >= 16:
+                if emitted >= limit:
                     break
 
     if _PCT_RE.search(text):
         decoded = urllib.parse.unquote(text)
         if decoded != text:
             yield text.replace("%", "%25")
-            for mut in _take(_paths(decoded), 4) + _take(_json(decoded), 4):
+            inner_pct = _take(_paths(decoded), 4) + _take(_json(decoded), 4)
+            if _depth + 1 < _MAX_DEPTH:
+                inner_pct = _take(_nested(decoded, _depth=_depth + 1), 6) + inner_pct
+            for mut in inner_pct:
                 yield urllib.parse.quote(mut, safe="/:?&=+#;,@$-_.!~*'()")
 
     if "Content-Disposition:" in text and (bm := _BOUNDARY_RE.search(text)):
@@ -273,12 +332,16 @@ def _nested(text: str) -> Iterator[str]:
 
 
 _RULES: dict[str, Callable[[str], Iterator[str]]] = {
-    "number": _numbers, "json": _json, "unicode": _unicode, "path": _paths, "lines": _lines, "nested": _nested,
+    "number": _numbers, "json": _json, "unicode": _unicode, "path": _paths, "lines": _lines, "graphql": _graphql, "nested": _nested,
 }  # fmt: skip
 
 
-def _compressed_variants(data: bytes) -> Iterator[bytes]:
-    """Decompress gzip or zlib streams, mutate inner bytes, and re-wrap."""
+def _is_compressed(data: bytes) -> bool:
+    return data.startswith(b"\x1f\x8b") or (len(data) >= 2 and data[0] == 0x78 and data[1] in {0x01, 0x5E, 0x9C, 0xDA})
+
+
+def _compressed_variants(data: bytes, *, _depth: int = 0) -> Iterator[bytes]:
+    """Decompress gzip or zlib streams, mutate inner bytes recursively up to ``_MAX_DEPTH``, and re-wrap."""
     is_gzip = data.startswith(b"\x1f\x8b")
     is_zlib = not is_gzip and len(data) >= 2 and data[0] == 0x78 and data[1] in {0x01, 0x5E, 0x9C, 0xDA}
     if not (is_gzip or is_zlib):
@@ -295,33 +358,391 @@ def _compressed_variants(data: bytes) -> Iterator[bytes]:
     trailing = data + b"\x00"
     seen.add(trailing)
     yield trailing
+    if _depth >= _MAX_DEPTH:
+        return
     count = 0
-    for variant in odd_variants(inner, _depth=1):
+    limit = 36 if _depth == 0 else 12
+    for variant in odd_variants(inner, _depth=_depth + 1):
         wrapped = gzip.compress(variant, mtime=0) if is_gzip else zlib.compress(variant)
         if wrapped not in seen:
             seen.add(wrapped)
             yield wrapped
             count += 1
-            if count >= 24:
+            if count >= limit:
                 break
 
 
+# --- Binary schema grammars & checksum-preserving mutators (PNG, ZIP, ASN.1 DER/BER, CBOR, Protobuf) ---
+
+
+def _encode_varint(value: int, *, overlong: bool = False) -> bytes:
+    out = bytearray()
+    v = value & ((1 << 64) - 1)
+    while True:
+        byte = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(byte | 0x80)
+        else:
+            if overlong:
+                out.append(byte | 0x80)
+                out.append(0x00)
+            else:
+                out.append(byte)
+            break
+    return bytes(out)
+
+
+def _decode_varint(data: bytes, pos: int) -> tuple[int, int] | None:
+    result = shift = 0
+    for _ in range(10):
+        if pos >= len(data):
+            return None
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+    return None
+
+
+def _parse_protobuf(data: bytes) -> list[tuple[int, int, int, int, bytes]] | None:
+    """Strictly parse a protobuf wire message into ``(field_num, wire_type, start, end, value_bytes)``."""
+    if not data or len(data) > 16384:
+        return None
+    pos = 0
+    fields: list[tuple[int, int, int, int, bytes]] = []
+    while pos < len(data):
+        start = pos
+        tag_res = _decode_varint(data, pos)
+        if tag_res is None:
+            return None
+        tag, pos = tag_res
+        field_num, wire_type = tag >> 3, tag & 0x07
+        if field_num <= 0 or field_num > 536870911 or wire_type not in {0, 1, 2, 5}:
+            return None
+        if wire_type == 0:
+            v_res = _decode_varint(data, pos)
+            if v_res is None:
+                return None
+            _, pos = v_res
+            fields.append((field_num, 0, start, pos, data[start:pos]))
+        elif wire_type == 1:
+            if pos + 8 > len(data):
+                return None
+            pos += 8
+            fields.append((field_num, 1, start, pos, data[pos - 8 : pos]))
+        elif wire_type == 2:
+            l_res = _decode_varint(data, pos)
+            if l_res is None:
+                return None
+            length, pos = l_res
+            if length > len(data) - pos:
+                return None
+            payload = data[pos : pos + length]
+            pos += length
+            fields.append((field_num, 2, start, pos, payload))
+        elif wire_type == 5:
+            if pos + 4 > len(data):
+                return None
+            pos += 4
+            fields.append((field_num, 5, start, pos, data[pos - 4 : pos]))
+    return fields if fields else None
+
+
+def _protobuf_variants(data: bytes, *, _depth: int = 0) -> Iterator[bytes]:
+    fields = _parse_protobuf(data)
+    if not fields:
+        return
+    seen = {data}
+    for field_num, wire_type, start, end, val in fields[:6]:
+        tag_bytes = _encode_varint((field_num << 3) | wire_type)
+        if wire_type == 0:
+            v_res = _decode_varint(data, start + len(tag_bytes))
+            if v_res is not None:
+                orig_val = v_res[0]
+                alt = tag_bytes + _encode_varint(orig_val ^ 1)
+                for cand in (data + alt, alt + data, data[:start] + tag_bytes + _encode_varint(orig_val, overlong=True) + data[end:]):
+                    if cand not in seen:
+                        seen.add(cand)
+                        yield cand
+        elif wire_type == 2:
+            alt_payload = b"krineon"
+            alt_field = tag_bytes + _encode_varint(len(alt_payload)) + alt_payload
+            overlong_len = tag_bytes + _encode_varint(len(val), overlong=True) + val
+            neg_len = tag_bytes + b"\xff\xff\xff\xff\x0f"
+            for cand in (data + alt_field, alt_field + data, data[:start] + overlong_len + data[end:], data[:start] + neg_len + data[end:]):
+                if cand not in seen:
+                    seen.add(cand)
+                    yield cand
+            if _depth + 1 < _MAX_DEPTH and val:
+                inner_count = 0
+                for mut_val in odd_variants(val, _depth=_depth + 1):
+                    cand = data[:start] + tag_bytes + _encode_varint(len(mut_val)) + mut_val + data[end:]
+                    if cand not in seen:
+                        seen.add(cand)
+                        yield cand
+                        inner_count += 1
+                        if inner_count >= 6:
+                            break
+
+
+def _parse_der_length(data: bytes, pos: int) -> tuple[int, int] | None:
+    if pos >= len(data):
+        return None
+    first = data[pos]
+    pos += 1
+    if first < 0x80:
+        return first, pos
+    nbytes = first & 0x7F
+    if nbytes == 0 or nbytes > 4 or pos + nbytes > len(data):
+        return None
+    length = int.from_bytes(data[pos : pos + nbytes], "big")
+    return length, pos + nbytes
+
+
+def _encode_der_length(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _asn1_variants(data: bytes) -> Iterator[bytes]:
+    if len(data) < 4 or data[0] != 0x30:
+        return
+    parsed = _parse_der_length(data, 1)
+    if parsed is None:
+        return
+    body_len, body_off = parsed
+    if body_off + body_len != len(data):
+        return
+    body = data[body_off:]
+    # 1. BER indefinite length encoding
+    yield b"\x30\x80" + body + b"\x00\x00"
+    # 2. Non-minimal long-form length encoding
+    if body_len < 65536:
+        yield b"\x30\x82" + struct.pack(">H", body_len) + body
+    # 3. Trailing garbage after valid DER structure
+    yield data + b"\x00"
+    # 4. Duplicate first inner TLV element inside SEQUENCE (first-vs-last attribute confusion)
+    if len(body) >= 2:
+        inner_len_res = _parse_der_length(body, 1)
+        if inner_len_res is not None:
+            ilen, ioff = inner_len_res
+            if ioff + ilen <= len(body):
+                first_tlv = body[: ioff + ilen]
+                new_body = body + first_tlv
+                yield b"\x30" + _encode_der_length(len(new_body)) + new_body
+
+
+def _cbor_skip(data: bytes, pos: int) -> int | None:
+    if pos >= len(data):
+        return None
+    ib = data[pos]
+    major, ai = ib >> 5, ib & 0x1F
+    pos += 1
+    if ai < 24:
+        val = ai
+    elif ai == 24:
+        if pos + 1 > len(data):
+            return None
+        val, pos = data[pos], pos + 1
+    elif ai == 25:
+        if pos + 2 > len(data):
+            return None
+        val, pos = struct.unpack(">H", data[pos : pos + 2])[0], pos + 2
+    elif ai == 26:
+        if pos + 4 > len(data):
+            return None
+        val, pos = struct.unpack(">I", data[pos : pos + 4])[0], pos + 4
+    elif ai == 27:
+        if pos + 8 > len(data):
+            return None
+        val, pos = struct.unpack(">Q", data[pos : pos + 8])[0], pos + 8
+    else:
+        return None
+    if major in {0, 1, 7}:
+        return pos
+    if major in {2, 3}:
+        return pos + val if pos + val <= len(data) else None
+    if major == 4:
+        for _ in range(val):
+            nxt = _cbor_skip(data, pos)
+            if nxt is None:
+                return None
+            pos = nxt
+        return pos
+    if major == 5:
+        for _ in range(val * 2):
+            nxt = _cbor_skip(data, pos)
+            if nxt is None:
+                return None
+            pos = nxt
+        return pos
+    if major == 6:
+        return _cbor_skip(data, pos)
+    return None
+
+
+def _cbor_variants(data: bytes) -> Iterator[bytes]:
+    if len(data) < 3 or not (0xA1 <= data[0] <= 0xB7):
+        return
+    if _cbor_skip(data, 0) != len(data):
+        return
+    count = data[0] & 0x1F
+    body = data[1:]
+    k_end = _cbor_skip(data, 1)
+    if k_end is None:
+        return
+    first_key = data[1:k_end]
+    # 1. Duplicate first key with conflicting value (COSE / WebAuthn duplicate-key differential)
+    alt_val = b"\x67krineon"
+    if count < 23:
+        yield bytes([0xA0 | (count + 1)]) + body + first_key + alt_val
+    # 2. Indefinite-length CBOR map
+    yield b"\xbf" + body + b"\xff"
+    # 3. Non-canonical 1-byte length header for small map
+    yield bytes([0xB8, count]) + body
+
+
+def _png_variants(data: bytes) -> Iterator[bytes]:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 20:
+        return
+    pos = 8
+    chunks: list[tuple[bytes, bytes]] = []
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        if pos + 12 + length > len(data):
+            return
+        payload = data[pos + 8 : pos + 8 + length]
+        chunks.append((ctype, payload))
+        pos += 12 + length
+    if not chunks:
+        return
+
+    def _pack_png(items: list[tuple[bytes, bytes]]) -> bytes:
+        out = bytearray(b"\x89PNG\r\n\x1a\n")
+        for ct, pl in items:
+            crc = zlib.crc32(ct + pl) & 0xFFFFFFFF
+            out.extend(struct.pack(">I", len(pl)) + ct + pl + struct.pack(">I", crc))
+        return bytes(out)
+
+    # 1. Mutate first non-IEND chunk payload with repaired length + CRC32
+    for idx, (ct, pl) in enumerate(chunks):
+        if ct != b"IEND" and pl:
+            mut = bytearray(pl)
+            mut[0] ^= 0x01
+            mod = list(chunks)
+            mod[idx] = (ct, bytes(mut))
+            yield _pack_png(mod)
+            break
+    # 2. Insert valid tEXt chunk with exact CRC32 before IEND
+    text_chunk = (b"tEXt", b"Comment\x00krineon")
+    if chunks[-1][0] == b"IEND":
+        yield _pack_png([*chunks[:-1], text_chunk, chunks[-1]])
+    # 3. Duplicate first chunk (valid CRC32) to trigger first-vs-last chunk parser divergence
+    yield _pack_png([chunks[0], chunks[0], *chunks[1:]])
+    # 4. Trailing bytes after IEND
+    yield data + b"\x00krineon"
+
+
+def _zip_variants(data: bytes, *, _depth: int = 0) -> Iterator[bytes]:
+    if not data.startswith(b"PK\x03\x04") or len(data) < 30:
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            members = [(info.filename, zf.read(info.filename)) for info in zf.infolist()[:8]]
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+        return
+    if not members:
+        return
+
+    def _pack_zip(entries: list[tuple[str, bytes]]) -> bytes:
+        buf = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as out_zf:
+                for name, content in entries:
+                    out_zf.writestr(name, content)
+        return buf.getvalue()
+
+    # 1. Zip-Slip path traversal entry with valid CRC32 & central directory
+    yield _pack_zip([*members, ("../../krineon.txt", b"krineon")])
+    # 2. Duplicate entry filename (classic signature verifier vs extractor differential)
+    first_name, _ = members[0]
+    yield _pack_zip([*members, (first_name, b"krineon-shadow")])
+    # 3. Prepended polyglot prefix before PK\x03\x04
+    yield b"KRINEON!" + data
+    # 4. Recursively mutate first member's content with recomputed ZIP CRC32
+    if _depth + 1 < _MAX_DEPTH:
+        first_body = members[0][1]
+        for idx, mut_body in enumerate(odd_variants(first_body, _depth=_depth + 1)):
+            yield _pack_zip([(first_name, mut_body), *members[1:]])
+            if idx >= 4:
+                break
+
+
+def _looks_binary_schema(data: bytes) -> bool:
+    if data.startswith((b"\x89PNG\r\n\x1a\n", b"PK\x03\x04")):
+        return True
+    if len(data) >= 4 and data[0] == 0x30:
+        parsed = _parse_der_length(data, 1)
+        if parsed and parsed[1] + parsed[0] == len(data):
+            return True
+    if len(data) >= 3 and 0xA1 <= data[0] <= 0xB7 and _cbor_skip(data, 0) == len(data):
+        return True
+    # Only treat as Protobuf when strict wire parse succeeds AND it has non-printable tag/wire bytes
+    if any(b < 0x20 and b not in (9, 10, 13) for b in data) and _parse_protobuf(data) is not None:
+        return True
+    return False
+
+
+def _binary_variants(data: bytes, *, _depth: int = 0) -> Iterator[bytes]:
+    if _is_compressed(data):
+        yield from _compressed_variants(data, _depth=_depth)
+        return
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        yield from _png_variants(data)
+        return
+    if data.startswith(b"PK\x03\x04"):
+        yield from _zip_variants(data, _depth=_depth)
+        return
+    if len(data) >= 4 and data[0] == 0x30:
+        parsed = _parse_der_length(data, 1)
+        if parsed and parsed[1] + parsed[0] == len(data):
+            yield from _asn1_variants(data)
+            return
+    if len(data) >= 3 and 0xA1 <= data[0] <= 0xB7 and _cbor_skip(data, 0) == len(data):
+        yield from _cbor_variants(data)
+        return
+    if _parse_protobuf(data) is not None:
+        yield from _protobuf_variants(data, _depth=_depth)
+
+
 def odd_variants(data: bytes, *, _depth: int = 0) -> Iterator[bytes]:
-    """Every odd form of one input (including nested/compressed codecs), a rule at a time."""
-    if _depth == 0 and (
-        data.startswith(b"\x1f\x8b") or (len(data) >= 2 and data[0] == 0x78 and data[1] in {0x01, 0x5E, 0x9C, 0xDA})
-    ):
-        yield from _compressed_variants(data)
+    """Every odd form of one input (including multi-depth nested codecs and binary schemas), a rule at a time."""
+    if _depth < _MAX_DEPTH and (_is_compressed(data) or _looks_binary_schema(data)):
+        yield from _binary_variants(data, _depth=_depth)
         return
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
+        if _depth < _MAX_DEPTH:
+            yield from _binary_variants(data, _depth=_depth)
         return
     if len(text) > 16384:
         return
     seen = {data}
-    active_rules = [rule for name, rule in _RULES.items() if _depth == 0 or name != "nested"]
-    running = [rule(text) for rule in active_rules]
+    running: list[Iterator[str]] = []
+    for name, rule in _RULES.items():
+        if name == "nested":
+            if _depth < _MAX_DEPTH:
+                running.append(_nested(text, _depth=_depth))
+        else:
+            running.append(rule(text))
     while running:
         for rule in list(running):
             variant = next(rule, None)

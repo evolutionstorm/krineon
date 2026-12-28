@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.semantic import _record_lead
 from krineon.kernel import ExecutionRequest, KernelError, ProofKernel, TargetKind
 from krineon.kernel.captures import capture_from_replies, plan_captures, plan_tokens
@@ -159,6 +160,207 @@ def _scramble(value: str) -> str:
     return out if out != value else out + "9"
 
 
+_EXPRESS_ROUTE_RE = re.compile(
+    r"""\b(?:app|router|server|api|fastify)\.(get|post|put|patch|delete)\s*\(\s*["'](/[^"'\s]*)["']""",
+    re.IGNORECASE,
+)
+_PY_ROUTE_RE = re.compile(
+    r"""@\s*[A-Za-z_]\w*\.(get|post|put|patch|delete)\s*\(\s*["'](/[^"'\s]*)["']""",
+    re.IGNORECASE,
+)
+_PY_FLASK_ROUTE_RE = re.compile(
+    r"""@\s*[A-Za-z_]\w*\.route\s*\(\s*["'](/[^"'\s]*)["'][^)]*methods\s*=\s*\[([^\]]+)\]""",
+    re.IGNORECASE,
+)
+_GO_ROUTE_RE = re.compile(
+    r"""\.(?:HandleFunc|Handle|GET|POST|PUT|PATCH|DELETE)\s*\(\s*["'](?:(GET|POST|PUT|PATCH|DELETE)\s+)?(/[^"'\s]*)["']"""
+)
+_SPRING_ROUTE_RE = re.compile(
+    r"""@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:value\s*=\s*)?["'](/[^"'\s]*)["']"""
+)
+_AUTH_PATH_RE = re.compile(r"(?i)/(?:signup|sign-up|register|login|log-in|auth(?:/(?:login|signup|register))?|sessions?)$")
+_TRIGGER_PATH_RE = re.compile(r"(?i)/(?:jobs?|worker|cron|run|trigger|flush|sync|migrate|webhook|render|process)(?:/|$)")
+_CONSUMER_PATH_RE = re.compile(r"(?i)/(?:admin|audit|export|report|feed|preview|public|search|activity)(?:/|$)")
+_PARAM_SEG_RE = re.compile(r"(?::([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}|<(?:[A-Za-z_]+:)?([A-Za-z_]\w*)>)")
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+
+
+def _norm_route_path(raw: str) -> str:
+    return _PARAM_SEG_RE.sub(lambda m: "{" + (m.group(1) or m.group(2) or m.group(3)) + "}", raw)
+
+
+def _extract_openapi_routes(path: Path) -> list[tuple[str, str]]:
+    """Extract ``(METHOD, /path)`` pairs from OpenAPI/Swagger JSON or simple YAML specs."""
+    text = path.read_text(encoding="utf-8", errors="replace")[:512 * 1024]
+    routes: list[tuple[str, str]] = []
+    if path.suffix.lower() == ".json":
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return []
+        paths = doc.get("paths") if isinstance(doc, dict) else None
+        if isinstance(paths, dict):
+            for rpath, ops in paths.items():
+                if not isinstance(rpath, str) or not isinstance(ops, dict):
+                    continue
+                for method in ops:
+                    up = str(method).upper()
+                    if up in _HTTP_METHODS:
+                        routes.append((up, _norm_route_path(rpath)))
+        return routes
+
+    # Simple line-based OpenAPI YAML extractor (works offline without PyYAML)
+    in_paths = False
+    cur_path = ""
+    path_indent: int | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0 and stripped.startswith("paths:"):
+            in_paths = True
+            cur_path = ""
+            path_indent = None
+            continue
+        if in_paths and indent == 0 and ":" in stripped:
+            in_paths = False
+            continue
+        if not in_paths:
+            continue
+        if stripped.startswith("/") and stripped.endswith(":"):
+            if path_indent is None or indent <= path_indent:
+                path_indent = indent
+                cur_path = _norm_route_path(stripped[:-1].strip("\"'"))
+        elif cur_path and path_indent is not None and indent > path_indent:
+            m = re.match(r"^(get|post|put|patch|delete)\s*:", stripped, re.IGNORECASE)
+            if m:
+                routes.append((m.group(1).upper(), cur_path))
+    return routes
+
+
+def synthesize_flows(source_root: Path, *, max_flows: int = 8) -> list[dict[str, Any]]:
+    """Synthesize candidate multi-step HTTP flows automatically from OpenAPI specs or source routes."""
+    root = source_root.expanduser().resolve()
+    routes: list[tuple[str, str, str]] = []  # (method, path, origin)
+    seen_routes: set[tuple[str, str]] = set()
+
+    def _add_route(method: str, rpath: str, origin: str) -> None:
+        key = (method.upper(), _norm_route_path(rpath))
+        if key[0] in _HTTP_METHODS and key[1].startswith("/") and key not in seen_routes:
+            seen_routes.add(key)
+            routes.append((key[0], key[1], origin))
+
+    for file in sorted(root.rglob("*")):
+        if not file.is_file() or file.is_symlink():
+            continue
+        rel = file.relative_to(root).as_posix()
+        if is_cleanroom_excluded(rel, exclude_markdown=True):
+            continue
+        lname = file.name.lower()
+        if lname in {"openapi.json", "swagger.json", "openapi.yaml", "openapi.yml", "swagger.yaml", "swagger.yml"}:
+            for m, p in _extract_openapi_routes(file):
+                _add_route(m, p, rel)
+            continue
+        if file.suffix.lower() not in {".js", ".ts", ".jsx", ".tsx", ".mjs", ".py", ".go", ".java", ".kt", ".rb", ".rs"}:
+            continue
+        try:
+            text = file.read_text(encoding="utf-8", errors="replace")[:262144]
+        except OSError:
+            continue
+        for pat in (_EXPRESS_ROUTE_RE, _PY_ROUTE_RE, _SPRING_ROUTE_RE):
+            for match in pat.finditer(text):
+                _add_route(match.group(1), match.group(2), rel)
+        for match in _PY_FLASK_ROUTE_RE.finditer(text):
+            for meth in re.findall(r"GET|POST|PUT|PATCH|DELETE", match.group(2), re.IGNORECASE):
+                _add_route(meth, match.group(1), rel)
+        for match in _GO_ROUTE_RE.finditer(text):
+            meth = match.group(1) or ("POST" if "POST" in match.group(0) else "GET")
+            _add_route(meth, match.group(2), rel)
+
+    auth_route = next(((m, p) for m, p, _ in routes if m == "POST" and _AUTH_PATH_RE.search(p)), None)
+    triggers = [
+        {"name": f"trigger {p}", "method": m, "path": p}
+        for m, p, _ in routes
+        if m in {"POST", "PUT"} and _TRIGGER_PATH_RE.search(p) and not _PARAM_SEG_RE.search(p)
+    ][:3]
+    consumers = [
+        {"name": f"consume {p}", "method": "GET", "path": p}
+        for m, p, _ in routes
+        if m == "GET" and _CONSUMER_PATH_RE.search(p) and not _PARAM_SEG_RE.search(p)
+    ][:3]
+
+    # Group non-auth/non-trigger routes by collection prefix (e.g. /api/docs and /api/docs/{id})
+    groups: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    for m, p, origin in routes:
+        if auth_route and (m, p) == auth_route:
+            continue
+        if _TRIGGER_PATH_RE.search(p) or p in {"/", "/health", "/healthz", "/ready", "/metrics"}:
+            continue
+        base = re.sub(r"/\{[^}]+\}.*$", "", p) or p
+        groups[base].append((m, p, origin))
+
+    flows: list[dict[str, Any]] = []
+    for base, items in sorted(groups.items()):
+        if len(flows) >= max_flows:
+            break
+        steps: list[dict[str, Any]] = []
+        if auth_route is not None:
+            steps.append(
+                {
+                    "name": "authenticate",
+                    "method": auth_route[0],
+                    "path": auth_route[1],
+                    "json": {"user": "{phase}", "username": "{phase}", "email": "{phase}@krineon.test", "password": "pw-{phase}"},
+                    "capture": {"token": r'"(?:token|access_token|jwt)"\s*:\s*"([^"]+)"'},
+                }
+            )
+        create = next(((m, p) for m, p, _ in items if m == "POST" and "{" not in p), None)
+        item_read = next(((m, p) for m, p, _ in items if m == "GET" and "{" in p), None)
+        list_read = next(((m, p) for m, p, _ in items if m == "GET" and "{" not in p), None)
+        item_write = next(((m, p) for m, p, _ in items if m in {"PATCH", "PUT", "DELETE"} and "{" in p), None)
+
+        param_name = "id"
+        for cand in (item_read, item_write):
+            if cand and (pm := re.search(r"\{([A-Za-z_]\w*)\}", cand[1])):
+                param_name = pm.group(1)
+                break
+
+        if create is not None:
+            steps.append(
+                {
+                    "name": f"create {base.strip('/') or 'item'}",
+                    "method": create[0],
+                    "path": create[1],
+                    "json": {"name": "{phase}", "title": "{phase}", "content": "{phase}"},
+                    "capture": {param_name: rf'"(?:{re.escape(param_name)}|id)"\s*:\s*"?([A-Za-z0-9_-]+)"?'},
+                }
+            )
+        if item_read is not None and create is not None:
+            steps.append({"name": f"read {base.strip('/') or 'item'}", "method": "GET", "path": item_read[1]})
+        elif list_read is not None:
+            steps.append({"name": f"list {base.strip('/') or 'items'}", "method": "GET", "path": list_read[1]})
+        if item_write is not None and create is not None:
+            wstep: dict[str, Any] = {"name": f"{item_write[0].lower()} {base.strip('/') or 'item'}", "method": item_write[0], "path": item_write[1]}
+            if item_write[0] in {"PATCH", "PUT"}:
+                wstep["json"] = {"name": "{phase}-updated"}
+            steps.append(wstep)
+
+        if len(steps) < 2:
+            continue
+        flow_doc: dict[str, Any] = {
+            "name": f"auto:{base}",
+            "source": items[0][2],
+            "steps": steps[:10],
+        }
+        if triggers:
+            flow_doc["triggers"] = triggers
+        if consumers:
+            flow_doc["consumers"] = consumers
+        flows.append(flow_doc)
+    return flows
+
+
 def explore_flow(
     store: CampaignStore, kernel: ProofKernel, spec_id: str, flow: dict[str, Any], *, max_variants: int = 96
 ) -> dict[str, Any]:
@@ -177,10 +379,16 @@ def explore_flow(
     if spec.kind != TargetKind.GIT_BUILD or spec.ingress.kind != "http-server":
         raise KernelError("flow exploration needs a git-build target with http-server ingress")
     listed, rivals = flow.get("steps"), flow.get("rivals") or []
+    triggers = flow.get("triggers") or []
+    consumers = flow.get("consumers") or []
     if not isinstance(listed, list) or not 2 <= len(listed) <= 10 or any(not isinstance(s, dict) for s in listed):
         raise KernelError("flow.steps must list 2 to 10 requests, ending with the goal")
     if not isinstance(rivals, list) or len(rivals) > 6 or any(not isinstance(s, dict) for s in rivals):
         raise KernelError("flow.rivals must list at most 6 requests")
+    if not isinstance(triggers, list) or len(triggers) > 4 or any(not isinstance(s, dict) for s in triggers):
+        raise KernelError("flow.triggers must list at most 4 requests")
+    if not isinstance(consumers, list) or len(consumers) > 6 or any(not isinstance(s, dict) for s in consumers):
+        raise KernelError("flow.consumers must list at most 6 requests")
     steps: list[dict[str, Any]] = [*listed, *rivals]
     if any("parallel" in s for s in steps):
         raise KernelError("flow steps are single requests: explore-flow overlaps them itself")
@@ -459,7 +667,10 @@ def explore_flow(
         with_ids = [i for i in reads if _names_any(_asks(i), [*given, "{phase}"])]
         write_with_ids = [
             i for i in sorted(writes)
-            if i not in login_steps and not steps[i].get("optional") and happy[i].ok and _names_any(_asks(i), [*given, "{phase}"])
+            if i not in login_steps
+            and not steps[i].get("optional")
+            and happy[i].ok
+            and (_names_any(_asks(i), given) or "{phase}" in str(steps[i].get("path") or ""))
         ]
         openly = [_extra_step(i, stranger=True) for i in open_reads]
         tests: list[tuple[str, Order, list[int], list[int]]] = []  # who, what they send, open reads, and where borrowed ones start
@@ -540,6 +751,45 @@ def explore_flow(
                                 detail = [f"HTTP {happy[i].status} -> {reply.status}"] if reply.status != happy[i].status else diffs or ["a different answer"]
                                 seen_corrupt.add(i)
                                 concurrent_corrupt.append((i, detail))
+        # Second-order stored-payload probing: Visitor 1 plants {phase} via Surface A,
+        # optional background triggers run, and another visitor/stranger reads Surface B consumers.
+        second_order_leaks: list[tuple[dict[str, Any], str, str]] = []  # (consumer_step, who, mark)
+        if consumers and sends_phase:
+            trig_indices: list[int] = []
+            for tstep in triggers:
+                steps.append({k: v for k, v in tstep.items() if k not in {"as", "capture"}})
+                actors.append(str(tstep.get("as") or ""))
+                rules.append(plan_captures(tstep))
+                trig_indices.append(len(steps) - 1)
+            cons_specs: list[tuple[dict[str, Any], int, int]] = []
+            for cstep in consumers:
+                clean_c = {k: v for k, v in cstep.items() if k not in {"as", "capture"}}
+                # Stranger copy
+                steps.append(dict(clean_c))
+                actors.append("\0stranger")
+                rules.append(())
+                s_idx = len(steps) - 1
+                # Authenticated second-visitor copy
+                steps.append(dict(clean_c))
+                actors.append(str(cstep.get("as") or actors[0]))
+                rules.append(())
+                v_idx = len(steps) - 1
+                cons_specs.append((cstep, s_idx, v_idx))
+            plant_order = (*full, *trig_indices)
+            stranger_order = tuple(s_idx for _, s_idx, _ in cons_specs)
+            v2_login = tuple(sorted(login_steps)) if separate else ()
+            v2_order = (*v2_login, *(v_idx for _, _, v_idx in cons_specs))
+            so_orders: list[tuple[str, Order, int]] = [("a visitor without a login", stranger_order, 0)]
+            if separate:
+                so_orders.append(("the next visitor", v2_order, len(v2_login)))
+            for who, cons_order, offset in so_orders:
+                one, two, three = _visits([plant_order, cons_order, full])
+                personal = {v for v in one.captured - three.captured if v and len(v) >= _MIN_MARKER}
+                marks = personal | {one.phase}
+                for (cstep, _, _), reply in zip(cons_specs, two.replies[offset:]):
+                    if mark := next((m for m in sorted(marks) if m in reply.text), None):
+                        second_order_leaks.append((cstep, who, mark))
+
         parts = ["a stranger"] if any(who.startswith("a visitor") for who, *_ in tests) else []
         parts += ["a second visitor", f"{_VISITORS} visitors at once"] if separate else []
         leak_check = ", ".join(parts) or "not possible: no step sends {phase}, so nothing marks a visitor's data"
@@ -569,13 +819,34 @@ def explore_flow(
     def _leak_witness(i: int, who: str, *, write_mode: bool = False) -> dict[str, Any] | None:
         if not sends_phase:
             return None
-        victim_steps = [substitute(_clean_step(k), {"{phase}": "{verifierCanary}"}) for k in full]
+        # In write mode stop victimSteps before the destructive write step i so victim's canary stays intact for verifyStep.
+        victim_indices = [k for k in full if (k < i if write_mode and i in full else True)]
+        if not victim_indices:
+            victim_indices = list(full)
+        victim_steps = [substitute(_clean_step(k), {"{phase}": "{verifierCanary}"}) for k in victim_indices]
         stranger = who.startswith("a visitor without")
-        target_step = _clean_step(i)
+        target_step = {k: v for k, v in _clean_step(i).items() if k != "capture"}
         if stranger:
             kept = {k: v for k, v in (target_step.get("headers") or {}).items() if k.lower() not in {"cookie", "authorization"}}
             target_step["headers"] = {k: v for k, v in kept.items() if not _names_any(v, given)}
-        attacker_steps = [target_step] if stranger else [*[_clean_step(k) for k in full[:-1]], target_step]
+            attacker_steps = [target_step]
+        else:
+            # Authenticate as the second visitor without overwriting any victim-captured IDs used by target_step.
+            victim_used_names = {
+                rule.name for k in victim_indices for rule in rules[k] if f"{{{rule.name}" in json.dumps(_asks(i))
+            }
+            login_idx = first.get(actors[i], 0)
+            auth_steps: list[dict[str, Any]] = []
+            for k in full[: login_idx + 1]:
+                st = _clean_step(k)
+                if isinstance(st.get("capture"), dict):
+                    trimmed = {ck: cv for ck, cv in st["capture"].items() if ck not in victim_used_names}
+                    if trimmed:
+                        st["capture"] = trimmed
+                    else:
+                        st.pop("capture", None)
+                auth_steps.append(st)
+            attacker_steps = [*auth_steps, target_step]
         cfg: dict[str, Any] = {
             "victimSteps": victim_steps,
             "attackerSteps": attacker_steps,
@@ -586,7 +857,7 @@ def explore_flow(
             if not verify_reads:
                 return None
             cfg["mode"] = "write"
-            cfg["verifyStep"] = _clean_step(verify_reads[-1])
+            cfg["verifyStep"] = {k: v for k, v in _clean_step(verify_reads[-1]).items() if k != "capture"}
         return {"leakCheck": cfg}
 
     def _interference_witness(group: tuple[int, ...], overlap: Order) -> dict[str, Any] | None:
@@ -698,6 +969,24 @@ def explore_flow(
                 "actor-not-enforced", f"actor:{names[i]}:{other}", summary, plan, sequence, 85 if i in writes else 75,
                 happy[i].changes(replies[i], volatile[i]),
             )
+    for cstep, who, mark in second_order_leaks:
+        cname = str(cstep.get("name") or cstep.get("path") or "consumer")
+        summary = f"second-order stored payload from visitor 1 surfaces in {cname} to {who}"
+        plan = [*steps[: len(listed)], *triggers, cstep]
+        sequence = [*names[: len(listed)], *[str(t.get("name") or t.get("path") or "trigger") for t in triggers], f"{cname} by {who}"]
+        _finding("second-order-leak", f"second-order:{cname}:{who}", summary, plan, sequence, 90)
+        findings[-1]["leakedValue"] = mark
+        victim_so = [substitute(_clean_step(k), {"{phase}": "{verifierCanary}"}) for k in full]
+        victim_so += [{k: v for k, v in t.items() if k not in {"name", "optional"}} for t in triggers]
+        c_clean = {k: v for k, v in cstep.items() if k not in {"name", "optional", "capture"}}
+        if who.startswith("a visitor without"):
+            att_so = [c_clean]
+        else:
+            att_so = [_clean_step(k) for k in sorted(login_steps)] + [c_clean]
+        findings[-1].update(
+            oracleId="web-state-leak",
+            witness={"leakCheck": {"victimSteps": victim_so, "attackerSteps": att_so, "concurrent": False}},
+        )
     return {
         "stage": "explore-flow",
         "specId": spec_id,
@@ -707,6 +996,7 @@ def explore_flow(
         "limits": {names[i]: limit for i, limit in limits.items()},
         "raced": {names[i]: count for i, count in accepted.items()},
         "overlapsChecked": min(wanted, len(checks)),
+        "secondOrderChecked": len(consumers),
         "leakCheck": leak_check,
         "findings": findings,
     }

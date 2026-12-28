@@ -53,7 +53,7 @@ matches any, and a path matches its parent directories. Classes: `input`, `sessi
   decides how often each control must stay safe, so a race that rarely wins is refused rather than guessed.
 - `parallelGroup` on consecutive steps fires them simultaneously at a barrier for cross-step or cross-target races.
 - `services` lists HTTP or TCP servers (`http-server` or `tcp-server`) that no step talks to directly: `{"serviceId": "inner", "specId": ..., "patch": ...}`.
-- `interactive` targets stay alive as a single persistent stdio process across consecutive steps in a `workspace` chain (for in-process infoleak-to-trigger chains).
+- `interactive` targets stay alive as a single persistent stdio process across consecutive steps in a `workspace` chain (both locally and inside containers under `KRINEON_SANDBOX=require`), and binary token formats (`{leak.ptr+0x40:p64}`) resolve inside both `bodyBase64` and `sendBase64`.
 
 **Captures.** `{"from": SOURCE}` with `body`, `json` (`pointer`), `header` or `cookie` (`name`) for HTTP steps, and
 `stdout`, `stderr`, `json` or `file` (`path` in the workspace) for native ones. `regex` narrows any of them, `reply`

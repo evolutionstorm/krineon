@@ -109,9 +109,9 @@ class Phase4BlindBenchmarkAndBudgetedHuntTests(unittest.TestCase):
     def test_blind_multifile_benchmark_confirms_every_domain_with_zero_false_promotions(self) -> None:
         scorecard = run_blind_benchmark(budget_seconds=6.0)
         summary = scorecard["summary"]
-        self.assertEqual(summary["casesTotal"], 10, scorecard)
+        self.assertEqual(summary["casesTotal"], 13, scorecard)
         self.assertEqual(summary["casesFailed"], 0, scorecard)
-        self.assertEqual(summary["casesPassed"], 10, scorecard)
+        self.assertEqual(summary["casesPassed"], 13, scorecard)
         self.assertEqual(summary["confirmedStockIngress"], 5, scorecard)
         self.assertEqual(summary["falsePromotions"], 0, scorecard)
         self.assertEqual(summary["falsePromotionRate"], 0.0, scorecard)

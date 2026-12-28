@@ -9,6 +9,7 @@ Zero imports from legacy ``scripts/``.
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import shutil
 import time
@@ -302,7 +303,7 @@ _DEEP_HIERARCHY_FILES = {
         "import { DocRepository } from './repo_iface';\n"
         "export class SqlDocRepository implements DocRepository {\n"
         "  async purgeRecord(docId: string, workspaceId?: string) {\n"
-        "    return await db.delete(docId);\n"
+        "    @REPO_BODY@\n"
         "  }\n"
         "}\n"
     ),
@@ -391,15 +392,18 @@ def run_deep_hierarchy_case(work_root: Path) -> dict[str, Any]:
     """A 6-file interface-dispatched parent/child IDOR checked at the top and deleted 5 frames deeper."""
     started = time.monotonic()
     found: dict[str, int] = {}
-    calls = {
-        "buggy": "await dispatchDelete(req.params.docId);",
-        "fixed": "await dispatchDelete(req.params.docId, req.params.workspaceId);",
+    variants_cfg = {
+        "buggy": ("await dispatchDelete(req.params.docId);", "return await db.deleteRecord(docId);"),
+        "fixed": (
+            "await dispatchDelete(req.params.docId, req.params.workspaceId);",
+            "const doc = await db.findRecord(docId); if (doc.workspaceId !== workspaceId) return; return await db.deleteRecord(docId);",
+        ),
     }
-    for name, call_line in calls.items():
+    for name, (call_line, repo_body) in variants_cfg.items():
         src = work_root / f"deep-hier-{name}"
         src.mkdir(parents=True)
         for rel, text in _DEEP_HIERARCHY_FILES.items():
-            (src / rel).write_text(text.replace("@CALL@", call_line), encoding="utf-8")
+            (src / rel).write_text(text.replace("@CALL@", call_line).replace("@REPO_BODY@", repo_body), encoding="utf-8")
         with CampaignStore(work_root / f"deep-hier-camp-{name}") as store:
             res = run_variants(store, src)
             leads = res.get("otherObject", {}).get("leads", [])
@@ -455,3 +459,202 @@ def run_nested_encoding_case(work_root: Path, *, budget_seconds: float) -> dict[
             )
             found[name] = len(report["disagreements"])
     return _result("nested-encoding-differential", started, found=found["buggy"], false=found["fixed"], leadsFound=found["buggy"])
+
+
+# ---------------------------------------------------------------------------
+# Deeply-nested v1.4 benchmark cases
+# ---------------------------------------------------------------------------
+
+_PASSED_PARENT_FILES = {
+    "controller.ts": (
+        "import { withTx } from './tx';\n"
+        "import { runDelete } from './service';\n"
+        "export async function handleDeleteDoc(req: any, res: any) {\n"
+        "  await requireWorkspaceAccess(req.params.workspaceId);\n"
+        "  await runDelete(req.params.docId, req.params.workspaceId);\n"
+        "  return res.json({ ok: true });\n"
+        "}\n"
+    ),
+    "tx.ts": (
+        "export async function withTx(cb: any, docId: string, workspaceId: string) {\n"
+        "  return await cb(docId, workspaceId);\n"
+        "}\n"
+    ),
+    "service.ts": (
+        "import { withTx } from './tx';\n"
+        "import { purgeRecord } from './repo';\n"
+        "export async function runDelete(docId: string, workspaceId: string) {\n"
+        "  return await withTx(purgeRecord, docId, workspaceId);\n"
+        "}\n"
+    ),
+    "repo.ts": (
+        "export async function purgeRecord(docId: string, workspaceId: string) {\n"
+        "  @REPO_BODY@\n"
+        "}\n"
+    ),
+}
+
+_RUSSIAN_DOLL_HEAD = r"""#!/usr/bin/env python3
+import base64, gzip, json, sys
+raw = sys.stdin.buffer.read()
+try:
+    outer = json.loads(gzip.decompress(raw).decode("utf-8"))
+    parts = str(outer.get("token", "")).split(".")
+    if len(parts) != 3:
+        sys.exit(1)
+    seg = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+    payload = base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8")
+"""
+_RUSSIAN_DOLL_GW = _RUSSIAN_DOLL_HEAD + "    obj = json.loads(payload)\nexcept Exception:\n    sys.exit(1)\nprint(json.dumps({'role': obj.get('role', '')}))\n"
+_RUSSIAN_DOLL_BUGGY = (
+    _RUSSIAN_DOLL_HEAD
+    + "    obj = json.loads(payload, object_pairs_hook=lambda pairs: dict(reversed(pairs)))\n"
+    + "except Exception:\n    sys.exit(1)\nprint(json.dumps({'role': obj.get('role', '')}))\n"
+)
+
+_PB_READER = r"""#!/usr/bin/env python3
+import sys
+data = sys.stdin.buffer.read()
+MODE = "@MODE@"
+def dec_varint(buf, p):
+    val = shift = 0
+    for _ in range(10):
+        if p >= len(buf): sys.exit(1)
+        b = buf[p]; p += 1
+        val |= (b & 0x7f) << shift
+        if not (b & 0x80): return val, p
+        shift += 7
+    sys.exit(1)
+pos = 0
+roles = []
+while pos < len(data):
+    tag, pos = dec_varint(data, pos)
+    fnum, wtype = tag >> 3, tag & 7
+    if wtype == 0:
+        _, pos = dec_varint(data, pos)
+    elif wtype == 2:
+        ln, pos = dec_varint(data, pos)
+        if pos + ln > len(data): sys.exit(1)
+        val = data[pos:pos+ln].decode("utf-8", "replace")
+        pos += ln
+        if fnum == 2:
+            roles.append(val)
+    else:
+        sys.exit(1)
+if not roles:
+    sys.exit(1)
+if MODE == "first":
+    print(roles[0])
+elif MODE == "last":
+    print(roles[-1])
+else:
+    if len(roles) > 1: sys.exit(1)
+    print(roles[0])
+"""
+
+
+def run_passed_parent_idor_case(work_root: Path) -> dict[str, Any]:
+    """Parent ID is passed down through a HOF callback (withTx), but the leaf repository ignores it."""
+    started = time.monotonic()
+    found: dict[str, int] = {}
+    bodies = {
+        "buggy": "return await db.deleteRecord(docId);",
+        "fixed": "const doc = await db.findRecord(docId); if (doc.workspaceId !== workspaceId) return; return await db.deleteRecord(docId);",
+    }
+    for name, repo_body in bodies.items():
+        src = work_root / f"passed-parent-{name}"
+        src.mkdir(parents=True)
+        for rel, text in _PASSED_PARENT_FILES.items():
+            (src / rel).write_text(text.replace("@REPO_BODY@", repo_body), encoding="utf-8")
+        with CampaignStore(work_root / f"passed-parent-camp-{name}") as store:
+            res = run_variants(store, src)
+            leads = res.get("otherObject", {}).get("leads", [])
+            found[name] = sum(1 for lead in leads if lead.get("function") == "handleDeleteDoc")
+    return _result("deep-passed-parent-idor", started, found=found["buggy"], false=found["fixed"], leadsFound=found["buggy"])
+
+
+def run_russian_doll_codec_case(work_root: Path, *, budget_seconds: float) -> dict[str, Any]:
+    """2-layer gzip(JSON({token: JWT})) differential requiring depth-2 codec peeling and re-wrapping."""
+    started = time.monotonic()
+    kernel = ProofKernel(work_root / "russian-doll-kernel")
+    stdin = IngressSpec(kind="stdin")
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+    pay = base64.urlsafe_b64encode(b'{"role":"user","sub":"u1"}').decode("ascii").rstrip("=")
+    envelope = json.dumps({"token": f"{hdr}.{pay}.sig"}, separators=(",", ":")).encode("utf-8")
+    seed_gz = gzip.compress(envelope, mtime=0)
+    specs = {
+        "gateway": _program(kernel, work_root, "blind-rd-gw", _RUSSIAN_DOLL_GW, stdin),
+        "buggy": _program(kernel, work_root, "blind-rd-buggy", _RUSSIAN_DOLL_BUGGY, stdin),
+        "fixed": _program(kernel, work_root, "blind-rd-fixed", _RUSSIAN_DOLL_GW, stdin),
+    }
+    found: dict[str, int] = {}
+    with CampaignStore(work_root / "russian-doll-camp") as store:
+        for name in ("buggy", "fixed"):
+            report = run_differential(
+                store, kernel, [specs["gateway"], specs[name]], seconds=max(6.0, budget_seconds), seeds=[seed_gz]
+            )
+            found[name] = len(report["disagreements"])
+    return _result("russian-doll-codec-diff", started, found=found["buggy"], false=found["fixed"], leadsFound=found["buggy"])
+
+
+def run_sql_and_protobuf_case(work_root: Path, *, budget_seconds: float) -> dict[str, Any]:
+    """Combined multi-line SQL OR/AND tenant-precedence audit + Protobuf wire-format duplicate-field differential."""
+    started = time.monotonic()
+    # Part 1: multi-line SQL OR/AND precedence check
+    sql_found: dict[str, int] = {}
+    sql_files = {
+        "buggy": (
+            "export function findDoc(db: any, id: string, slug: string, tenantId: string) {\n"
+            "  return db.query(`\n"
+            "    SELECT * FROM documents\n"
+            "    WHERE id = $1 OR slug = $2\n"
+            "      AND tenant_id = $3\n"
+            "  `, [id, slug, tenantId]);\n"
+            "}\n"
+        ),
+        "fixed": (
+            "export function findDoc(db: any, id: string, slug: string, tenantId: string) {\n"
+            "  return db.query(`\n"
+            "    SELECT * FROM documents\n"
+            "    WHERE (id = $1 OR slug = $2)\n"
+            "      AND tenant_id = $3\n"
+            "  `, [id, slug, tenantId]);\n"
+            "}\n"
+        ),
+    }
+    for name, code in sql_files.items():
+        src = work_root / f"sql-prec-{name}"
+        src.mkdir(parents=True)
+        (src / "repo.ts").write_text(code, encoding="utf-8")
+        with CampaignStore(work_root / f"sql-prec-camp-{name}") as store:
+            res = run_variants(store, src)
+            sem = res.get("semanticChecks", {}).get("leads", [])
+            sql_found[name] = sum(1 for lead in sem if lead.get("ruleId") == "sql-or-precedence-bypass")
+
+    # Part 2: Protobuf wire duplicate-field differential
+    kernel = ProofKernel(work_root / "pb-kernel")
+    stdin = IngressSpec(kind="stdin")
+    seed_pb = b"\x08\x01\x12\x04user"
+    specs = {
+        "gw": _program(kernel, work_root, "blind-pb-gw", _PB_READER.replace("@MODE@", "first"), stdin),
+        "buggy": _program(kernel, work_root, "blind-pb-buggy", _PB_READER.replace("@MODE@", "last"), stdin),
+        "fixed": _program(kernel, work_root, "blind-pb-fixed", _PB_READER.replace("@MODE@", "first"), stdin),
+    }
+    pb_found: dict[str, int] = {}
+    with CampaignStore(work_root / "pb-camp") as store:
+        for name in ("buggy", "fixed"):
+            report = run_differential(
+                store, kernel, [specs["gw"], specs[name]], seconds=max(6.0, budget_seconds), seeds=[seed_pb]
+            )
+            pb_found[name] = len(report["disagreements"])
+
+    both_found = int(sql_found["buggy"] >= 1 and pb_found["buggy"] >= 1)
+    any_false = sql_found["fixed"] + pb_found["fixed"]
+    return _result(
+        "sql-precedence-and-protobuf-diff",
+        started,
+        found=both_found,
+        false=any_false,
+        sqlLeads=sql_found["buggy"],
+        protobufDisagreements=pb_found["buggy"],
+    )

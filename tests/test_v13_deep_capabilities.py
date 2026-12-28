@@ -306,11 +306,15 @@ class CostlyAndFuzzUnitTests(V13BaseCase):
         deep = list(_deep_objects(rust_code, "demo"))
         names = [name for name, _prog, _path in deep]
         self.assertIn("Bag::deep_methods", names)
+        self.assertIn("Bag::deep_methods_panics", names)
         clean_src = next(prog for name, prog, _path in deep if name == "Bag::deep_methods")
+        panic_src = next(prog for name, prog, _path in deep if name == "Bag::deep_methods_panics")
         self.assertIn("split_at_mut", clean_src)  # &Self two-slot support
         self.assertIn(".take()", clean_src)       # consuming self support
         self.assertIn("child_0", clean_src)       # returned child handle support
-        self.assertIn(".at(", clean_src)          # # Panics method included
+        self.assertNotIn(".at(", clean_src)       # clean deep_methods avoids documented-panic starvation
+        self.assertIn(".at(", panic_src)          # # Panics method included under catch_unwind
+        self.assertIn("catch_unwind", panic_src)
 
     @unittest.skipUnless(shutil.which("clang"), "clang is required")
     def test_harness_gen_cpp_and_parent_child_graph(self) -> None:

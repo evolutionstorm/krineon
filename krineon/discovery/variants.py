@@ -700,6 +700,7 @@ def _call_paths(start: list[Caller], sink: str, callers: dict[int, list[Caller]]
 def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", max_leads: int = 25) -> dict[str, Any]:
     """Report call paths into a sensitive function that skip a check its other paths make."""
     graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
+    graph.inject_edges(_cpg_edges_from_store(store))
     file_checks: dict[str, set[str]] = {}
     for file in files:  # router.use(requireAuth) covers the whole file
         used = re.findall(r"\.use\(([^)\n]*)", "\n".join(file.lines))
@@ -714,6 +715,11 @@ def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", m
                 named[label.rpartition(".")[2]].append(item)
                 if target is not None:
                     callers[id(target)].append(item)
+        for extra in graph.extra_callees.get(id(fn), ()):
+            if extra is not fn:
+                item = (fn, always, fn.line)
+                if not any(c is fn for c, _, _ in callers[id(extra)]):
+                    callers[id(extra)].append(item)
 
     def checked_below(fn: Function, depth: int = 3) -> bool:
         """The operation, or one it delegates to, makes the check itself."""
@@ -824,12 +830,37 @@ class _Checked:
     shown: str  # the object as it came into the function
 
 
+def _cpg_edges_from_store(store: CampaignStore) -> list[tuple[str, str]]:
+    """Extract ``(caller, callee)`` call-graph edges from CPG / static-analysis observations in the store."""
+    edges: list[tuple[str, str]] = []
+    for node in list_nodes(store.conn, kind="observation"):
+        payload = node.get("payload") or {}
+        if payload.get("category") not in {"cpg_evidence", "static_analysis"}:
+            continue
+        for pair in payload.get("edges") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                edges.append((str(pair[0]), str(pair[1])))
+            elif isinstance(pair, dict) and pair.get("caller") and pair.get("callee"):
+                edges.append((str(pair["caller"]), str(pair["callee"])))
+        if payload.get("caller") and payload.get("callee"):
+            edges.append((str(payload["caller"]), str(payload["callee"])))
+    return edges
+
+
 class _ObjectUse:
     """The objects that one function checks, and what it does with others."""
 
-    def __init__(self, file: _File, fn: Function) -> None:
+    def __init__(self, file: _File, fn: Function, middleware_checks: Iterable[tuple[str, tuple[str, ...]]] = ()) -> None:
         self.file, self.fn = file, fn
         self.checked: list[_Checked] = []
+        self.mw_markers: set[str] = set()
+        # Seed parent checks enforced by file-level route middleware (e.g., router.use('/ws/:workspaceId', requireWorkspace)).
+        for check_name, route_params in middleware_checks:
+            if _is_check(check_name):
+                self.mw_markers.add(check_name)
+                for rparam in route_params:
+                    rpath = f"req.params.{rparam}"
+                    self.checked.append(_Checked(-1, check_name, rpath, frozenset({rpath}), rpath))
         for at, ((name, _, _), uses) in enumerate(zip(fn.calls, fn.uses)):
             if _is_check(name):
                 for path in sorted(uses):
@@ -837,7 +868,10 @@ class _ObjectUse:
                     self.checked.append(_Checked(at, name, path, made, self.shown(made, "")))
 
     def shown(self, origins: Iterable[str], default: str) -> str:
-        return min((o for o in origins if o not in self.fn.derived), default=default)
+        # Prefer concrete request/ID origins over local DTO/wrapper variable names.
+        concrete = [o for o in origins if o not in self.fn.derived]
+        id_concrete = [o for o in concrete if self._is_id(o)]
+        return min(id_concrete, default=min(concrete, default=default))
 
     @cached_property
     def text(self) -> str:
@@ -876,7 +910,9 @@ class _ObjectUse:
             return False
         return not {names[0][-1]} & _WHO and not set(names[0] + names[1]) & _NEW_WORDS and self.comes_in(one) and self.comes_in(two)
 
-    def parent_of(self, at: int, path: str, shown: str, checked: list[_Checked]) -> _Checked | None:
+    def parent_of(
+        self, at: int, path: str, shown: str, checked: list[_Checked], *, ignore_call_at: int | None = None
+    ) -> _Checked | None:
         """The checked object when ``shown`` names something of another kind that nothing ties to it."""
         kind, _ = _object_words(shown)
         if not kind or not self._is_id(shown) or not self.comes_in(shown):
@@ -890,7 +926,9 @@ class _ObjectUse:
             return None  # something else was checked as well, which may be what allows this
         origins = _origins(self.fn, path)
         for one, parent in parents:
-            for (_, _, _), uses in zip(self.fn.calls, self.fn.uses):
+            for call_idx, ((_, _, _), uses) in enumerate(zip(self.fn.calls, self.fn.uses)):
+                if ignore_call_at is not None and call_idx == ignore_call_at:
+                    continue
                 made = [_origins(self.fn, use) for use in uses]
                 if any(one.made & m for m in made) and any(path in m or shown in m or (origins - {path.split(".")[0]}) & m for m in made):
                     return None  # one call gets both, so it can tell whether they belong together
@@ -919,61 +957,136 @@ class _ObjectUse:
         return bool(words) and words[-1] in _ID_WORDS - {"name", "number", "ref"}
 
 
+def _callee_ties_parent(file: _File | None, fn: Function, child_param: str, parent_param: str) -> bool:
+    """True when ``fn`` compares a loaded child property against ``parent_param`` or passes both to a check/sink."""
+    if not parent_param:
+        return False
+    for (cname, _, _), uses in zip(fn.calls, fn.uses):
+        has_child = any(child_param in _origins(fn, u) or u == child_param or u.startswith(f"{child_param}.") for u in uses)
+        has_parent = any(parent_param in _origins(fn, u) or u == parent_param or u.startswith(f"{parent_param}.") for u in uses)
+        if has_child and has_parent and (_is_check(cname) or _ACTS_RE.match(cname) or _READS_RE.match(cname)):
+            return True
+    if file is None:
+        return False
+    parent_words = {w.lower() for w in _WORD_RE.findall(parent_param) if w.lower() not in _ID_WORDS} | {parent_param.lower()}
+    child_words = {w.lower() for w in _WORD_RE.findall(child_param) if w.lower() not in _ID_WORDS} | {child_param.lower()}
+    body_lines = file.lines[max(0, fn.line - 1) : fn.end]
+    for line in body_lines:
+        if not _COMPARES_RE.search(line):
+            continue
+        low = line.lower()
+        if parent_param.lower() in low and any(w in low for w in child_words if len(w) >= 3):
+            return True
+        if any(f".{pw}" in low for pw in parent_words if len(pw) >= 3) and parent_param.lower() in low:
+            return True
+    return False
+
+
 def _interproc_sinks(
     graph: CallGraph,
     file_map: dict[str, _File],
     start: Function,
     param_idx: int,
     *,
+    parent_idx: int | None = None,
     max_depth: int = 8,
 ) -> list[tuple[Function, str, int, bool, list[str]]]:
-    """Follow parameter ``param_idx`` down through callees up to ``max_depth`` hops to find read/write sinks."""
+    """Follow parameter ``param_idx`` (and optional passed ``parent_idx``) down through callees & callbacks to sinks."""
     found: list[tuple[Function, str, int, bool, list[str]]] = []
-    visited: set[tuple[int, int]] = set()
-    stack: list[tuple[Function, int, list[str]]] = [(start, param_idx, [start.name])]
+    visited: set[tuple[int, int, int | None]] = set()
+    stack: list[tuple[Function, int, int | None, list[str]]] = [(start, param_idx, parent_idx, [start.name])]
     while stack:
-        fn, pidx, chain = stack.pop()
-        if pidx < 0 or pidx >= len(fn.params) or (id(fn), pidx) in visited or len(chain) > max_depth:
+        fn, pidx, par_idx, chain = stack.pop()
+        if pidx < 0 or pidx >= len(fn.params) or (id(fn), pidx, par_idx) in visited or len(chain) > max_depth:
             continue
-        visited.add((id(fn), pidx))
+        visited.add((id(fn), pidx, par_idx))
         pname = fn.params[pidx]
+        par_name = fn.params[par_idx] if par_idx is not None and 0 <= par_idx < len(fn.params) else ""
+        # If this callee actually ties the child to the passed parent ID, this path is protected!
+        if par_name and _callee_ties_parent(file_map.get(fn.file), fn, pname, par_name):
+            continue
         for at, ((cname, cline, _), uses, label, args) in enumerate(zip(fn.calls, fn.uses, fn.labels, fn.call_args)):
             if _is_check(cname):
                 continue
-            origins_hit = any(pname in _origins(fn, u) or u == pname or u.startswith(f"{pname}.") for u in uses)
+            origins_hit = any(
+                pname in _origins(fn, u) or u == pname or u.startswith(f"{pname}.") or any(o.startswith(f"{pname}.") for o in _origins(fn, u))
+                for u in uses
+            )
             if not origins_hit:
                 continue
             reads = _READS_RE.match(cname) is not None
             if reads or _ACTS_RE.match(cname):
-                # Check if callee itself calls an internal check on this parameter
                 callee_checked = any(
                     _is_check(cn) and any(pname in _origins(fn, cu) for cu in cuses)
                     for (cn, _, _), cuses in zip(fn.calls, fn.uses)
                 )
-                if not callee_checked:
+                sink_gets_parent = bool(
+                    par_name and any(par_name in _origins(fn, u) or u == par_name or u.startswith(f"{par_name}.") for u in uses)
+                )
+                if not callee_checked and not sink_gets_parent:
                     found.append((fn, cname, cline, reads, [*chain, cname]))
-            # Continue down to resolved callees where pname is passed as an argument
-            targets = [t for t in (graph.callees.get(id(fn), {}).get(label), *graph.extra_callees.get(id(fn), ())) if t is not None and t is not fn]
+            # Continue down to resolved callees, interface impls, CPG edges, AND HOF callbacks at this call site!
+            direct_target = graph.callees.get(id(fn), {}).get(label)
+            cb_targets = graph.callback_edges.get(id(fn), {}).get(at, [])
+            injected_targets = graph.injected_callees.get(id(fn), ())
+            named_targets = [
+                t
+                for t in (direct_target, *graph.extra_callees.get(id(fn), ()))
+                if t is not None and t is not fn and (t.name == cname or label.endswith(f".{t.name}"))
+            ]
+            # Check which argument slot carries the parent ID (if forwarded)
+            next_par_idx: int | None = None
+            if par_name:
+                for idx_p, a_p in enumerate(args):
+                    if a_p and (a_p == par_name or par_name in _origins(fn, a_p) or a_p.startswith(f"{par_name}.")):
+                        next_par_idx = idx_p
+                        break
             for cidx, arg in enumerate(args):
-                if arg and (arg == pname or pname in _origins(fn, arg)):
-                    for target in targets:
-                        if target.name == cname or label.endswith(f".{target.name}"):
-                            stack.append((target, cidx, [*chain, target.name]))
+                if arg and (
+                    arg == pname
+                    or pname in _origins(fn, arg)
+                    or arg.startswith(f"{pname}.")
+                    or any(o.startswith(f"{pname}.") for o in _origins(fn, arg))
+                ):
+                    for target in named_targets:
+                        stack.append((target, cidx, next_par_idx, [*chain, target.name]))
+                    # HOF callback edge: e.g. withTx(purgeRecord, docId, workspaceId) -> shift args past callback slot
+                    for cb in cb_targets:
+                        if arg == cb.name or arg.endswith(f".{cb.name}"):
+                            continue
+                        cb_pos = next((i for i, a in enumerate(args) if a == cb.name or a.endswith(f".{cb.name}")), -1)
+                        cb_arg_idx = (cidx - 1) if (0 <= cb_pos < cidx) else cidx
+                        cb_par_idx = (
+                            (next_par_idx - 1)
+                            if (next_par_idx is not None and 0 <= cb_pos < next_par_idx)
+                            else next_par_idx
+                        )
+                        stack.append((cb, cb_arg_idx, cb_par_idx, [*chain, cb.name]))
+                    for inj in injected_targets:
+                        if inj not in named_targets and inj.params:
+                            inj_idx = cidx if cidx < len(inj.params) else 0
+                            stack.append((inj, inj_idx, next_par_idx if (next_par_idx is not None and next_par_idx < len(inj.params)) else None, [*chain, inj.name]))
     return found
 
 
 def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int = 25) -> dict[str, Any]:
-    """Report functions that check one object and then use another (directly or across callees) that the check does not cover."""
+    """Report functions that check one object and then use another (directly or across callees/callbacks/DTOs)."""
     graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
+    graph.inject_edges(_cpg_edges_from_store(store))
     file_map = {file.rel: file for file in files}
     leads: list[dict[str, Any]] = []
     for file, fn in ((file, fn) for file in files for fn in file.functions if any(fn.uses)):
-        objects = _ObjectUse(file, fn)
+        mw_checks = graph.middleware_checks.get(file.rel, ()) if (fn.handler or not fn.owner) else ()
+        objects = _ObjectUse(file, fn, mw_checks)
         if not objects.checked:
             continue
         for at, ((name, line, _), uses, before, label, args) in enumerate(zip(fn.calls, fn.uses, fn.before, fn.labels, fn.call_args)):
-            # Use CFG dominance (`before` or entry markers) rather than linear text index alone.
-            earlier = [one for one in objects.checked if one.at < at and (one.check in before or one.check in fn.markers)]
+            # Use CFG dominance (`before`, entry markers, or file middleware checks) rather than linear text index alone.
+            earlier = [
+                one
+                for one in objects.checked
+                if one.at < at and (one.check in before or one.check in fn.markers or one.check in objects.mw_markers)
+            ]
             if not earlier or _is_check(name):
                 continue
             reads = _READS_RE.match(name) is not None
@@ -1009,13 +1122,24 @@ def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int 
                     break
                 continue
 
-            # Inter-procedural propagation: check in caller, sink 2..6 frames deeper in callee(s).
-            targets = [t for t in (graph.callees.get(id(fn), {}).get(label), *graph.extra_callees.get(id(fn), ())) if t is not None and t is not fn]
-            if not targets:
+            # Inter-procedural propagation (direct callees, interface impls, CPG edges, AND HOF callbacks).
+            direct_target = graph.callees.get(id(fn), {}).get(label)
+            cb_targets = graph.callback_edges.get(id(fn), {}).get(at, [])
+            injected_targets = graph.injected_callees.get(id(fn), ())
+            named_targets = [
+                t
+                for t in (direct_target, *graph.extra_callees.get(id(fn), ()))
+                if t is not None and t is not fn and (t.name == name or label.endswith(f".{t.name}"))
+            ]
+            if not named_targets and not cb_targets and not injected_targets:
                 continue
-            # If the call passes a checked parent/object alongside the arg, the callee can verify ownership itself.
-            if any(any(u in one.made or one.path in _origins(fn, u) for u in uses) for one in earlier):
-                continue
+            # Identify if any argument carries a checked parent ID — instead of bailing out optimistically,
+            # propagate parent_idx into the callee chain to verify whether the parent ID is ACTUALLY enforced!
+            passed_parent_idx: int | None = None
+            for p_idx, p_arg in enumerate(args):
+                if p_arg and any(p_arg in one.made or one.path in _origins(fn, p_arg) for one in earlier):
+                    passed_parent_idx = p_idx
+                    break
             for cidx, arg in enumerate(args):
                 if not arg or "$this$" in arg or "_u24" in arg:
                     continue
@@ -1023,13 +1147,29 @@ def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int 
                 if any(arg in one.made or one.path in origins for one in earlier):
                     continue
                 shown = objects.shown(origins, arg)
-                for target in targets:
-                    if target.name != name and not label.endswith(f".{target.name}"):
-                        continue
-                    for sink_fn, sink_name, sink_line, sink_reads, chain in _interproc_sinks(graph, file_map, target, cidx):
+                call_triples: list[tuple[Function, int, int | None]] = [(t, cidx, passed_parent_idx) for t in named_targets]
+                for cb in cb_targets:
+                    if arg != cb.name and not arg.endswith(f".{cb.name}"):
+                        cb_pos = next((i for i, a in enumerate(args) if a == cb.name or a.endswith(f".{cb.name}")), -1)
+                        cb_idx = (cidx - 1) if (0 <= cb_pos < cidx) else cidx
+                        cb_par_idx = (
+                            (passed_parent_idx - 1)
+                            if (passed_parent_idx is not None and 0 <= cb_pos < passed_parent_idx)
+                            else passed_parent_idx
+                        )
+                        call_triples.append((cb, cb_idx, cb_par_idx))
+                for inj in injected_targets:
+                    if inj not in named_targets and inj.params:
+                        inj_idx = cidx if cidx < len(inj.params) else 0
+                        inj_par_idx = passed_parent_idx if (passed_parent_idx is not None and passed_parent_idx < len(inj.params)) else None
+                        call_triples.append((inj, inj_idx, inj_par_idx))
+                for target, target_arg_idx, target_par_idx in call_triples:
+                    for sink_fn, sink_name, sink_line, sink_reads, chain in _interproc_sinks(
+                        graph, file_map, target, target_arg_idx, parent_idx=target_par_idx
+                    ):
                         other, parent = objects.other_of_same_kind(sink_name, shown, earlier), False
                         if other is None:
-                            other, parent = objects.parent_of(at, arg, shown, earlier), True
+                            other, parent = objects.parent_of(at, arg, shown, earlier, ignore_call_at=at), True
                         if other is None:
                             continue
                         leads.append(
@@ -1053,6 +1193,119 @@ def compare_objects(store: CampaignStore, files: list[_File], *, max_leads: int 
     leads.sort(key=lambda item: (-item["priority"], item["filePath"], item["startLine"]))
     kept = [_lead(store, "checked-other-object", "P1", item, f"{item['filePath']}:{item['function']}:{item['summary']}") for item in leads[:max_leads]]
     return {"leads": kept, "leadsDropped": len(leads) - len(kept)}
+
+
+# ---------------------------------------------------------------------------
+# Multi-line semantic checks (SQL precedence, SAML XSW, OAuth PKCE, ledgers, crypto)
+# ---------------------------------------------------------------------------
+
+_SQL_OR_PRECEDENCE_RE = re.compile(
+    r"""(?is)\bWHERE\b(?![^;]*\([^()]*\bOR\b[^()]*\))[^;]{0,240}\bOR\b[^;]{0,200}\bAND\b[^;]{0,120}\b(?:tenant|org|workspace|account|owner)_?id\b"""
+)
+_SAML_XSW_RE = re.compile(
+    r"""(?is)(?:(?:findall|xpath|selectNodes)\(\s*['"][^'"]*(?://|\.//)Assertion\b[^'"]*['"]|getElementsByTagName(?:NS)?\(\s*['"][^'"]*Assertion['"])"""
+)
+_SAML_XSW_SAFE_RE = re.compile(r"(?i)Reference[^>]*URI|@ID\s*=|getElementById|signed_?elements|verified_?assertion|canonicaliz")
+_PKCE_DOWNGRADE_RE = re.compile(
+    r"""(?is)code_challenge_method[^;\n]{0,80}['"]plain['"]|if\s*\(?\s*(?:\w+\.)*code_challenge\b[^)\n]*\)?\s*[:{](?![^}]{0,240}require_?pkce)"""
+)
+_LEDGER_FLOAT_RE = re.compile(
+    r"""(?is)\b(?:balance|credit|debit|amount|ledger|transfer|wallet)\b.{0,220}\b(?:parseFloat|float\(|Math\.(?:floor|round)|Number\()"""
+)
+_LEDGER_SAFE_RE = re.compile(r"(?i)\b(?:Decimal|BigDecimal|BigInt|cents|minor_?units|dinero|decimal\.js)\b")
+_AEAD_STATIC_NONCE_RE = re.compile(
+    r"""(?is)(?:AESGCM|ChaCha20Poly1305|aes-(?:128|192|256)-gcm|chacha20-poly1305).{0,260}(?:nonce|iv)\s*[:=]\s*(?:b?['"](?:\\x00|0){6,}['"]|b?['"](?:\\x00|0){1,4}['"]\s*\*\s*\d+|bytes\(\d+\)|Buffer\.alloc\(\d+\)|new Uint8Array\(\d+\))"""
+)
+_PADDING_ORACLE_RE = re.compile(
+    r"""(?is)(?:AES\.MODE_CBC|aes-\d+-cbc|PKCS5Padding|PKCS7).{0,400}(?:BadPadding|InvalidPadding|padding error|invalid padding).{0,240}(?:return|res\.status|Response|raise\s+HTTP)"""
+)
+
+
+def scan_multiline_semantics(
+    store: CampaignStore, files: list[_File], *, patterns: Iterable[str] = (), max_leads: int = 25
+) -> dict[str, Any]:
+    """Multi-line/function-body semantic checks beyond single-line regex SIGNALS."""
+    wanted = set(patterns) or set(PATTERNS)
+    checks: list[tuple[str, str, re.Pattern[str], re.Pattern[str] | None, str, int]] = [
+        (
+            "P1",
+            "sql-or-precedence-bypass",
+            _SQL_OR_PRECEDENCE_RE,
+            None,
+            "Multi-line SQL WHERE combines OR with AND tenant_id without parentheses; operator precedence may bypass tenant isolation.",
+            80,
+        ),
+        (
+            "P4",
+            "saml-xsw-unanchored-xpath",
+            _SAML_XSW_RE,
+            _SAML_XSW_SAFE_RE,
+            "SAML assertion lookup uses unanchored XPath/tag search without binding to the signed Reference URI/ID (XML Signature Wrapping).",
+            80,
+        ),
+        (
+            "P4",
+            "oauth-pkce-downgrade",
+            _PKCE_DOWNGRADE_RE,
+            re.compile(r"(?i)S256_only|reject_?plain|require_?pkce"),
+            "OAuth PKCE handler accepts 'plain' method or skips verifier enforcement when code_challenge is omitted.",
+            75,
+        ),
+        (
+            "P15",
+            "ledger-precision-or-rounding",
+            _LEDGER_FLOAT_RE,
+            _LEDGER_SAFE_RE,
+            "Financial balance/transfer logic uses binary floating-point or truncation arithmetic instead of exact Decimal/minor units.",
+            65,
+        ),
+        (
+            "P4",
+            "crypto-nonce-reuse-or-padding",
+            _AEAD_STATIC_NONCE_RE,
+            None,
+            "AEAD cipher uses a constant or zero-filled nonce/IV; nonce reuse breaks confidentiality and authenticity.",
+            85,
+        ),
+        (
+            "P4",
+            "crypto-nonce-reuse-or-padding",
+            _PADDING_ORACLE_RE,
+            re.compile(r"(?i)hmac|encrypt-?then-?mac|compare_digest|timingSafeEqual"),
+            "CBC decryption surfaces a distinct padding error to callers without authenticated encryption (padding oracle).",
+            80,
+        ),
+    ]
+    leads: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for file in files:
+        if Path(file.rel).suffix.lower() not in _CODE:
+            continue
+        text = "\n".join(file.lines)
+        for pattern, rule, regex, safe_re, summary, priority in checks:
+            if pattern not in wanted:
+                continue
+            for match in regex.finditer(text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                fn_name, scope = file.scope(line_no)
+                if safe_re and safe_re.search(scope):
+                    continue
+                key_t = (file.rel, rule, line_no)
+                if key_t in seen_keys:
+                    continue
+                seen_keys.add(key_t)
+                item = {
+                    "filePath": file.rel,
+                    "startLine": line_no,
+                    "function": fn_name,
+                    "snippet": " ".join(match.group(0).split())[:200],
+                    "summary": summary,
+                    "priority": priority,
+                }
+                leads.append(_lead(store, rule, pattern, item, f"{file.rel}:{rule}:{line_no}"))
+                if len(leads) >= max_leads:
+                    break
+    return {"leads": leads[:max_leads]}
 
 
 # ---------------------------------------------------------------------------
@@ -1146,6 +1399,9 @@ def run_variants(
     chosen = list(patterns)
     leads, guarded, summary = scan_patterns(store, files, patterns=chosen, max_per_pattern=max_per_pattern)
     result = {**base, "patterns": summary, "leads": leads, "guardedLeads": guarded}
+    sem = scan_multiline_semantics(store, files, patterns=chosen, max_leads=max_leads)
+    if sem["leads"]:
+        result["semanticChecks"] = sem
     if not chosen or "P1" in chosen:
         result["pathComparison"] = compare_paths(store, files, max_leads=max_leads)
         result["otherObject"] = compare_objects(store, files, max_leads=max_leads)

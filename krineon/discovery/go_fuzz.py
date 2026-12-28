@@ -40,6 +40,8 @@ _PLAIN = frozenset(
 _INPUTS = frozenset({"[]byte", "string", "io.Reader"})
 # Calls that touch the machine, or that are documented to panic, make bad fuzz targets.
 _SKIP_RE = re.compile(r"^Must|Open|Exec|Run|Remove|Delete|Write|Save|Load|Listen|Dial|Serve|File|Dir|Path|Command|Panic|Fatal")
+# Struct methods on in-memory containers/parsers routinely use Write/Delete/Remove/Load/Save/Open/Run.
+_METHOD_SKIP_RE = re.compile(r"^Must|Exec|Listen|Dial|Serve|Command|Panic|Fatal")
 _FAILURE_RE = re.compile(r"^\s*(?:testing\.go:\d+: )?(panic: .*|fatal error: .*|\S+_test\.go:\d+: .*)$", re.MULTILINE)
 _FRAME_RE = re.compile(r"^\s+(\S+\.go):(\d+)", re.MULTILINE)
 _CORPUS_RE = re.compile(r"Failing input written to (testdata/fuzz/\S+)")
@@ -127,7 +129,7 @@ def is_go_target(spec: TargetSpec) -> bool:
     return bool(shutil.which("go")) and spec.kind == TargetKind.GIT_BUILD and (Path(spec.source_uri) / "go.mod").is_file()
 
 
-def _parameters(raw: str) -> list[str] | None:
+def _parameters(raw: str, *, require_input: bool = True) -> list[str] | None:
     """Parameter types in order, or None when one of them is not understood."""
     types: list[str] = []
     waiting = 0
@@ -141,7 +143,7 @@ def _parameters(raw: str) -> list[str] | None:
             continue
         types += [words[1].strip()] * (waiting + 1)
         waiting = 0
-    if waiting or not set(types) <= _PLAIN | _INPUTS or not _INPUTS & set(types):
+    if waiting or not set(types) <= _PLAIN | _INPUTS or (require_input and not _INPUTS & set(types)):
         return None
     return types
 
@@ -278,20 +280,22 @@ def prepare_go_targets(root: Path) -> list[GoTarget]:
                 for cname, craw, err_ret, plain_ret in _CTOR_RE.findall(text):
                     sname = err_ret or plain_ret
                     if sname in structs and not _SKIP_RE.search(cname):
-                        ctypes = [] if not craw.strip() else _parameters(craw)
+                        ctypes = [] if not craw.strip() else _parameters(craw, require_input=False)
                         if ctypes is not None:
                             ctors.setdefault(sname, (cname, ctypes, bool(err_ret)))
             for sname in structs:
                 methods: list[tuple[str, list[str]]] = []
                 for text in sources:
                     for rtype, mname, mraw in _METHOD_RE.findall(text):
-                        if rtype != sname or _SKIP_RE.search(mname):
+                        if rtype != sname or _METHOD_SKIP_RE.search(mname):
                             continue
-                        mtypes = [] if not mraw.strip() else _parameters(mraw)
+                        mtypes = [] if not mraw.strip() else _parameters(mraw, require_input=False)
                         if mtypes is not None:
                             methods.append((mname, mtypes))
-                if methods and any(_INPUTS & set(t) for _, t in methods):
-                    body, nb, ns = _generate_struct_methods(sname, ctors.get(sname), methods)
+                ctor = ctors.get(sname)
+                ctor_has_input = bool(ctor and (_INPUTS & set(ctor[1])))
+                if methods and (ctor_has_input or any(_INPUTS & set(t) for _, t in methods)):
+                    body, nb, ns = _generate_struct_methods(sname, ctor, methods)
                     needs_bytes |= nb
                     needs_sync |= ns
                     bodies.append(body)
@@ -373,10 +377,13 @@ class GoHunt:
             entry["notes"] = list(self.notes)
         return entry
 
-    def _go_test(self, target: GoTarget, key: str, options: list[str], *, race: bool, timeout: float) -> str:
+    def _go_test(
+        self, target: GoTarget, key: str, options: list[str], *, race: bool, timeout: float, parallel: int = 1
+    ) -> str:
         env = {**self.env, "KRINEON_KNOWN": f"|{'|'.join(sorted(self.known.get(key, ())))}|"}
         env["KRINEON_SLOW"] = "" if key in self.no_slow or race else "1"
-        env["KRINEON_MEM"] = "" if key in self.no_memory or race else "1"
+        # /gc/heap/allocs:bytes is process-wide; disable during multi-worker fuzzing to avoid cross-worker false triggers.
+        env["KRINEON_MEM"] = "" if key in self.no_memory or race or parallel > 1 else "1"
         env["KRINEON_CONCURRENT"] = "1" if race else ""
         command = ["go", "test", *(["-race"] if race else []), *options, f"./{target.package}"]
         if race:
@@ -386,9 +393,10 @@ class GoHunt:
     def _fuzz(self, target: GoTarget, key: str, seconds: int, workers: int, entry: dict[str, Any], *, race: bool) -> int:
         """Fuzz one function until the time is used up, past the failures that can be passed. Return the seconds used."""
         left = seconds
+        par = max(1, workers)
         for _ in range(_MAX_RUNS):
-            options = ["-run=^$", f"-fuzz=^{target.function}$", f"-fuzztime={left}s", "-fuzzminimizetime=3s", f"-parallel={max(1, workers)}"]
-            log = self._go_test(target, key, options, race=race, timeout=left + 180)
+            options = ["-run=^$", f"-fuzz=^{target.function}$", f"-fuzztime={left}s", "-fuzzminimizetime=3s", f"-parallel={par}"]
+            log = self._go_test(target, key, options, race=race, timeout=left + 180, parallel=par)
             if race and _NO_RACE_RE.search(log):
                 self.no_race.update(f"{t.package}:{t.function}" for t in self.targets)
                 self.notes.append("the module starts goroutines, but Go's race detector needs a C compiler, so races were not looked for")

@@ -23,7 +23,7 @@ from krineon.discovery.chains import plan_chains
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.source_graph import CallGraph, Function, source_functions
 from krineon.kernel.exclusions import is_dev_server_only_path
-from krineon.store import CampaignStore
+from krineon.store import CampaignStore, list_nodes
 
 _IGNORED_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", "build", "dist", "target"})
 _CODE_EXTS = frozenset({".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".go", ".c", ".cc", ".cpp", ".sh"})
@@ -480,6 +480,18 @@ def run_composition_analysis(
 
     # Follow calls from every route, so that a command is only tied to routes that reach it
     graph = CallGraph((rel, text, functions) for rel, (text, functions) in sources.items())
+    cpg_edges: list[tuple[str, str]] = []
+    for node in list_nodes(store.conn, kind="observation"):
+        payload = node.get("payload") or {}
+        if payload.get("category") not in {"cpg_evidence", "static_analysis"}:
+            continue
+        for pair in payload.get("edges") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                cpg_edges.append((str(pair[0]), str(pair[1])))
+        if payload.get("caller") and payload.get("callee"):
+            cpg_edges.append((str(payload["caller"]), str(payload["callee"])))
+    if cpg_edges:
+        graph.inject_edges(cpg_edges)
     handlers: list[list[Function]] = []
     from_routes: set[int] = set()  # functions that some request makes run
     for ing in ingresses:

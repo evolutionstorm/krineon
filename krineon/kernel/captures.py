@@ -41,7 +41,7 @@ _RESERVED = frozenset({"nonce", "verifierCanary", "oobUrl", "peerUrl", "sqlCond"
 CHAIN_TOKEN_RE = re.compile(
     rb"\{([A-Za-z][\w-]{0,31})\.([A-Za-z_]\w{0,31})([+-](?:0x[0-9a-fA-F]{1,16}|\d{1,19}))?(?::(raw|hex|p32x|p64x|p32|p64))?\}"
 )
-_BASE64_BODY_RE = re.compile(rb'"bodyBase64"\s*:\s*"([A-Za-z0-9+/=]+)"')
+_BASE64_BODY_RE = re.compile(rb'"(?:bodyBase64|sendBase64)"\s*:\s*"([A-Za-z0-9+/=]+)"')
 
 @dataclass(frozen=True)
 class CaptureRule:

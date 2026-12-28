@@ -22,8 +22,10 @@ inside paths and form bodies. Zero imports from legacy ``scripts/``.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import http.server
+import itertools
 import json
 import os
 import random
@@ -437,6 +439,8 @@ def _run_visitor_steps(
     send: Send,
     known: dict[str, str],
     jars: dict[str, dict[str, str]],
+    *,
+    protected_tokens: set[str] | None = None,
 ) -> list[HttpReply]:
     replies: list[HttpReply] = []
     for step in steps:
@@ -449,7 +453,10 @@ def _run_visitor_steps(
         for name, value in reply.headers:
             if name.lower() == "set-cookie" and "=" in value:
                 jars.setdefault(actor, {}).update([value.split(";", 1)[0].strip().split("=", 1)])
-        known.update(plan_tokens(capture_from_replies(plan_captures(step), [reply])))
+        captured = plan_tokens(capture_from_replies(plan_captures(step), [reply]))
+        for tk, tv in captured.items():
+            if not protected_tokens or tk not in protected_tokens:
+                known[tk] = tv
     return replies
 
 
@@ -522,7 +529,19 @@ def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[s
 
     _run_visitor_steps(victim_steps, send, v_tokens, v_jars)
     shared_from_victim = {k: v for k, v in v_tokens.items() if k not in tokens and k not in {"{phase}", "{victimPhase}"}}
-    a_tokens = {**tokens, **shared_from_victim, "{phase}": attacker_phase, "{attackerPhase}": attacker_phase, "{attackerCanary}": attacker_mark}
+    victim_prefixed = {
+        (f"{{victim.{k[1:-1]}}}" if not k.endswith(":raw}") else f"{{victim.{k[1:-5]}:raw}}"): v
+        for k, v in shared_from_victim.items()
+    }
+    protected = set(shared_from_victim) | set(victim_prefixed)
+    a_tokens = {
+        **tokens,
+        **shared_from_victim,
+        **victim_prefixed,
+        "{phase}": attacker_phase,
+        "{attackerPhase}": attacker_phase,
+        "{attackerCanary}": attacker_mark,
+    }
     a_jars: dict[str, dict[str, str]] = {}
 
     if mode == "write":
@@ -534,14 +553,14 @@ def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[s
         if control_steps:
             c_tokens = {
                 **tokens,
-                **{k: f"other-{secrets.token_hex(6)}" for k in shared_from_victim},
+                **{k: f"other-{secrets.token_hex(6)}" for k in (*shared_from_victim, *victim_prefixed)},
                 "{phase}": secrets.token_hex(6),
                 "{attackerCanary}": attacker_mark,
             }
-            _run_visitor_steps(control_steps, send, c_tokens, {})
+            _run_visitor_steps(control_steps, send, c_tokens, {}, protected_tokens=protected)
             mid = _run_visitor_steps([verify_step], send, v_tokens, v_jars)[-1]
             control_mutated = (not mid.contains(canary)) or mid.contains(attacker_mark)
-        a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars)
+        a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars, protected_tokens=protected)
         after = _run_visitor_steps([verify_step], send, v_tokens, v_jars)[-1]
         mutated = after.contains(attacker_mark) or (had_before and not after.contains(canary))
         return {
@@ -557,12 +576,12 @@ def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[s
     if control_steps:
         c_tokens = {
             **tokens,
-            **{k: f"other-{secrets.token_hex(6)}" for k in shared_from_victim},
+            **{k: f"other-{secrets.token_hex(6)}" for k in (*shared_from_victim, *victim_prefixed)},
             "{phase}": secrets.token_hex(6),
         }
-        c_replies = _run_visitor_steps(control_steps, send, c_tokens, {})
+        c_replies = _run_visitor_steps(control_steps, send, c_tokens, {}, protected_tokens=protected)
         control_leaked = any(r.contains(canary) for r in c_replies)
-    a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars)
+    a_replies = _run_visitor_steps(attacker_steps, send, a_tokens, a_jars, protected_tokens=protected)
     hit = next((r for r in a_replies if r.contains(canary)), None)
     return {
         "mode": "read",
@@ -573,8 +592,33 @@ def _leak_check(plan: dict[str, Any], send: Send, canary: str, *, tokens: dict[s
     }
 
 
+_INTERF_VAR_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b|"
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|"
+    r"\b[0-9a-fA-F]{8,}\b|\d+"
+)
+
+
+def _json_leaves(value: Any, path: str = "") -> dict[str, str]:
+    if isinstance(value, dict):
+        return {k: v for key, item in value.items() for k, v in _json_leaves(item, f"{path}/{key}").items()}
+    if isinstance(value, list):
+        return {k: v for idx, item in enumerate(value) for k, v in _json_leaves(item, f"{path}/{idx}").items()}
+    return {path or "/": json.dumps(value) if not isinstance(value, str) else value}
+
+
+def _obs_signature(reply: HttpReply, phase: str) -> tuple[int, str, dict[str, str]]:
+    clean = reply.body.replace(phase, "<PHASE>")
+    shape = hashlib.sha256(_INTERF_VAR_RE.sub("0", clean).encode("utf-8")).hexdigest()[:16]
+    try:
+        leaves = _json_leaves(json.loads(clean))
+    except ValueError:
+        leaves = {"/": clean}
+    return reply.status, shape, leaves
+
+
 def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
-    """Compare serial permutations of requests against overlapped execution on a disposable http-server."""
+    """Compare all unique serial permutations of requests against overlapped execution on a disposable http-server."""
     cfg = _section(plan, "interferenceCheck", "concurrentSteps", "observeSteps")
     if not lab:
         raise KernelError("interferenceCheck only runs on a disposable http-server lab target")
@@ -590,7 +634,7 @@ def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, s
     if "{phase}" not in json.dumps([setup, group, observe]):
         raise KernelError("interferenceCheck needs {phase} so every trial starts on fresh state")
 
-    def _trial(order: list[int] | None) -> tuple[list[int], list[tuple[int, str]]]:
+    def _trial(order: list[int] | None) -> tuple[list[int], list[tuple[int, str, dict[str, str]]]]:
         phase = secrets.token_hex(6)
         known = {**tokens, "{phase}": phase}
         jars: dict[str, dict[str, str]] = {}
@@ -608,16 +652,44 @@ def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, s
         else:
             raced = [_one(group[i]) for i in order]
         obs_replies = _run_visitor_steps(observe, send, known, jars)
-        return [r.status for r in raced], [(r.status, r.body.replace(phase, "<PHASE>")) for r in obs_replies]
+        return [r.status for r in raced], [_obs_signature(r, phase) for r in obs_replies]
 
-    orders: list[list[int]] = [list(range(len(group)))]
-    rev = list(reversed(range(len(group))))
-    if rev != orders[0] and json.dumps(group[0], sort_keys=True) != json.dumps(group[-1], sort_keys=True):
-        orders.append(rev)
+    step_keys = [json.dumps(s, sort_keys=True) for s in group]
+    orders: list[list[int]] = []
+    seen_orders: set[tuple[str, ...]] = set()
+    if len(group) <= 4:
+        for perm in itertools.permutations(range(len(group))):
+            sig = tuple(step_keys[i] for i in perm)
+            if sig not in seen_orders:
+                seen_orders.add(sig)
+                orders.append(list(perm))
+    else:
+        for cand in (list(range(len(group))), list(reversed(range(len(group))))):
+            sig = tuple(step_keys[i] for i in cand)
+            if sig not in seen_orders:
+                seen_orders.add(sig)
+                orders.append(cand)
+
     serial_a = [_trial(o)[1] for o in orders]
     serial_b = [_trial(o)[1] for o in orders]
-    stable = serial_a == serial_b
-    allowed = {tuple(state) for state in serial_a}
+    # Fields whose value changes between identical serial runs (timestamps, request IDs, counters) are volatile.
+    volatile: list[set[str]] = [set() for _ in range(len(observe))]
+    stable = True
+    for run_a, run_b in zip(serial_a, serial_b):
+        for pos, ((st_a, sh_a, lv_a), (st_b, sh_b, lv_b)) in enumerate(zip(run_a, run_b)):
+            if (st_a, sh_a) != (st_b, sh_b):
+                stable = False
+            for k in lv_a.keys() | lv_b.keys():
+                if lv_a.get(k) != lv_b.get(k):
+                    volatile[pos].add(k)
+
+    def _project(obs: list[tuple[int, str, dict[str, str]]]) -> tuple[tuple[int, str, tuple[tuple[str, str], ...]], ...]:
+        return tuple(
+            (st, sh, tuple(sorted((k, v) for k, v in lv.items() if k not in volatile[pos])))
+            for pos, (st, sh, lv) in enumerate(obs)
+        )
+
+    allowed = {_project(state) for state in serial_a}
     interference = False
     diff = ""
     attempts = 0
@@ -625,15 +697,17 @@ def _interference_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, s
         for _ in range(5):
             attempts += 1
             raced_statuses, state = _trial(None)
-            if any(st in {0, 429, 503} for st in raced_statuses) or any(st in {0, 429, 503} for st, _ in state):
+            if any(st in {0, 429, 503} for st in raced_statuses) or any(st in {0, 429, 503} for st, _, _ in state):
                 continue
-            if tuple(state) not in allowed:
+            projected = _project(state)
+            if projected not in allowed:
                 interference = True
-                diff = f"concurrent={state} not in serial={sorted(allowed)}"[:240]
+                diff = f"concurrent={projected} not in serial={sorted(allowed)}"[:240]
                 break
     return {
         "serialStable": stable,
         "serialOrders": len(orders),
+        "volatileFields": sorted({k for s in volatile for k in s}),
         "interferenceObserved": interference,
         "concurrentAttempts": attempts,
         "difference": diff,

@@ -22,11 +22,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
+import struct
 import tempfile
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -164,6 +167,7 @@ class _TargetState:
     signatures: set[str] = field(default_factory=set)
     pending: list[tuple[bytes, str]] = field(default_factory=list)  # triaged, not yet verified
     best_cov: int = 0
+    concolic_ran: bool = False
 
     @property
     def corpus_dir(self) -> Path:
@@ -226,6 +230,224 @@ def extract_barrier_seeds(
     for tok in tokens[:3]:
         _add(len(tok).to_bytes(2, "little") + tok)
     return seeds
+
+
+_GUARD_LEN_RE = re.compile(r"\b(?:len|size|n|count|buf_len|data_len)\s*(?:<|<=)\s*(0x[0-9a-fA-F]+|\d+)")
+_GUARD_BYTE_EQ_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\[\s*(\d{1,3})\s*\]\s*(==|!=)\s*(?:'([^'\\]|\\x[0-9a-fA-F]{2}|\\[nrt0])'|(0x[0-9a-fA-F]+|\d+))"
+)
+_GUARD_ARITH_RE = re.compile(
+    r"\(?\s*\b([A-Za-z_]\w*)\s*\[\s*(\d{1,3})\s*\]\s*([+\-^])\s*\1\s*\[\s*(\d{1,3})\s*\]\s*\)?\s*(==|!=)\s*(0x[0-9a-fA-F]+|\d+)"
+)
+_GUARD_MEMCMP_OFF_RE = re.compile(
+    r'memcmp\s*\(\s*[A-Za-z_]\w*(?:\s*\+\s*(\d{1,3}))?\s*,\s*"([^"\\]{2,24})"\s*,\s*(\d+)\s*\)\s*(==|!=)\s*0'
+)
+_GUARD_CRC32_RE = re.compile(r"\b(?:crc32|crc32_calc|calc_crc32|adler32)\b", re.IGNORECASE)
+_EARLY_RETURN_RE = re.compile(r"\)\s*(?:\{\s*)?(?:return\b|goto\s+(?:err|fail|out|done)\b|continue\b)")
+
+
+def _parse_c_atom(char_lit: str | None, num_lit: str | None) -> int | None:
+    if char_lit is not None:
+        if char_lit.startswith("\\x"):
+            return int(char_lit[2:], 16) & 0xFF
+        esc = {"\\n": 10, "\\r": 13, "\\t": 9, "\\0": 0}
+        return esc[char_lit] if char_lit in esc else (ord(char_lit[0]) & 0xFF)
+    if num_lit is not None:
+        return int(num_lit, 0) & 0xFF
+    return None
+
+
+def _solve_byte_constraints(
+    min_len: int,
+    eq_bytes: dict[int, int],
+    arith_eqs: list[tuple[int, str, int, int]],
+) -> bytes | None:
+    """Solve compound byte-index and arithmetic constraints using Z3 when installed or a pure-Python solver."""
+    max_idx = max([min_len - 1, *eq_bytes.keys(), *(i for i, _, j, _ in arith_eqs), *(j for _, _, j, _ in arith_eqs)], default=-1)
+    if max_idx < 0 or max_idx >= 512:
+        return None
+    length = max(min_len, max_idx + 1)
+    buf = bytearray(b"A" * length)
+    try:
+        import z3  # type: ignore[import-not-found]
+
+        solver = z3.Solver()
+        bvars = [z3.BitVec(f"b{i}", 8) for i in range(length)]
+        for idx, val in eq_bytes.items():
+            solver.add(bvars[idx] == val)
+        for i, op, j, target in arith_eqs:
+            if op == "+":
+                solver.add((bvars[i] + bvars[j]) == (target & 0xFF))
+            elif op == "-":
+                solver.add((bvars[i] - bvars[j]) == (target & 0xFF))
+            elif op == "^":
+                solver.add((bvars[i] ^ bvars[j]) == (target & 0xFF))
+        if solver.check() == z3.sat:
+            model = solver.model()
+            for idx in range(length):
+                val = model.evaluate(bvars[idx], model_completion=True)
+                buf[idx] = val.as_long() & 0xFF
+            return bytes(buf)
+        return None
+    except Exception:
+        pass
+
+    # Deterministic pure-Python constraint propagation fallback
+    fixed: dict[int, int] = dict(eq_bytes)
+    for _ in range(4):
+        progressed = False
+        for i, op, j, target in arith_eqs:
+            target &= 0xFF
+            if i in fixed and j in fixed:
+                continue
+            if i not in fixed and j not in fixed:
+                fixed[i] = 0x21
+                progressed = True
+            if i in fixed and j not in fixed:
+                if op == "+":
+                    fixed[j] = (target - fixed[i]) & 0xFF
+                elif op == "-":
+                    fixed[j] = (fixed[i] - target) & 0xFF
+                elif op == "^":
+                    fixed[j] = (fixed[i] ^ target) & 0xFF
+                progressed = True
+            elif j in fixed and i not in fixed:
+                if op == "+":
+                    fixed[i] = (target - fixed[j]) & 0xFF
+                elif op == "-":
+                    fixed[i] = (target + fixed[j]) & 0xFF
+                elif op == "^":
+                    fixed[i] = (target ^ fixed[j]) & 0xFF
+                progressed = True
+        if not progressed:
+            break
+    for idx, val in fixed.items():
+        buf[idx] = val & 0xFF
+    return bytes(buf)
+
+
+def solve_guard_seeds(
+    source_root: Path,
+    *,
+    priority_files: list[str] | None = None,
+    max_seeds: int = 16,
+) -> list[bytes]:
+    """Closed-loop SMT/constraint seed solver for coupled byte, arithmetic, length, and CRC32/Adler32 guards."""
+    seeds: list[bytes] = []
+    seen: set[bytes] = set()
+
+    def _add(blob: bytes) -> None:
+        if blob and blob not in seen and len(seeds) < max_seeds:
+            seen.add(blob)
+            seeds.append(blob)
+
+    root = source_root.expanduser().resolve()
+    rank = {rel: idx for idx, rel in enumerate(priority_files or [])}
+    ordered = sorted(root.rglob("*"), key=lambda p: (rank.get(p.relative_to(root).as_posix(), len(rank)), p))
+    for path in ordered:
+        if len(seeds) >= max_seeds:
+            break
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if is_cleanroom_excluded(rel, exclude_markdown=True) or path.suffix.lower() not in _SEED_SOURCE_SUFFIXES:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:131072]
+        except OSError:
+            continue
+        eq_bytes: dict[int, int] = {}
+        arith_eqs: list[tuple[int, str, int, int]] = []
+        min_len = 0
+        for m in _GUARD_LEN_RE.finditer(text):
+            val = int(m.group(1), 0)
+            if 1 <= val <= 256:
+                min_len = max(min_len, val + (1 if "<=" in m.group(0) else 0))
+        for m in _GUARD_MEMCMP_OFF_RE.finditer(text):
+            off = int(m.group(1) or "0")
+            lit = m.group(2).encode("latin1")
+            cmp_op = m.group(4)
+            tail = text[m.end() : m.end() + 80]
+            early = bool(_EARLY_RETURN_RE.search(tail))
+            want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+            if want_eq:
+                for k, byte in enumerate(lit):
+                    eq_bytes[off + k] = byte
+        for m in _GUARD_BYTE_EQ_RE.finditer(text):
+            idx = int(m.group(2))
+            cmp_op = m.group(3)
+            atom = _parse_c_atom(m.group(4), m.group(5))
+            if atom is None:
+                continue
+            tail = text[m.end() : m.end() + 120]
+            early = bool(_EARLY_RETURN_RE.search(tail))
+            want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+            if want_eq:
+                eq_bytes[idx] = atom
+        for m in _GUARD_ARITH_RE.finditer(text):
+            i, op, j, cmp_op, target = int(m.group(2)), m.group(3), int(m.group(4)), m.group(5), int(m.group(6), 0)
+            tail = text[m.end() : m.end() + 120]
+            early = bool(_EARLY_RETURN_RE.search(tail))
+            want_eq = (cmp_op == "==" and not early) or (cmp_op == "!=" and early)
+            if want_eq:
+                arith_eqs.append((i, op, j, target))
+        if not eq_bytes and not arith_eqs:
+            continue
+        solved = _solve_byte_constraints(min_len, eq_bytes, arith_eqs)
+        if not solved:
+            continue
+        _add(solved)
+        crc_match = _GUARD_CRC32_RE.search(text)
+        if crc_match:
+            fn_name = crc_match.group(0).lower()
+            is_adler = "adler" in fn_name
+            calc = (lambda b: zlib.adler32(b) & 0xFFFFFFFF) if is_adler else (lambda b: zlib.crc32(b) & 0xFFFFFFFF)
+            # Emit checksum both appended and overwriting final 4 bytes (when min_len already includes trailer)
+            for payload in (solved, solved[:-4] if len(solved) >= 8 else b""):
+                if not payload:
+                    continue
+                csum = calc(payload)
+                _add(payload + struct.pack(">I", csum))
+                _add(payload + struct.pack("<I", csum))
+    return seeds
+
+
+def _symcc_round(state: _TargetState, *, max_seeds: int = 8) -> list[bytes]:
+    """Run SymCC concolic execution on a corpus seed when ``symcc`` is installed on the host."""
+    symcc = shutil.which("symcc")
+    if not symcc or state.spec.kind != TargetKind.GIT_BUILD:
+        return []
+    src_root = Path(state.spec.source_uri)
+    if not src_root.is_dir():
+        return []
+    seeds = sorted((p for p in state.corpus_dir.iterdir() if p.is_file()), key=lambda p: p.stat().st_size)
+    if not seeds:
+        return []
+    sym_dir = state.work_dir / "symcc"
+    out_dir = sym_dir / "out"
+    sym_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(exist_ok=True)
+    # Only compile single-file C targets cleanly under symcc; skip complex multi-file builds safely.
+    c_files = [p for p in src_root.rglob("*.c") if p.is_file() and not is_cleanroom_excluded(p.relative_to(src_root))]
+    if len(c_files) != 1:
+        return []
+    sym_bin = sym_dir / "sym_target"
+    if not sym_bin.is_file():
+        code, _ = run_group([symcc, str(c_files[0]), "-o", str(sym_bin)], cwd=src_root, timeout=30)
+        if code != 0 or not sym_bin.is_file():
+            return []
+    env = {**os.environ, "SYMCC_OUTPUT_DIR": str(out_dir), "SYMCC_INPUT_FILE": str(seeds[0])}
+    if state.spec.ingress.kind == "file":
+        run_group([str(sym_bin), str(seeds[0])], cwd=sym_dir, env=env, timeout=15)
+    else:
+        run_group(["sh", "-c", f'"{sym_bin}" < "{seeds[0]}"'], cwd=sym_dir, env=env, timeout=15)
+    found: list[bytes] = []
+    for cand in sorted(out_dir.iterdir()):
+        if cand.is_file() and len(found) < max_seeds:
+            raw = cand.read_bytes()
+            if raw:
+                found.append(raw)
+    return found
 
 
 def _lead_files(store: CampaignStore, source_root: Path) -> list[str]:
@@ -651,6 +873,23 @@ def run_budgeted_hunt(
 
             plateau = entry["maxCov"] <= state.best_cov and round_idx > 1
             state.best_cov = max(state.best_cov, entry["maxCov"])
+            if (
+                plateau
+                and not state.concolic_ran
+                and (state.fuzz.binary is not None or state.afl.binary is not None)
+                and state.spec.kind == TargetKind.GIT_BUILD
+            ):
+                state.concolic_ran = True
+                src_root = Path(state.spec.source_uri)
+                solved_seeds: list[bytes] = []
+                if src_root.is_dir():
+                    solved_seeds.extend(solve_guard_seeds(src_root, priority_files=state.lead_files))
+                solved_seeds.extend(_symcc_round(state))
+                if solved_seeds:
+                    write_corpus(state.corpus_dir, solved_seeds)
+                    save_corpus(store, spec_id, state.corpus_dir, state.corpus_digests)
+                    corpus_digests.update(state.corpus_digests.values())
+                    entry["concolicSeedsAdded"] = len(solved_seeds)
 
             # Persist candidate witnesses in CAS and submit directly to ProofKernel
             round_confirmed = 0

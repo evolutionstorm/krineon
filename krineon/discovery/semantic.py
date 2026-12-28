@@ -274,9 +274,11 @@ class _LiveHttpTarget:
         self._server = srv
         return srv
 
-    def observe(self, data: bytes) -> _Outcome:
+    def observe(self, data: bytes, *, fresh: bool = False) -> _Outcome:
         method, wire = _to_http_wire(data)
         with self._lock:
+            if fresh:
+                self._server = None
             srv = self._ensure()
             reply = exchange(srv.connect, wire, method=method, timeout=2.0)
             if reply.status == 0:
@@ -287,6 +289,12 @@ class _LiveHttpTarget:
         status = "accept" if 200 <= reply.status < 400 else "reject"
         body = " ".join(reply.body[:65536].split())
         return _Outcome(status, body if status == "accept" else "")
+
+    def restart(self) -> None:
+        with self._lock:
+            self._server = None
+            self._stack.close()
+            self._stack = contextlib.ExitStack()
 
     def close(self) -> None:
         with self._lock:
@@ -354,9 +362,9 @@ def _run_differential_specs(
                 for srv in live_servers:
                     srv._ensure()
 
-            def _outcomes(data: bytes) -> tuple[_Outcome, ...]:
+            def _outcomes(data: bytes, *, fresh: bool = False) -> tuple[_Outcome, ...]:
                 if is_http:
-                    return tuple(srv.observe(data) for srv in live_servers)
+                    return tuple(srv.observe(data, fresh=fresh) for srv in live_servers)
                 return tuple(_observe(b, s, data, root) for b, s in zip(binaries, specs))
 
             def _parts(outcomes: tuple[_Outcome, ...], data: bytes) -> frozenset[str]:
@@ -413,6 +421,12 @@ def _run_differential_specs(
 
             def _confirm(item: tuple[frozenset[str], bytes, int]) -> bytes | None:
                 parts, data, budget = item
+                # On live HTTP targets, confirm on freshly restarted servers so stateful endpoints do not
+                # drop real disagreements due to cross-request mutation accumulated during fuzzing.
+                if is_http:
+                    if any(_parts(_outcomes(data, fresh=True), data) != parts for _ in range(2)):
+                        return None
+                    return _minimize(data, parts, min(budget, 40))
                 if any(_parts(_outcomes(data), data) != parts for _ in range(2)):
                     return None  # nondeterministic output is not a disagreement
                 return _minimize(data, parts, budget)

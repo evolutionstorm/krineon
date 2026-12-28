@@ -26,8 +26,11 @@ from krineon.benchmarks.logic_cases import (
     run_nested_encoding_case,
     run_parent_child_uaf_case,
     run_parser_case,
+    run_passed_parent_idor_case,
     run_race_case,
+    run_russian_doll_codec_case,
     run_sequence_case,
+    run_sql_and_protobuf_case,
 )
 from krineon.discovery.budgeted_hunt import extract_seed_tokens, run_budgeted_hunt
 from krineon.kernel import (
@@ -476,6 +479,9 @@ def run_blind_benchmark(*, budget_seconds: float = 8.0) -> dict[str, Any]:
                 pool.submit(run_chain_case, root),
                 pool.submit(run_deep_hierarchy_case, root),
                 pool.submit(run_nested_encoding_case, root, budget_seconds=budget_seconds),
+                pool.submit(run_passed_parent_idor_case, root),
+                pool.submit(run_russian_doll_codec_case, root, budget_seconds=budget_seconds),
+                pool.submit(run_sql_and_protobuf_case, root, budget_seconds=budget_seconds),
             ]
             cases = [job.result() for job in jobs]
         # Fuzzing and race cases run on a quiet machine so short budgets are not starved by sibling fuzzers.

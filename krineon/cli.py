@@ -42,6 +42,7 @@ from krineon.discovery import (
     run_prepass,
     run_repair_bundle,
     seed_ledger,
+    synthesize_flows,
     verify_isolated_checkout,
 )
 from krineon.export import export_markdown, export_sarif, retract_export
@@ -554,6 +555,7 @@ def _cmd_harness(args: argparse.Namespace) -> int:
         link_args=args.link_arg,
         cflags=args.cflag,
         sanitizer=args.sanitizer,
+        fault_inject=bool(args.fault_inject),
     )
     with CampaignStore(campaign) as store:
         for item in result["registered"]:
@@ -619,9 +621,32 @@ def _cmd_differential(args: argparse.Namespace) -> int:
 def _cmd_explore_flow(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     kernel = ProofKernel(_kernel_state_dir(args, campaign))
-    flow = json.loads(args.flow.read_text(encoding="utf-8"))
     with CampaignStore(campaign) as store:
-        result = explore_flow(store, kernel, args.spec_id, flow, max_variants=args.max_variants)
+        if getattr(args, "auto", False):
+            if not args.source:
+                raise ValueError("explore-flow --auto requires --source")
+            candidates = synthesize_flows(args.source, max_flows=int(args.max_flows))
+            runs: list[dict[str, Any]] = []
+            findings: list[dict[str, Any]] = []
+            for flow_doc in candidates:
+                try:
+                    res = explore_flow(store, kernel, args.spec_id, flow_doc, max_variants=args.max_variants)
+                    runs.append({"flow": flow_doc.get("name"), "ok": True, "findings": len(res.get("findings", []))})
+                    findings.extend(res.get("findings", []))
+                except KernelError as exc:
+                    runs.append({"flow": flow_doc.get("name"), "ok": False, "error": str(exc)})
+            result: dict[str, Any] = {
+                "stage": "explore-flow",
+                "specId": args.spec_id,
+                "autoSynthesized": len(candidates),
+                "runs": runs,
+                "findings": findings,
+            }
+        else:
+            if not args.flow:
+                raise ValueError("explore-flow requires --flow (or --auto --source)")
+            flow = json.loads(args.flow.read_text(encoding="utf-8"))
+            result = explore_flow(store, kernel, args.spec_id, flow, max_variants=args.max_variants)
     _emit(result, compact=args.compact)
     return 0
 
@@ -1232,6 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_har.add_argument("--link-arg", action="append", default=[], help="link this instead of compiling every C source")
     p_har.add_argument("--cflag", action="append", default=[], help="extra compiler flag, e.g. --cflag=-DHAVE_X=1")
     p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined", "memory", "thread"])
+    p_har.add_argument("--fault-inject", action="store_true", help="also emit deterministic allocation-failure (-fault) targets")
     p_har.add_argument("--state-dir", type=Path)
     p_har.set_defaults(func=_cmd_harness)
 
@@ -1263,7 +1289,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_flow = sub.add_parser("explore-flow", help="find HTTP flow steps the server does not enforce")
     p_flow.add_argument("--spec-id", required=True)
-    p_flow.add_argument("--flow", required=True, type=Path)
+    p_flow.add_argument("--flow", type=Path)
+    p_flow.add_argument("--auto", action="store_true", help="synthesize candidate flows automatically from --source")
+    p_flow.add_argument("--source", type=Path, help="source directory or OpenAPI root for --auto flow synthesis")
+    p_flow.add_argument("--max-flows", type=int, default=4)
     p_flow.add_argument("--max-variants", type=int, default=96)
     p_flow.add_argument("--state-dir", type=Path)
     p_flow.set_defaults(func=_cmd_explore_flow)
