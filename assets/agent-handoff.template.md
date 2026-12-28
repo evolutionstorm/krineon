@@ -89,7 +89,7 @@
 - Falsification and negative-control artifacts:
 - Originator identity:
 - Independent path reviewer identity:
-- `scripts/path_proof.py audit` result:
+- `krineon verify` or `krineon chain verify` verdict ID and tier:
 
 ## Reproduction
 

@@ -30,8 +30,7 @@ scripts/krineon --compact --campaign "$CAMPAIGN" register-target \
   --spec-json v8-target-spec.json --verify-baseline
 ```
 
-Set structured authorization in `campaign.json` before dynamic execution. An
-optional `AUTHORIZATION.md` may summarize it, but does not control execution.
+Set structured authorization in `campaign.json` before dynamic execution.
 Dynamic commands refuse campaigns without `authorization.confirmed: true` and
 a named allowed environment.
 
@@ -57,137 +56,65 @@ Create at least three builds of the same pinned revision:
   source-level explanation;
 - `sandboxed-chrome`: a full Chromium binary for the later browser lane.
 
-First capture a coordinator-signed provenance manifest from the real Git
-checkout and Ninja graph. The capture derives source and dependency revisions,
-the working-tree patch, effective GN args, compiler identity, effective
-commands, binary architecture, sandbox settings, and runtime flags. ASan and
-Fuzzilli roles must also pass a live runtime or REPRL handshake. A hand-written
-label is not build provenance.
+Register one target per build role: release, ASan and, if useful, debug. The
+Verifier builds from the pinned checkout with `buildCommand`, so source revision,
+command and binary belong together. Keep `args.gn` in the pinned source or write
+it in the command.
 
 ```bash
-python3 scripts/build_provenance.py capture CAMPAIGN release \
-  --kind d8 --role release \
-  --checkout /owned/checkouts/v8 \
-  --build-dir /owned/checkouts/v8/out/release \
-  --binary /owned/checkouts/v8/out/release/d8 \
-  --target d8 \
-  --output CAMPAIGN/chrome-v8/provenance/release.json
-
-python3 scripts/chrome_v8_harness.py register-build CAMPAIGN release \
-  --kind d8 --role release --revision V8_COMMIT \
-  --binary /owned/checkouts/v8/out/release/d8 \
-  --provenance-manifest CAMPAIGN/chrome-v8/provenance/release.json \
-  --artifact /owned/checkouts/v8/out/release/snapshot_blob.bin
-
-python3 scripts/chrome_v8_harness.py audit CAMPAIGN --json
+K="scripts/krineon --compact --campaign $CAMPAIGN"
+$K register-target --spec-json d8-release.json --build-timeout 1800 --verify-baseline
+$K register-target --spec-json d8-asan.json --build-timeout 1800 --verify-baseline
 ```
 
-The audit verifies the manifest signature and re-derives Git and dependency
-revisions, patch state, Ninja commands, compiler identity, architecture, and
-role-specific instrumentation. It fails comparison builds unless release,
-ASan, and debug use the same source, dependency, and patch identity. Merely
-leaving the binary unchanged cannot make false metadata pass.
+A build longer than 30 minutes does not fit in `--build-timeout`. Build it first,
+and let `buildCommand` copy the finished `d8` and its snapshot into `{out}`. Then
+note the revision and hash yourself, because nothing can check them for you. All
+roles must use the same source, dependencies and patches.
 
 ## Run a bounded testcase matrix
 
 ```bash
-python3 scripts/chrome_v8_harness.py matrix CAMPAIGN \
-  --testcase testcase.js --timeout-ms 5000 --memory-mb 0
+$K differential --spec-id d8-release --spec-id d8-asan --seed-file testcase.js --seconds 60
+$K verify --spec-id d8-asan --oracle asan-fault --witness testcase.js
 ```
 
-The adapter delegates each build to `dynamic_harness.py`. It retains stdout,
-stderr, signals, sanitizer diagnostics, target hashes, and the testcase. An
-address-space limit of zero is intentional for ASan because its shadow-memory
-reservation is large. Run the worker inside a disposable VM; this is not a
-security sandbox.
+`differential` also changes the seed while it searches. To compare one fixed
+testcase, run `verify` on each build. Work inside a disposable VM: a local target
+is not isolated from the host.
 
-The matrix flags outcome or stdout disagreements and crashes as leads. It never
-labels them vulnerabilities. Expected language-level nondeterminism, debug-only
+Disagreements and crashes are leads, not vulnerabilities. Expected language-level nondeterminism, debug-only
 assertions, OOM, timeouts, and allowed implementation differences must be
 removed during triage.
 
-Run the crash triager after a retained failure:
+The verdict carries the crash signature, which groups crashes with the same top
+frames. It does not say what the attacker controls. A write or a use-after-free
+stays a memory fault until `controlled-pc` or another oracle shows more.
+
+## Check the page in sandboxed Chromium
+
+An engine crash in `d8` must also be shown from a web page. Krineon has no command
+that replays a page for a memory fault. The `web-xss` oracle uses Chromium, but
+only to see whether script runs. Do this step by hand:
+
+1. Use a full Chromium build of the pinned revision with its sandbox on. Never use
+   `--no-sandbox`, `--disable-setuid-sandbox` or `--js-flags`.
+2. Serve two small pages from `127.0.0.1`: the testcase and a control without the
+   trigger. Use a fresh profile and a new browser process for each.
+3. Keep the VM free of secrets and block its network outside loopback.
+4. Record the binary hash, command line, console output, crash output and process
+   list for both runs. On Linux, `Seccomp: 2` and `NoNewPrivs: 1` in
+   `/proc/PID/status` of the renderer show that its sandbox is on. For macOS read
+   [macos-arm64.md](macos-arm64.md).
+5. Store the notes and attach them to the finding with a second person's review:
 
 ```bash
-python3 scripts/dynamic_harness.py triage CAMPAIGN --crash-id CRASH_ID --json
+$K review --finding-id VRD-... --kind blind-replay --reviewer reviewer-b --originator analyst \
+  --outcome confirmed --evidence-sha256 "$SHA" --notes "crashes sandboxed Chromium, control page does not"
 ```
 
-It classifies the first fault and access direction and hashes normalized top
-frames into a persistent cluster. It does not infer controllability. A write,
-UAF, or apparent PC fault remains unverified until a challenge-response recipe
-proves the exact chosen value, controls, fresh-process stability, and allocation
-identity where claimed.
-
-## Replay an owned page in sandboxed Chromium
-
-Register a full Chromium binary built from the pinned revision, then provide a
-small owned page directory containing a positive case and a negative control:
-
-```bash
-python3 scripts/build_provenance.py capture CAMPAIGN chrome-release \
-  --kind chrome --role sandboxed-chrome \
-  --checkout /owned/chromium/src \
-  --build-dir /owned/chromium/src/out/Release \
-  --binary /owned/chromium/src/out/Release/chrome \
-  --target chrome \
-  --output CAMPAIGN/chrome-v8/provenance/chrome-release.json
-
-python3 scripts/chrome_v8_harness.py register-build CAMPAIGN chrome-release \
-  --kind chrome --role sandboxed-chrome --revision CHROMIUM_COMMIT \
-  --binary /owned/chromium/src/out/Release/chrome \
-  --provenance-manifest CAMPAIGN/chrome-v8/provenance/chrome-release.json
-
-python3 scripts/chrome_v8_harness.py browser-replay CAMPAIGN \
-  --build chrome-release \
-  --page-dir /owned/reproducer \
-  --entry index.html \
-  --control-entry control.html \
-  --success-expression 'globalThis.__KRINEON_REPLAY_RESULT__' \
-  --expect-json true \
-  --control-expect-json false
-```
-
-The runner uses the DevTools Protocol directly; Playwright is not required. It
-copies and hashes the complete bounded page tree before serving it from an
-ephemeral `127.0.0.1` origin. Each case gets a fresh Chromium process and
-temporary profile. CDP Fetch interception blocks off-origin requests. The
-runner captures console output, exceptions, network failures, the final URL,
-a screenshot, bounded Chromium output, raw CDP events, binary identity, and
-renderer process evidence.
-
-The runner also routes non-loopback traffic to a dead loopback proxy and uses
-resolver rules that exclude the owned origin. These are browser-layer controls,
-not an OS network namespace. Keep the replay VM free of unrelated secrets and
-use an external network sandbox as an additional control when the page exercises
-WebRTC, native sockets, or another channel outside ordinary Fetch interception.
-
-The command refuses `--no-sandbox`, `--disable-setuid-sandbox`, `--js-flags`,
-and other final-proof shortcuts. On Linux, `promotionReady` additionally
-requires every CDP-reported renderer PID to show `Seccomp=2` and
-`NoNewPrivs=1` in `/proc`. On Darwin, it requires Seatbelt to deny owned
-sentinel file-read and process-exec queries for every renderer while the same
-file-read query succeeds for the browser process as a control. Absence of a
-disabling flag alone is never sandbox evidence. Unsupported platforms and
-unavailable platform evidence fail closed. For Apple Silicon setup and
-platform-specific limitations, read
-[macOS arm64 campaigns](macos-arm64.md).
-
-To attach the retained replay to a candidate:
-
-```bash
-python3 scripts/chrome_v8_harness.py browser-replay CAMPAIGN \
-  --build chrome-release --page-dir /owned/reproducer \
-  --entry index.html --control-entry control.html \
-  --finding-id F001 --reviewed-by reviewer-b \
-  --review-note 'The stock browser and negative control establish web reachability only.'
-```
-
-The candidate gate loads `chrome-v8/browser-replays/REPLAY_ID/replay.json` and
-verifies the registered build role, retained site manifest, fresh profiles,
-owned final URLs, positive and control results, network containment, sandbox
-evidence, and reviewer attribution. A passing browser replay establishes web
-reachability. It does not establish renderer code execution or a sandbox
-escape by itself.
+This shows that a page reaches the fault. It shows neither code execution in the
+renderer nor a sandbox escape.
 
 ## Fuzzing workers
 
@@ -248,8 +175,8 @@ A lead advances in this order:
 3. **Release relevance:** not solely a DCHECK, resource exhaustion, unsupported
    internal intrinsic, or instrumented-shell artifact.
 4. **Web reachability:** an owned local page reaches the behavior in full
-   Chromium without internal-only V8 flags. Use the direct-CDP browser replay
-   and retain a negative control in a second fresh process.
+   Chromium without internal-only V8 flags, and a control page in a second
+   fresh process does not.
 5. **Critical/RCE terminal:** the primitive reaches bounded real execution or
    another concrete impact that the program explicitly classifies Critical.
 6. **Independent replay:** two registered workers with distinct runtime-agent

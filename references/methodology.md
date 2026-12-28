@@ -84,7 +84,7 @@ Work forward from ingress and backward from sinks. Record guard dominance,
 identity, provenance, and every required state transition.
 
 Use structural tools only to nominate incompatible consumers. Execute both
-consumers on the same hashed input with `differential_witness.py`; require an
+consumers on the same input with `krineon differential`; require an
 equal control before a disagreement can enter the durable validation queue.
 Source-bound Z3 models may produce inputs for that differential, but never
 replace it. A machine witness still requires source semantics, attacker
@@ -217,7 +217,7 @@ blocker evidence. Do not emit a lower-severity bounty report.
 ## Phase 10: measure the search method
 
 Use evaluator-held target-test or target-invariant oracles and a frozen local
-corpus with `scripts/rediscovery_benchmark.py`. Record hours to first
+corpus ([rediscovery-benchmark.md](rediscovery-benchmark.md)). Record hours to first
 rediscovery, recall, failed runs, resource limits, target hashes, corpus hashes,
 and the exact search command. Until this measurement exists, profile lanes are
 unmeasured hypotheses rather than validated methodology.

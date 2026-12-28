@@ -33,15 +33,18 @@ from krineon.kernel.drivers.http_lab import (
     Connector,
     build_relay,
     free_port,
+    lab_sender,
     run_server_session,
     tcp_connector,
     unix_connector,
+    wait_ready,
 )
 from krineon.kernel.oracles import RawTelemetry
 from krineon.kernel.spec import KernelError, TargetKind
 
 _DEFAULT_PLAN = b'{"steps":[{"method":"GET","path":"/"}]}'
 _CONTAINER_PORT = 8080
+_PEER_PORT = 8081  # where the relay answers other containers of the same chain
 _LOG_TAIL = 65536
 
 
@@ -68,7 +71,7 @@ class RunningServer:
     exec_receipt: Path | None
     exec_secret: str
     stop: Callable[[], None]
-    base_url: str = ""  # only a local process is reachable from other targets
+    base_url: str = ""  # how other targets of the same chain reach it, if they can
 
     def alive(self) -> bool:
         return self.process.poll() is None
@@ -106,7 +109,9 @@ def _container_command(
         raise KernelError(f"invalid metadata.http.memory: {memory!r}")
     if not isinstance(tmpfs, list) or any(not re.fullmatch(r"/[\w./-]+", str(p)) or ".." in str(p) for p in tmpfs):
         raise KernelError("metadata.http.tmpfs must list absolute container paths")
-    cmd = [limits.docker_bin, "run", "--rm", "--init=false", "--name", name, "--network=none", "--read-only"]
+    cmd = [limits.docker_bin, "run", "--rm", "--init=false", "--name", name, "--read-only"]
+    network = request.session.network if request.session else ""
+    cmd.append(f"--network={network or 'none'}")
     for path in ["/tmp", *map(str, tmpfs)]:
         cmd += ["--tmpfs", f"{path}:rw,noexec,nosuid,size=64m,mode=1777"]
     cmd += [
@@ -133,7 +138,7 @@ def _container_command(
     elif not argv:
         raise KernelError("OCI_IMAGE http-server TargetSpec requires ingress.argv (the server start command)")
     cmd += ["--entrypoint", "/krineon-relay/krineon-relay", image]
-    return [*cmd, "/krineon-sock/s", str(_CONTAINER_PORT), "--", *argv]
+    return [*cmd, "/krineon-sock/s", f"{_CONTAINER_PORT}:{_PEER_PORT}" if network else str(_CONTAINER_PORT), "--", *argv]
 
 
 @contextlib.contextmanager
@@ -193,7 +198,9 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
             "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
         }
         name = f"krineon-{secrets.token_hex(8)}"
+        base_url = f"http://127.0.0.1:{port}"
         if limits is not None:
+            base_url = f"http://{name}:{_PEER_PORT}" if session is not None and session.network else ""
             build_relay(root / "relay")
             cmd = _container_command(request, limits, dirs=dirs, name=name, argv=argv, env=env)
             proc_env, cwd = None, root
@@ -236,7 +243,7 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
                 exec_receipt=receipt,
                 exec_secret=secret,
                 stop=_stop,
-                base_url=f"http://127.0.0.1:{port}" if limits is None else "",
+                base_url=base_url,
             )
         finally:
             _stop()
@@ -245,6 +252,30 @@ def running_server(request: ExecutionRequest, limits: ContainerLimits | None = N
 def session_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> RunningServer:
     """The server of this target for the current chain run, started on first use."""
     return request.session.server(request.target_spec.spec_id, lambda: running_server(request, limits))
+
+
+def reachable_server(request: ExecutionRequest, limits: ContainerLimits | None = None) -> RunningServer:
+    """A chain server that other targets are about to contact, so it must already answer."""
+    server = session_server(request, limits)
+    log = lambda: server.log().decode("utf-8", "replace")  # noqa: E731
+    wait_ready(lab_sender(server.connect, {}, 2.0), server.alive, request.target_spec.metadata, log)
+    return server
+
+
+@contextlib.contextmanager
+def private_network(docker_bin: str) -> Iterator[str]:
+    """A bridge between the containers of one chain, without a route to the host or anywhere else."""
+    name = f"krineon-net-{secrets.token_hex(8)}"
+    isolated = ["--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated"]
+    made = subprocess.run(
+        [docker_bin, "network", "create", *isolated, name], capture_output=True, text=True, check=False, timeout=60
+    )
+    if made.returncode:  # an older Docker would leave the host reachable, so there is no fallback
+        raise SandboxUnavailableError(f"no isolated container network (needs Docker 28): {' '.join(made.stderr.split())[-200:]}")
+    try:
+        yield name
+    finally:
+        subprocess.run([docker_bin, "network", "rm", name], capture_output=True, check=False, timeout=60)
 
 
 def execute_http_server(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:

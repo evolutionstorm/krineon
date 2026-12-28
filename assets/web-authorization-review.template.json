@@ -17,5 +17,5 @@
     "stopConditions": false,
     "thirdPartyDataExcluded": false
   },
-  "note": "Generate this file with web_contract.py prepare-review. Set a check to true only after reviewing the exact retained contract and program rules."
+  "note": "Fill in this file by hand. Set a check to true only after reviewing the exact retained contract and program rules."
 }

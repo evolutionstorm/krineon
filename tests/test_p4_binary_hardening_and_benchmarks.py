@@ -138,10 +138,10 @@ class P4BinaryHardeningAndBenchmarksTests(unittest.TestCase):
             self.assertTrue(scorecard_path.is_file())
             scorecard = json.loads(scorecard_path.read_text(encoding="utf-8"))
             summary = scorecard["summary"]
-            self.assertEqual(summary["casesTotal"], 3, scorecard)
+            self.assertEqual(summary["casesTotal"], 7, scorecard)
             self.assertEqual(summary["casesFailed"], 0, scorecard)
-            self.assertEqual(summary["casesPassed"], 3, scorecard)
-            self.assertEqual(summary["confirmedStockIngress"], 3, scorecard)
+            self.assertEqual(summary["casesPassed"], 7, scorecard)
+            self.assertEqual(summary["confirmedStockIngress"], 5, scorecard)
             self.assertEqual(summary["falsePromotions"], 0, scorecard)
             self.assertEqual(summary["falsePromotionRate"], 0.0, scorecard)
 

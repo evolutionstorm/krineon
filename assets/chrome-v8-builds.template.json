@@ -15,5 +15,5 @@
     "internalV8FlagsAllowedInFinalProof": false,
     "chromeBuild": ""
   },
-  "notes": "Register exact local binaries with scripts/chrome_v8_harness.py register-build. A crash is a lead until minimized and independently replayed."
+  "notes": "Register each build with krineon register-target. A crash is a lead until minimized and independently replayed."
 }

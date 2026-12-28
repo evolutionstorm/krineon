@@ -1,16 +1,24 @@
-# Kernel sandbox campaigns
+# Kernel and sandbox campaigns
 
-Use `scripts/runtime_plane.py kernel-prepare` and `kernel-run` for kernel work.
-The plane requires a coordinator-signed recipe, an exact base-image hash, exact
-QEMU tool hashes, KVM, a serial readiness marker, bounded resources, and
-`network.mode=none`. It always creates and disposes a qcow2 overlay; never point
-it at a mutable or valuable base image.
+Registration and commands are in [profile-kernel.md](profile-kernel.md). The Kernel driver boots a pinned image in QEMU with a
+throwaway disk and no network, attaches the witness as a read-only disk and reads only the serial console.
 
-Host observers are limited to hash-bound `bpftrace` or `trace-cmd` programs.
-Syzkaller runs must have a fixed duration and process count, and configs with
-hub, dashboard, or email integration are rejected. A sanitizer report, panic,
-or host-side policy effect is evidence, not automatically an escape.
+## Before the first run
 
-Use `scripts/binary_layout_analysis.py` only after a primitive is verified.
-Its offsets are relative to one hashed build and must not be treated as runtime
-addresses without an independently observed coordinate.
+- Pin the kernel image, root filesystem and config by hash. Use a build with KASAN, and KCSAN for data races.
+- `scripts/krineon --compact doctor` checks for QEMU, `qemu-img` and `/dev/kvm`. Without them the result is `not-verified`.
+- The guest must read the witness disk, run it and print faults to the serial console.
+
+## Finding candidates
+
+No command runs syzkaller for you. If you run it yourself, use a disposable machine, no network, a fixed time and process count, and
+no hub, dashboard or email settings. Bring the smallest program back as a witness.
+`variants` and `mine-invariants` work on kernel source and point at missing checks and ignored results.
+
+## Judging a result
+
+- `verify --oracle kasan-splat` or `kcsan-race` confirms a fault in the guest. A fault is not an escape.
+- State who can reach it: which capabilities, namespaces and devices an ordinary container or user has.
+- Races need a rate: `--repetitions 20 --min-violations 3`.
+- `scripts/krineon tool binary_layout_analysis --help` reads offsets from one hashed build. They are not runtime addresses.
+- Give the patch with `--patch` when `metadata.kernelSourceDir` and `buildCommand` are set.

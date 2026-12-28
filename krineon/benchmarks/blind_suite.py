@@ -1,7 +1,8 @@
 """Blind multi-file ground-truth verification benchmark suite (Phase 4.2).
 
 Discovery receives ONLY `(TargetSpecRef, budget)` — zero pre-supplied function
-names, zero pre-authored witnesses, and zero synthetic coverage files.
+names, zero pre-authored witnesses, and zero synthetic coverage files. ``logic_cases``
+adds call sequences, races, parser disagreements and chains, and says what each is given.
 Every domain includes a paired fixed/benign control target to verify a strict
 0% false promotion rate. Zero imports from legacy ``scripts/``.
 """
@@ -14,10 +15,12 @@ import shutil
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from krineon.benchmarks.logic_cases import run_chain_case, run_parser_case, run_race_case, run_sequence_case
 from krineon.discovery.budgeted_hunt import extract_seed_tokens, run_budgeted_hunt
 from krineon.kernel import (
     IngressSpec,
@@ -453,15 +456,21 @@ def _run_web_multitenant_case(work_root: Path) -> dict[str, Any]:
 
 
 def run_blind_benchmark(*, budget_seconds: float = 8.0) -> dict[str, Any]:
-    """Run all 3 blind multi-file benchmark domains and return the scored report."""
+    """Run every benchmark case and return the scored report."""
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="krineon-blind-bench-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="krineon-blind-bench-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
-        cases = [
-            _run_native_multifile_case(root, budget_seconds=budget_seconds),
-            _run_kernel_multifile_case(root),
-            _run_web_multitenant_case(root),
-        ]
+        with ThreadPoolExecutor(3) as pool:
+            jobs = [
+                pool.submit(_run_native_multifile_case, root, budget_seconds=budget_seconds),
+                pool.submit(_run_kernel_multifile_case, root),
+                pool.submit(_run_web_multitenant_case, root),
+                pool.submit(run_sequence_case, root, budget_seconds=budget_seconds),
+                pool.submit(run_parser_case, root, budget_seconds=budget_seconds),
+                pool.submit(run_chain_case, root),
+            ]
+            cases = [job.result() for job in jobs]
+        cases.append(run_race_case(root))  # alone: a busy machine changes which requests overlap
 
     total_confirmed = sum(int(c.get("confirmedStockIngress", 0)) for c in cases)
     total_false = sum(int(c.get("falsePromotions", 0)) for c in cases)

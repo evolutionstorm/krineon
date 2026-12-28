@@ -43,7 +43,7 @@ _COUNTERS_RE = re.compile(r"Loaded \d+ modules?\s+\(\d+ (?:inline 8-bit counters
 _SAN_HEADER_RE = re.compile(r"ERROR:\s*(Address|Memory|Thread)Sanitizer:\s*([A-Za-z0-9_-]+)")
 _UBSAN_RE = re.compile(r"([^\s:]+):(\d+):(\d+): runtime error: ([^\n]+)")
 _FRAME_RE = re.compile(r"^\s*#\d+ 0x[0-9a-f]+ (?:in (\S+)|\(([^)]+)\))", re.MULTILINE)
-_DRIVER_FRAME_RE = re.compile(r"^(?:kr_one_input|fuzzer::|__wrap_main|LLVMFuzzerRunDriver)")
+_DRIVER_FRAME_RE = re.compile(r"^(?:kr_one_input|fuzzer::|__wrap_main|LLVMFuzzerRunDriver|__libc_start|_start$)")
 _RUNTIME_FRAME_RE = re.compile(r"^(?:__asan|__interceptor|__sanitizer|__ubsan|__msan|__tsan|mem(?:cpy|move|set|cmp)$|str\w+$)")
 
 _DRIVER_SOURCE = r"""
@@ -243,7 +243,7 @@ if not query:
     if shared:
         args = [a for a in args if a not in ("-Wl,--no-undefined", "-Wl,-z,defs")]
     head, tail = [], list(cfg["compile"])
-    if not compile_only and not shared and not own_fuzzer:
+    if cfg["driver"] and not compile_only and not shared and not own_fuzzer:
         head = [cfg["driver"]]
         if any(a.startswith("-x") for a in args):
             tail += ["-x", "none"]
@@ -292,14 +292,15 @@ def run_group(
     env: dict[str, str],
     timeout: float,
     log_path: Path,
+    stdin: Path | None = None,
 ) -> tuple[int | None, str]:
     """Run ``cmd`` in its own process group, logging to a file so noisy targets cannot exhaust memory."""
-    with log_path.open("wb") as log:
+    with log_path.open("wb") as log, (stdin or Path(os.devnull)).open("rb") as source:
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=source,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -390,8 +391,6 @@ def _check_fuzzer(binary: Path, work_dir: Path) -> str:
 
 
 def _write_shims(work_dir: Path, *, cc: str, cxx: str, driver: Path, runtime: Path, sanitize: list[str]) -> Path:
-    shim_dir = work_dir / "shims"
-    shim_dir.mkdir()
     config = {
         "cc": cc,
         "cxx": cxx,
@@ -413,6 +412,13 @@ def _write_shims(work_dir: Path, *, cc: str, cxx: str, driver: Path, runtime: Pa
             "-ldl",
         ],
     }
+    return _write_shim_dir(work_dir, config)
+
+
+def _write_shim_dir(work_dir: Path, config: dict[str, object]) -> Path:
+    """A directory of compiler names that all run ``shim.py`` with this configuration."""
+    shim_dir = work_dir / "shims"
+    shim_dir.mkdir()
     (shim_dir / "shim.json").write_text(json.dumps(config), encoding="utf-8")
     script = shim_dir / "shim.py"
     script.write_text(_SHIM_SOURCE.replace("@PYTHON@", sys.executable), encoding="utf-8")
@@ -422,7 +428,9 @@ def _write_shims(work_dir: Path, *, cc: str, cxx: str, driver: Path, runtime: Pa
     return shim_dir
 
 
-def _target_build(spec: TargetSpec, kernel: ProofKernel, src: Path, out: Path, shim_dir: Path) -> None:
+def _target_build(
+    spec: TargetSpec, kernel: ProofKernel, src: Path, out: Path, shim_dir: Path, extra_env: dict[str, str] | None = None
+) -> None:
     cmd = [tok.replace("{src}", str(src)).replace("{out}", str(out)) for tok in spec.build_command]
     if Path(cmd[0]).name in _SHIM_NAMES:
         cmd[0] = str(shim_dir / Path(cmd[0]).name)
@@ -431,6 +439,7 @@ def _target_build(spec: TargetSpec, kernel: ProofKernel, src: Path, out: Path, s
         env[key] = shlex.join([str(shim_dir / name), *shlex.split(env.get(key, ""))[1:]])
     env["PATH"] = os.pathsep.join([str(shim_dir), env.get("PATH", os.defpath)])
     env["ASAN_OPTIONS"] = "detect_leaks=0"  # helper programs run by the build may leak
+    env.update(extra_env or {})
     try:
         proc = subprocess.run(
             cmd,

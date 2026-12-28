@@ -37,6 +37,7 @@ _ORACLE_RULE_DESCRIPTIONS: dict[str, str] = {
     "web-request-smuggling": "A verifier canary smuggled on one connection appeared in a victim's response on another.",
     "web-sql-injection": "Responses tracked a random sequence of conditions that only an SQL engine can evaluate.",
     "web-xss": "Payload script computed a run-time value inside the verifier's headless browser.",
+    "web-limit-bypass": "Requests sent together changed a limited value further than the same requests sent one by one.",
 }
 
 

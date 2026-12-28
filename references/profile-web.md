@@ -33,7 +33,7 @@ Server-side effects can only be proven on a server the Kernel starts itself. Use
 ```
 
 - `argv` runs in the foreground and must listen on `127.0.0.1:{port}` (also `$PORT`). For `git-build`, `{out}/target` is the executable and `argv` its arguments. For `oci-image`, `argv` replaces the image entrypoint.
-- Each run gets a fresh server. Containers keep `--network=none` and a read-only root. Without `KRINEON_SANDBOX=require`, `git-build` servers run unisolated on the host.
+- Each run gets a fresh server. Containers keep `--network=none` and a read-only root. Only the servers of one chain share a private network. Without `KRINEON_SANDBOX=require`, `git-build` servers run unisolated on the host.
 - Witness: `{"steps": [{"method": "POST", "path": "/run", "body": "{krineonCanaryBin}"}]}` (body as `json`, `body` or `bodyBase64`), plus an optional check below.
 
 | Oracle | Witness | Lab only |
@@ -42,6 +42,7 @@ Server-side effects can only be proven on a server the Kernel starts itself. Use
 | `native-path-escape`, `asan-fault`, `ubsan-fault` | `steps` | yes |
 | `web-dos` | `dosCheck: {attackSteps}` (at most 10 requests, `readyPath` must stay down for 6 s) | yes |
 | `web-request-smuggling` | `smuggleCheck: {attackRaw, victimStep}` with `{verifierCanary}` in `attackRaw` | yes |
+| `web-limit-bypass` | `limitCheck: {setupSteps, step, stateStep, requests?}` ([guide](bug-classes/race-condition.md)) | yes |
 | `web-cache-poisoning` | `cacheCheck: {poisonStep, victimStep}` (deployed targets need `{nonce}` in both paths) | no |
 | `web-sql-injection` | `sqlCheck: {step, trueMarker}` with `{sqlCond}` in `step` | no |
 | `web-xss` | `xssCheck: {visitPath, storeSteps?}` with `{xssPayload}`, needs Chromium (`KRINEON_CHROME`) | no |

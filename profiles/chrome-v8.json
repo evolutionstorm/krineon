@@ -49,7 +49,7 @@
       "wave": 1,
       "id": "v8-static-analysis-lead-generation",
       "title": "Executable V8 differential-witness lead generator",
-      "objective": "Use the pinned V8 source and optional structural tools to nominate incompatible consumers, but queue no syntax census or CPG name hit. Run two exact consumers or tiers on the same hashed JavaScript, Wasm, or protocol input through scripts/differential_witness.py, require an equal control and a recorded disagreement, and ingest only the executed witness. Bind any Z3 model to exact pinned-source expressions and feed its concrete output into both consumers.",
+      "objective": "Use the pinned V8 source and optional structural tools to nominate incompatible consumers, but queue no syntax census or CPG name hit. Run two exact consumers or tiers on the same hashed JavaScript, Wasm, or protocol input through krineon differential, require an equal control and a recorded disagreement, and ingest only the executed witness. Bind any Z3 model to exact pinned-source expressions and feed its concrete output into both consumers.",
       "deliverables": [
         "retained tools/static run record with command, stdout, stderr, and status for every selected analyzer",
         "same-input differential records for engine tiers or producer/consumer boundaries",

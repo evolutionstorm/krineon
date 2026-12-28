@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import posixpath
 import re
 import time
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any
 
 from krineon.discovery.chains import plan_chains
 from krineon.discovery.cleanroom import is_cleanroom_excluded
+from krineon.discovery.source_graph import CallGraph, Function, source_functions
 from krineon.kernel.exclusions import is_dev_server_only_path
 from krineon.store import CampaignStore
 
@@ -330,21 +332,55 @@ def _parse_proxy_or_policy(rel: str, text: str) -> list[dict[str, Any]]:
     return records
 
 
+_DOCKERFILE_RE = re.compile(r"^(?:dockerfile|containerfile)(?:\..+)?$|\.dockerfile$", re.IGNORECASE)
+
+
+def _parse_dockerfile(rel: str, text: str) -> dict[str, Any]:
+    """Describe the final stage. Root inside a container is not root on its host, so it is never ``privileged``."""
+    lines = [line.strip() for line in re.sub(r"\\\r?\n", " ", text).splitlines() if line.strip() and not line.strip().startswith("#")]
+    last = max((i for i, line in enumerate(lines) if re.match(r"(?i)from\s", line)), default=0)
+    found: dict[str, list[str]] = {}
+    for line in lines[last:]:
+        word, _, rest = line.partition(" ")
+        found.setdefault(word.upper(), []).append(rest.strip())
+    user = found.get("USER", ["root(implicit-container-user)"])[-1]
+    start = [*found.get("ENTRYPOINT", [])[-1:], *found.get("CMD", [])[-1:]]
+    return {
+        "filePath": rel, "unitName": Path(rel).name, "kind": "container-image", "user": user, "privileged": False,
+        "containerRoot": user.split(":")[0] in {"root", "0", "root(implicit-container-user)"},
+        "execStart": start, "listenAddresses": [port for item in found.get("EXPOSE", []) for port in item.split()],
+        "consumedPaths": list(dict.fromkeys(p for cmd in start for p in _ABS_PATH_RE.findall(cmd))),
+    }
+
+
+def _enclosing(functions: list[Function], line: int) -> Function | None:
+    return min((fn for fn in functions if fn.line <= line <= fn.end), key=lambda fn: fn.end - fn.line, default=None)
+
+
+def _route_handlers(graph: CallGraph, functions: list[Function], ingress: dict[str, Any], source_line: str) -> list[Function]:
+    """The functions a route runs: the decorated one, the inline one, or those named on its line."""
+    line = int(ingress["line"])
+    if source_line.lstrip().startswith(("@", "#[")):
+        below = [fn for fn in functions if line < fn.line <= line + 8]
+        return [min(below, key=lambda fn: fn.line)] if below else []
+    named = [graph.resolve(ingress["filePath"], name) for name in re.findall(r"[A-Za-z_$][\w$]*", source_line.split(ingress["route"], 1)[-1])]
+    return [fn for fn in functions if fn.line == line] + [fn for fn in named if fn is not None]
+
+
 def _paths_overlap(writer_expr: str, consumer_path: str) -> bool:
-    w_clean = writer_expr.strip().strip("\"'")
-    c_clean = consumer_path.strip().strip("\"'")
-    if not w_clean or not c_clean:
+    """Whether a write expression may name the file, or a folder of it, that a service reads."""
+    writer = writer_expr.strip()
+    target = posixpath.normpath(consumer_path.strip().strip("\"'") or ".")
+    if not writer or not target.startswith("/"):
         return False
-    if w_clean == c_clean:
-        return True
-    w_paths = _ABS_PATH_RE.findall(w_clean)
-    for wp in w_paths:
-        if wp == c_clean or c_clean.startswith(wp.rstrip("/") + "/") or wp.startswith(c_clean.rstrip("/") + "/"):
+    literals = [part for part in re.findall(r"[\"'`]([^\"'`]+)", writer)] or [writer]
+    absolute = [posixpath.normpath(p) for part in literals for p in _ABS_PATH_RE.findall(part) if part.startswith("/")]
+    for path in absolute:
+        if path == target or path.startswith(target + "/") or (path.count("/") >= 2 and target.startswith(path + "/")):
             return True
-    c_base = Path(c_clean).name
-    if c_base and len(c_base) >= 4 and c_base in w_clean:
-        return True
-    return False
+    # os.path.join(base, "agent.env"): only a literal file name counts, never a variable that looks like one
+    quoted = writer != literals[0]
+    return quoted and not absolute and len(posixpath.basename(target)) >= 4 and posixpath.basename(target) in map(posixpath.basename, literals)
 
 
 def run_composition_analysis(
@@ -365,6 +401,7 @@ def run_composition_analysis(
     lifecycle_triggers: list[dict[str, Any]] = []
     services: list[dict[str, Any]] = []
     policies: list[dict[str, Any]] = []
+    sources: dict[str, tuple[str, list[Function]]] = {}
 
     visited = 0
     for path in sorted(root.rglob("*")):
@@ -382,7 +419,7 @@ def run_composition_analysis(
         suffix = path.suffix.lower()
         name_low = path.name.lower()
 
-        if suffix not in _CODE_EXTS and suffix not in _CONFIG_EXTS and name_low not in {"caddyfile", "dockerfile"}:
+        if suffix not in _CODE_EXTS and suffix not in _CONFIG_EXTS and name_low != "caddyfile" and not _DOCKERFILE_RE.search(name_low):
             continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -390,6 +427,9 @@ def run_composition_analysis(
             continue
 
         # 1. Deployment / service configs
+        if _DOCKERFILE_RE.search(name_low):
+            services.append(_parse_dockerfile(rel, text))
+            continue
         if suffix in {".service", ".socket", ".timer", ".path"} or (
             suffix == ".conf" and ("[Service]" in text or "[Unit]" in text or "[Socket]" in text)
         ):
@@ -412,6 +452,7 @@ def run_composition_analysis(
         if suffix not in _CODE_EXTS:
             continue
 
+        sources[rel] = (text, source_functions(rel, text))
         # 2. Subprocess argument-position analysis
         if suffix == ".py":
             subprocesses.extend(_analyze_python_subprocesses(rel, text))
@@ -426,6 +467,7 @@ def run_composition_analysis(
                 m = pat.search(line)
                 if m:
                     ingresses.append({"filePath": rel, "line": lineno, "kind": kind, "route": m.group(1), "authObserved": bool(_AUTH_HINT_RE.search(window))})
+                    break  # one route can match the pattern of two frameworks
             for wpat in _WRITE_PATTERNS:
                 wm = wpat.search(line)
                 if wm:
@@ -435,6 +477,18 @@ def run_composition_analysis(
                 if lpat.search(line):
                     lifecycle_triggers.append({"filePath": rel, "line": lineno, "kind": lkind, "snippet": line.strip()[:160]})
                     break
+
+    # Follow calls from every route, so that a command is only tied to routes that reach it
+    graph = CallGraph((rel, text, functions) for rel, (text, functions) in sources.items())
+    handlers: list[list[Function]] = []
+    for ing in ingresses:
+        text, functions = sources[ing["filePath"]]
+        handlers.append(_route_handlers(graph, functions, ing, text.splitlines()[int(ing["line"]) - 1]))
+        ing["reaches"] = sorted({ing["filePath"], *graph.reachable_files(handlers[-1])})[:20]
+    privileged_services = [s for s in services if s.get("privileged")]
+    for trg in lifecycle_triggers:
+        stems = {Path(str(s["unitName"])).stem for s in privileged_services}
+        trg["units"] = sorted(stem for stem in stems if re.search(rf"(?<![\w-]){re.escape(stem)}(?![\w-])", trg["snippet"]))
 
     # Persist discovered primitives into the canonical DAG store
     svc_ids: dict[str, str] = {}
@@ -469,7 +523,6 @@ def run_composition_analysis(
 
     # Synthesize compositional candidate chains
     chains: list[dict[str, Any]] = []
-    privileged_services = [s for s in services if s.get("privileged")]
 
     for cid, cmd in cmd_ids:
         has_arg_inj = bool(cmd.get("optionSensitivePositions") or cmd.get("flagValuePositions") or cmd.get("shell"))
@@ -477,8 +530,13 @@ def run_composition_analysis(
         if not (has_arg_inj and has_ipc_switch):
             continue
 
-        same_file_ingresses = [(iid, ing) for iid, ing in ing_ids if ing["filePath"] == cmd["filePath"]]
-        linked_ingresses = same_file_ingresses or ing_ids[:3]
+        runner = _enclosing(sources[cmd["filePath"]][1], int(cmd["line"]))
+        callers = graph.reaching(runner) if runner else set()
+        linked_ingresses = [item for item, fns in zip(ing_ids, handlers) if any(id(fn) in callers for fn in fns)]
+        link_evidence = "call-path"
+        if not linked_ingresses:  # the calls could not be followed: the same file is only a hint
+            linked_ingresses = [(iid, ing) for iid, ing in ing_ids if ing["filePath"] == cmd["filePath"]]
+            link_evidence = "same-file"
         for iid, _ing in linked_ingresses:
             store.link_if_exists(iid, cid, "invokes_argv")
 
@@ -499,10 +557,16 @@ def run_composition_analysis(
             cap in {"restart-or-reload-service", "trigger-systemd-lifecycle", "reload-service"}
             for cap in cmd.get("toolCapabilities") or []
         )
-        matched_triggers = list(trg_ids)
-        for tid, _trg in matched_triggers:
+        used_units = {Path(str(svc["unitName"])).stem for _, _, _, svc, _ in write_consume_pairs}
+        matched_triggers = []
+        for tid, trg in trg_ids:
+            starter = _enclosing(sources[trg["filePath"]][1], int(trg["line"]))
+            connected = trg["filePath"] == cmd["filePath"] or (starter is not None and id(starter) in callers)
+            if connected or used_units & set(trg["units"]):
+                matched_triggers.append((tid, trg))
             for svc in privileged_services:
-                store.link_if_exists(tid, svc_ids[svc["filePath"]], "triggers_lifecycle")
+                if Path(str(svc["unitName"])).stem in trg["units"]:
+                    store.link_if_exists(tid, svc_ids[svc["filePath"]], "triggers_lifecycle")
 
         stage_checks = (
             ("ingress", bool(linked_ingresses)),
@@ -523,7 +587,7 @@ def run_composition_analysis(
         ]
         if linked_ingresses:
             facts.append(
-                f"Ingress route {linked_ingresses[0][1]['route']!r} defined at {linked_ingresses[0][1]['filePath']}:{linked_ingresses[0][1]['line']} (authObserved={linked_ingresses[0][1]['authObserved']})."
+                f"Ingress route {linked_ingresses[0][1]['route']!r} defined at {linked_ingresses[0][1]['filePath']}:{linked_ingresses[0][1]['line']} (authObserved={linked_ingresses[0][1]['authObserved']}, linked by {link_evidence})."
             )
         if write_consume_pairs:
             _, wrt0, _, svc0, cpath0 = write_consume_pairs[0]
@@ -535,7 +599,7 @@ def run_composition_analysis(
             "Runtime reachability, network exposure, and authentication enforcement of the ingress route are not yet Proof-Kernel verified.",
             "Systemd/service privilege level and write permissions on target paths must be verified in a production-equivalent environment.",
         ]
-        if any("implicit-root" in str(s.get("user", "")) for s in privileged_services):
+        if any("implicit" in str(s.get("user", "")) for s in privileged_services):
             assumptions.append("Unit omits explicit User=; root authority assumes installation as a system (not --user) systemd unit.")
 
         chain_id = _nid("HYP-CHAIN", f"{cmd['filePath']}:{cmd['line']}:{cmd['tool']}")
@@ -545,6 +609,7 @@ def run_composition_analysis(
             "presentStages": present_stages, "missingStages": missing_stages,
             "tool": cmd["tool"], "filePath": cmd["filePath"], "line": cmd["line"],
             "ingressRoutes": [ing["route"] for _, ing in linked_ingresses],
+            "ingressEvidence": link_evidence if linked_ingresses else "none",
             "privilegedUnits": [s["unitName"] for s in privileged_services],
             "writeConsumeLinks": [{"writer": f"{w['filePath']}:{w['line']}", "unit": s["unitName"], "path": cp} for _, w, _, s, cp in write_consume_pairs],
             "demonstratedFacts": facts, "deploymentAssumptions": assumptions,

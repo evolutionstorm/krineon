@@ -173,7 +173,7 @@ for await (const line of input) {
 }
 
 input.close();
-process.stdin.unref();
+process.stdin.unref?.();  // a redirected file has no unref
 writeIstanbul();
 if (nativeEdgePath) {
   fs.mkdirSync(path.dirname(nativeEdgePath), { recursive: true });

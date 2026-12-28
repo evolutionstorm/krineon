@@ -1,113 +1,45 @@
-# Application fixture broker
+# Testing a client, SDK or integration
 
-Krineon's application fixture broker runs a hash-pinned owned client, SDK,
-service integration, or test application without exposing its credentials to
-research workers. The historical `sdk_fixture_broker.py` entry point remains
-available; `application_fixture_broker.py` is the provider-neutral name.
+An SDK or client is attacked by what it receives: a hostile server, a manipulated configuration, or input its host
+application passes on. Test it with a server you own. A real service and a real key are rarely needed.
 
-## Security boundary
+## Client that reads a hostile reply
 
-The coordinator defines one schema-v2 fixture configuration. It identifies:
+Register a small program that feeds stdin to the SDK's own parsing or reply handler. Then `hunt`, `differential` and
+`verify` work on it as on any other target:
 
-- the exact executable, arguments, working directory, and hashed artifacts;
-- zero or more private `secret://` references, environment bindings, and
-  optional prefix, length, or full-pattern validation;
-- constant non-secret environment values;
-- zero or more exact outbound host and port pairs;
-- the line-delimited control protocol and readiness event;
-- admitted operations, JSON fields and types, payload sizes, and call limits;
-- total operation, proxy-connection, and transferred-byte budgets.
-
-Workers receive a fixture ID and admitted operation names. They do not receive
-credentials, the control token, an unrestricted shell, or permission to invent
-new destinations or operations.
-
-The broker:
-
-- verifies every declared artifact before each start;
-- requires every worktree file named by the command to be hash-pinned;
-- resolves multiple secrets privately and redacts their literal and base64
-  forms from retained evidence;
-- exports an authenticated loopback-only control interface;
-- forwards only payloads that satisfy the operation's field and type policy;
-- routes standard proxy-aware clients through an exact CONNECT allowlist;
-- supports explicit private or loopback endpoints only when the configuration
-  sets `allowPrivate` for that exact host and port;
-- records a hash-chained operation, process, and proxy transcript; and
-- persists budgets across broker restarts.
-
-The proxy is an application-level boundary. A fixture can bypass it if the
-client ignores proxy environment variables or opens sockets itself. Therefore,
-only admit coordinator-reviewed, hash-pinned fixture code. Use an operating
-system network sandbox as an additional boundary for hostile or complex
-clients.
-
-## Fixture protocol
-
-The child process writes one readiness event to stdout:
-
-```text
-KRINEON_RPC {"kind":"event","type":"ready"}
+```json
+{
+  "specId": "sdk-reply",
+  "kind": "git-build",
+  "sourceUri": "/owned/sdk",
+  "revision": "<40-char-commit-sha>",
+  "ingress": {"kind": "stdin", "customHarness": true},
+  "buildCommand": ["sh", "-c", "cp -r {src}/. {out}/ && install -m 755 {src}/fixture.sh {out}/target"]
+}
 ```
 
-It then reads JSON objects from stdin. Each request contains an opaque `id`, an
-`operation`, and only the fields admitted for that operation. It returns:
+`customHarness` limits the proof to `harness-only`. Show separately that an ordinary application reaches the same code.
 
-```text
-KRINEON_RPC {"kind":"response","id":"...","ok":true,"result":{}}
-```
+## Client and server together
 
-The prefix, readiness-event name, and child shutdown operation are configurable.
-`status`, `restart`, and `shutdown` are broker operations. All other admitted
-`fixture` operations are forwarded unchanged after schema validation.
+Use a chain with `"sharedTopology": "workspace"` ([chains.md](chains.md)). The owned fake server is an entry under
+`services` or a step of its own, and the client step reaches it as `{serviceId.baseUrl}`. Every run starts both again.
 
-## Configure and run
+## Credentials
 
-Copy `assets/sdk-fixture-broker.template.json` and replace its paths, hashes,
-secret bindings, endpoints, operations, and budgets. Import credentials once
-with `web_secret_store.py`; never put secret literals in the fixture config.
+- Lab runs need none. Let the fake server accept a value made for the test.
+- For a deployed test account, use a `web-contract` target. Tokens stay in the Verifier's `principals.json`
+  ([profile-web.md](profile-web.md)), and witnesses name only the user.
+- Never put a real key in a target file, build command, witness, fixture or note.
+- **Nothing here limits where a program you start outside a container connects.** Containers run without a network. Do not run a client
+  that holds a real key as a local target. `KRINEON_SANDBOX=require` refuses local targets.
 
-Validate without resolving secrets or making a network request:
+`assets/sdk-fixture-broker.template.json` is a checklist of what to agree on before a test against a real service:
+operations, endpoints, budgets and cleanup. No command reads it.
 
-```text
-scripts/application_fixture_broker.py validate /path/to/application-broker.json
-```
+## What to test
 
-Start the fixture:
-
-```text
-scripts/application_fixture_broker.py start /path/to/application-broker.json
-```
-
-Invoke an admitted operation with a complete JSON payload:
-
-```text
-scripts/application_fixture_broker.py control CONFIG owned-operation \
-  --worker WORKER --payload-json '{"resourceId":"owned-1","input":{}}'
-```
-
-The generic control form works for any fixture. The old LaunchDarkly shorthand
-flags remain available for schema-v1 configurations during migration.
-
-## Schema-v1 compatibility
-
-Existing `provider: launchdarkly-node` configurations continue to load. The
-broker normalizes them into the universal internal model while retaining the
-original documented LaunchDarkly endpoints, operation schemas, secret-key
-format checks, and budgets. New fixtures should use schema version 2.
-
-## Evidence and replay
-
-Evidence is retained under
-`evidence/application-fixtures/FIXTURE_ID/`:
-
-- `manifest.json` binds the configuration, command artifacts, secret references
-  and environment names, endpoints, operations, and budgets;
-- `events.jsonl` is a hash-chained transcript;
-- fixture stdout and stderr logs are redacted; and
-- `budget-state.json` makes restarts unable to reset limits.
-
-Independent replay must verify the same source artifacts, create fresh owned
-fixtures where the application permits it, use a fresh worker identity, and
-re-execute the minimal operation sequence. Re-reading an originator's response
-is not independent replay.
+Reply parsing and size limits, redirects that carry credentials to another host, TLS checks that an option disables, signature
+checks on webhooks, cached configuration used after an error, tokens written to logs, and state shared between two users
+of one client object.

@@ -85,6 +85,7 @@ class HuntLoopTests(unittest.TestCase):
                 store,
                 self.kernel,
                 ["t"],
+                engine="libfuzzer",  # AFL++ would hide a problem in it (tests/test_hunt_engines.py)
                 oracle_id=oracle,
                 budget_minutes=minutes,
                 max_rounds=rounds,
@@ -184,7 +185,7 @@ class HuntLoopTests(unittest.TestCase):
         self.assertGreater(seeds[1], 1, first)
         with CampaignStore(self.root / "campaign") as store:
             self.assertGreater(len(_load_corpus(store, "t")), 1)
-            second = run_budgeted_hunt(store, self.kernel, ["t"], budget_minutes=0.05, max_rounds=1)
+            second = run_budgeted_hunt(store, self.kernel, ["t"], budget_minutes=0.05, max_rounds=1, engine="libfuzzer")
         self.assertGreaterEqual(second["rounds"][0]["seedCorpusFiles"], seeds[1], second)
 
     def test_hangs_do_not_end_the_round(self) -> None:

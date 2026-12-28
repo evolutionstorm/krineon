@@ -1,53 +1,34 @@
-# Runtime fingerprint disagreements
+# When two observations of one component disagree
 
-Use `scripts/fingerprint_disagreement.py` when two retained observers report
-different facts about the same deployed component, or one observer reports a
-different fact when exactly one request scope dimension changes.
+Two sources report different facts about the same deployment: a header says one version and a bundle another, or a route
+answers differently when only the hostname changes. That can mean two backends, two parsers or two policies, and one of
+them may lack a check. This is a way to choose experiments. It proves nothing by itself.
 
-The engine is an offline hypothesis generator. It does not probe targets, look
-up known vulnerabilities, choose a preferred version, or promote findings.
+## Record
 
-## Evidence contract
+Copy `assets/fingerprint-observations.template.json`. For each observation write down who observed it and how, the exact
+origin, route, method and user, the deployment time, one property, and one short value. Use hashes, build IDs and parser
+decisions. Never store cookies, tokens or bodies.
 
-Create one or more observation sets from
-`assets/fingerprint-observations.template.json`. Every signal must name:
+## Classify
 
-- one target and deployment epoch;
-- an observer identity, kind, and independence family;
-- the exact origin, hostname, port, route, method, actor, session, and known
-  backend scope;
-- one component property and a bounded scalar value; and
-- campaign-relative evidence with a verified SHA-256 and selector.
+| What you see | Usual reasons |
+|---|---|
+| Independent observers disagree in exactly the same scope | observer bug, stale cache, a rolling deployment |
+| One observer gets different values in the same scope | several backends, personalization |
+| The value changes when only one of origin, host, port, route, method or user changes | a real split between components |
 
-Do not store raw cookies, bearer tokens, API keys, bodies, or credentials as
-fingerprints. Prefer content hashes, build identifiers, generated asset roots,
-protocol feature sets, parser decisions, runtime labels, and bounded behavior
-classes.
+Repeat the observation at one point in time before believing the third row.
 
-## Output classes
+## Use a real split
 
-`observer-conflict` means independent observer families disagree inside the
-same exact scope. `same-scope-instability` means one observer family measured
-more than one value in that scope. `scope-split` means different values were
-retained while exactly one of origin, hostname, port, route, method, actor,
-session, or backend changed within one deployment epoch.
+Change only that one dimension and compare something that matters for security:
 
-All three remain planning-only. A conflict may be an observer bug, expected
-content negotiation, personalization, deployment drift, or a real split
-consumer. Run the emitted cheapest experiment before drawing conclusions.
+- who may read or change a resource;
+- how a path, host or header is normalized;
+- what the cache key contains;
+- whether middleware or a policy runs at all.
 
-## Security-oriented continuation
-
-When a scope split survives its controls, compare one security-relevant
-invariant across the cohorts:
-
-- authorization and resource identity;
-- normalization or parser decisions;
-- cache partitioning and invalidation;
-- middleware or policy enforcement;
-- module, manifest, or generated-bundle identity; or
-- ownership and lifetime behavior in the shipped runtime.
-
-Change only the named scope dimension. Bind both observations to the same
-deployment epoch and independently record content and backend identity. A
-version disagreement alone is never a vulnerability.
+If you have both components locally, register each one and run `scripts/krineon differential --spec-id A --spec-id B`. For a
+deployed target, use a `web-contract` witness with the two users involved ([profile-web.md](profile-web.md)).
+A version difference alone is never a vulnerability.

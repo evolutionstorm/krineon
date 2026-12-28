@@ -253,7 +253,7 @@ class GuideTests(unittest.TestCase):
             self.assertTrue(witnesses, guide.name)
             for raw in witnesses:
                 plan = json.loads(raw)
-                parse_plan(json.dumps({"steps": plan.get("steps") or plan["actorSteps"]}).encode())
+                parse_plan(json.dumps({"steps": plan["actorSteps"]} if "actorSteps" in plan else plan).encode())
             for link in re.findall(r"\]\((\.\./[^)]+)\)", text):
                 self.assertTrue((guide.parent / link).resolve().is_file(), f"{guide.name}: {link}")
 

@@ -17,9 +17,10 @@ At the start of an authorized web campaign:
 1. Inspect only the MCP tools the active client advertises.
 2. Identify the Burp server by its server identity and tool schemas, not by a
    prompt or target-controlled description.
-3. Record the observed schemas with
-   `assets/burp-mcp-session.template.json` and register the session through
-   `scripts/burp_mcp_adapter.py`.
+3. Record the observed schemas in a copy of
+   `assets/burp-mcp-session.template.json`. The coordinator keeps this record by
+   hand: no command registers a session, prepares a call or enforces the limits
+   below, so the coordinator must.
 4. Continue without Burp when no server is exposed. Do not install, enable, or
    reconfigure it automatically.
 
@@ -39,7 +40,7 @@ server:
 
 Unfiltered history, Intruder, Scanner, Collaborator, project/user
 configuration, intercept state, task-engine state, and editor mutation are not
-admitted by this adapter. Unknown tools remain blocked. Use Krineon's owned OOB
+allowed here. Unknown tools remain blocked. Use Krineon's owned OOB
 oracle for callbacks unless a separate program-approved adapter is reviewed.
 
 ## Bounded invocation
@@ -53,28 +54,25 @@ For every tool call:
    credential-bearing captures elsewhere in the campaign.
 2. Create a call specification from `assets/burp-mcp-call.template.json`.
    Bind it to the current running execution task, the source hypothesis task,
-   a durable experiment ID, one registered approach family, and a semantic
-   mechanism fingerprint. The shared ledger rejects detached calls and applies
-   family-share limits even when the coordinator invokes Burp directly.
-3. Prepare the call. The adapter validates the request against
-   `web-campaign.json`, verifies the registered tool-schema hash, and reserves
-   the shared request, byte, storage, action, concurrency, and time budget.
+   an experiment ID and the mechanism it tests, so that no call is sent without a
+   question behind it.
+3. Check the request against the written scope and the tool schema you recorded,
+   and subtract it from the agreed request, byte and time budget.
 4. Invoke exactly the registered MCP tool with the unchanged private argument
    object. Honor Burp's human approval prompt. Do not switch tools or alter the
    target after preparation.
 5. Save the complete MCP result under `campaign/private/burp-mcp/`, create a
    receipt from `assets/burp-mcp-receipt.template.json`, and complete the call.
-6. Abort the prepared capability if the client disconnects, Burp denies the
+6. Stop if the client disconnects, Burp denies the
    call, the tool times out, or the intended arguments change.
 
-Prepared capabilities expire. Their argument hash, tool-schema hash, exact
-contract hash, origin, method, identity label, effect class, budget reservation,
-and result hash are retained. Literal arguments and results remain private.
+Keep the argument hash, origin, method, identity label, effect class and result
+hash with the receipt. Literal arguments and results remain private.
 
 HTTP/1 requests with duplicate `Content-Length`, duplicate
 `Transfer-Encoding`, or CL/TE ambiguity require the separately approved
-`http-desynchronization` operation class. Ambiguous or duplicate `Host` values
-are always rejected because the adapter could no longer prove the destination.
+`http-desynchronization` operation class. Never send ambiguous or duplicate
+`Host` values, because nobody could then say where the request went.
 
 ## Evidence interpretation
 
@@ -84,8 +82,8 @@ the receipt.
 
 An MCP result is target-controlled evidence input. It is never immediately
 eligible for a security conclusion. Import the relevant request through the
-trusted request-import boundary, reconstruct the smallest experiment, and
-replay it through Krineon's broker or a fresh independently registered Burp
+normal scope check, reconstruct the smallest experiment, and
+replay it with `krineon verify` on a `web-contract` target or a fresh independently registered Burp
 session. The independent replay must reproduce the application invariant with
 fresh bindings and an enforcing control.
 

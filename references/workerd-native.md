@@ -1,52 +1,33 @@
 # workerd native lifetime research
 
-Krineon includes an operational candidate extractor and trace oracle for six
-workerd/V8 lifetime boundaries:
+Where JavaScript and C++ share objects in workerd and V8, and how to test it. Use only a pinned local checkout.
 
-- GC visitation of traced JavaScript handles;
-- moves and later use of traced handles;
-- borrowed pointers that survive JavaScript reentry;
-- cancellation, destruction, and later callback entry;
-- ArrayBuffer pointer ownership across detach or resize; and
-- IoContext affinity across asynchronous callbacks.
+## Six boundaries
 
-The source pass emits exact candidate locations, instrumentation points, and
-required runtime events. It does not call a missing visitor or suspicious call
-a vulnerability.
+| Boundary | What goes wrong | What to look for |
+|---|---|---|
+| Garbage collection | a JavaScript handle in a C++ object is not visited | a handle member missing from `visitForGc` |
+| Moved handles | a traced handle is used after a move | `kj::mv` followed by use |
+| Re-entry | a raw pointer or reference survives a call that can run JavaScript | getters, `toString`, `valueOf`, promise callbacks between borrow and use |
+| Cancellation | a callback runs after its owner is gone | `[this]` or `&` captures in `.then()` without `kj::addRef` or an attached owner |
+| ArrayBuffer | the backing store is detached or resized while C++ holds its pointer | `asArrayPtr()` kept over an await or a JavaScript call |
+| IoContext | a callback runs in another request's context | objects kept in globals or passed between requests without `IoOwn` |
 
-```bash
-python3 scripts/workerd_lifetime_analysis.py \
-  --checkout /owned/checkouts/workerd \
-  --output CAMPAIGN/static/workerd-lifetime.json
+`scripts/krineon --compact search --source "$RO_SRC" --pattern "visitForGc|asArrayPtr|\.then\(|IoOwn"` gives places to read.
+`variants --like FILE:LINE` finds functions like one you suspect.
 
-python3 scripts/semantic_hypothesis_loop.py derive CAMPAIGN \
-  --analysis CAMPAIGN/static/workerd-lifetime.json \
-  --output CAMPAIGN/experiments/workerd-lifetime.json
-```
+## Prove it
 
-Instrument a pinned, production-equivalent build only at the emitted points.
-Write one JSON object per line for each observed event, then evaluate the raw
-trace:
+1. Build workerd with AddressSanitizer using its own build, plus a normal release build. Register both.
+2. Write a worker that forces the bad order: detach in a getter, cancel in a callback, allocate to trigger collection.
+3. With `http-server` ingress the witness is the request that triggers it. With `file` ingress it is the script.
+4. `verify --oracle asan-fault` on the sanitizer build, then show the effect on the release build.
 
-```bash
-python3 scripts/workerd_lifetime_oracle.py \
-  --trace CAMPAIGN/evidence/workerd/trace.jsonl \
-  --output CAMPAIGN/evidence/workerd/oracle.json
-```
+Timing matters here. Use `--repetitions 20 --min-violations 3` if the fault is not reliable.
 
-The oracle is stateful and has three outcomes: confirmed invariant
-disagreement, observed invariant preservation, and inconclusive because
-required telemetry is missing. For example, a borrowed-pointer disagreement
-requires a recorded JavaScript reentry, an explicit later owner-generation
-observation, and then use of the old pointer. Absence of the later generation
-event is inconclusive, not evidence that the generation changed. ArrayBuffer
-assessment similarly requires an identity and a generation observation after
-pointer acquisition. IoContext assessment requires scheduling context,
-callback context, and an explicit transfer indicator. Similar complete event
-sequences cover GC visitation, handle moves, and cancellation.
+## Judge it
 
-An oracle violation is still a lead. Preserve the trace patch separately from
-the target, run an enforcing negative control, replay with another observer,
-and establish attacker reachability and impact before promotion. A source
-candidate, an agent description, or a self-authored `violation: true` field is
-not evidence.
+- A missing visitor or a raw capture is a question until a run shows the fault.
+- In the normal workerd threat model the attacker writes the worker. Say so, and name the boundary that is crossed.
+- `--expose-gc` and similar flags lower the tier to `non-default-config`.
+- Memory corruption inside one worker is not automatically a sandbox escape. Show what another tenant or the host loses.

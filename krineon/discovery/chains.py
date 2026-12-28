@@ -18,9 +18,19 @@ from krineon.store.chains import ORACLE_PRODUCES, Capability, record_primitive, 
 from krineon.store.coverage import standing_verdicts
 from krineon.store.lifecycle import INVALIDATING_STATES, lifecycle_index
 
-DEFAULT_GOALS = ("code-exec", "data-read", "state-write", "file-write", "script-exec")
+_FINAL_GOALS = ("code-exec", "data-read", "state-write", "file-write", "script-exec", "memory-corruption")
+DEFAULT_GOALS = (*_FINAL_GOALS, "sql-control", "internal-request", "denial-of-service")  # the last three are often only steps
+_MAX_GAPS = 2
 _SEARCH_BUDGET = 20_000  # per chain length
 _TOKEN_CLASSES = frozenset({"secret", "session", "memory-leak", "data-read", "file-read"})
+
+
+# What attacker-chosen options do in the tools that `compose` knows.
+_OPTION_EFFECTS = {
+    "code-exec": ("execute-", "privileged-exec", "load-engine-or-provider", "invoke-privileged-method"),
+    "file-write": ("write-", "extract-outside-directory"),
+    "service-restart": ("restart-or-reload-service", "trigger-systemd-lifecycle", "reload-service"),
+}
 
 
 def _observed(node: dict[str, Any]) -> dict[str, Any] | None:
@@ -30,22 +40,26 @@ def _observed(node: dict[str, Any]) -> dict[str, Any] | None:
     requires, produces = [f"input:{file_path}"], []
     if category == "ingress":
         requires = ["session"] if data.get("authObserved") else []
-        produces = [f"input:{file_path}"]
+        produces = [f"input:{str(path)[-190:]}" for path in data.get("reaches") or [file_path]]
     elif category == "subprocess_argv":
-        if data.get("shell") or data.get("optionSensitivePositions") or data.get("flagValuePositions"):
-            produces = ["code-exec"] if data.get("shell") else []
-            if {"restart-or-reload-service", "trigger-systemd-lifecycle", "reload-service"} & set(data.get("toolCapabilities") or []):
-                produces.append("service-restart")
+        abilities = [str(item) for item in data.get("toolCapabilities") or []]
+        if data.get("shell"):
+            produces = ["code-exec"]
+        elif data.get("optionSensitivePositions"):
+            produces = [f"argv-control:{str(data.get('tool'))[:60]}"]
+            produces += [effect for effect, names in _OPTION_EFFECTS.items() if any(a.startswith(names) for a in abilities)]
+        elif data.get("flagValuePositions") and any(a.startswith(_OPTION_EFFECTS["service-restart"]) for a in abilities):
+            produces = ["service-restart"]
     elif category == "file_writer":
         target = str(data.get("targetExpr") or "").strip("\"' ")
         produces = [f"file-write:{target}" if target.startswith("/") else "file-write"]
     elif category == "lifecycle_trigger":
-        produces = ["service-restart"]
+        produces = [f"service-restart:{unit}" for unit in data.get("units") or []] or ["service-restart"]
     elif category == "service_authority" and data.get("privileged") and data.get("consumedPaths"):
         # One entry per consumed path: any of them is enough.
         return {
             "id": node["id"],
-            "alternatives": [["service-restart", f"file-write:{path[:190]}"] for path in data["consumedPaths"][:5]],
+            "alternatives": [[f"service-restart:{Path(str(data.get('unitName'))).stem}", f"file-write:{path[:190]}"] for path in data["consumedPaths"][:5]],
             "produces": ["code-exec"],
             "evidence": "observed",
             "payload": data,
@@ -108,7 +122,7 @@ class _Search:
         return self.known[need]
 
     def plans(self, target: str, waiting: tuple[str, ...] = ()) -> Iterator[Plan]:
-        """Orders in which every step comes after the steps it needs, with at most one gap."""
+        """Orders in which every step comes after the steps it needs, with at most two gaps."""
         for requires in self.primitives[target]["alternatives"]:
             options: list[Plan] = [((), frozenset())]
             for text in requires:
@@ -125,11 +139,22 @@ class _Search:
                     if not self.spend():
                         break
                     joined = tuple(dict.fromkeys(order + more))
-                    if target not in joined and len(joined) < self.max_hops and len(missing | lacking) <= 1:
+                    if target not in joined and len(joined) < self.max_hops and len(missing | lacking) <= _MAX_GAPS:
                         grown[joined, missing | lacking] = None
                 options = list(grown)
             for order, missing in options:
                 yield (*order, target), missing
+
+
+def _assumptions(steps: list[dict[str, Any]]) -> list[str]:
+    """Matches that only hold if a capability means more than what was recorded for it."""
+    found = []
+    for index, step in enumerate(steps):
+        for need in map(Capability.parse, sorted({text for option in step["alternatives"] for text in option})):
+            given = [(i, c) for i, s in enumerate(steps[:index]) for c in map(Capability.parse, s["produces"]) if c.satisfies(need)]
+            if given and all(c.assumes(need) for _, c in given):
+                found.append(f"s{index + 1} needs {need}, but s{given[0][0] + 1} only says {given[0][1]}")
+    return found
 
 
 def _template(steps: list[dict[str, Any]], terminal: str) -> dict[str, Any]:
@@ -154,6 +179,7 @@ def _template(steps: list[dict[str, Any]], terminal: str) -> dict[str, Any]:
                     else:
                         todo.append(f"s{index + 1}: check that its witness uses the {need} from s{earlier + 1}")
         out.append(item)
+    todo += [f"check: {text}" for text in _assumptions(steps)]
     if not terminal:
         todo.append("choose the terminalOracle that shows the final effect")
     return {"terminalOracle": terminal, "sharedTopology": "workspace", "steps": out, "todo": sorted(todo)}
@@ -182,18 +208,27 @@ def plan_chains(
             for order, missing in search.plans(end):
                 found[order] = min(found.get(order, missing), missing, key=len)
     rank = {"confirmed": 0, "lead": 1, "observed": 2}
-    ordered = sorted(found, key=lambda order: (sum(rank[primitives[i]["evidence"]] for i in order), len(order), order))
-    chains, gaps = [], {}
+
+    def _order(order: tuple[str, ...]) -> tuple[Any, ...]:
+        steps = [primitives[i] for i in order]
+        final = goals or any(c.satisfies(Capability(goal)) for c in search.produced[order[-1]] for goal in _FINAL_GOALS)
+        return sum(rank[s["evidence"]] for s in steps), len(_assumptions(steps)), not final, len(order), order
+
+    ordered = sorted(found, key=_order)
+    chains: list[dict[str, Any]] = []
+    gaps: dict[frozenset[str], dict[str, Any]] = {}
     for order in ordered:
         steps = [primitives[i] for i in order]
-        for need in found[order]:
-            gaps.setdefault(need, {"missing": need, "unlocks": []})["unlocks"].append(list(order))
+        if found[order]:
+            needs = sorted(found[order])
+            gaps.setdefault(found[order], {"missing": " + ".join(needs), "needs": needs, "unlocks": []})["unlocks"].append(list(order))
         if found[order] or len(order) < 2 or len(chains) >= max_chains:
             continue
         oracle = str(steps[-1]["payload"].get("oracleId") or "")
         terminal = oracle if oracle in {o.value for o in OracleId} else ""
         chain: dict[str, Any] = {
             "steps": [{"id": s["id"], "evidence": s["evidence"], "requires": s["alternatives"], "produces": s["produces"]} for s in steps],
+            "assumptions": _assumptions(steps),
             "template": _template(steps, terminal),
         }
         if all(s["evidence"] != "observed" for s in steps):
@@ -212,7 +247,7 @@ def plan_chains(
         "primitives": len(primitives),
         "goals": [str(goal) for goal in wanted],
         "chains": chains,
-        "gaps": sorted(gaps.values(), key=lambda gap: -len(gap["unlocks"]))[:max_chains],
+        "gaps": sorted(gaps.values(), key=lambda gap: (len(gap["needs"]), -len(gap["unlocks"])))[:max_chains],
         "searchTruncated": search.truncated,
         "postconditions": [item.value for item in CapabilityId],
         "note": "These are ideas. Only `krineon chain verify` confirms a chain.",
@@ -240,7 +275,7 @@ def load_chain_file(path: Path, read_blob: Callable[[str], bytes]) -> tuple[dict
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("steps"), list):
         raise ValueError(f"{path} must be a JSON object with steps")
-    document = {key: data[key] for key in ("terminalOracle", "sharedTopology", "repetitions") if key in data}
+    document = {key: data[key] for key in ("terminalOracle", "sharedTopology", "repetitions", "minViolations") if key in data}
     for group, fields in (("steps", ("witness", "control", "patch")), ("services", ("patch",))):
         document[group] = []
         for item in data.get(group) or []:

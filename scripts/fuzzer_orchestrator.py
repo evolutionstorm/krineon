@@ -782,7 +782,7 @@ def cmd_structured_generate(args: argparse.Namespace) -> int:
     return 0 if all(row.get("accepted") is True for row in records) else 1
 def cmd_framework_generate(args: argparse.Namespace) -> int:
     raise FuzzerError(
-        "legacy structured_input_generator was retired in Phase 3; import seeds directly via corpus-add"
+        "the built-in framework generator was retired: use structured-generate with your own generator, or seed-harvest"
     )
     manifest_path = output_dir / "generation.json"
     manifest = read_json(manifest_path)

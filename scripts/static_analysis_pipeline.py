@@ -1347,7 +1347,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             {
                 "name": "differential-witness",
                 "status": "skipped",
-                "reason": "legacy differential_witness script retired in Phase 3; submit via krineon verify",
+                "reason": "retired here: use krineon differential --spec-id A --spec-id B",
             }
         )
     if "z3" in selected:
@@ -1427,7 +1427,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             {
                 "name": "rea",
                 "status": "skipped",
-                "reason": "legacy rea_adapter retired in Phase 3",
+                "reason": "retired here: run REA separately and record facts with krineon record-lead",
             }
         )
     for item in tools:

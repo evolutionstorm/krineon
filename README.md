@@ -146,44 +146,25 @@ Trace metering records duration, dependency/rework context, byte/token usage,
 slowest calls, and duplicate context projections. Missing usage remains
 `null`; it is never silently summed as zero.
 
-### Coordinator SDK and queryable static evidence
+### Source facts and helper scripts
 
-Use `scripts/krineon` from a campaign directory (or pass `--campaign`) instead
-of assembling evidence JSON, hashes, signatures, and database rows manually:
+Record what you read in the source as facts, and what you did not check as assumptions:
 
 ```bash
-scripts/krineon observe --kind guard --source src/parser.cc:40-58 \
-  --claim 'length is narrowed before allocation'
-scripts/krineon query-code --kind slice --target copy_from_user --depth 6
-scripts/krineon query-code --kind guards --target decode_frame
-scripts/krineon index-code --input retained-joern-or-aisec-export.json
-# Or query a warm `joern --server` instance directly:
-scripts/krineon query-code --joern-endpoint http://127.0.0.1:8080 \
-  --kind callers --target decode_frame
-scripts/krineon hypothesize --mechanism detached-buffer-reuse \
-  --baseline baseline.json --negative negative.json --positive positive.json \
-  --target-artifact evidence/targets/probe \
-  --subject-artifact evidence/targets/probe --subject-argv-index 0
-scripts/krineon run-experiment HYP-...
-scripts/krineon replay FINDING-ID
-scripts/krineon status
+scripts/krineon --campaign "$C" record-lead --title 'length is narrowed before allocation' \
+  --summary 'decode_frame casts a 64-bit length to int' --file-path src/parser.cc --start-line 40 \
+  --fact 'cast at line 41' --assumption 'the caller does not limit the length'
+scripts/krineon --campaign "$C" variants --source "$SRC" --sink decode_frame   # callers and their checks
+scripts/krineon --campaign "$C" compose --source "$SRC"                        # routes, sinks and links between them
+scripts/krineon tool                                                           # list the helper scripts
+scripts/krineon tool cpg_query_service --help                                  # run one of them
 ```
 
-`observe` content-addresses the source and binds the exact line snippet to the
-file hash and Git ancestry. `hypothesize` accepts three case JSON objects with
-`command` and `assertions` arrays and refuses artifacts that are not already
-coordinator-frozen. Runs and replays still pass through the signed reality
-runner and are recorded transactionally in `tools/coordinator.db`.
-
-AISEC exports are indexed as `aisec-cpg-index.sqlite`. The standalone
-`scripts/cpg_query_service.py` supports backward slices, callers, callees,
-aliases, dominating guards, paired consumers, and integer-narrowing queries;
-its `serve` mode accepts JSON-lines requests without rebuilding the index.
-Polyglot repositories are analyzed once per detected language family rather
-than being collapsed to their most common suffix. SVF PAG/VFG and PhASAR
-JSON/SARIF facts are normalized into explicit pointer-pair and cross-boundary
-flow records. Only high-confidence, explicitly cross-boundary facts seed
-validation tasks; they never create findings directly.
+`cpg_query_service` indexes a Joern or AISEC export and answers questions about
+slices, callers, callees, aliases, guards and integer narrowing. Its `serve` mode
+accepts JSON lines without rebuilding the index. Several languages in one
+repository are analyzed one by one. SVF and PhASAR output is normalized into
+pointer pairs and cross-boundary flows. These are leads, never findings.
 
 ### Build, runtime, and fuzzing helpers
 
@@ -199,15 +180,13 @@ validation tasks; they never create findings directly.
 | `minidump_stackwalk` | Stable stack recovery from minidumps | Chromium and crash-reporting targets |
 | Node.js and a lockfile-aware package manager | Production JavaScript builds and persistent test workers | React, Next.js, Node.js, and web tooling |
 | Rust and Cargo | Reproducible Rust builds and sanitizer-compatible test targets | Rust projects |
-| QEMU/KVM, qemu-img, bpftrace, and syzkaller | Signed disposable kernel overlays and host-side observer evidence | `kernel-sandbox` campaigns |
+| QEMU/KVM, qemu-img, bpftrace, and syzkaller | Disposable kernel overlays | `kernel-sandbox` campaigns |
 
 `scripts/harness_synthesizer.py` turns parser, protocol, and state-machine
 leads into source-hashed libFuzzer, multi-call state-sequence,
 FuzzTest/protobuf, or Fuzzilli-template scaffolds. A reviewed adapter supplies
 the target ABI; Krineon does not guess it. Compile verification runs through
-the digest-pinned offline runtime plane. `scripts/debugger_introspection.py`
-renders coordinator-signed GDB/LLDB observations and parses explicitly mapped
-V8 TurboFan/Maglev range traces. `scripts/binary_layout_analysis.py` produces
+an offline container. `scripts/binary_layout_analysis.py` produces
 offline build-ID, symbol, vtable, struct/slab, and return-window evidence bound
 to one artifact hash.
 
@@ -233,14 +212,9 @@ scope than the signed campaign contract.
 
 ### Application and SDK fixtures
 
-For an authorized service campaign, Krineon can run a hash-pinned owned SDK,
-API client, integration, or test application through a provider-neutral secret
-and egress broker. The configuration defines multiple private secret bindings,
-exact host and port allowlists, typed operations, payload limits, per-operation
-budgets, readiness, restart, cleanup, and replay evidence. Workers receive only
-an opaque fixture ID and bounded operations. Existing LaunchDarkly schema-v1
-fixtures remain compatible. See the
-[application fixture broker](references/sdk-fixture-broker.md).
+Test an SDK or client against a server you own. Krineon can fuzz its reply parser,
+or start client and server together in a chain. Real credentials are not needed for
+that. See [testing a client, SDK or integration](references/sdk-fixture-broker.md).
 
 ## Supported hosts
 
@@ -923,18 +897,18 @@ Prefer disposable local virtual machines or containers for unsafe targets.
 - [Compiler-backed extraction and boundary solving](references/compiler-backed-analysis.md)
 - [Fraunhofer AISEC CPG integration](references/aisec-cpg.md)
 - [Critical/RCE promotion contract](references/critical-rce.md)
-- [Orchestration and independent replay](references/orchestration.md)
-- [Evidence gates](references/evidence-gates.md)
-- [Semantic hypothesis experiments](references/semantic-experiments.md)
-- [Semantic intermediate representation](references/semantic-ir.md)
-- [Campaign architecture, evidence, review, and session intelligence](references/campaign-intelligence.md)
-- [Event-driven swarm control, trust, routing, cleanup, and OOB verification](references/swarm-control.md)
+- [Bug classes and the coverage ledger](references/bug-classes.md)
+- [Variant analysis: 15 root-cause patterns](references/variant-patterns.md)
+- [Hunting, library harnesses and semantic discovery](references/profile-discovery.md)
+- [Avoiding false positives](references/false-positive-control.md)
+- [Experiments for logic bugs](references/semantic-experiments.md)
+- [Reading a security path in source](references/semantic-ir.md)
 - [REA shipped-artifact reverse-engineering evidence](references/rea.md)
 - [Burp Suite MCP integration](references/burp-mcp.md)
 - [Runtime fingerprint disagreements](references/fingerprint-disagreement.md)
 - [Capability-conditioned lane activation](references/capability-lane-activation.md)
 - [Runtime feedback loop](references/runtime-feedback.md)
-- [Execution-boundary and typed chain reasoning](references/chain-reasoning.md)
+- [Bug chains](references/chains.md)
 - [Explicit and implicit state-machine analysis](references/state-machine-analysis.md)
 - [Held-out multi-stage evaluation](references/multistage-evaluation.md)
 - [Chrome and V8 campaigns](references/chrome-v8.md)

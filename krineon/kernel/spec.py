@@ -67,6 +67,7 @@ class OracleId(str, Enum):
     WEB_REQUEST_SMUGGLING = "web-request-smuggling"
     WEB_SQL_INJECTION = "web-sql-injection"
     WEB_XSS = "web-xss"
+    WEB_LIMIT_BYPASS = "web-limit-bypass"
 
 
 VALID_INGRESS_KINDS = frozenset({"stdin", "file", "protocol", "syz-prog", "http-steps", "http-server"})
@@ -567,6 +568,7 @@ class ChainDerivation:
     topology: str = "isolated"
     services: tuple[ChainService, ...] = ()
     repetitions: int = 2
+    min_violations: int | None = None  # None: every run of the whole chain must violate the oracle
 
     def __post_init__(self) -> None:
         from krineon.kernel.captures import chain_references  # captures imports this module
@@ -578,8 +580,11 @@ class ChainDerivation:
             raise KernelError(f"invalid terminal oracle: {self.oracle_id!r}")
         if self.topology not in CHAIN_TOPOLOGIES:
             raise KernelError(f"sharedTopology must be one of {', '.join(CHAIN_TOPOLOGIES)}")
-        if not isinstance(self.repetitions, int) or not 2 <= self.repetitions <= 10:
-            raise KernelError("chain repetitions must be between 2 and 10")
+        limit = 10 if self.min_violations is None else MAX_INTERMITTENT_RUNS
+        if not isinstance(self.repetitions, int) or not 2 <= self.repetitions <= limit:
+            raise KernelError(f"chain repetitions must be between 2 and {limit}")
+        if self.min_violations is not None and not 2 <= self.min_violations <= self.repetitions:
+            raise KernelError("chain minViolations must be between 2 and repetitions")
         if not 1 <= len(self.steps) <= 8 or len(self.services) > 4:
             raise KernelError("a chain has 1 to 8 steps and at most 4 services")
         if len(self.steps) + sum(s.patch_diff is not None for s in self.services) < 2:
@@ -646,8 +651,10 @@ class ChainDerivation:
         def _patch(patch: bytes | None) -> str | None:
             return sha256_bytes(patch) if patch is not None else None
 
+        intermittent = {"reproduction": {"minViolations": self.min_violations, "runs": self.repetitions}}
         return {
             "kind": "chain",
+            **(intermittent if self.min_violations is not None else {}),
             "terminalOracle": self.oracle_id.value,
             "sharedTopology": self.topology,
             "steps": [
@@ -732,4 +739,5 @@ class ChainDerivation:
             topology=str(data.get("sharedTopology") or "isolated"),
             services=tuple(services),
             repetitions=int(data.get("repetitions", 2)),
+            min_violations=int(data["minViolations"]) if data.get("minViolations") is not None else None,
         )

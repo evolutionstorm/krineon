@@ -1,0 +1,442 @@
+"""Functions, the calls they make, and which calls are certain to have run before each one.
+
+Python is read through ``ast``. The brace languages are read by a small scanner that follows blocks,
+conditions, early returns and nested functions, but not types. ``CallGraph`` links calls to
+definitions and says which names it could not resolve. Zero imports from legacy ``scripts/``.
+"""
+
+from __future__ import annotations
+
+import ast
+import bisect
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+BRACE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".php", ".rs"})
+_BARE_CONDITIONS = frozenset({".go", ".rs"})  # `if x {` without parentheses
+KEYWORDS = frozenset(
+    "async await if for while switch return sizeof catch function func fn else do new typeof assert defined match "
+    "print printf fprintf len str int isinstance range super require import export log Error String Number".split()
+)
+_CALL_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
+_IDENT_RE = re.compile(r"\b[A-Za-z_$][\w$]*\b")
+_ASSIGNED_RE = re.compile(r"\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\b[^=]*=")
+_NOISE_RE = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""", re.DOTALL)
+_HEAD_RE = re.compile(r"\)\s*(?:=>|const|noexcept|:\s*[\w<>\[\]. |]+|->[^;]*|(?:throws\s+)?[\w*.()\[\], ]*)?\s*$")
+_NAMED_RE = re.compile(
+    r"^\s*(?:return\s+)?(?:(?:public|private|protected|static|async|override|export|default|get|set)\s+)*"
+    r"(?:(?:function|fn)\s*\*?\s*)?(?!(?:if|for|while|switch|catch|function|func|fn)\b)[A-Za-z_$][\w$]*\s*\([^{}]*\)\s*(?:(?::|->)[^{}=]*)?$"
+)
+_HANDLER_RE = re.compile(r"\.\w+\(\s*,[^{}]*(?:=>|\))\s*$")  # app.get(<string>, middleware, (req, res) =>
+_TOKEN_RE = re.compile(
+    r"[{)]|\b(?:if|else|for|while|switch|select|match|try|catch|return|throw|break|continue|case|default|panic)\b(?!\s*:)|"
+    r"\bdefault\b|[A-Za-z_$][\w$]*(?=\s*\()"
+)
+_ENDS = frozenset({"return", "throw", "break", "continue", "panic"})
+_LOOPS = frozenset({"for", "while", "switch", "select", "match"})
+
+
+@dataclass
+class Function:
+    name: str
+    file: str
+    line: int
+    calls: list[tuple[str, int, bool]] = field(default_factory=list)  # (callee, line, result ignored)
+    before: list[frozenset[str]] = field(default_factory=list)  # for each call: the calls certain to have run
+    methods: set[str] = field(default_factory=set)  # callees reached through an object
+    markers: set[str] = field(default_factory=set)  # decorators, middleware and injected dependencies
+    end: int = 0
+    handler: bool = False  # an anonymous route handler: nothing calls it by name
+
+    def add(self, callee: str, line: int, ignored: bool, made: set[str]) -> None:
+        self.calls.append((callee, line, ignored))
+        self.before.append(frozenset(made))
+        made.add(callee)
+
+    def least_guarded(self, wanted: object = None) -> dict[str, tuple[frozenset[str], int]]:
+        """For each callee the call with the fewest earlier calls, counting only names ``wanted`` accepts."""
+        best: dict[str, tuple[frozenset[str], int]] = {}
+        for (callee, line, _), before in zip(self.calls, self.before):
+            prior = before if wanted is None else frozenset(n for n in before if wanted(n))  # type: ignore[operator]
+            if callee not in best or len(prior) < len(best[callee][0]):
+                best[callee] = (prior, line)
+        return best
+
+
+def _merge(made: set[str], ends: list[set[str]]) -> bool:
+    """Keep what every branch that continues has done. True when no branch continues."""
+    if ends:
+        made |= set.intersection(*ends)
+    return not ends
+
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+
+
+def _py_name(node: ast.AST) -> str:
+    node = node.func if isinstance(node, ast.Call) else node
+    return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+
+
+class _PythonBody:
+    def __init__(self, fn: Function) -> None:
+        self.fn = fn
+
+    def expr(self, node: ast.AST | None, made: set[str], *, ignored: ast.AST | None = None) -> None:
+        if node is None:
+            return
+        calls: list[ast.Call] = []
+        later: list[ast.AST] = []
+        stack = [node]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, ast.Lambda):
+                later.append(item.body)
+                continue
+            if isinstance(item, ast.Call) and _py_name(item):
+                calls.append(item)
+            stack.extend(ast.iter_child_nodes(item))
+        for call in sorted(calls, key=lambda c: (c.end_lineno or 0, c.end_col_offset or 0)):  # arguments run first
+            if isinstance(call.func, ast.Attribute):
+                self.fn.methods.add(_py_name(call))
+            self.fn.add(_py_name(call), call.lineno, call is ignored, made)
+        for body in later:
+            self.expr(body, set(made))
+
+    def block(self, body: list[ast.stmt], made: set[str]) -> bool:
+        """Record every call. True when the block never falls through."""
+        for stmt in body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for decorator in stmt.decorator_list:
+                    self.expr(decorator, set(made))
+            elif isinstance(stmt, ast.If):
+                self.expr(stmt.test, made)
+                if self._arms([stmt.body, stmt.orelse], made):
+                    return True
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                self.expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter, made)
+                self.block(stmt.body, set(made))
+                self.block(stmt.orelse, set(made))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    self.expr(item.context_expr, made)
+                if self.block(stmt.body, made):
+                    return True
+            elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                stopped = self._arms([[*stmt.body, *stmt.orelse], *(h.body for h in stmt.handlers)], made)
+                if self.block(stmt.finalbody, made) or stopped:
+                    return True
+            elif isinstance(stmt, ast.Match):
+                self.expr(stmt.subject, made)
+                last = stmt.cases[-1]
+                exhaustive = isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None and last.guard is None
+                if self._arms([*(c.body for c in stmt.cases), *([] if exhaustive else [[]])], made):
+                    return True
+            elif isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                self.expr(stmt, made)
+                return True
+            else:
+                self.expr(stmt, made, ignored=stmt.value if isinstance(stmt, ast.Expr) else None)
+        return False
+
+    def _arms(self, arms: list[list[ast.stmt]], made: set[str]) -> bool:
+        ends = []
+        for arm in arms:
+            own = set(made)
+            if not self.block(arm, own):
+                ends.append(own)
+        return _merge(made, ends)
+
+
+def _python_functions(rel: str, text: str) -> list[Function]:
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    found: list[Function] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        fn = Function(node.name, rel, node.lineno, end=node.end_lineno or node.lineno)
+        made: set[str] = set()
+        for decorator in node.decorator_list:
+            if _py_name(decorator):
+                fn.add(_py_name(decorator), node.lineno, False, made)
+        injected = [n for d in (*node.args.defaults, *node.args.kw_defaults) if d for n in ast.walk(d)]
+        fn.markers = set(made) | {_py_name(n) for n in injected if isinstance(n, (ast.Name, ast.Attribute))}
+        _PythonBody(fn).block(node.body, made)
+        found.append(fn)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Brace languages
+# ---------------------------------------------------------------------------
+
+
+class _BraceFile:
+    def __init__(self, rel: str, text: str) -> None:
+        self.rel = rel
+        self.text = _NOISE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+        self.bare = Path(rel).suffix.lower() in _BARE_CONDITIONS
+        self.newlines = [m.start() for m in re.finditer("\n", self.text)]
+        self.pairs: dict[int, int] = {}
+        stacks: dict[str, list[int]] = {"(": [], "{": []}
+        for match in re.finditer(r"[(){}]", self.text):
+            char = match[0]
+            if char in stacks:
+                stacks[char].append(match.start())
+            elif opened := stacks["(" if char == ")" else "{"]:
+                self.pairs[opened.pop()] = match.start()
+        self.found: list[Function] = []
+
+    def line(self, pos: int) -> int:
+        return bisect.bisect_left(self.newlines, pos) + 1
+
+    def _head(self, brace: int) -> tuple[int, str]:
+        start = max(self.text.rfind(c, 0, brace) for c in ";{}") + 1
+        return start, self.text[start:brace]
+
+    def _is_named(self, start: int, head: str) -> bool:
+        """`function f(x)` or a method `f(x)`, but not the callback in `describe(name, function ()`."""
+        return bool(_NAMED_RE.match(head)) and self.pairs.get(start + head.find("(")) == start + head.rfind(")")
+
+    def _defines(self, prefix: str, opened: int) -> bool:
+        """True for the name in a definition, which is no call."""
+        if re.search(r"\b(?:function|func|fn)\s*\*?$", prefix):
+            return True
+        brace = self._skip(self.pairs.get(opened, opened) + 1)
+        return self.text[brace] == "{" and self._is_named(*self._head(brace))
+
+    def functions(self) -> list[Function]:
+        pos = 0
+        while (brace := self.text.find("{", pos)) != -1:
+            start, head = self._head(brace)
+            pos = brace + 1  # class, struct, namespace or initializer: look inside
+            if _HEAD_RE.search(head):
+                pos = self._function(start, head, brace, set()) + 1
+        return self.found
+
+    def _function(self, start: int, head: str, brace: int, outer: set[str]) -> int:
+        """Read one function. ``outer`` are the calls its enclosing function made before defining it."""
+        end = self.pairs.get(brace, len(self.text))
+        names = [n for n in _CALL_RE.findall(head) if n not in KEYWORDS]
+        line = self.line(start + len(head) - len(head.lstrip()))
+        assigned = _ASSIGNED_RE.match(head) if "=>" in head else None  # const save = async (req) => {
+        name = assigned.group(1) if assigned else names[0] if names else "<anonymous>"
+        fn = Function(name, self.rel, line, end=self.line(end), handler=not assigned and bool(_HANDLER_RE.search(head)))
+        made: set[str] = set()
+        if "=>" in head or re.search(r"\bfunction\b", head):  # router.post(path, requireAuth, (req, res) => {
+            for marker in _IDENT_RE.findall(head[head.find("(") + 1 : head.rfind("(")]):
+                if marker not in KEYWORDS:
+                    fn.add(marker, line, False, made)
+        fn.markers = made | outer
+        self.found.append(fn)
+        self._block(brace + 1, end, fn, made)
+        return end
+
+    def _skip(self, pos: int) -> int:
+        while pos < len(self.text) - 1 and self.text[pos].isspace():
+            pos += 1
+        return pos
+
+    def _header(self, pos: int, end: int, fn: Function, made: set[str]) -> int:
+        """Record the calls of a condition and return where its body starts."""
+        pos = self._skip(pos)
+        if self.bare:
+            stop = pos
+            while stop < end and self.text[stop] != "{":
+                stop = self.pairs.get(stop, stop) + 1
+            self._block(pos, min(stop, end), fn, made)
+            return stop
+        if self._word(pos) == "await":  # for await (const x of y) {
+            pos = self._skip(self.text.index("await", pos) + 5)
+        if self.text[pos : pos + 1] != "(":
+            return pos
+        close = min(self.pairs.get(pos, end), end)
+        self._block(pos + 1, close, fn, made)
+        return close + 1
+
+    def _arm(self, pos: int, end: int, fn: Function, made: set[str], base: set[str] | None = None) -> tuple[int, bool]:
+        """Read one branch, a block or a single statement. Returns where it ends and whether it stops there."""
+        pos = self._skip(pos)
+        if self.text[pos : pos + 1] == "{":
+            close = min(self.pairs.get(pos, end), end)
+            return close + 1, self._block(pos + 1, close, fn, made, base)
+        stop = pos
+        while stop < end and self.text[stop] not in ";}":
+            if self.text[stop] == "\n" and not re.match(r"\s*[.?:&|+]", self.text[stop : stop + 80]):
+                break
+            stop = self.pairs.get(stop, stop) + 1
+        return stop + (self.text[stop : stop + 1] == ";"), self._block(pos, min(stop, end), fn, made)
+
+    def _word(self, pos: int) -> str:
+        match = re.compile(r"\s*([a-z]+)\b").match(self.text, pos)
+        return match[1] if match else ""
+
+    def _block(self, pos: int, end: int, fn: Function, made: set[str], base: set[str] | None = None) -> bool:
+        """Record every call between ``pos`` and ``end``. True when control never reaches ``end``."""
+        stopped = False
+        pending: list[tuple[int, str, int, bool]] = []  # calls whose arguments are being read
+        while match := _TOKEN_RE.search(self.text, pos, end):
+            token, at = match[0], match.start()
+            pos = match.end()
+            if token == ")":
+                while pending and pending[-1][0] <= at:
+                    _, name, line, ignored = pending.pop()
+                    fn.add(name, line, ignored, made)
+            elif token == "{":
+                close = min(self.pairs.get(at, end), end)
+                start, head = self._head(at)
+                seen = made | {name for _, name, _, _ in pending}
+                if head.rstrip().endswith(("=>", "|")) or _HEAD_RE.search(head):
+                    if _ASSIGNED_RE.match(head) or _HANDLER_RE.search(head) or self._is_named(start, head):
+                        self._function(start, head, at, seen)
+                    else:
+                        self._block(at + 1, close, fn, set(seen))  # a callback: it may never run
+                else:
+                    stopped |= self._block(at + 1, close, fn, made)
+                pos = close + 1
+            elif token == "if":
+                arms: list[tuple[set[str], bool]] = []
+                last = False
+                while not last:
+                    pos = self._header(pos, end, fn, made)
+                    own = set(made)
+                    pos, stops = self._arm(pos, end, fn, own)
+                    arms.append((own, stops))
+                    if self._word(pos) != "else":
+                        arms.append((set(made), False))
+                        break
+                    pos = self.text.index("else", pos) + 4
+                    last = self._word(pos) != "if"
+                    if last:
+                        own = set(made)
+                        pos, stops = self._arm(pos, end, fn, own)
+                        arms.append((own, stops))
+                    else:
+                        pos = self.text.index("if", pos) + 2
+                stopped |= _merge(made, [own for own, stops in arms if not stops])
+            elif token in _LOOPS and (token not in ("match", "select") or self.bare):
+                pos = self._header(pos, end, fn, made)
+                own = set(made)
+                pos, _ = self._arm(pos, end, fn, own, set(made))
+            elif token == "try":
+                if self.text[self._skip(pos) : self._skip(pos) + 1] == "(":  # try (Reader r = open(x)) {
+                    pos = self._header(pos, end, fn, made)
+                own = set(made)
+                pos, stops = self._arm(pos, end, fn, own)
+                ends = [] if stops else [own]
+                while self._word(pos) == "catch":
+                    pos = self._skip(self.text.index("catch", pos) + 5)
+                    if self.text[pos : pos + 1] == "(":
+                        pos = self.pairs.get(pos, pos) + 1
+                    own = set(made)
+                    pos, stops = self._arm(pos, end, fn, own)
+                    if not stops:
+                        ends.append(own)
+                stopped |= _merge(made, ends)
+            elif token == "else":  # let Some(x) = y else { return };
+                pos, _ = self._arm(pos, end, fn, set(made))
+            elif token in ("case", "default") and base is not None:
+                made.clear()
+                made |= base
+            elif token in _ENDS:
+                stopped = True
+            elif token not in KEYWORDS and self.text[opened := self._skip(pos)] == "(":
+                prefix = self.text[max(0, at - 200) : at].rstrip()
+                if self._defines(prefix, opened):
+                    pos = opened + 1
+                    continue
+                if prefix.endswith((".", "->")):
+                    fn.methods.add(token)
+                call = (self.pairs.get(opened, opened), token, self.line(at), prefix[-1:] in (";", "{", "}"))
+                if opened < call[0] < end:
+                    pending.append(call)
+                else:
+                    fn.add(token, call[2], call[3], made)
+                pos = opened + 1
+        for _, name, line, ignored in reversed(pending):
+            fn.add(name, line, ignored, made)
+        return stopped
+
+
+def source_functions(rel: str, text: str) -> list[Function]:
+    suffix = Path(rel).suffix.lower()
+    if suffix == ".py":
+        return _python_functions(rel, text)
+    return _BraceFile(rel, text).functions() if suffix in BRACE_SUFFIXES else []
+
+
+# ---------------------------------------------------------------------------
+# Call graph
+# ---------------------------------------------------------------------------
+
+_IMPORT_RE = re.compile(r"\b(?:import|require|from|use|include)\b")
+
+
+class CallGraph:
+    """Which function calls which. A name with several definitions is matched by file, then by import."""
+
+    def __init__(self, files: Iterable[tuple[str, str, list[Function]]]) -> None:
+        self.functions: list[Function] = []
+        self.imports: dict[str, list[str]] = {}
+        self.defined: dict[str, list[Function]] = defaultdict(list)
+        self.ambiguous: Counter[str] = Counter()
+        for rel, text, functions in files:
+            self.functions += functions
+            self.imports[rel] = [line for line in text.splitlines() if _IMPORT_RE.search(line)][:400]
+        for fn in self.functions:
+            if not fn.handler:
+                self.defined[fn.name].append(fn)
+        self.callers: dict[int, list[tuple[Function, str]]] = defaultdict(list)  # id(callee) -> (caller, name used)
+        self.callees: dict[int, dict[str, Function | None]] = {}
+        for fn in self.functions:
+            targets = {name: self.resolve(fn.file, name) for name in {callee for callee, _, _ in fn.calls}}
+            self.callees[id(fn)] = targets
+            for name, target in targets.items():
+                if target is not None and target is not fn:
+                    self.callers[id(target)].append((fn, name))
+
+    def resolve(self, file: str, name: str) -> Function | None:
+        """The function that ``name`` means inside ``file``, or None when that is not certain."""
+        found = self.defined.get(name, [])
+        if len(found) <= 1:
+            return found[0] if found else None
+        local = [fn for fn in found if fn.file == file]
+        if len(local) == 1:
+            return local[0]
+        if not local:
+            lines = [line for line in self.imports.get(file, []) if re.search(rf"\b{re.escape(name)}\b", line)]
+            named = [fn for fn in found if any(re.search(rf"\b{re.escape(_module(fn.file))}\b", line) for line in lines)]
+            if len(named) == 1:
+                return named[0]
+        self.ambiguous[name] += 1
+        return None
+
+    def reaching(self, target: Function, *, depth: int = 6) -> set[int]:
+        """Identities of ``target`` and of every function with a call path to it."""
+        seen, level = {id(target)}, [target]
+        for _ in range(depth):
+            level = [caller for fn in level for caller, _ in self.callers.get(id(fn), []) if id(caller) not in seen]
+            seen |= {id(fn) for fn in level}
+        return seen
+
+    def reachable_files(self, start: Iterable[Function], *, depth: int = 6) -> list[str]:
+        """Files with a function that ``start`` calls, directly or not."""
+        level = {id(fn): fn for fn in start}
+        seen = dict(level)
+        for _ in range(depth):
+            level = {id(c): c for fn in level.values() for c in self.callees.get(id(fn), {}).values() if c is not None and id(c) not in seen}
+            seen |= level
+        return sorted({fn.file for fn in seen.values()})
+
+
+def _module(rel: str) -> str:
+    path = Path(rel)
+    return path.parent.name if path.stem in ("index", "__init__", "mod") else path.stem

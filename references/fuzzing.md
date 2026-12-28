@@ -1,4 +1,26 @@
-# External coverage-guided fuzzing
+# Fuzzing
+
+## Start with `hunt`
+
+`krineon hunt` builds the target itself and runs every engine that fits:
+
+| Target | Engines |
+|---|---|
+| C and C++ on stdin or a file | libFuzzer in one long process and AFL++ with a fresh start per input, on one shared corpus |
+| Go module | native `go test` fuzzing: the module's own `FuzzXxx` functions and generated ones |
+| Everything else | blind mutation |
+
+- libFuzzer is fast. AFL++ finds bugs in programs that keep state or exit after one input. Choose one with
+  `--engine libfuzzer` or `--engine afl`. `aflNote` says why AFL++ did not run.
+- Go findings are leads, since no oracle covers a Go panic. Tests are generated for exported functions that take bytes,
+  strings, an `io.Reader` and simple values.
+- `krineon harness` also registers `lib-<header>-sequence-<type>` targets. The input picks which functions run on the same
+  objects and in which order, which finds use-after-free and double free.
+
+Details are in [profile-discovery.md](profile-discovery.md). Use the rest of this page for long campaigns, other engines and
+corpora you manage yourself.
+
+## External engines
 
 `dynamic_harness.py fuzz` is a deterministic smoke mutator for checking target
 plumbing and replay. It is not the zero-day fuzzing engine. Serious campaigns
@@ -76,20 +98,8 @@ python3 scripts/fuzzer_orchestrator.py structured-generate CAMPAIGN parser \
 Fuzzilli is itself the structured JavaScript/state-sequence generator. Do not
 flatten its programs into byte-mutation inputs merely to fit the smoke mutator.
 
-For JavaScript framework inputs, prefer the built-in semantic generators. They
-cover JSON, URLs, ordered duplicate headers, multipart, RSC, Server Actions,
-and manifests, and retain a semantic-group hash across representation variants:
-
-```bash
-python3 scripts/fuzzer_orchestrator.py framework-generate CAMPAIGN parser \
-  --spec generator.json --count 1000 --seed 1
-```
-
-For persistent Node execution and native V8/Istanbul coverage, including
-source-map remapping and Next.js server/client boundary classification, read
-[javascript-coverage-generation.md](javascript-coverage-generation.md) and use
-`scripts/js_coverage_harness.py`. Manual `KRINEON_COVERAGE_FILE` hooks remain a
-fixture/debugging contract; they are not required for JavaScript targets.
+For JavaScript targets, inputs that mean the same and coverage from Node, read
+[javascript-coverage-generation.md](javascript-coverage-generation.md).
 
 ## Launch native parallel workers
 
@@ -161,14 +171,8 @@ universe produces `coverage-holes.json`; the highest uncovered edge becomes the
 next structured-generation task. Coverage remains exploration evidence, not a
 proof that an unvisited path is safe.
 
-Take score snapshots before and after changing a subsystem:
-
-```bash
-python3 scripts/search_score.py snapshot CAMPAIGN \
-  --profile parser --benchmark frozen-oracles --output before.json
-python3 scripts/search_score.py compare CAMPAIGN \
-  --subsystem grammar-mutator --before before.json --after after.json --enforce
-```
+To judge a change, such as a new grammar, run the same budget with and without it
+several times and compare edges per hour and distinct crashes.
 
 If the subsystem improves neither edge velocity, unique stack clusters, nor
 hours-to-rediscover, remove it from the campaign.

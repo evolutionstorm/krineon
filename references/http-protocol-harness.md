@@ -1,102 +1,56 @@
-# HTTP and protocol harness
+# HTTP requests, framing and smuggling
 
-`scripts/http_protocol_harness.py` sends exact HTTP/1.1 bytes to owned or
-explicitly authorized targets and records every request and response. Loopback
-targets are allowed after campaign authorization is confirmed. A non-loopback
-endpoint must also appear exactly as `host:port` in
-`campaign.json.authorization.protocolTargets`.
+How to send exact HTTP requests, keep users apart, and prove a framing bug. Read [profile-web.md](profile-web.md)
+first for target registration. `K` stands for `scripts/krineon --compact --campaign "$C"`.
 
-For an owned full-testing campaign, the sequence also carries a
-`researchBinding`. The shared ledger verifies its running execution task,
-source hypothesis task, durable experiment ID, registered approach family,
-and mechanism fingerprint before any brokered target request is sent.
+## Request smuggling
 
-```bash
-python3 scripts/http_protocol_harness.py CAMPAIGN sequence.json \
-  CAMPAIGN/evidence/protocol/run-01 --var PORT=3000
-```
+Smuggling needs two parsers that disagree about where a request ends. Test the chain that is really deployed: the
+proxy, CDN or framework in front, and the server behind it. One server alone proves nothing about the pair.
 
-The ordered header representation preserves duplicates. `pathBase64` preserves
-nonstandard URL bytes. Body sources support text, base64, campaign-local files,
-and multipart parts. Framing modes are:
-
-- `content-length`: add a length unless the request already supplies one;
-- `chunked`: encode configured `chunkSizes`, extensions, and trailers;
-- `manual`: add no framing header, allowing duplicate/conflicting
-  `Content-Length` and `Transfer-Encoding` fields to be represented exactly;
-- `rawBase64`: supply the complete request bytes directly.
-
-Every response retains raw bytes, ordered headers, decoded body hashes, all
-parseable responses on the connection, TLS certificate hashes, and receive
-chunk timing. Redirects are followed only among declared targets.
-
-## Stateful and differential steps
-
-Sessions carry explicit role and tenant labels, cookie jars, and extracted
-variables. This makes attacker and victim phases separate identities rather
-than prose. Steps execute in order and support:
-
-- `request`: one transaction with assertions, extraction, and redirects;
-- `concurrent`: requests launched together with independent session identities;
-- `differential`: the same request replayed through two or more declared
-  proxy/framework/origin targets, compared by status and body hash;
-- `websocket`: an RFC 6455 upgrade plus masked client frames and retained
-  response frames.
-
-An ordinary cache or authorization sequence can be expressed as login, extract
-a token, prime with the attacker session, then request the same resource with
-an independent victim session. Do not copy cookies or extracted variables
-between those sessions unless that transfer is itself the behavior under test.
+1. Pin a lab target that starts both parts, with `http-server` ingress. `{port}` belongs to the front end.
+2. Look for a disagreement first. Register each parser as its own stdin target that prints how it split the input, then run
+   `K differential --spec-id front --spec-id back --seed-file request.bin`.
+3. Prove it with `smuggleCheck`. The attacker sends raw bytes. The victim is another client with its own connection:
 
 ```json
-{
-  "schemaVersion": 1,
-  "variables": {"PORT": "3000"},
-  "targets": {
-    "proxy": {"host": "127.0.0.1", "port": "${PORT}"},
-    "origin": {"host": "127.0.0.1", "port": 3100}
-  },
-  "sessions": {
-    "attacker": {"role": "user", "tenant": "red", "cookies": {}, "variables": {}},
-    "victim": {"role": "admin", "tenant": "blue", "cookies": {}, "variables": {}}
-  },
-  "steps": [
-    {
-      "id": "attacker-prime",
-      "target": "proxy",
-      "session": "attacker",
-      "request": {
-        "method": "POST",
-        "path": "/cache",
-        "headers": [["X-Key", "a"], ["X-Key", "b"]],
-        "body": {"text": "owned"},
-        "framing": "chunked",
-        "chunkSizes": [2, 3]
-      },
-      "assertions": [{"kind": "status", "equals": 200}]
-    },
-    {
-      "id": "victim-read",
-      "target": "proxy",
-      "session": "victim",
-      "request": {"method": "GET", "path": "/cache", "headers": []},
-      "assertions": [{"kind": "body-not-contains", "value": "owned"}]
-    },
-    {
-      "id": "proxy-origin",
-      "type": "differential",
-      "targets": ["proxy", "origin"],
-      "session": "victim",
-      "request": {"method": "GET", "path": "/cache", "headers": []},
-      "expectDisagreement": false
-    }
-  ]
-}
+{"smuggleCheck": {
+  "attackRaw": "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 60\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /echo?x={verifierCanary} HTTP/1.1\r\nX: y",
+  "victimStep": {"path": "/account"}
+}}
 ```
 
-Assertions currently cover status, response count, body presence/absence,
-body SHA-256, and ordered response-header values. Extraction supports a body
-regex, a response header, or a dotted JSON path. Session cookies and variables
-remain available during execution, while the final summary stores only their
-names and value hashes.
+`K verify --spec-id front-and-back --oracle web-request-smuggling --witness smuggle.json`
 
+It confirms when a victim's reply contains the attacker's canary and later replies do not. A canary that stays is stored
+content, not smuggling. It runs only on a lab server, because the attack breaks
+connections that other people share.
+
+**Worth trying:** `Content-Length` with `Transfer-Encoding`, repeated or signed lengths, `Transfer-Encoding` with odd
+spacing or casing, chunk sizes with extensions or overflow, bare `\n` line ends, HTTP/2 headers copied into HTTP/1.1,
+and bodies on `GET` or `HEAD`.
+
+**Clean means** each of these was sent through the deployed pair, the back end's own log shows how it split the bytes,
+and a `smuggleCheck` witness was refuted. A `400` from the front end closes only that variant.
+
+**Not a finding:** a parser that is lenient alone, or a delay without a second user affected.
+
+## Several users
+
+- Lab server: a step with `"as": "bob"` in `explore-flow` has its own cookies and captures.
+- Deployed target: `ownerPrincipal` and `actorPrincipal` name accounts whose credentials only the Verifier reads.
+- Never copy a cookie or token from one user to another unless that copy is the bug.
+
+## Order, repetition and overlap
+
+- `K explore-flow --spec-id SHOP --flow flow.json` skips, reorders, repeats and overlaps steps, and sends each step as the
+  other users ([format](profile-discovery.md)).
+- `{"parallel": [step, step]}` sends 2 to 32 requests together. See [race conditions](bug-classes/race-condition.md).
+
+## Other checks
+
+Cache poisoning, denial of service, SQL injection and script injection each have a check object with an attack step and
+a victim or control step. The table is in [profile-web.md](profile-web.md).
+
+For WebSocket, gRPC-web, GraphQL and React Flight bytes, `scripts/web_protocol_codecs.py` has functions to build and parse
+frames. Import it from your own script. No oracle speaks WebSocket yet, so record such bugs with `record-lead`.

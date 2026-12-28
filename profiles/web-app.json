@@ -57,7 +57,7 @@
       "wave": 1,
       "id": "web-identity-resource-inventory",
       "title": "Identity, tenant, resource, and authority inventory",
-      "objective": "After the required JavaScript/API extraction and endpoint catalog stage, use scripts/web_surface_map.py and scripts/web_workflow_model.py over supplied requests, browser observations, the measured endpoint catalog, API descriptions, source, and bounded read-only discovery to connect owned identities, roles, tenants, resources, lifecycle states, representation boundaries, and privileged actions. Label evidence confidence and track actor x resource x action x state coverage. Do not infer authorization from UI visibility, HTTP method, URL, credential, capture, or route name.",
+      "objective": "After the required JavaScript/API extraction and endpoint catalog stage, use krineon coverage seed, compose and inventory-interfaces, then read supplied requests, browser observations, the measured endpoint catalog, API descriptions, source, and bounded read-only discovery to connect owned identities, roles, tenants, resources, lifecycle states, representation boundaries, and privileged actions. Label evidence confidence and track actor x resource x action x state coverage. Do not infer authorization from UI visibility, HTTP method, URL, credential, capture, or route name.",
       "deliverables": [
         "typed identity and tenant inventory",
         "verified identity state and auth-inconclusive records",
@@ -73,7 +73,7 @@
       "wave": 1,
       "id": "web-api-browser-discovery",
       "title": "Bounded API and browser-surface discovery",
-      "objective": "Use admitted HTTP requests and a real sandbox-enabled Chromium process over CDP to inventory links, forms, scripts, modules, dynamic chunks, workers, service workers, route manifests, fetches, API origins, redirects, client-visible state, and evidence-bound fingerprint disagreements between independent observers. Retain only artifacts loaded from admitted origins by content hash and deployment epoch. Run scripts/web_js_api_extract.py and scripts/web_endpoint_catalog.py as a required discovery stage, with literal, AST-resolved, runtime-observed, and independently-replayed confidence kept distinct. Run scripts/web_traffic_learner.py across approved journeys for at least two test identities to correlate value-free response scalar hashes with later request locations and produce draft-only operation, resource, transition, and 4+ action composition candidates. Learned traffic never establishes authorization or ownership and cannot enter executable search until reviewed contracts, controls, and state oracles are supplied. Treat fingerprint conflicts as planning-only hypotheses until a one-variable experiment distinguishes observer error, deployment drift, expected variation, and a real split consumer. Count every browser subrequest against the shared budget. Block remote browser execution unless runner egress confinement is independently enforced.",
+      "objective": "Use admitted HTTP requests and a real sandbox-enabled Chromium process over CDP to inventory links, forms, scripts, modules, dynamic chunks, workers, service workers, route manifests, fetches, API origins, redirects, client-visible state, and evidence-bound fingerprint disagreements between independent observers. Retain only artifacts loaded from admitted origins by content hash and deployment epoch. List the endpoints that the client code calls as a required discovery stage and add them with krineon coverage add, with literal, AST-resolved, runtime-observed, and independently-replayed confidence kept distinct. Compare approved journeys of at least two test identities to see which response values return in later requests, and write draft-only operation, resource, transition, and 4+ action composition candidates. Learned traffic never establishes authorization or ownership and cannot enter executable search until reviewed contracts, controls, and state oracles are supplied. Treat fingerprint conflicts as planning-only hypotheses until a one-variable experiment distinguishes observer error, deployment drift, expected variation, and a real split consumer. Count every browser subrequest against the shared budget. Block remote browser execution unless runner egress confinement is independently enforced.",
       "deliverables": [
         "redacted dual-representation request bundles",
         "CDP browser and sandbox evidence",
@@ -259,7 +259,7 @@
       "wave": 2,
       "id": "web-cheapest-discriminators",
       "title": "Competing explanations and cheapest experiments",
-      "objective": "Use scripts/web_hypothesis_loop.py and scripts/web_oracles.py to turn observed or optionally source-enriched mechanisms into the cheapest experiment that separates competing explanations. Isolate one variable when possible; for a genuinely multi-step interaction, enumerate the causal conditions and counterfactual histories. Require a typed executable oracle, stable prerequisite version, exact negative scope, registered replay adapter, coordinator-approved sequence, shared-budget reservation, and cleanup before dispatch. Keep candidates without an executable oracle in the shared planning frontier.",
+      "objective": "Follow references/semantic-experiments.md to turn observed or optionally source-enriched mechanisms into the cheapest experiment that separates competing explanations. Isolate one variable when possible; for a genuinely multi-step interaction, enumerate the causal conditions and counterfactual histories. Require a typed executable oracle, stable prerequisite version, exact negative scope, registered replay adapter, coordinator-approved sequence, shared-budget reservation, and cleanup before dispatch. Keep candidates without an executable oracle in the shared planning frontier.",
       "deliverables": [
         "ranked falsifiable experiments",
         "competing explanation matrix",
@@ -277,7 +277,7 @@
       "wave": 2,
       "id": "web-business-logic-oracles",
       "title": "Business rules, fixtures, and authorization oracles",
-      "objective": "Use scripts/web_business_logic.py and scripts/web_state_oracles.py to compile owner-specified, source-supported, or observed normal-workflow rules into three-valued authorization and business-state oracles. Require owned fixture factories, independent authoritative readback, reversible cleanup, verified actors, and explicit consistency windows. Treat unusual behavior, endpoint reachability, DOM state, Nuclei output, and single-request identifier substitution as leads rather than policy violations.",
+      "objective": "Write down owner-specified, source-supported, or observed normal-workflow rules, with a way to observe each one as kept, broken or unknown. Require owned fixture factories, independent authoritative readback, reversible cleanup, verified actors, and explicit consistency windows. Treat unusual behavior, endpoint reachability, DOM state, Nuclei output, and single-request identifier substitution as leads rather than policy violations.",
       "deliverables": [
         "explicit domain-rule and fixture contracts",
         "authoritative three-valued state oracles",
@@ -294,7 +294,7 @@
       "wave": 2,
       "id": "web-business-sequence-planning",
       "title": "Executable multi-actor workflow graph planning",
-      "objective": "Use scripts/web_sequence_planner.py to join approved HTTP or CDP actions through concrete produced and consumed values, verified identities, exact owned resources, generations, authority bindings, invalidations, asynchronous boundaries, and replay-confirmed dependencies. Preserve all actors and resources in one explicit execution state. Markdown order is only a hint; local planner state cannot satisfy a server prerequisite.",
+      "objective": "Write an explore-flow file that joins approved HTTP or CDP actions through concrete produced and consumed values, verified identities, exact owned resources, generations, authority bindings, invalidations, asynchronous boundaries, and replay-confirmed dependencies. Preserve all actors and resources in one explicit execution state. Markdown order is only a hint; local planner state cannot satisfy a server prerequisite.",
       "deliverables": [
         "bounded normal and counterfactual workflow histories",
         "typed produced-value and invalidation graph",
@@ -311,7 +311,7 @@
       "wave": 2,
       "id": "web-forbidden-composition-search",
       "title": "Goal-directed forbidden workflow composition",
-      "objective": "Use scripts/web_composition_search.py with one confirmed legitimate workflow, one precise forbidden terminal, concrete starting attacker authority, and an independent state oracle. Work backward from the terminal and forward only through observed attacker-attemptable operations. Join partial paths only when actor, tenant, resource, version, generation, permission, token-consumption, ordering, and observation-epoch bindings agree. Use a bounded resumable semantic frontier, not arbitrary request permutations.",
+      "objective": "Use krineon chain plan and explore-flow with one confirmed legitimate workflow, one precise forbidden terminal, concrete starting attacker authority, and an independent state oracle. Work backward from the terminal and forward only through observed attacker-attemptable operations. Join partial paths only when actor, tenant, resource, version, generation, permission, token-consumption, ordering, and observation-epoch bindings agree. Use a bounded resumable semantic frontier, not arbitrary request permutations.",
       "deliverables": [
         "explicit forbidden terminal and confirmed legitimate replay",
         "backward-relevant operation frontier with scoped outcomes",
@@ -343,7 +343,7 @@
       "wave": 2,
       "id": "web-business-sequence-execution",
       "title": "Coordinator-controlled business workflow execution",
-      "objective": "Use scripts/web_sequence_executor.py to execute only operation contracts that exactly match a coordinator-signed workflow. Dispatch through fixed HTTP or Chrome CDP adapters, preserve authenticated and effective identities, require server-visible prerequisites, enforce value transfer and invalidation, retain authoritative readbacks, and evaluate the signed business-state oracle. A separately approved fixed paired broker permits exactly two synchronized operations against one disposable fixture; refuse generic concurrency, unknown runners, unowned resources, irreversible cleanup, and generic endpoint mutation.",
+      "objective": "Use krineon verify or explore-flow to execute only operations that the coordinator approved. Preserve authenticated and effective identities, require server-visible prerequisites, enforce value transfer and invalidation, retain authoritative readbacks, and use web-limit-bypass or another registered oracle. Overlapping requests (parallel, limitCheck) are allowed only against a disposable fixture; refuse unknown runners, unowned resources, irreversible cleanup, and generic endpoint mutation.",
       "deliverables": [
         "broker-signed multi-actor sequence evidence",
         "authoritative before and after state readbacks",
@@ -361,7 +361,7 @@
       "wave": 2,
       "id": "web-cache-semantic-research",
       "title": "Cache poisoning and deception semantic research",
-      "objective": "Use scripts/web_cache_research.py to classify the observed cache layer, vary one cache-key hypothesis at a time, and evaluate an isolated attacker-prime to independent-victim sequence. Require exact owned isolation or owner approval, shared-cache provenance beyond response headers, an enforcing control, bounded TTL, and cleanup of only the owned entry. Reject browser-only reuse, service-worker state, reflection, content negotiation, generic shells, public content, redirects, and stale deployments as cache poisoning or deception proof.",
+      "objective": "Classify the observed cache layer, vary one cache-key hypothesis at a time, and verify an isolated attacker-prime to independent-victim sequence with a cacheCheck witness. Require exact owned isolation or owner approval, shared-cache provenance beyond response headers, an enforcing control, bounded TTL, and cleanup of only the owned entry. Reject browser-only reuse, service-worker state, reflection, content negotiation, generic shells, public content, redirects, and stale deployments as cache poisoning or deception proof.",
       "deliverables": [
         "versioned cache experiment and one disputed key dimension",
         "method, identity, cookie, partition, Age, Via, Vary, ETag, time, and provenance observations",
@@ -378,7 +378,7 @@
       "wave": 2,
       "id": "web-deserialization-semantic-research",
       "title": "Deserialization representation and authority research",
-      "objective": "Use scripts/web_deserialization_research.py to inventory a real observed or source-supported ingress, retain an owned legitimate baseline, generate small well-formed structure variations, and distinguish parsing, object construction, unsafe type or authority selection, and a bounded owned security effect. Never evaluate target-controlled objects inside Krineon or enable gadget chains, shell commands, file writes, external callbacks, parser crashes, or resource exhaustion as default discovery techniques.",
+      "objective": "Follow references/bug-classes/deserialization.md to inventory a real observed or source-supported ingress, retain an owned legitimate baseline, generate small well-formed structure variations, and distinguish parsing, object construction, unsafe type or authority selection, and a bounded owned security effect. Never evaluate target-controlled objects inside Krineon or enable gadget chains, shell commands, file writes, external callbacks, parser crashes, or resource exhaustion as default discovery techniques.",
       "deliverables": [
         "ingress, integrity, object-type, identity-binding, and consumer contract",
         "bounded structure-aware cases and attacker-acquisition evidence",
@@ -395,7 +395,7 @@
       "wave": 2,
       "id": "web-bounded-boundary-adapters",
       "title": "Bounded target-specific web boundary adapters",
-      "objective": "Use scripts/web_boundary_adapters.py only after measuring a legitimate baseline. Admit one target-specific parser, injection, CSRF, CORS, upload, owned-receiver SSRF, session, GraphQL, WebSocket, persistence, ORM query-filter exposure (unallowlisted columns, __ relation-delimiter shadowing, comparison-operator oracles, scalar-to-operator object coercion), or explicitly authorized isolated transport experiment. Require an invariant, competing explanations, restricted effects, disposable fixtures, an independent oracle, and cleanup. Do not treat the family list as a generic exploit mode.",
+      "objective": "Test one boundary at a time with krineon verify, only after measuring a legitimate baseline. Admit one target-specific parser, injection, CSRF, CORS, upload, owned-receiver SSRF, session, GraphQL, WebSocket, persistence, ORM query-filter exposure (unallowlisted columns, __ relation-delimiter shadowing, comparison-operator oracles, scalar-to-operator object coercion), or explicitly authorized isolated transport experiment. Require an invariant, competing explanations, restricted effects, disposable fixtures, an independent oracle, and cleanup. Do not treat the family list as a generic exploit mode.",
       "deliverables": [
         "admitted family-specific experiment contract",
         "baseline and negative-control evidence",
@@ -432,7 +432,7 @@
       "wave": 3,
       "id": "web-independent-replay",
       "title": "Independent web invariant replay and adversarial review",
-      "objective": "Have a fresh worker rebuild every disposable fixture and replay the complete minimal causal specification with fresh credential bindings. Use scripts/web_sequence_evidence.py to reject copied terminal responses, pre-populated state, reused fixture generations, stale approvals, private evaluator resources, changed application-permission versions, incomplete histories, and overlapping machine evidence. Document all legitimate actions by other owned actors and every victim-interaction requirement.",
+      "objective": "Have a fresh worker rebuild every disposable fixture and replay the complete minimal causal specification with fresh credential bindings. Reject copied terminal responses, pre-populated state, reused fixture generations, stale approvals, private evaluator resources, changed application-permission versions, incomplete histories, and overlapping machine evidence. Document all legitimate actions by other owned actors and every victim-interaction requirement.",
       "deliverables": [
         "fresh-session independent replays",
         "fresh fixture-factory and credential-binding evidence",
@@ -462,7 +462,7 @@
       "wave": 3,
       "id": "web-evidence-finding-gate",
       "title": "Deployment evidence and finding promotion gate",
-      "objective": "Use scripts/web_evidence.py and scripts/web_finding_gate.py to bind the exact external deployment epoch, authorization recipe, attacker starting authority, observed ingress, owned identities and resources, business rule, semantic controls, independently observed terminal effect, cleanup, fresh replay, and reviewed artifact tiers. A response version is not a source pin. Black-box evidence may establish an external security violation while leaving the internal root cause unknown. Expire experiments when the stable deployment baseline drifts, reject credential leakage and third-party data, and never submit automatically.",
+      "objective": "Bind the exact external deployment epoch, authorization recipe, attacker starting authority, observed ingress, owned identities and resources, business rule, semantic controls, independently observed terminal effect, cleanup, fresh replay, and reviewed artifact tiers. A response version is not a source pin. Black-box evidence may establish an external security violation while leaving the internal root cause unknown. Expire experiments when the stable deployment baseline drifts, reject credential leakage and third-party data, and never submit automatically.",
       "deliverables": [
         "validated deployment evidence bound to one finding and experiment",
         "same-epoch independent replay and observer challenge",

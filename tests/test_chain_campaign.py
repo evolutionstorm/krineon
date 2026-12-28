@@ -95,6 +95,22 @@ class PlannerTests(CampaignCase):
         self.assertEqual(plan["chains"], [])
         self.assertEqual([gap["missing"] for gap in plan["gaps"]], ["session"])
 
+    def test_two_missing_capabilities_are_named_together(self) -> None:
+        self.lead("run", ["file-write", "session"], ["code-exec"])
+        gap = plan_chains(self.store)["gaps"][0]
+        self.assertEqual((gap["missing"], gap["needs"]), ("file-write + session", ["file-write", "session"]))
+
+    def test_a_match_that_assumes_a_role_says_so_and_comes_last(self) -> None:
+        self.lead("run", ["session@admin"], ["code-exec"])
+        self.lead("any login", [], ["session"])
+        self.lead("admin login", [], ["session@admin"])
+        plan = plan_chains(self.store, goals=["code-exec"])
+        self.assertEqual(self.titles(plan), [["admin login", "run"], ["any login", "run"]])
+        exact, loose = plan["chains"]
+        self.assertEqual(exact["assumptions"], [])
+        self.assertEqual(loose["assumptions"], ["s2 needs session@admin, but s1 only says session"])
+        self.assertIn("check: s2 needs session@admin", " ".join(loose["template"]["todo"]))
+
     def test_cycles_and_large_stores_end(self) -> None:
         self.lead("a", ["secret"], ["session"])
         self.lead("b", ["session"], ["secret", "code-exec"])
@@ -175,7 +191,7 @@ class ChainCampaignTests(CampaignCase):
         self.assertEqual(result["properties"]["chain"]["necessaryLinks"], 2)
         report = export_markdown(self.store)
         self.assertIn("| 1 | `s1` | `store` | `app.py:9` | gone (2 runs) | not run |", report)
-        self.assertIn("2 necessary links, 1 of them proven defects", report)
+        self.assertIn("2 necessary links, 0 of them proven defects", report)
 
         # A withdrawn link takes the chain with it, until the whole chain is proven again.
         self.cli("lifecycle", "--state", "WITHDRAWN", "--finding-id", leads[0], "--actor", "alice", "--reason", "upload is restricted")
@@ -213,7 +229,7 @@ class ChainCampaignTests(CampaignCase):
         path.write_text(text.split("```json\n")[1].split("```")[0])
         (self.root / "leak.patch").write_text(one_line_patch(LEAK_LINE, "body = '{}'"))
         receipt = self.cli("chain", "verify", "--chain", str(path))
-        self.assertEqual([link["evidence"] for link in receipt["differentialMatrix"]["chain"]["steps"]], ["patch", "oracle"])
+        self.assertEqual([link["evidence"] for link in receipt["differentialMatrix"]["chain"]["steps"]], ["patch", "final-effect"])
 
     def test_two_chains_at_the_same_place_are_both_reported(self) -> None:
         self.register("store")

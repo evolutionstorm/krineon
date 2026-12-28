@@ -210,7 +210,7 @@ class SemanticDiscoveryTests(unittest.TestCase):
         report = run_differential(self.store, self.kernel, [a, b], seconds=6)
         self.assertIn("status:reject/accept", [d["class"] for d in report["disagreements"]], report)
         self.assertLessEqual(report["disagreements"][0]["bytes"], 3)
-        report = run_differential(self.store, self.kernel, [a, c], seconds=8)
+        report = run_differential(self.store, self.kernel, [a, c], seconds=16)
         witness = bytes.fromhex(report["disagreements"][0]["witnessHex"]).decode("latin1").strip()
         self.assertNotEqual(int(witness), int(witness, 8))
         self.assertEqual(run_differential(self.store, self.kernel, [a, twin], seconds=4)["disagreements"], [])

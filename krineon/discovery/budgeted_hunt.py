@@ -4,7 +4,10 @@ Bounded multi-round hunting (`--budget-minutes`, `--max-rounds`):
   - C / C++ `stdin` and `file` targets: libFuzzer built from the target's own
     `build_command` (see ``fuzz_build``), in fork mode so that crashes, hangs and
     OOMs never end a round early
-  - Everything else (Rust, Go, boundary oracles): TargetSpec-native build plus a
+  - The same targets with AFL++ beside it, one fresh process per input, when it is installed
+    (see ``afl``). Both share one corpus
+  - Go modules: native ``go test -fuzz`` (see ``go_fuzz``), whose crashes are leads
+  - Everything else (Rust, boundary oracles): TargetSpec-native build plus a
     small dictionary / boundary mutation runner
 
 The corpus survives rounds and later hunts (CAS blobs indexed by one observation
@@ -28,15 +31,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from krineon.discovery.afl import CRASH_PREFIX, MIN_SECONDS, AflBuild, afl_round, build_afl, triage_afl_crash
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.fuzz_build import (
     MAX_INPUT_BYTES,
+    CrashSignature,
     FuzzBuild,
     build_fuzzer,
     fuzz_env,
     run_group,
     triage_crash,
 )
+from krineon.discovery.go_fuzz import GoHunt, is_go_target
 from krineon.kernel import (
     ExecutionRequest,
     OracleId,
@@ -86,6 +92,7 @@ def probe_compiler_backends() -> dict[str, dict[str, Any]]:
             "binary": afl,
             "cmplogEnv": {"AFL_LLVM_CMPLOG": "1", "AFL_LLVM_LAF_ALL": "1"},
         },
+        "go": {"available": bool(shutil.which("go")), "binary": shutil.which("go")},
         "cargo_fuzz": {
             "available": bool(cargo and cargo_fuzz),
             "cargo": cargo,
@@ -139,6 +146,8 @@ class _TargetState:
     spec: TargetSpec
     work_dir: Path
     fuzz: FuzzBuild = field(default_factory=FuzzBuild)
+    afl: AflBuild = field(default_factory=AflBuild)
+    go: GoHunt | None = None
     tokens: list[bytes] = field(default_factory=list)
     lead_files: list[str] = field(default_factory=list)
     mutation_src: Path | None = None
@@ -216,6 +225,7 @@ def _prepare_target(
     spec: TargetSpec,
     oracle_id: OracleId,
     work_dir: Path,
+    engine: str = "auto",
 ) -> _TargetState:
     state = _TargetState(spec=spec, work_dir=work_dir)
     state.corpus_dir.mkdir(parents=True)
@@ -224,9 +234,19 @@ def _prepare_target(
     if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir():
         state.lead_files = _lead_files(store, source_root)
         state.tokens = extract_seed_tokens(source_root, max_tokens=256, priority_files=state.lead_files)
-    if oracle_id in _MEMORY_ORACLES:
-        state.fuzz = build_fuzzer(spec, kernel, oracle_id, work_dir / "fuzz")
-    if state.fuzz.binary is not None:
+    if oracle_id in _MEMORY_ORACLES and is_go_target(spec):
+        state.go = GoHunt(store, kernel, spec, work_dir)
+        if state.go.targets:
+            return state
+        state.fuzz.reasons.append("the Go module has no fuzz function, and no exported function to generate one for")
+        state.go = None
+    elif oracle_id in _MEMORY_ORACLES:
+        with ThreadPoolExecutor(2) as pool:
+            fuzz = pool.submit(build_fuzzer, spec, kernel, oracle_id, work_dir / "fuzz") if engine != "afl" else None
+            afl = pool.submit(build_afl, spec, kernel, oracle_id, work_dir) if engine != "libfuzzer" else None
+            state.fuzz = fuzz.result() if fuzz else FuzzBuild(reasons=["libFuzzer was not asked for"])
+            state.afl = afl.result() if afl else AflBuild()
+    if state.fuzz.binary is not None or state.afl.binary is not None:
         seeds = [spec.benign_baseline or b"ok\n", *_load_corpus(store, spec.spec_id)]
         for blob in seeds:
             name = hashlib.sha1(blob, usedforsecurity=False).hexdigest()  # libFuzzer's own naming
@@ -245,6 +265,42 @@ def _prepare_target(
     except Exception as exc:  # reported to the caller, never swallowed
         state.mutation_error = f"target could not be built: {exc}"
     return state
+
+
+def _dictionary(state: _TargetState) -> Path | None:
+    path = state.work_dir / "tokens.dict"
+    if state.tokens and not path.is_file():
+        lines = [f'tok{i}="{t.decode("latin1")}"\n' for i, t in enumerate(state.tokens)]
+        path.write_text("".join(lines), encoding="utf-8")
+    return path if state.tokens else None
+
+
+def _search_round(state: _TargetState, *, seconds: int, workers: int, max_len: int | None) -> dict[str, Any]:
+    """Run every engine that could be built at the same time, on one corpus."""
+    dictionary = _dictionary(state)
+    with ThreadPoolExecutor(2) as pool:
+        fuzz = afl = None
+        if state.fuzz.binary is not None:
+            fuzz = pool.submit(_fuzz_round, state, seconds=seconds, workers=workers, max_len=max_len)
+        if state.afl.binary is not None and (seconds >= MIN_SECONDS or fuzz is None):
+            afl = pool.submit(
+                afl_round,
+                state.afl,
+                state.spec,
+                work_dir=state.work_dir,
+                corpus_dir=state.corpus_dir,
+                crash_dir=state.crash_dir,
+                seconds=seconds,
+                max_len=max_len,
+                dictionary=dictionary,
+            )
+        stats = fuzz.result() if fuzz else {"maxCov": 0, "executions": 0, "logTail": ""}
+        if afl is not None:
+            stats["afl"] = afl.result()
+            if fuzz is None:  # AFL++ alone: its numbers are the round's numbers
+                stats.update(maxCov=stats["afl"]["edges"], executions=stats["afl"]["executions"])
+                stats["logTail"] = stats["afl"].get("error", "")
+    return stats
 
 
 def _fuzz_round(state: _TargetState, *, seconds: int, workers: int, max_len: int | None) -> dict[str, Any]:
@@ -268,12 +324,9 @@ def _fuzz_round(state: _TargetState, *, seconds: int, workers: int, max_len: int
         "-detect_leaks=0",
         "-close_fd_mask=3",
     ]
-    if state.tokens:
-        dict_path = state.work_dir / "tokens.dict"
-        dict_path.write_text(
-            "".join(f'tok{i}="{t.decode("latin1")}"\n' for i, t in enumerate(state.tokens)), encoding="utf-8"
-        )
-        cmd.append(f"-dict={dict_path}")
+    dictionary = _dictionary(state)
+    if dictionary is not None:
+        cmd.append(f"-dict={dictionary}")
     scratch = state.work_dir / "cwd"
     scratch.mkdir(exist_ok=True)
     _, log = run_group(
@@ -297,8 +350,13 @@ def _collect_witnesses(
 ) -> tuple[list[tuple[bytes, str]], dict[str, int]]:
     """Triage new artifacts; return one witness per new signature plus counts of the rest."""
     counts: dict[str, int] = {}
-    binary = state.fuzz.binary
-    assert binary is not None
+
+    def _triage(path: Path) -> CrashSignature:
+        if path.name.startswith(CRASH_PREFIX):
+            return triage_afl_crash(state.afl, state.spec, path, state.work_dir)
+        assert state.fuzz.binary is not None
+        return triage_crash(state.fuzz.binary, path, state.work_dir)
+
     fresh = [p for p in state.crash_dir.iterdir() if p.is_file() and p.name not in state.processed_artifacts]
     crashes = sorted((p for p in fresh if p.name.startswith("crash-")), key=lambda p: (p.stat().st_size, p.name))
     for path in fresh:
@@ -314,7 +372,7 @@ def _collect_witnesses(
     ordered += crashes[len(ordered) // 2 : half]
     batch = ordered[:_MAX_TRIAGE_PER_ROUND]
     with ThreadPoolExecutor(_TRIAGE_WORKERS) as pool:
-        signatures = list(pool.map(lambda p: triage_crash(binary, p, state.work_dir), batch))
+        signatures = list(pool.map(_triage, batch))
     for path, signature in zip(batch, signatures):
         state.processed_artifacts.add(path.name)
         raw = path.read_bytes()
@@ -436,8 +494,11 @@ def run_budgeted_hunt(
     require_sandbox: bool | None = None,
     max_len: int | None = None,
     workers: int = 1,
+    engine: str = "auto",
 ) -> dict[str, Any]:
     """Run continuous budgeted compiler-native fuzzing across targets with plateau rotation."""
+    if engine not in {"auto", "libfuzzer", "afl"}:
+        raise ValueError("engine must be auto, libfuzzer or afl")
     started = time.monotonic()
     budget_left = max(2.0, float(budget_minutes) * 60.0)
     total_rounds = max(1, int(max_rounds))
@@ -448,6 +509,7 @@ def run_budgeted_hunt(
     round_history: list[dict[str, Any]] = []
     warnings: list[str] = []
     states: dict[str, _TargetState] = {}
+    leads: dict[str, dict[str, Any]] = {}
     spec_cursor = 0
 
     def _warn(message: str) -> None:
@@ -461,9 +523,12 @@ def run_budgeted_hunt(
             spec_id = spec_ids[spec_cursor % len(spec_ids)]
             if spec_id not in states:
                 states[spec_id] = _prepare_target(
-                    store, kernel, kernel.registry.get(spec_id), oracle_id, Path(tmp) / f"target-{len(states)}"
+                    store, kernel, kernel.registry.get(spec_id), oracle_id, Path(tmp) / f"target-{len(states)}", engine
                 )
-                if oracle_id in _MEMORY_ORACLES and states[spec_id].fuzz.binary is None:
+                built = states[spec_id]
+                if engine == "afl" and built.afl.reason:
+                    _warn(f"{spec_id}: {built.afl.reason}")
+                if oracle_id in _MEMORY_ORACLES and built.fuzz.binary is None and built.afl.binary is None and built.go is None:
                     _warn(
                         f"{spec_id}: no coverage-guided fuzzer, using a few blind mutations instead "
                         f"({'; '.join(states[spec_id].fuzz.reasons)})"
@@ -474,11 +539,23 @@ def run_budgeted_hunt(
             search_started = time.monotonic()
             witnesses: list[tuple[bytes, str]]
 
-            if state.fuzz.binary is not None:
-                stats = _fuzz_round(state, seconds=max(1, int(share)), workers=workers, max_len=max_len)
+            if state.go is not None:
+                stats = state.go.round(seconds=max(1, int(share)), workers=workers)
+                budget_left -= max(1, int(share))  # the time spent fuzzing: Go builds inside the same command
+                leads.update((lead["leadId"], lead) for lead in stats["leads"])
+                entry.update(driverMode="go-fuzz", **stats)
+                for name, reason in state.go.broken.items():
+                    if not any(reason in str(lead["summary"]) for lead in leads.values()):
+                        _warn(f"{spec_id}: {name} did not run: {reason}")
+                witnesses = []
+            elif state.fuzz.binary is not None or state.afl.binary is not None:
+                stats = _search_round(state, seconds=max(1, int(share)), workers=workers, max_len=max_len)
                 budget_left -= time.monotonic() - search_started
                 log_tail = stats.pop("logTail")
-                entry.update(driverMode="libfuzzer", buildStrategy=state.fuzz.strategy, **stats)
+                mode = "libfuzzer" if state.fuzz.binary is not None else "afl"  # "afl" in stats: it ran beside libFuzzer
+                entry.update(driverMode=mode, buildStrategy=state.fuzz.strategy or "target-build", **stats)
+                if state.afl.reason:
+                    entry["aflNote"] = state.afl.reason
                 if state.fuzz.reasons:
                     entry["buildNotes"] = state.fuzz.reasons
                 if stats["executions"] < _MIN_USEFUL_EXECUTIONS:
@@ -580,6 +657,7 @@ def run_budgeted_hunt(
         "corpusBlobsStored": len(corpus_digests),
         "witnessesSubmitted": len(witness_digests),
         "confirmedVerdicts": confirmed_verdicts,
+        "leads": list(leads.values()),
         "leadFilesUsed": {sid: st.lead_files[:20] for sid, st in states.items() if st.lead_files},
         "degraded": bool(warnings),
         "warnings": warnings,

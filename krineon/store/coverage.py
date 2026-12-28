@@ -84,7 +84,14 @@ BUG_CLASSES: dict[str, BugClass] = {
         BugClass(
             "race-condition",
             ("web", "native", "kernel"),
-            (O.WEB_AUTHZ_MUTATION, O.WEB_CROSS_TENANT_READ, O.NATIVE_PATH_ESCAPE, O.NATIVE_INTEGRITY_BYPASS, O.KCSAN_RACE),
+            (
+                O.WEB_LIMIT_BYPASS,
+                O.WEB_AUTHZ_MUTATION,
+                O.WEB_CROSS_TENANT_READ,
+                O.NATIVE_PATH_ESCAPE,
+                O.NATIVE_INTEGRITY_BYPASS,
+                O.KCSAN_RACE,
+            ),
             "references/bug-classes/race-condition.md",
         ),
         BugClass("request-smuggling", ("web",), (O.WEB_REQUEST_SMUGGLING,), "references/http-protocol-harness.md"),

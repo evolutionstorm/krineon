@@ -106,13 +106,13 @@ class Phase4BlindBenchmarkAndBudgetedHuntTests(unittest.TestCase):
                 self.assertTrue(any(p.is_file() for p in cas_blobs))
 
     @unittest.skipUnless(shutil.which("clang"), "clang is required for blind multi-file benchmark")
-    def test_blind_multifile_benchmark_confirms_all_three_domains_with_zero_false_promotions(self) -> None:
+    def test_blind_multifile_benchmark_confirms_every_domain_with_zero_false_promotions(self) -> None:
         scorecard = run_blind_benchmark(budget_seconds=6.0)
         summary = scorecard["summary"]
-        self.assertEqual(summary["casesTotal"], 3, scorecard)
+        self.assertEqual(summary["casesTotal"], 7, scorecard)
         self.assertEqual(summary["casesFailed"], 0, scorecard)
-        self.assertEqual(summary["casesPassed"], 3, scorecard)
-        self.assertEqual(summary["confirmedStockIngress"], 3, scorecard)
+        self.assertEqual(summary["casesPassed"], 7, scorecard)
+        self.assertEqual(summary["confirmedStockIngress"], 5, scorecard)
         self.assertEqual(summary["falsePromotions"], 0, scorecard)
         self.assertEqual(summary["falsePromotionRate"], 0.0, scorecard)
 

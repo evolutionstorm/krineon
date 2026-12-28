@@ -8,6 +8,7 @@ and clean-room Proof Kernel.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import contextlib
 import hashlib
@@ -474,6 +475,33 @@ def _specs_for_source(store: CampaignStore, kernel: ProofKernel, source_root: Pa
     ]
 
 
+_TOOL_DIR = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _tools() -> dict[str, str]:
+    """Standalone programs in ``scripts/`` and the first line of their documentation."""
+    found: dict[str, str] = {}
+    for path in sorted(_TOOL_DIR.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        runs = any(isinstance(n, ast.If) and "__main__" in ast.unparse(n.test) for n in tree.body)
+        if runs and path.stem != "antigravity_hook":  # a hook that its client calls, not a tool
+            found[path.stem] = (ast.get_docstring(tree) or "").split("\n", 1)[0]
+    return found
+
+
+def _cmd_tool(args: argparse.Namespace) -> int:
+    tools = _tools()
+    if args.name in (None, "list"):
+        _emit({"tools": tools, "usage": "krineon tool NAME --help"}, compact=args.compact)
+        return 0
+    name = args.name.removesuffix(".py").replace("-", "_")
+    if name not in tools:
+        raise ValueError(f"unknown tool {args.name!r}: choose from {', '.join(tools)}")
+    sys.stdout.flush()
+    # The tool replaces this process, so it keeps the terminal, the signals and its own exit code.
+    os.execv(sys.executable, (sys.executable, str(_TOOL_DIR / f"{name}.py"), *args.arguments))
+
+
 def _cmd_hunt(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     state_dir = _kernel_state_dir(args, campaign)
@@ -504,6 +532,7 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
             require_sandbox=None,
             max_len=args.max_len,
             workers=int(args.workers),
+            engine=args.engine,
         )
     if prepass is not None:
         result["prepass"] = prepass
@@ -671,6 +700,8 @@ def _cmd_chain_verify(args: argparse.Namespace) -> int:
             raise ValueError(f"no stored blob {digest}: use a file for this witness")
 
         document, steps, chain_id = load_chain_file(args.chain, _read_blob)
+        given = {"repetitions": args.repetitions, "minViolations": args.min_violations}
+        document.update({key: value for key, value in given.items() if value is not None})
         socket_path = _verifier_socket(args)
         if socket_path is not None:
             receipt = VerifyAttestClient(socket_path).verify_chain(document, notes=args.policy_notes)
@@ -1166,11 +1197,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--budget-minutes", type=float, default=0.25)
     p_hunt.add_argument("--max-rounds", type=int, default=3)
     p_hunt.add_argument("--max-len", type=int, help="largest generated input in bytes (default: 4096 or the largest seed)")
-    p_hunt.add_argument("--workers", type=int, default=1, help="parallel libFuzzer processes")
+    p_hunt.add_argument("--workers", type=int, default=1, help="parallel libFuzzer or Go processes (AFL++ adds one)")
+    p_hunt.add_argument("--engine", default="auto", choices=["auto", "libfuzzer", "afl"], help="auto: every engine that builds")
     p_hunt.add_argument("--state-dir", type=Path)
     p_hunt.add_argument("--source", type=Path)
     p_hunt.add_argument("--timeout", type=int, default=60)
     p_hunt.set_defaults(func=_cmd_hunt)
+
+    p_tool = sub.add_parser("tool", help="run a standalone helper from scripts/ (no name: list them)")
+    p_tool.add_argument("name", nargs="?")
+    p_tool.add_argument("arguments", nargs=argparse.REMAINDER)
+    p_tool.set_defaults(func=_cmd_tool)
 
     p_har = sub.add_parser("harness", help="register fuzzable targets for the public C functions of a header")
     p_har.add_argument("--source", required=True, type=Path)
@@ -1279,6 +1316,8 @@ def build_parser() -> argparse.ArgumentParser:
     chn_ver = chn.add_parser("verify", help="prove a chain, and that every link is needed (references/chains.md)")
     chn_ver.add_argument("--chain", required=True, type=Path, help="chain file")
     chn_ver.add_argument("--hypothesis", default="", help="compose hypothesis this chain settles (HYP-CHAIN-...)")
+    chn_ver.add_argument("--repetitions", type=int, help="runs of the whole chain (default 2, or as in the file)")
+    chn_ver.add_argument("--min-violations", type=int, help="for a race: how many of these runs must work")
     chn_ver.add_argument("--state-dir", type=Path)
     chn_ver.add_argument("--socket", type=Path)
     chn_ver.add_argument("--timeout", type=float, default=15.0)

@@ -7,8 +7,8 @@ only when every link is shown to be necessary. `chain plan` suggests chains, `ch
 K="scripts/krineon --compact --campaign $C"
 $K record-lead --title "Uploads land in the plugin directory" --summary "..." --spec-id app --produces file-write:/srv/plugins
 $K chain record --verdict VRD-... --requires session@admin --produces secret:api-key --surface "GET /debug"
-$K chain plan --goal code-exec --output plans/        # one template per chain, plus the one capability others lack
-$K chain verify --chain plans/CHAIN-....json [--hypothesis HYP-CHAIN-...]
+$K chain plan --goal code-exec --output plans/        # one template per chain, plus the capabilities others lack
+$K chain verify --chain plans/CHAIN-....json [--hypothesis HYP-CHAIN-...] [--repetitions 20 --min-violations 5]
 $K chain show                                          # chains, and the ones still to decide
 $K chain dismiss --chain-id CHAIN-... --actor alice --reason "the token is not valid for /admin"
 ```
@@ -18,9 +18,12 @@ $K chain dismiss --chain-id CHAIN-... --actor alice --reason "the token is not v
 `CLASS[@BOUNDARY][:SUBJECT]`, for example `secret@admin:session-token`. A side that names no boundary or subject
 matches any, and a path matches its parent directories. Classes: `input`, `session`, `secret`, `data-read`,
 `file-read`, `file-write`, `state-write`, `internal-request`, `guard-bypass`, `memory-leak`, `memory-corruption`,
-`script-exec`, `response-control`, `sql-control`, `service-restart`, `code-exec`, `denial-of-service`.
+`script-exec`, `response-control`, `sql-control`, `argv-control`, `service-restart`, `code-exec`, `denial-of-service`.
 
 - A confirmed verdict produces what its oracle shows. Anything you add is listed as `declared`: your reading, not proof.
+- A match by class alone, without the same boundary or subject on both sides, is an assumption. The plan lists it under
+  `assumptions`, ranks the chain lower and adds a `check:` note to the template.
+- Goals that nothing reaches are listed with the one or two capabilities that are missing (`missing: "a + b"`).
 - `compose` also reports `capabilityChains`, built from untested pattern matches. They are ideas and are not saved.
 - `finish` refuses while a chain made only of confirmed bugs is neither confirmed nor dismissed. A refuted attempt
   decides nothing, because the chain file may be wrong.
@@ -46,6 +49,8 @@ matches any, and a path matches its parent directories. Classes: `input`, `sessi
 - `witness`, `control` and `patch` are text, JSON, `{"file": ...}`, `{"blob": SHA256}` or `{"base64": ...}`.
 - `control` is the harmless input that replaces the witness. It defaults to the pinned benign baseline of the target.
 - `primitiveId`, `filePath` and `startLine` connect a step to the campaign and to report locations.
+- `repetitions` with `minViolations` accepts a chain that works only sometimes, such as a race. The rate of the full chain
+  decides how often each control must stay safe, so a race that rarely wins is refused rather than guessed.
 - `services` lists HTTP servers that no step talks to directly: `{"serviceId": "inner", "specId": ..., "patch": ...}`.
 
 **Captures.** `{"from": SOURCE}` with `body`, `json` (`pointer`), `header` or `cookie` (`name`) for HTTP steps, and
@@ -70,7 +75,7 @@ the workspace) or `acquired-value` (a value that is absent with the control and 
 1. All controls: the terminal oracle stays safe.
 2. One control, all other witnesses, for each step: still safe. A missing capture is replaced by a random decoy and
    the later steps still run. A step with a supplied control is also left out once.
-3. All witnesses, fresh nonce and state each time: violated every time.
+3. All witnesses, fresh nonce and state each time: violated every time, or at least `minViolations` times.
 4. Each `patch` alone, with pinned tests passing: safe again.
 
 The terminal oracle looks at the whole run, so an effect that an earlier step already had refutes the chain. A control
@@ -84,19 +89,21 @@ Necessary is not the same as vulnerable: a normal login is necessary too. Each l
 |---|---|---|
 | `patch` | fixing only this link stops the chain | yes |
 | `oracle` | an oracle, or a disclosed secret, shows the boundary it crosses | yes |
+| `final-effect` | the last step, where the effect shows. It may only trigger what an earlier step planted | no |
 | `capability` | it gives the attacker something the control does not | no |
 | `necessary-only` | the chain needs it, nothing more is shown | no |
 
-- The last step always counts as `oracle`, because the final effect shows there, even if it only triggers what an
-  earlier step planted.
+- The last step is `final-effect` in a `workspace` chain. Give it a patch to show that it is a defect itself. In an
+  `isolated` chain it runs alone with the attacker's values, so it counts as `oracle`.
 - The proof tier is that of the weakest link.
 - A warning marks a captured value that never changes. An attacker who knows it can skip that step.
 - When a link is withdrawn or refuted, the chain becomes `STALE` and leaves the exports. Verify it again to restore it.
 
 ## Limits
 
-- Every run must succeed. There is no `--min-violations` for chains, so races need a reliable witness first.
-- Containers have no network, so `{step.baseUrl}` and `services` need local targets. `KRINEON_SANDBOX=require` refuses them.
+- A chain that wins less often than about 1 run in 20 needs a better witness first: at most 100 runs are allowed per check.
+- Containers of one chain reach each other over a private Docker network without internet access or access to the host (Docker 28 or
+  newer). Local and container targets cannot be mixed when a step names another server.
 - `web-server-rce` and the other server oracles judge the last step, which must then be an `http-server` target.
 - Patches need a `git-build` target with a pinned test command. Kernel images cannot be patched here.
 - Deployed `web-contract` targets and kernel VMs do not share the workspace. A deployed target also keeps its state

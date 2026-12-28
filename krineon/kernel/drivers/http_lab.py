@@ -9,7 +9,7 @@ Plan format::
 
     {"steps": [{"method": "POST", "path": "/run", "headers": {}, "json": {}}],
      "dosCheck": {...}, "cacheCheck": {...}, "smuggleCheck": {...},
-     "sqlCheck": {...}, "xssCheck": {...}}
+     "sqlCheck": {...}, "xssCheck": {...}, "limitCheck": {...}}
 
 A step with ``"capture": {"csrf": "name=.csrf. value=.([^\"]+)"}`` makes ``{csrf}`` available to later
 steps (rules: ``krineon/kernel/captures.py``).
@@ -48,7 +48,7 @@ from krineon.kernel.spec import KernelError
 
 Connector = Callable[[float], socket.socket]
 _T = TypeVar("_T")
-CHECK_KEYS = ("dosCheck", "cacheCheck", "smuggleCheck", "sqlCheck", "xssCheck")
+CHECK_KEYS = ("dosCheck", "cacheCheck", "smuggleCheck", "sqlCheck", "xssCheck", "limitCheck")
 _BODY_LIMIT = 256 * 1024
 _HOP_HEADERS = frozenset(
     {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "te", "upgrade"}
@@ -361,6 +361,67 @@ def _dos_check(plan: dict[str, Any], send: Send, alive: Callable[[], bool] | Non
     }
 
 
+def _limit_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], lab: bool) -> dict[str, Any]:
+    """Send one request N times in sequence and N times at once, and compare what each did to a number.
+
+    Every phase gets its own ``{phase}`` value, so that ``setupSteps`` can create a fresh account or
+    coupon. Cookies set by ``setupSteps`` are kept. ``{attempt}`` differs for every request, for servers that want an idempotency key.
+    """
+    cfg = _section(plan, "limitCheck", "step", "stateStep")
+    if not lab:
+        raise KernelError("limitCheck spends the state it tests: it only runs on an http-server lab target")
+    setup, count = cfg.get("setupSteps") or [], cfg.get("requests", 10)
+    if not isinstance(setup, list) or len(setup) > 10 or not isinstance(count, int) or not 4 <= count <= 32:
+        raise KernelError("limitCheck takes at most 10 setupSteps and 4 to 32 requests")
+    rules = plan_captures(cfg["stateStep"])
+    if len(rules) != 1:
+        raise KernelError("limitCheck.stateStep needs exactly one capture: the number that the limit protects")
+    if "{phase}" not in json.dumps([setup, cfg["step"]]):
+        raise KernelError("limitCheck needs {phase} in setupSteps or step, so that every phase starts fresh")
+
+    def _phase(together: bool) -> dict[str, Any]:
+        known = {**tokens, "{phase}": secrets.token_hex(6)}
+        cookies: dict[str, str] = {}
+
+        def _one(step: dict[str, Any]) -> HttpReply:
+            headers = dict(step.get("headers") or {})
+            if cookies:
+                headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
+            return send({**step, "headers": headers, "__tokens__": {**known, "{attempt}": secrets.token_hex(8)}}, "")
+
+        def _state() -> float:
+            value = capture_from_replies(rules, [_one(cfg["stateStep"])]).get(rules[0].name, b"").decode("utf-8", "replace")
+            if not re.fullmatch(r"-?\d{1,15}(?:\.\d{1,6})?", value):
+                raise KernelError(f"limitCheck: the state is not a number: {value[:40]!r}")
+            return float(value)
+
+        for step in setup:
+            reply = _one(step)
+            for name, value in reply.headers:
+                if name.lower() == "set-cookie" and "=" in value:
+                    cookies.update([value.split(";", 1)[0].strip().split("=", 1)])
+            known.update(plan_tokens(capture_from_replies(plan_captures(step), [reply])))
+        before = _state()
+        if together:
+            replies = send_group([cfg["step"]] * count, _one)
+        else:
+            replies = [_one(cfg["step"]) for _ in range(count)]
+        after = _state()
+        _one(cfg["step"])  # one more: a limit that was reached lets nothing else through
+        return {
+            "effect": round(after - before, 6),
+            "accepted": sum(200 <= reply.status < 400 for reply in replies),
+            "limitReached": _state() == after,
+        }
+
+    sequential = [_phase(False)]
+    races: list[dict[str, Any]] = []
+    while len(races) < 5 and not any(abs(r["effect"]) > abs(sequential[0]["effect"]) for r in races):
+        races.append(_phase(True))
+    sequential.append(_phase(False))
+    return {"requests": count, "sequential": sequential, "race": max(races, key=lambda r: abs(r["effect"])), "races": len(races)}
+
+
 def run_checks(
     plan: dict[str, Any],
     send: Send,
@@ -382,6 +443,8 @@ def run_checks(
         out["sqlCheck"] = _sql_check(plan, send)
     if plan.get("xssCheck"):
         out["xssCheck"] = _xss_check(plan, send, render)
+    if plan.get("limitCheck"):
+        out["limitCheck"] = _limit_check(plan, send, tokens=tokens, lab=lab_connect is not None)
     if plan.get("dosCheck"):
         out["dosCheck"] = _dos_check(plan, send, alive, health_path)
     return out
@@ -496,6 +559,28 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def wait_ready(send: Send, alive: Callable[[], bool], metadata: dict[str, Any], server_log: Callable[[], str]) -> str:
+    """Wait until a new server answers its health path, and return that path."""
+    http_cfg = metadata.get("http") if isinstance(metadata.get("http"), dict) else {}
+    health_path = str(http_cfg.get("readyPath") or "/")
+    deadline = time.monotonic() + float(http_cfg.get("startupSeconds") or 30)
+    while not send({"method": "GET", "path": health_path, "__timeout__": 2.0}, "").status:
+        if not alive() or time.monotonic() > deadline:
+            state = "did not become ready" if alive() else "exited during startup"
+            raise SandboxUnavailableError(f"http-server target {state}: {' '.join(server_log().split())[-300:]}")
+        time.sleep(0.1)
+    return health_path
+
+
+def lab_sender(connect: Connector, tokens: dict[str, str], timeout: float) -> Send:
+    def _send(step: dict[str, Any], _principal: str = "") -> HttpReply:
+        merged = {**tokens, **(step.get("__tokens__") or {})}
+        method, _, raw = build_request(step, merged, host="127.0.0.1")
+        return exchange(connect, raw, method=method, timeout=float(step.get("__timeout__") or timeout))
+
+    return _send
+
+
 def run_server_session(
     *,
     connect: Connector,
@@ -517,29 +602,17 @@ def run_server_session(
     ones are put into ``captured``, not into the observations, because those are stored.
     """
     plan = parse_plan(witness)
-    http_cfg = metadata.get("http") if isinstance(metadata.get("http"), dict) else {}
     canary = f"KRINEON-CANARY-{nonce_hex}"
     bound = {token: value.decode("utf-8", "surrogateescape") for token, value in (bindings or {}).items()}
     tokens = {**bound, "{nonce}": nonce_hex, "{verifierCanary}": canary, **boundary_tokens}
 
-    def send(step: dict[str, Any], _principal: str = "") -> HttpReply:
-        merged = {**tokens, **(step.get("__tokens__") or {})}
-        method, _, raw = build_request(step, merged, host="127.0.0.1")
-        return exchange(connect, raw, method=method, timeout=float(step.get("__timeout__") or timeout))
-
-    health_path = str(http_cfg.get("readyPath") or "/")
-    ready_step = {"method": "GET", "path": health_path, "__timeout__": 2.0}
-    deadline = time.monotonic() + float(http_cfg.get("startupSeconds") or 30)
-    while not send(ready_step).status:
-        if not alive() or time.monotonic() > deadline:
-            state = "did not become ready" if alive() else "exited during startup"
-            raise SandboxUnavailableError(f"http-server target {state}: {' '.join(server_log().split())[-300:]}")
-        time.sleep(0.1)
+    send = lab_sender(connect, tokens, timeout)
+    health_path = wait_ready(send, alive, metadata, server_log)
 
     replies: list[HttpReply] = []
     for step in plan.get("steps") or []:
         rules = plan_captures(step)
-        replies += send_group(expand_step(step), send)
+        replies += send_group(expand_step(step), lambda item: send(item, ""))
         tokens.update(plan_tokens(capture_from_replies(rules, replies[-1:])))
     if captured is not None:
         captured.update(capture_from_replies(captures, replies))
@@ -574,7 +647,8 @@ def run_server_session(
 
 
 RELAY_SOURCE = r"""
-/* Bridges a unix socket on a bind mount to 127.0.0.1:PORT inside a network-less container. */
+/* Bridges a unix socket on a bind mount to 127.0.0.1:PORT inside a container. With PORT:PEERPORT it also
+   listens on PEERPORT, for the other containers of the same chain. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -626,9 +700,17 @@ int main(int argc, char **argv) {
     if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof addr) != 0) return 3;
     chmod(argv[1], 0777);
     listen(listener, 64);
+    int peers = -1;
+    char *extra = strchr(argv[2], ':');
+    if (extra) {
+        struct sockaddr_in any = {.sin_family = AF_INET, .sin_port = htons((unsigned short)atoi(extra + 1))};
+        peers = socket(AF_INET, SOCK_STREAM, 0);
+        if (peers < 0 || bind(peers, (struct sockaddr *)&any, sizeof any) != 0 || listen(peers, 64) != 0) return 4;
+    }
     pid_t target = fork();
     if (target == 0) {
         close(listener);
+        if (peers >= 0) close(peers);
         signal(SIGPIPE, SIG_DFL);
         execvp(argv[4], argv + 4);
         _exit(127);
@@ -638,9 +720,9 @@ int main(int argc, char **argv) {
         pid_t done;
         while ((done = waitpid(-1, &status, WNOHANG)) > 0)
             if (done == target) return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
-        struct pollfd fd = {listener, POLLIN, 0};
-        if (poll(&fd, 1, 50) <= 0) continue;
-        int client = accept(listener, 0, 0);
+        struct pollfd fds[2] = {{listener, POLLIN, 0}, {peers, POLLIN, 0}};
+        if (poll(fds, 2, 50) <= 0) continue;
+        int client = accept(fds[0].revents ? listener : peers, 0, 0);
         if (client < 0) continue;
         if (fork() == 0) {
             close(listener);
@@ -653,7 +735,7 @@ int main(int argc, char **argv) {
 
 
 def build_relay(dest_dir: Path) -> Path:
-    """Compile the static relay that keeps ``--network=none`` while the Kernel speaks HTTP to the target."""
+    """Compile the static relay that needs no published port while the Kernel speaks HTTP to the target."""
     compiler = shutil.which("clang") or shutil.which("cc")
     if not compiler:
         raise SandboxUnavailableError("a C compiler is required to build the container HTTP relay")

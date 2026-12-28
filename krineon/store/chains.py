@@ -33,6 +33,7 @@ CAPABILITIES: dict[str, str] = {
     "script-exec": "script in a victim's browser",
     "response-control": "attacker content in a victim's response",
     "sql-control": "a condition evaluated by the database",
+    "argv-control": "attacker-chosen options for a command that is run",
     "service-restart": "a service that starts or reloads",
     "code-exec": "a command or code on the target",
     "denial-of-service": "a service that stops answering",
@@ -55,6 +56,7 @@ ORACLE_PRODUCES: dict[str, str] = {
     "web-request-smuggling": "response-control",
     "web-sql-injection": "sql-control",
     "web-xss": "script-exec",
+    "web-limit-bypass": "state-write",
 }
 _CAPABILITY_RE = re.compile(r"([a-z-]+)(?:@([\w.-]{1,64}))?(?::(\S.{0,199}))?")
 # compose hypotheses end in privileged execution, so only these oracles can settle one
@@ -78,13 +80,18 @@ class Capability:
         return self.name + (f"@{self.boundary}" if self.boundary else "") + (f":{self.subject}" if self.subject else "")
 
     def satisfies(self, need: Capability) -> bool:
-        """Whether this may serve ``need``. A side that names no boundary or subject matches any."""
+        """Whether this may serve ``need``. A side that names no boundary or subject matches any, see ``assumes``."""
         if self.name != need.name or (self.boundary and need.boundary and self.boundary != need.boundary):
             return False
         if not self.subject or not need.subject or self.subject == need.subject:
             return True
         ours, theirs = PurePosixPath(self.subject), PurePosixPath(need.subject)
         return ours.is_absolute() and theirs.is_absolute() and (ours in theirs.parents or theirs in ours.parents)
+
+
+    def assumes(self, need: Capability) -> bool:
+        """True when ``need`` names a boundary or subject that this capability does not state."""
+        return bool((need.boundary and not self.boundary) or (need.subject and not self.subject))
 
 
 def capability_list(values: Iterable[str] | None) -> list[str]:

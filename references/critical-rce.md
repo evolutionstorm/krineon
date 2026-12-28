@@ -131,8 +131,8 @@ retained or receives another research task.
 
 Do not claim that a profile or lane is effective because its instructions sound
 comprehensive. Freeze a local corpus and evaluator-held target-owned oracles,
-then measure time to first rediscovery and recall with
-`scripts/rediscovery_benchmark.py`. Until a number exists, new lanes are
+then measure time to first rediscovery and recall as described in
+[rediscovery-benchmark.md](rediscovery-benchmark.md). Until a number exists, new lanes are
 unmeasured documentation and must be labelled that way in launch plans.
 
 ## Safe terminal

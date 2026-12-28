@@ -12,6 +12,9 @@ This proves that each link is *necessary*. It does not prove that each link is a
 *vulnerability*: a normal login is necessary too. The receipt therefore says per link what was
 shown (``patch``, ``oracle``, ``capability`` or ``necessary-only``).
 
+With ``minViolations=N`` the whole chain (3) runs first and has to work in N of its runs. Its trigger rate
+then decides how many clean runs each removal and each patch needs before it counts.
+
 When a neutralized link yields no value for a later step, that step runs with a random decoy.
 Skipping it would make every link with a capture look necessary.
 Zero imports from legacy ``scripts/``.
@@ -19,17 +22,20 @@ Zero imports from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from krineon.kernel.captures import capture_value, chain_references, expand_bytes, resolve_tokens
 from krineon.kernel.drivers import ExecutionRequest, LocalNativeDriver, SandboxUnavailableError
-from krineon.kernel.drivers.server import session_server
+from krineon.kernel.drivers.container import ContainerDriver
+from krineon.kernel.drivers.server import private_network, reachable_server
 from krineon.kernel.drivers.session import SharedSession
 from krineon.kernel.exclusions import check_finding_exclusions, format_rejection_summary
 from krineon.kernel.oracles import OracleEvaluation, RawTelemetry, evaluate_oracle
@@ -38,6 +44,7 @@ from krineon.kernel.spec import (
     CapabilityId,
     ChainDerivation,
     ChainStep,
+    MAX_INTERMITTENT_RUNS,
     KernelError,
     OracleId,
     TargetKind,
@@ -96,13 +103,13 @@ class ChainVerifier:
         wanted = {chain.oracle_id} | {s.postcondition for s in chain.steps}
         self.observe_exec = bool(wanted & _EXEC_ORACLES)
         self.observe_boundary = bool(wanted & (_BOUNDARY_ORACLES | {CapabilityId.SECRET_DISCLOSURE}))
-        # Only local processes share a loopback, so only their address can be handed to another target.
         inputs = [data for s in chain.steps for data in (s.witness_bytes, s.control_bytes)]
         references = [reference for data in inputs for reference in chain_references(data)]
         named = {ref for ref, name, _ in references if name == "baseUrl"}
         self.narrow = {(ref, name) for ref, name, fmt in references if fmt.startswith("p32")}
         self.named_servers = [(s.step_id, s.target_spec) for s in chain.steps if s.step_id in named]
         self.named_servers += [(s.service_id, s.target_spec) for s in chain.services]
+        self.network = ""
 
     def refusal(self, sandbox_required: bool) -> str:
         """Why this chain cannot be verified here, or an empty string."""
@@ -111,10 +118,24 @@ class ChainVerifier:
                 return f"sandbox-unavailable: no driver registered for {spec_id}"
             if sandbox_required and not driver.is_isolated:
                 return f"sandbox-unavailable: driver {driver.sandbox_kind!r} is not sandbox-isolated"
-        for link_id, spec in self.named_servers:
-            if not isinstance(self.drivers[spec.spec_id], LocalNativeDriver):
-                return f"sandbox-unavailable: {link_id} must be reachable from another target, but containers have no network"
+        # Local processes share a loopback, containers of one chain share a network, and neither reaches the other.
+        kinds = {isinstance(self.drivers[spec.spec_id], ContainerDriver) for _, spec in self.named_servers}
+        everyone = {isinstance(driver, ContainerDriver) for driver in self.drivers.values()}
+        local = all(isinstance(self.drivers[spec.spec_id], LocalNativeDriver) for _, spec in self.named_servers)
+        if not local and (kinds != {True} or everyone != {True}):
+            link_id = self.named_servers[0][0]
+            return f"sandbox-unavailable: {link_id} must be reachable from another target, so all targets must run in containers"
         return ""
+
+    @contextlib.contextmanager
+    def shared_network(self) -> Iterator[None]:
+        """Connect the containers of this chain while it is verified, if one of them has to reach another."""
+        driver = next((self.drivers[spec.spec_id] for _, spec in self.named_servers), None)
+        if not isinstance(driver, ContainerDriver):
+            yield
+            return
+        with private_network(driver.docker_limits().docker_bin) as self.network:
+            yield
 
     def build(self, root: Path, patched: tuple[str, bytes] | None = None) -> tuple[Built, dict[str, Any]]:
         """Build every target, with one of them patched if asked. Its pinned tests must then pass."""
@@ -144,11 +165,13 @@ class ChainVerifier:
             session = None
             if chain.topology == "workspace":
                 cfg = dict(chain.target_spec.metadata.get("boundary") or {})
-                session = SharedSession(Path(tmp), nonce_hex=nonce, boundary_cfg=cfg)
+                session = SharedSession(Path(tmp), nonce_hex=nonce, boundary_cfg=cfg, network=self.network)
             try:
                 bindings: dict[tuple[str, str], bytes] = {}
                 for link_id, spec in self.named_servers:
-                    server = session_server(self._request(spec, built, b"", nonce, session))
+                    driver = self.drivers[spec.spec_id]
+                    limits = driver.docker_limits() if isinstance(driver, ContainerDriver) else None
+                    server = reachable_server(self._request(spec, built, b"", nonce, session), limits)
                     bindings[link_id, "baseUrl"] = server.base_url.encode("ascii")
                 reached: list[OracleEvaluation] = []
                 for step in chain.steps:
@@ -274,7 +297,7 @@ def verify_chain(
     notes: str = "",
 ) -> VerdictReceipt:
     """Verify a chain document (see ``references/chains.md``) and return an ordinary receipt."""
-    from krineon.kernel.verifier import VerdictStatus
+    from krineon.kernel.verifier import VerdictStatus, runs_to_exclude
 
     chain = ChainDerivation.from_dict(document, kernel.registry)
     for step in chain.steps:
@@ -282,7 +305,7 @@ def verify_chain(
             http = step.target_spec.ingress.kind in _HTTP_INGRESS
             if not http or _last_request(step.witness_bytes) != _last_request(step.control_bytes):
                 raise KernelError(f"step {step.step_id!r}: guard-bypass needs the same final request in witness and control")
-    runs = chain.repetitions
+    runs, required = chain.repetitions, chain.min_violations
     links: dict[str, dict[str, Any]] = {}
     for index, step in enumerate(chain.steps):
         links[step.step_id] = {
@@ -350,112 +373,153 @@ def verify_chain(
         return _emit(VerdictStatus.NOT_VERIFIED, refusal)
 
     everyone = frozenset(s.step_id for s in chain.steps)
+
+    def _necessary(count: int) -> VerdictReceipt | None:
+        """2. One link neutralized, all others active."""
+        for step in chain.steps:
+            link = links[step.step_id]
+            for index in range(count):
+                run = engine.play(built, frozenset({step.step_id}))
+                own = run.steps[step.step_id]
+                link["ablation"] = {
+                    "terminalViolated": run.anywhere.violated,
+                    "reason": run.anywhere.reason,
+                    "runs": index + 1,
+                    "missingCaptures": own.missing,
+                }
+                if index == 0 or run.anywhere.violated:
+                    blobs["ablations"] += _retain(run, neutralized=step.step_id)
+                if run.anywhere.violated:
+                    return _emit(
+                        VerdictStatus.REFUTED,
+                        f"step {step.step_id!r} is not necessary: the oracle is violated without it ({run.anywhere.reason})",
+                    )
+                broken = engine.broken_control(step, own)
+                if broken:
+                    return _emit(VerdictStatus.REFUTED, f"{broken}, so removing it proves nothing")
+                if step.postcondition and step.postcondition is not CapabilityId.GUARD_BYPASS and own.shown:
+                    return _emit(VerdictStatus.REFUTED, f"step {step.step_id!r}: the control already shows {step.postcondition.value}")
+
+            if step.control_source != "supplied" or len(chain.steps) < 2:
+                continue
+            for _ in range(1 if required is None else count):
+                run = engine.play(built, omit=step.step_id)
+                link["ablation"]["violatedWhenOmitted"] = run.anywhere.violated
+                if run.anywhere.violated:
+                    blobs["ablations"] += _retain(run, omitted=step.step_id)
+                    return _emit(
+                        VerdictStatus.REFUTED,
+                        f"step {step.step_id!r} is not necessary: the chain works when it is left out, so its control "
+                        "breaks something else",
+                    )
+        return None
+
+    def _reproduces() -> tuple[VerdictReceipt | None, float]:
+        """3. The whole chain, with fresh nonces and fresh state. Also returns how often it worked."""
+        seen: dict[tuple[str, str], set[str]] = {}
+        violations = 0
+        for index in range(runs):
+            run = engine.play(built)
+            blobs["witnessRuns"] += _retain(run, runIndex=index)
+            matrix["witnessRuns"].append(
+                {
+                    "runIndex": index,
+                    "violated": run.terminal.violated,
+                    "reason": run.terminal.reason,
+                    "details": run.terminal.details,
+                    "steps": {i: {"postconditionShown": s.shown, "missingCaptures": s.missing} for i, s in run.steps.items()},
+                }
+            )
+            if required is not None and not run.terminal.violated:
+                continue  # an unreliable step lost this time, so the steps after it say nothing
+            for step in chain.steps:
+                own = run.steps[step.step_id]
+                if own.missing:
+                    names = ", ".join(own.missing)
+                    return _emit(VerdictStatus.REFUTED, f"step {step.step_id!r} did not yield {names} on run {index}"), 0
+                if step.postcondition and not own.shown:
+                    reason = f"step {step.step_id!r} did not show {step.postcondition.value} on run {index}"
+                    return _emit(VerdictStatus.REFUTED, reason), 0
+                for name, value in own.values.items():
+                    seen.setdefault((step.step_id, name), set()).add(sha256_bytes(value))
+            if not run.terminal.violated:
+                hint = f" after {violations} working run(s): set minViolations" if violations else ""
+                reason = f"chain did not trigger the oracle on run {index}: {run.terminal.reason}{hint}"
+                return _emit(VerdictStatus.REFUTED, reason), 0
+            violations += 1
+        rate = violations / runs
+        if required is not None:
+            matrix["reproduction"] = {
+                "violations": violations,
+                "runs": runs,
+                "required": required,
+                "rate": round(rate, 4),
+                "intermittent": 0 < violations < runs,
+            }
+            if violations < required:
+                reason = f"chain triggered the oracle in {violations} of {runs} runs, {required} required"
+                return _emit(VerdictStatus.REFUTED, reason), rate
+        for step in chain.steps:
+            constant = [r.name for r in step.captures if len(seen[step.step_id, r.name]) == 1]
+            if constant and step.postcondition is CapabilityId.ACQUIRED_VALUE:
+                reason = f"step {step.step_id!r}: {', '.join(constant)} is the same in every run, not acquired"
+                return _emit(VerdictStatus.REFUTED, reason), rate
+            summary["warnings"] += [
+                f"{step.step_id}.{name} is the same in every run: an attacker who knows it does not need this step"
+                for name in constant
+            ]
+        return None, rate
+
     with tempfile.TemporaryDirectory(prefix="krineon-chain-build-") as build_tmp:
         root = Path(build_tmp)
         try:
-            built, _ = engine.build(root / "stock")
+            with engine.shared_network():
+                built, _ = engine.build(root / "stock")
 
-            # 1. Every link neutralized
-            base = engine.play(built, everyone)
-            matrix["baseline"] = {"violated": base.anywhere.violated, "reason": base.anywhere.reason, "runs": 1}
-            blobs["baseline"] = _retain(base)[-1]
-            if base.anywhere.violated:
-                return _emit(VerdictStatus.REFUTED, f"harmless inputs already violate the oracle: {base.anywhere.reason}")
+                # 1. Every link neutralized
+                for index in range(1 if required is None else runs):
+                    base = engine.play(built, everyone)
+                    matrix["baseline"] = {"violated": base.anywhere.violated, "reason": base.anywhere.reason, "runs": index + 1}
+                    if index == 0 or base.anywhere.violated:
+                        blobs["baseline"] = _retain(base)[-1]
+                    if base.anywhere.violated:
+                        return _emit(VerdictStatus.REFUTED, f"harmless inputs already violate the oracle: {base.anywhere.reason}")
 
-            # 2. One link neutralized, all others active
-            for step in chain.steps:
-                link = links[step.step_id]
-                for index in range(runs):
-                    run = engine.play(built, frozenset({step.step_id}))
-                    own = run.steps[step.step_id]
-                    link["ablation"] = {
-                        "terminalViolated": run.anywhere.violated,
-                        "reason": run.anywhere.reason,
-                        "runs": index + 1,
-                        "missingCaptures": own.missing,
-                    }
-                    if index == 0 or run.anywhere.violated:
-                        blobs["ablations"] += _retain(run, neutralized=step.step_id)
-                    if run.anywhere.violated:
-                        return _emit(
-                            VerdictStatus.REFUTED,
-                            f"step {step.step_id!r} is not necessary: the oracle is violated without it ({run.anywhere.reason})",
-                        )
-                    broken = engine.broken_control(step, own)
-                    if broken:
-                        return _emit(VerdictStatus.REFUTED, f"{broken}, so removing it proves nothing")
-                    if step.postcondition and step.postcondition is not CapabilityId.GUARD_BYPASS and own.shown:
-                        return _emit(
-                            VerdictStatus.REFUTED, f"step {step.step_id!r}: the control already shows {step.postcondition.value}"
-                        )
+                clean_runs = runs
+                if required is None:
+                    failed = _necessary(runs) or _reproduces()[0]
+                else:
+                    # One quiet run says nothing about a chain that works now and then: its rate decides how many do.
+                    failed, rate = _reproduces()
+                    if failed is None:
+                        clean_runs = max(runs, runs_to_exclude(rate))
+                        if clean_runs > MAX_INTERMITTENT_RUNS:
+                            return _emit(
+                                VerdictStatus.NOT_VERIFIED,
+                                f"each link needs {clean_runs} clean runs at a {rate:.0%} trigger rate (limit {MAX_INTERMITTENT_RUNS})",
+                            )
+                        failed = _necessary(clean_runs)
+                if failed:
+                    return failed
 
-                if step.control_source == "supplied" and len(chain.steps) > 1:
-                    run = engine.play(built, omit=step.step_id)
-                    link["ablation"]["violatedWhenOmitted"] = run.anywhere.violated
-                    if run.anywhere.violated:
-                        blobs["ablations"] += _retain(run, omitted=step.step_id)
-                        return _emit(
-                            VerdictStatus.REFUTED,
-                            f"step {step.step_id!r} is not necessary: the chain works when it is left out, so its control "
-                            "breaks something else",
-                        )
-
-            # 3. The whole chain, with fresh nonces and fresh state
-            seen: dict[tuple[str, str], set[str]] = {}
-            for index in range(runs):
-                run = engine.play(built)
-                blobs["witnessRuns"] += _retain(run, runIndex=index)
-                matrix["witnessRuns"].append(
-                    {
-                        "runIndex": index,
-                        "violated": run.terminal.violated,
-                        "reason": run.terminal.reason,
-                        "details": run.terminal.details,
-                        "steps": {i: {"postconditionShown": s.shown, "missingCaptures": s.missing} for i, s in run.steps.items()},
-                    }
-                )
-                for step in chain.steps:
-                    own = run.steps[step.step_id]
-                    if own.missing:
-                        names = ", ".join(own.missing)
-                        return _emit(VerdictStatus.REFUTED, f"step {step.step_id!r} did not yield {names} on run {index}")
-                    if step.postcondition and not own.shown:
-                        return _emit(
-                            VerdictStatus.REFUTED, f"step {step.step_id!r} did not show {step.postcondition.value} on run {index}"
-                        )
-                    for name, value in own.values.items():
-                        seen.setdefault((step.step_id, name), set()).add(sha256_bytes(value))
-                if not run.terminal.violated:
-                    return _emit(VerdictStatus.REFUTED, f"chain did not trigger the oracle on run {index}: {run.terminal.reason}")
-            for step in chain.steps:
-                constant = [r.name for r in step.captures if len(seen[step.step_id, r.name]) == 1]
-                if constant and step.postcondition is CapabilityId.ACQUIRED_VALUE:
-                    return _emit(
-                        VerdictStatus.REFUTED, f"step {step.step_id!r}: {', '.join(constant)} is the same in every run, not acquired"
-                    )
-                summary["warnings"] += [
-                    f"{step.step_id}.{name} is the same in every run: an attacker who knows it does not need this step"
-                    for name in constant
-                ]
-
-            # 4. One link fixed, every witness active
-            for number, (link_id, spec, patch) in enumerate(chain.patched_links()):
-                link = links[link_id]
-                blobs.setdefault("patches", {})[link_id] = kernel.blobs.put(patch)
-                try:
-                    fixed, info = engine.build(root / f"patched{number}", (spec.spec_id, patch))
-                except (PatchError, KernelError) as exc:
-                    link["patch"] = {"applied": False, "error": str(exc)}
-                    return _emit(VerdictStatus.REFUTED, f"patch of {link_id!r} rejected: {exc}")
-                link["patch"] = {"applied": True, **info}
-                if not info["pinnedTestsPassed"]:
-                    return _emit(VerdictStatus.REFUTED, f"patch of {link_id!r} broke pinned tests: {info['pinnedTestsReason']}")
-                for index in range(runs):
-                    run = engine.play(fixed)
-                    link["patch"].update(terminalViolatedAfterPatch=run.anywhere.violated, runs=index + 1)
-                    if run.anywhere.violated:
-                        blobs["ablations"] += _retain(run, patched=link_id)
-                        return _emit(VerdictStatus.REFUTED, f"the chain still works with {link_id!r} patched: {run.anywhere.reason}")
+                # 4. One link fixed, every witness active
+                for number, (link_id, spec, patch) in enumerate(chain.patched_links()):
+                    link = links[link_id]
+                    blobs.setdefault("patches", {})[link_id] = kernel.blobs.put(patch)
+                    try:
+                        fixed, info = engine.build(root / f"patched{number}", (spec.spec_id, patch))
+                    except (PatchError, KernelError) as exc:
+                        link["patch"] = {"applied": False, "error": str(exc)}
+                        return _emit(VerdictStatus.REFUTED, f"patch of {link_id!r} rejected: {exc}")
+                    link["patch"] = {"applied": True, **info}
+                    if not info["pinnedTestsPassed"]:
+                        return _emit(VerdictStatus.REFUTED, f"patch of {link_id!r} broke pinned tests: {info['pinnedTestsReason']}")
+                    for index in range(clean_runs):
+                        run = engine.play(fixed)
+                        link["patch"].update(terminalViolatedAfterPatch=run.anywhere.violated, runs=index + 1)
+                        if run.anywhere.violated:
+                            blobs["ablations"] += _retain(run, patched=link_id)
+                            return _emit(VerdictStatus.REFUTED, f"the chain still works with {link_id!r} patched: {run.anywhere.reason}")
         except _Inconclusive as exc:
             return _emit(VerdictStatus.NOT_VERIFIED, f"inconclusive: {exc}")
         except SandboxUnavailableError as exc:
@@ -470,7 +534,10 @@ def verify_chain(
             link["evidence"] = "patch"
         elif link.get("service"):
             link["evidence"] = "environment"
-        elif shown in crossing or link["index"] == len(chain.steps) - 1:
+        elif link["index"] == len(chain.steps) - 1:
+            # With shared state the last step may only trigger what an earlier one planted: a patch has to tell.
+            link["evidence"] = "oracle" if chain.topology == "isolated" else "final-effect"
+        elif shown in crossing:
             link["evidence"] = "oracle"
         else:
             link["evidence"] = "capability" if shown else "necessary-only"

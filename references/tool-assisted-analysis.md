@@ -50,13 +50,8 @@ reviewed argv build recipe. Go results preserve the selected approximation
 algorithm. None of these artifacts creates a queue lead without an executable
 runtime discriminator. Read [language-specific analysis](language-analysis.md).
 
-For Next, React, and Node production builds,
-`framework_analysis_pipeline.py` turns route and runtime relationships into
-**experiment tasks**, not security leads. Each task already specifies the
-production entry point, controls, observations, and discriminator needed to
-create a later differential. It cannot populate the findings registry or claim
-dominance from an authentication call name. Read
-[framework-analysis.md](framework-analysis.md) when analyzing those targets.
+For Next, React, and Node production builds, read
+[framework-analysis.md](framework-analysis.md).
 
 ## Freeze one component first
 
@@ -76,32 +71,18 @@ re-execute one of those frozen artifacts.
 
 ## Record an executable differential
 
-A differential spec contains exactly two consumers, hashed target artifacts,
-the same hashed inputs, and an output normalizer. Commands are argv arrays and
-must contain `{input}`. Run:
+Register both consumers as `git-build` targets that read stdin or a file, then:
 
 ```bash
-python3 scripts/differential_witness.py \
-  --spec CAMPAIGN/tools/differentials/PAIR.json \
-  --output CAMPAIGN/tools/differentials/PAIR-witness.json
+scripts/krineon --compact --campaign "$C" differential --spec-id gateway --spec-id backend --seed-file sample.bin
 ```
 
-The runner starts a fresh process for each consumer/input pair. It refuses to
-produce a witness unless at least one input gives equal normalized observations.
-A disagreement records both return codes, stdout/stderr hashes, normalized
-observations, the exact input hash, and a stable witness ID.
+Each input runs in a fresh process per target. The search keeps inputs that produce a new
+combination of outcomes and shrinks every input on which the targets disagree. Use
+`--compare status` when the outputs differ by design.
 
-Pass one or more executable specs to the lead pipeline:
-
-```bash
-python3 scripts/static_analysis_pipeline.py run CAMPAIGN \
-  --source PINNED_CHECKOUT --tool differential \
-  --differential-spec CAMPAIGN/tools/differentials/PAIR.json --ingest
-```
-
-Only recorded disagreements become validation tasks. A task must still explain
-the source invariant, every condition from ingress to the disagreement,
-attacker control, and the next independently meaningful chain link.
+A disagreement is a lead. Explain the rule that is broken, how an attacker reaches it,
+and that both components are used together in one deployment.
 
 ## Z3
 
@@ -112,20 +93,9 @@ sets `implementationMatched: false`. Generic models may be retained with
 `--allow-unbound-z3`, but they do not enter the target lead queue. Feed solver
 outputs to both real consumers to obtain a differential witness.
 
-## Evidence-rate ablation
+## Measure tools
 
-Measure tools instead of defending them by description:
-
-```bash
-python3 scripts/search_score.py snapshot CAMPAIGN \
-  --profile parser --benchmark frozen-oracles --output before.json
-# enable or disable one subsystem, then repeat the same budget
-python3 scripts/search_score.py snapshot CAMPAIGN \
-  --profile parser --benchmark frozen-oracles --output after.json
-python3 scripts/search_score.py compare CAMPAIGN \
-  --subsystem candidate-tool --before before.json --after after.json --enforce
-```
-
-The retained vector is new edges per hour, unique normalized stack clusters,
-and hours to first rediscovery. If none improves, the decision is `delete`.
-Do not retain a subsystem because its output looks sophisticated.
+Do not defend a tool by its description. Run the same budget with and without it, several
+times, and compare distinct verified results, distinct crashes and new coverage. If nothing
+improves, stop using it for this target. `scripts/krineon benchmark` checks the built-in
+engines ([rediscovery-benchmark.md](rediscovery-benchmark.md)).

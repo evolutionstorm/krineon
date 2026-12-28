@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import http.server
-import io
 import json
 import os
-import re
 import sys
 import tempfile
 import threading
@@ -181,8 +178,8 @@ class ChainVerificationTests(ChainCase):
     def test_a_leaked_token_and_an_admin_command_form_a_chain(self) -> None:
         self.server("web")
         receipt = self.verify("web-server-rce", self.token_theft(postcondition="acquired-value"))
-        chain = self.assertVerdict(receipt, "confirmed", "2 necessary links, 1 shown")
-        self.assertEqual([s["evidence"] for s in chain["steps"]], ["capability", "oracle"])
+        chain = self.assertVerdict(receipt, "confirmed", "2 necessary links, 0 shown")
+        self.assertEqual([s["evidence"] for s in chain["steps"]], ["capability", "final-effect"])
         self.assertEqual(chain["steps"][0]["ablation"]["missingCaptures"], ["token"])
         self.assertFalse(chain["steps"][0]["ablation"]["terminalViolated"])
         self.assertEqual(chain["warnings"], [])
@@ -252,7 +249,9 @@ class ChainVerificationTests(ChainCase):
             step("load", "load", "load"),
         ]
         chain = self.assertVerdict(self.verify("native-command-exec", steps), "confirmed")
-        self.assertEqual([s["evidence"] for s in chain["steps"]], ["capability", "oracle"])
+        # The loader only triggers the stored plugin, so without a patch it is no proven defect.
+        self.assertEqual([s["evidence"] for s in chain["steps"]], ["capability", "final-effect"])
+        self.assertEqual(chain["defectLinks"], 0)
         self.assertVerdict(self.verify("native-command-exec", steps[::-1]), "refuted")
         steps[0].pop("postcondition")
         self.assertVerdict(self.verify("native-command-exec", steps, topology="isolated"), "refuted", "did not trigger")
@@ -265,7 +264,7 @@ class ChainVerificationTests(ChainCase):
             step("read", "read", "{krineonProtectedFile}", captures=secret, postcondition="secret-disclosure"),
             step("unlock", "unlock", "{read.secret}|{krineonNonce}"),
         ]
-        chain = self.assertVerdict(self.verify("native-path-escape", steps), "confirmed", "2 necessary links, 2 shown")
+        chain = self.assertVerdict(self.verify("native-path-escape", steps), "confirmed", "2 necessary links, 1 shown")
         self.assertEqual(chain["steps"][0]["evidence"], "oracle")
 
     def test_echoing_the_run_nonce_is_not_a_disclosure(self) -> None:
@@ -291,7 +290,7 @@ class ChainVerificationTests(ChainCase):
     def test_a_patch_must_break_the_chain_and_pass_its_tests(self) -> None:
         self.server("web")
         fix = one_line_patch(LEAK_LINE, "body = '{}'")
-        chain = self.assertVerdict(self.verify("web-server-rce", self.token_theft(patch=fix)), "confirmed", "2 shown")
+        chain = self.assertVerdict(self.verify("web-server-rce", self.token_theft(patch=fix)), "confirmed", "1 shown")
         self.assertEqual(chain["steps"][0]["evidence"], "patch")
         self.assertEqual(chain["steps"][0]["patch"]["touchedFiles"], ["app.py"])
 

@@ -3,18 +3,18 @@
   "contextPacks": {
     "core": [
       "references/safety.md",
-      "references/evidence-gates.md"
+      "references/false-positive-control.md"
     ],
     "source-semantic": [
       "references/semantic-ir.md",
       "references/semantic-experiments.md",
-      "references/chain-reasoning.md"
+      "references/chains.md"
     ],
     "static-tools": [
       "references/tool-assisted-analysis.md"
     ],
     "native-runtime": [
-      "references/reality-evidence.md",
+      "references/profile-native.md",
       "references/fuzzing.md"
     ],
     "chrome-v8": [

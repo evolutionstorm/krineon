@@ -1,7 +1,8 @@
 """Variant analysis: look for places where a known root cause could recur (`krineon variants`).
 
-  - ``scan_patterns``: 15 root-cause patterns. A signal is reported only when its control
-    is missing from the same function, so each lead names the check that was not found.
+  - ``scan_patterns``: 15 root-cause patterns. A signal whose control is missing from the same
+    function comes first. A signal next to such a control is kept with a low priority, because the
+    word may belong to a wrong or unrelated check.
   - ``compare_paths``: walks every call path into a sensitive function and reports the
     paths that skip a check the other paths make.
   - ``find_variants``: takes one known location and lists the functions most like it.
@@ -25,7 +26,8 @@ from typing import Any, Iterable
 
 from krineon.discovery.blindspots import TEST_PATH_RE
 from krineon.discovery.cleanroom import list_cleanroom_files
-from krineon.discovery.semantic import _GUARD_RE, _TEST_RE, _Function, _record_lead, source_functions
+from krineon.discovery.semantic import _GUARD_RE, _TEST_RE, _record_lead
+from krineon.discovery.source_graph import CallGraph, Function, source_functions
 from krineon.store import CampaignStore
 from krineon.store.dag import get_node, list_nodes
 
@@ -44,8 +46,12 @@ _INPUT_RE = re.compile(
     r"\b(?:req|request|ctx)\.(?:params|query|body|url|args|form|json|values|files|GET|POST|data|headers|param|Param|Query|FormValue|"
     r"PathValue|URL|nextUrl|formData|getParameter)\b|\bc\.(?:Param|Query|PostForm|BodyParser|req)\b|"
     r"\bevent\.(?:body|queryStringParameters|pathParameters)\b|\b(?:searchParams|formData)\.get\(|"
-    r"@(?:RequestParam|PathVariable|RequestBody|QueryParam)|\$_(?:GET|POST|REQUEST|COOKIE)|\bparams\[:"
+    r"@(?:RequestParam|PathVariable|RequestBody|QueryParam|MessageMapping|KafkaListener)|\$_(?:GET|POST|REQUEST|COOKIE)|\bparams\[:|"
+    # GraphQL resolvers, server actions, sockets, gRPC, queues and command lines
+    r"\((?:_\w*|parent|root|obj|source),\s*(?:args\b|\{)|\b(?:formData|form_data)\b|\.on\(\s*['\"](?:message|data)['\"]|\bon_?message\b|"
+    r"\bcall\.request\b|\bmessage\.(?:value|data|body)\b|\bevent\[?['\".]+Records\b|\b(?:sys|process)\.argv\b|\bos\.Args\b"
 )
+_SERVER_ACTIONS_RE = re.compile(r"\A(?:\s|//[^\n]*\n|/\*.*?\*/)*['\"]use server['\"]", re.DOTALL)  # every export is an entry point
 
 
 @dataclass(frozen=True)
@@ -87,7 +93,7 @@ class _Signal:
     files: frozenset[str]
     match: re.Pattern[str]
     question: str
-    control: re.Pattern[str] | None = None  # present in the same function: no lead
+    control: re.Pattern[str] | None = None  # present in the same function: a low priority
     needs_input: bool = False
     whole_file: bool = False  # look for the control in the file, not only in the function
     context: re.Pattern[str] | None = None  # the file must mention this
@@ -103,7 +109,10 @@ _OWNER = (
     r"owner|tenant|org(?:anization)?_?id|current_?user|user\.id|user_?id|session|auth|permission|policy|\bcan[A-Z_]\w*\(|"
     r"\brole|member|forbidden|\b403\b"
 )
-_REQ = r"(?:req|request|ctx|c|event)\.(?:params|query|body|args|json|GET|POST|param\b|Param|Query|PathValue|FormValue)|\bparams(?:\.|\[)"
+_REQ = (
+    r"(?:req|request|ctx|c|event)\.(?:params|query|body|args|json|GET|POST|param\b|Param|Query|PathValue|FormValue)|\bparams(?:\.|\[)|"
+    r"\b(?:args|input|formData|call\.request|message|msg|data)\.\w"
+)
 _FETCH = (
     r"\b(?:fetch|got|axios|needle|urlopen|httpx\.\w+|aiohttp\.\w+|axios\.\w+|http\.(?:Get|Post|NewRequest)|https?\.(?:get|request)|"
     r"requests\.(?:get|post|put|request|head)|curl_init|RestTemplate|HttpClient)\("
@@ -398,10 +407,10 @@ SIGNALS: tuple[_Signal, ...] = (
 class _File:
     rel: str
     lines: list[str]
-    functions: list[_Function]
-    hits: list[tuple[int, int, str, bool]] = field(default_factory=list)  # (signal index, line, function, reads input)
+    functions: list[Function]
+    hits: list[tuple[int, int, str, bool, str]] = field(default_factory=list)  # (signal index, line, function, reads input, control seen)
 
-    def enclosing(self, line: int) -> _Function | None:
+    def enclosing(self, line: int) -> Function | None:
         inside = [fn for fn in self.functions if fn.line <= line <= fn.end]
         return min(inside, key=lambda fn: fn.end - fn.line, default=None)
 
@@ -424,6 +433,7 @@ def _docstring_lines(text: str) -> set[int]:
 def _match_signals(file: _File) -> None:
     suffix, text = Path(file.rel).suffix.lower(), "\n".join(file.lines)
     in_ci = file.rel.startswith(".github/")
+    all_input = suffix in _JS and bool(_SERVER_ACTIONS_RE.match(text))
     prose: set[int] | None = None
     for index, signal in enumerate(SIGNALS):
         if suffix not in signal.files or (in_ci and signal.pattern != "P12"):
@@ -437,13 +447,12 @@ def _match_signals(file: _File) -> None:
             if number in prose or len(line) > 1000 or _COMMENT_RE.match(line) or not signal.match.search(line):
                 continue
             name, scope = file.scope(number)
-            reads_input = bool(_INPUT_RE.search(scope))
+            reads_input = all_input or bool(_INPUT_RE.search(scope))
             if (name and name in seen) or (signal.needs_input and not reads_input):
                 continue
-            if signal.control and signal.control.search(text if signal.whole_file else scope):
-                continue
+            control = signal.control.search(text if signal.whole_file else scope) if signal.control else None
             seen.add(name)
-            file.hits.append((index, number, name, reads_input))
+            file.hits.append((index, number, name, reads_input, control[0][:40] if control else ""))
 
 
 def _analyze(path: Path, rel: str) -> _File | str:
@@ -524,25 +533,31 @@ def _lead(store: CampaignStore, rule: str, pattern: str, item: dict[str, Any], k
 
 def scan_patterns(
     store: CampaignStore, files: list[_File], *, patterns: Iterable[str] = (), max_per_pattern: int = 15
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return the leads and one summary row per pattern, so patterns without a hit stay visible."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the leads, the matches next to a control, and one summary row per pattern, also without a hit."""
     wanted = list(patterns) or list(PATTERNS)
     for name in wanted:
         if name not in PATTERNS:
             raise ValueError(f"unknown pattern {name!r}; expected one of {', '.join(PATTERNS)}")
     hits: dict[str, list[tuple[bool, _Signal, _File, int, str]]] = defaultdict(list)
+    controlled: dict[str, list[tuple[bool, _File, int, str, _Signal, str]]] = defaultdict(list)
     for file in files:
-        for index, number, function, reads_input in file.hits:
-            hits[SIGNALS[index].pattern].append((reads_input, SIGNALS[index], file, number, function))
+        for index, number, function, reads_input, control in file.hits:
+            signal = SIGNALS[index]
+            if control:
+                controlled[signal.pattern].append((not reads_input, file, number, function, signal, control))
+            else:
+                hits[signal.pattern].append((reads_input, signal, file, number, function))
 
     leads: list[dict[str, Any]] = []
+    guarded: list[dict[str, Any]] = []
     summary: list[dict[str, Any]] = []
     for name in wanted:
         info, rules = PATTERNS[name], [s for s in SIGNALS if s.pattern == name]
         suffixes = frozenset().union(*(s.files for s in rules))
         relevant = [f for f in files if Path(f.rel).suffix.lower() in suffixes]
         found = hits[name]
-        applies = bool(found) or (bool(relevant) and (not info.applies or any(re.search(info.applies, "\n".join(f.lines)) for f in files)))
+        applies = bool(found or controlled[name]) or (bool(relevant) and (not info.applies or any(re.search(info.applies, "\n".join(f.lines)) for f in files)))
         # Take the best hit of every rule before the second of any, so one noisy rule cannot fill the budget.
         ranked: list[tuple[int, bool, str, int, tuple[Any, ...]]] = []
         for rule in rules:
@@ -560,6 +575,19 @@ def scan_patterns(
                 "priority": 70 if reads_input else 50,
             }
             leads.append(_lead(store, signal.rule, name, item, f"{file.rel}:{function}:{item['snippet']}"))
+        doubtful = sorted(controlled[name], key=lambda h: (h[0], h[1].rel, h[2]))
+        for unread, file, number, function, signal, control in doubtful[: max(1, max_per_pattern // 3)]:
+            item = {
+                "filePath": file.rel,
+                "startLine": number,
+                "function": function,
+                "snippet": file.lines[number - 1].strip()[:200],
+                "summary": f"{signal.question} The code mentions {control!r}: does it really cover this case?",
+                "readsCallerInput": not unread,
+                "controlSeen": control,
+                "priority": 20 if unread else 30,
+            }
+            guarded.append(_lead(store, signal.rule, name, item, f"{file.rel}:{function}:{item['snippet']}"))
         summary.append(
             {
                 "pattern": name,
@@ -568,10 +596,11 @@ def scan_patterns(
                 "filesChecked": len(relevant),
                 "signals": len(found),
                 "leadsDropped": max(0, len(found) - max_per_pattern),
+                "withControl": len(doubtful),
                 "bugClasses": list(info.classes),
             }
         )
-    return leads, summary
+    return leads, guarded, summary
 
 
 # ---------------------------------------------------------------------------
@@ -616,19 +645,19 @@ _UTILITY_PATHS = 40  # reached from this many places: a helper, not a protected 
 _MAX_DEPTH = 5
 
 
-def _call_paths(
-    sink: str, callers: dict[str, list[tuple[_Function, frozenset[str], int]]], defined: Counter[str]
-) -> tuple[list[dict[str, Any]], bool]:
+Caller = tuple[Function, frozenset[str], int]  # caller, checks it always makes first, line of the call
+
+
+def _call_paths(start: list[Caller], sink: str, callers: dict[int, list[Caller]]) -> tuple[list[dict[str, Any]], bool]:
     """Every chain from a function nobody calls down to ``sink``, with the checks made on the way."""
     paths: list[dict[str, Any]] = []
-    stack = [(fn, checks, line, (sink,)) for fn, checks, line in callers.get(sink, [])]
+    stack = [(fn, checks, line, (sink,), frozenset({id(fn)})) for fn, checks, line in start]
     while stack and len(paths) < _MAX_PATHS:
-        fn, checks, line, below = stack.pop()
+        fn, checks, line, below, seen = stack.pop()
         chain = (fn.name, *below)
-        # A name defined more than once cannot be followed: its callers may mean another function.
-        above = callers.get(fn.name, []) if defined[fn.name] == 1 and fn.name not in below else []
+        above = [item for item in callers.get(id(fn), []) if id(item[0]) not in seen]
         if above and len(chain) <= _MAX_DEPTH:
-            stack += [(up, checks | more, at, chain) for up, more, at in above if up.name not in chain]
+            stack += [(up, checks | more, at, chain, seen | {id(up)}) for up, more, at in above]
         else:
             paths.append({"entry": fn.name, "filePath": fn.file, "line": line, "chain": list(chain), "checks": sorted(checks)})
     return paths, bool(stack)
@@ -636,48 +665,45 @@ def _call_paths(
 
 def compare_paths(store: CampaignStore, files: list[_File], *, sink: str = "", max_leads: int = 25) -> dict[str, Any]:
     """Report call paths into a sensitive function that skip a check its other paths make."""
-    functions = [fn for file in files for fn in file.functions]
-    defined = Counter(fn.name for fn in functions)
-    by_name = {fn.name: fn for fn in functions}
+    graph = CallGraph((file.rel, "\n".join(file.lines), file.functions) for file in files)
     file_checks: dict[str, set[str]] = {}
     for file in files:  # router.use(requireAuth) covers the whole file
         used = re.findall(r"\.use\(([^)\n]*)", "\n".join(file.lines))
         file_checks[file.rel] = {name for args in used for name in re.findall(r"[A-Za-z_$][\w$]*", args) if _is_check(name)}
-    callers: dict[str, list[tuple[_Function, frozenset[str], int]]] = defaultdict(list)
-    for fn in functions:
-        before = {name for name in fn.markers if _is_check(name)} | file_checks[fn.file]
-        seen: set[str] = set()
-        for callee, line, _ in fn.calls:
-            if callee not in seen and callee != fn.name:
-                callers[callee].append((fn, frozenset(before), line))
-                seen.add(callee)
-            if _is_check(callee):
-                before.add(callee)
+    callers: dict[int, list[Caller]] = defaultdict(list)
+    named: dict[str, list[Caller]] = defaultdict(list)
+    for fn in graph.functions:
+        always = {name for name in fn.markers if _is_check(name)} | file_checks[fn.file]
+        for callee, (before, line) in fn.least_guarded(_is_check).items():
+            target, item = graph.callees[id(fn)][callee], (fn, before | always, line)
+            if target is not fn:
+                named[callee].append(item)
+                if target is not None:
+                    callers[id(target)].append(item)
 
-    def checked_below(name: str, depth: int = 3) -> bool:
+    def checked_below(fn: Function, depth: int = 3) -> bool:
         """The operation, or one it delegates to, makes the check itself."""
-        callees = {callee for callee, _, _ in by_name[name].calls}
-        return any(_is_check(callee) for callee in callees) or (
-            depth > 0 and any(checked_below(c, depth - 1) for c in callees if c != name and defined[c] == 1 and _SENSITIVE_RE.match(c))
+        below = graph.callees[id(fn)]
+        return any(_is_check(name) for name in below) or (
+            depth > 0
+            and any(checked_below(c, depth - 1) for name, c in below.items() if c is not None and c is not fn and _SENSITIVE_RE.match(name))
         )
 
     if sink:
-        if sink not in callers:
+        if sink not in named:
             raise ValueError(f"no function in this source calls {sink!r}")
-        sinks = [sink]
+        sinks = [(sink, named[sink])]
     else:
         sinks = [
-            name
-            for name in sorted(callers)
-            if defined[name] == 1
-            and _SENSITIVE_RE.match(name)
-            and not _is_check(name)
-            and not checked_below(name)
+            (fn.name, callers[id(fn)])
+            for fn in sorted(graph.functions, key=lambda fn: (fn.name, fn.file, fn.line))
+            if id(fn) in callers and _SENSITIVE_RE.match(fn.name) and not _is_check(fn.name) and not checked_below(fn)
         ]
     leads: list[dict[str, Any]] = []
-    report: dict[str, Any] = {"sinksCompared": 0}
-    for name in sinks:
-        paths, truncated = _call_paths(name, callers, defined)
+    unresolved = sorted((name for name in graph.ambiguous if _SENSITIVE_RE.match(name)), key=lambda name: -graph.ambiguous[name])
+    report: dict[str, Any] = {"sinksCompared": 0, "namesNotFollowed": unresolved[:20]}  # several definitions fit the call
+    for name, start in sinks:
+        paths, truncated = _call_paths(start, name, callers)
         if sink:
             report["paths"], report["pathsTruncated"] = paths, truncated
         if len(paths) < 2 or (not sink and len(paths) > _UTILITY_PATHS):
@@ -748,7 +774,7 @@ def find_variants(store: CampaignStore, files: list[_File], like: str, *, max_le
     wanted = {name for name, _, _ in seed.calls}
     on_line = {name for name, at, _ in seed.calls if at == line}
     total = sum(weight[name] for name in wanted) or 1.0
-    ranked: list[tuple[float, _Function, set[str]]] = []
+    ranked: list[tuple[float, Function, set[str]]] = []
     for fn in functions:
         shared = wanted & {name for name, _, _ in fn.calls}
         score = sum(weight[name] for name in shared) / total
@@ -804,8 +830,8 @@ def run_variants(
     if sink:
         return {**base, **compare_paths(store, files, sink=sink, max_leads=max_leads)}
     chosen = list(patterns)
-    leads, summary = scan_patterns(store, files, patterns=chosen, max_per_pattern=max_per_pattern)
-    result = {**base, "patterns": summary, "leads": leads}
+    leads, guarded, summary = scan_patterns(store, files, patterns=chosen, max_per_pattern=max_per_pattern)
+    result = {**base, "patterns": summary, "leads": leads, "guardedLeads": guarded}
     if not chosen or "P1" in chosen:
         result["pathComparison"] = compare_paths(store, files, max_leads=max_leads)
     return result

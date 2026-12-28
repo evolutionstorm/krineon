@@ -619,6 +619,23 @@ def _eval_web_xss(telemetry: RawTelemetry) -> OracleEvaluation:
     return OracleEvaluation(True, "web-xss", {"source": "headless-browser", **obs})
 
 
+def _eval_web_limit_bypass(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = _check(telemetry, "limitCheck")
+    if obs is None:
+        return OracleEvaluation(False, "web-limit-bypass requires limitCheck observations")
+    first, last = obs["sequential"]
+    race = obs["race"]
+    if not first["effect"] or not first["accepted"]:
+        return OracleEvaluation(False, "the request had no effect in sequence: its state is not fresh or the state step is wrong")
+    if not (first["limitReached"] and last["limitReached"]):
+        return OracleEvaluation(False, f"no limit: {obs['requests']} requests in sequence did not use it up")
+    if first["effect"] != last["effect"]:
+        return OracleEvaluation(False, f"the sequential effect is not stable: {first['effect']} and {last['effect']}")
+    if race["effect"] * first["effect"] < 0 or abs(race["effect"]) <= abs(first["effect"]):
+        return OracleEvaluation(False, f"the limit held in {obs['races']} races: effect {race['effect']}, allowed {first['effect']}")
+    return OracleEvaluation(True, "web-limit-bypass", {"source": "http-server-state", **obs})
+
+
 _DISPATCH = {
     OracleId.ASAN_FAULT: _eval_asan_fault,
     OracleId.UBSAN_FAULT: _eval_ubsan_fault,
@@ -637,6 +654,7 @@ _DISPATCH = {
     OracleId.WEB_REQUEST_SMUGGLING: _eval_web_request_smuggling,
     OracleId.WEB_SQL_INJECTION: _eval_web_sql_injection,
     OracleId.WEB_XSS: _eval_web_xss,
+    OracleId.WEB_LIMIT_BYPASS: _eval_web_limit_bypass,
 }
 
 

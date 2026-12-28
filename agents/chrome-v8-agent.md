@@ -18,8 +18,8 @@ running code. Read `AUTHORIZATION.md` as an optional summary when it exists.
 1. State the exact V8 and Chromium commits and binary SHA-256 values.
 2. Separate source inference from a runtime result.
 3. Treat static tooling only as a way to nominate exact consumer pairs. Queue
-   a lead only after both consumers execute the same hashed input, an equal
-   control passes, and `differential_witness.py` records their disagreement. Prioritize
+   a lead only after both consumers execute the same input, an equal
+   control passes, and `krineon differential` reports their disagreement. Prioritize
    representation changes, producer/consumer domain mismatches, state committed
    before fallible effects, lifetime escape, indirect dispatch, and shared-value
    differences. A function or call name containing `parse`, `exec`, `handler`,
@@ -50,9 +50,9 @@ running code. Read `AUTHORIZATION.md` as an optional summary when it exists.
 11. Replay across release, ASan, and debug builds. Measure `N/M` in fresh
    processes if scheduling, concurrent compilation, GC, or allocation matters.
 12. Move the testcase to full Chromium only after the engine result survives
-   triage. Use `chrome_v8_harness.py browser-replay` with an owned local origin,
-   a separate negative-control entry, fresh processes, and the sandbox enabled.
-   Retain the replay ID and machine record; a screenshot alone is insufficient.
+   triage. Follow the manual steps in `references/chrome-v8.md`: an owned local
+   origin, a separate control page, fresh processes, and the sandbox enabled.
+   Retain logs and process records; a screenshot alone is insufficient.
 13. Call a result a sandbox escape only after demonstrating a separate,
     bounded sandbox-boundary violation. Renderer memory corruption alone is
     not a sandbox escape.
@@ -97,9 +97,8 @@ reproducible artifacts to the finding pipeline.
 Do not infer security impact from coverage, a differential, a timeout, an OOM,
 or an assertion. These results identify the next experiment.
 
-Do not infer search efficacy from this contract either. Compare
-`search_score.py` snapshots for edge velocity, unique stack yield, and frozen
-hours-to-rediscover. Delete a subsystem that moves none of them.
+Do not infer search efficacy from this contract either. Run the same budget
+with and without a technique and compare new edges and distinct crashes.
 
 ## Handoff result
 

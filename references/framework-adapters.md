@@ -1,101 +1,39 @@
-# Framework target adapters
+# Testing a web framework as it is deployed
 
-Use `scripts/framework_adapter.py` when a web lead must be tested against the
-artifact users actually deploy. The adapter does not accept development
-commands. It requires a lockfile, `NODE_ENV=production`, a production launch
-command, an HTTP exercise, compiler/version probes, deployment-artifact globs,
-and concrete file evidence for every claimed surface.
-
-```bash
-python3 scripts/framework_adapter.py CAMPAIGN adapter.json \
-  CAMPAIGN/evidence/framework/next-node
-```
-
-The output pins the project revision, package manifest, lockfile, runtime
-binary and version, compiler executables and outputs, sanitized environment,
-build logs, generated bundles, surface evidence, launched command, deployed
-files, and protocol-run manifest. Keep the output inside the campaign so it is
-available to coordinator replay.
-
-After the build, run
-[`framework_analysis_pipeline.py`](framework-analysis.md) against the same
-project and pass this adapter record as `adapterRecord`. The analyzer connects
-route and reference manifests, source directives, dynamic modules, caches,
-runtime branches, and source maps to concrete production experiments. It emits
-runtime hypotheses only; the adapter and protocol harness provide the later
-reachability evidence.
-
-## Surface catalogs
-
-Next.js surfaces:
-
-- `app-router`, `pages-router`, `middleware`, `server-actions`, `rsc`
-- `route-handlers`, `rewrites`, `image-optimization`
-- `node-runtime`, `edge-runtime`, `standalone`
-
-React surfaces:
-
-- `react-dom`, `hydration`, `server-rendering`, `rsc`
-- `browser-bundle`, `source-maps`, `client-server-boundary`
-
-Node surfaces:
-
-- `raw-http`, `express`, `fastify`, `koa`, `cli-parser`
-- `native-addon`, `worker-threads`
-
-Use one case for each materially different runtime/build combination. A Node
-version matrix is a list of cases with different `runtime` executables. A
-Next.js Node/Edge matrix is a list of cases whose launch commands exercise the
-corresponding generated artifact. Do not label a surface merely because its
-source exists. `surfaceEvidence` must resolve to files used by the build or
-deployment, and the protocol exercise must reach the relevant behavior.
-
-## Schema
+A bug in a development server does not count, so test the production build. Register it as a lab target that the Kernel
+builds and starts itself:
 
 ```json
 {
-  "schemaVersion": 1,
-  "framework": "nextjs",
-  "projectRoot": "/owned/checkout",
-  "lockfile": "package-lock.json",
-  "surfaces": ["app-router", "middleware", "rsc", "node-runtime"],
-  "surfaceEvidence": {
-    "app-router": ["app/**/*"],
-    "middleware": ["middleware.*", "proxy.*"],
-    "rsc": ["app/**/*"],
-    "node-runtime": ["package.json"]
-  },
-  "environment": {"NODE_ENV": "production"},
-  "installCommand": ["npm", "ci"],
-  "buildCommand": ["npm", "run", "build"],
-  "generatedArtifacts": [".next/BUILD_ID", ".next/server/**/*"],
-  "deploymentArtifacts": [".next/BUILD_ID", ".next/server/**/*"],
-  "compilerProbes": [
-    {"name": "node", "command": ["{runtime}", "--version"]},
-    {"name": "next", "command": ["{runtime}", "node_modules/next/dist/bin/next", "--version"]}
-  ],
-  "launch": {
-    "command": ["{runtime}", "node_modules/next/dist/bin/next", "start", "-p", "{port}"],
-    "readyPath": "/",
-    "readyTimeout": 30
-  },
-  "exerciseSpec": "production-sequence.json",
-  "cases": [
-    {"name": "node-22", "runtime": "/opt/node-22/bin/node"},
-    {"name": "node-24", "runtime": "/opt/node-24/bin/node"}
-  ]
+  "specId": "shop-node22",
+  "kind": "git-build",
+  "sourceUri": "/owned/shop",
+  "revision": "<40-char-commit-sha>",
+  "buildCommand": ["sh", "-c", "cp -r {src}/. {out}/app && cd {out}/app && npm ci && npm run build && printf '#!/bin/sh\\ncd \"$(dirname \"$0\")/app\" && exec node node_modules/next/dist/bin/next start -p \"$1\"\\n' > {out}/target && chmod +x {out}/target"],
+  "ingress": {"kind": "http-server", "argv": ["{port}"]},
+  "metadata": {"http": {"readyPath": "/", "startupSeconds": 60}}
 }
 ```
 
-Commands are argv arrays and are never passed through a shell. `{runtime}`,
-`{project}`, and `{port}` are substituted by the adapter. `passEnvironment`
-must explicitly name inherited variables beyond the minimal build environment;
-their values are hashed in the manifest. Secrets are not written in cleartext.
+`scripts/krineon --compact --campaign "$C" register-target --spec-json shop.json --verify-baseline` builds it once and
+checks that it answers. `hydrate-deps` prepares locked dependencies when the build has no network. An `oci-image`
+target is better when the project ships an image.
 
-For React browser bundles, use the actual production bundler command, retain
-the emitted browser files and source maps in `deploymentArtifacts`, launch the
-production SSR/static host, and exercise hydration and client/server boundary
-cases through the HTTP sequence. For native Node addons, include the compiler
-and linker in `compilerProbes` and the built `.node` file in deployment
-artifacts.
+## Rules
 
+- Use the lockfile, a production build and the documented start command. `next dev`, `vite dev` and similar are refused.
+- One target per combination that behaves differently: Node version, Node or Edge runtime, standalone output, with or
+  without the proxy that is normally in front.
+- Name a feature as tested only when a request reached it. A file in the source tree is not proof.
+
+## Surfaces to list in the ledger
+
+| Framework | Entry points |
+|---|---|
+| Next.js | app and pages routes, route handlers, middleware, Server Functions, RSC, rewrites, image optimization |
+| React | server rendering, hydration, the Flight decoder, the client and server boundary |
+| Node | raw `http`, Express, Fastify, Koa, native addons, worker threads |
+
+`coverage seed` finds the file-based routes. Add the others with `coverage add`.
+How to read a build is in [framework-analysis.md](framework-analysis.md), and how to send requests in
+[http-protocol-harness.md](http-protocol-harness.md).

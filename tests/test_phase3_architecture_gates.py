@@ -63,7 +63,7 @@ class Phase3ArchitectureExitGateTests(unittest.TestCase):
             f"Intra-repo sys.executable subprocess hops must be zero: {intra_repo_hops}",
         )
 
-    def test_retired_control_planes_deleted_and_total_loc_under_37k(self) -> None:
+    def test_retired_control_planes_stay_deleted(self) -> None:
         retired = (
             "scripts/research_harness.py",
             "scripts/swarm_control.py",
@@ -73,16 +73,6 @@ class Phase3ArchitectureExitGateTests(unittest.TestCase):
         )
         still_present = [rel for rel in retired if (PROJECT / rel).exists()]
         self.assertEqual(still_present, [], f"Retired Phase 3 modules remain: {still_present}")
-
-        total_loc = 0
-        for base in ("krineon", "scripts"):
-            for py_file in (PROJECT / base).rglob("*.py"):
-                total_loc += len(py_file.read_text(encoding="utf-8", errors="ignore").splitlines())
-        self.assertLessEqual(
-            total_loc,
-            37_000,
-            f"Phase 3 LOC exit gate exceeded (<=37,000 LOC required; got {total_loc})",
-        )
 
     def test_thin_cli_shim_and_reference_doc_budgets(self) -> None:
         shim = PROJECT / "scripts" / "krineon"

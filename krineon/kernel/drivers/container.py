@@ -1,7 +1,8 @@
 """Offline ContainerDriver (Docker / nsjail) for hermetic native verification.
 
 Enforces:
-  - Offline networking (``--network=none`` / nsjail network namespace)
+  - Offline networking (``--network=none`` / nsjail network namespace); containers of one chain that must
+    reach each other share a bridge without a route to the host or anywhere else
   - Read-only rootfs + ephemeral tmpfs per run (zero cross-run state carryover)
   - Dropped capabilities (``--cap-drop=ALL``, ``no-new-privileges``) and strict
     PIDs / memory / CPU / timeout limits
@@ -151,6 +152,7 @@ class ContainerDriver(Driver):
         canary_dir: Path | None = None,
         peer_dir: Path | None = None,
         ingress_argv: list[str] | None = None,
+        name: str = "",
     ) -> list[str]:
         spec = request.target_spec
         image = spec.revision if spec.kind == TargetKind.OCI_IMAGE else (
@@ -166,7 +168,9 @@ class ContainerDriver(Driver):
             "run",
             "--rm",
             "--interactive",
-            "--network=none",
+            "--name",
+            name or f"krineon-{secrets.token_hex(8)}",
+            f"--network={(request.session.network if request.session else '') or 'none'}",
             "--read-only",
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,size=64m",
@@ -353,22 +357,26 @@ class ContainerDriver(Driver):
         cmd.extend(target_argv)
         return cmd
 
+    def docker_limits(self) -> ContainerLimits:
+        docker = self._which("docker")
+        if not docker:
+            raise SandboxUnavailableError("docker is required for isolated http-server targets")
+        return ContainerLimits(docker, self.default_image, self.memory_limit, self.pids_limit, self.cpus_limit)
+
     def execute(self, request: ExecutionRequest) -> RawTelemetry:
         spec = request.target_spec
         if spec.kind not in {TargetKind.GIT_BUILD, TargetKind.OCI_IMAGE}:
             raise KernelError(f"ContainerDriver does not support target kind {spec.kind.value!r}")
         if spec.ingress.kind == "http-server":
-            docker = self._which("docker")
-            if not docker:
-                raise SandboxUnavailableError("docker is required for isolated http-server targets")
-            return execute_http_server(
-                request,
-                limits=ContainerLimits(docker, self.default_image, self.memory_limit, self.pids_limit, self.cpus_limit),
-            )
+            return execute_http_server(request, limits=self.docker_limits())
         if spec.ingress.kind not in {"stdin", "file", "protocol"}:
             raise KernelError(f"ContainerDriver supports stdin/file/protocol ingress; got {spec.ingress.kind!r}")
 
-        backend_name, backend_bin = self._select_backend(spec.kind)
+        if request.session is not None and request.session.network:
+            backend_name, backend_bin = "docker", self.docker_limits().docker_bin
+        else:
+            backend_name, backend_bin = self._select_backend(spec.kind)
+        name = f"krineon-{secrets.token_hex(8)}"
 
         with tempfile.TemporaryDirectory(prefix="krineon-ctr-") as tmp:
             tmp_root = Path(tmp)
@@ -483,6 +491,7 @@ class ContainerDriver(Driver):
                     canary_dir=canary_dir,
                     peer_dir=peer_dir,
                     ingress_argv=effective_argv,
+                    name=name,
                 )
             else:
                 cmd = self._build_nsjail_command(
@@ -501,6 +510,8 @@ class ContainerDriver(Driver):
                 stdin_bytes=stdin_payload,
                 timeout=request.timeout_seconds,
             )
+            if timed_out and backend_name == "docker":  # killing the client leaves the container running
+                self._runner([backend_bin, "rm", "-f", name], stdin_bytes=None, timeout=30)
             # Detect unreachable Docker daemon cleanly and fail closed
             if (
                 backend_name == "docker"

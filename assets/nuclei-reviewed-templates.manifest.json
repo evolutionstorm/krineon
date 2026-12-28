@@ -14,14 +14,14 @@
       "provenance": "generic-invariant",
       "agentGenerated": false,
       "independentAdmissionReview": {
-        "status": "confirmed",
+        "status": "unverified",
         "reviewer": "krineon-maintainer",
-        "evidence": "tests/test_nuclei_policy.py"
+        "evidence": "none: the test that showed this was removed, review again before use"
       },
       "ownedFixtureExecution": {
-        "status": "confirmed",
+        "status": "unverified",
         "fixture": "owned-loopback-broker-replay",
-        "evidence": "tests/test_nuclei_policy.py"
+        "evidence": "none: the test that showed this was removed, review again before use"
       },
       "approval": {
         "effect": "read-only",

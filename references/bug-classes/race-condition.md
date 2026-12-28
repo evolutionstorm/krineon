@@ -38,8 +38,26 @@ Races do not win every time, so ask for a rate: `verify ... --repetitions 20 --m
 - A file race: `native-path-escape` or `native-integrity-bypass`.
 - A kernel data race: `kcsan-race` ([profile-kernel.md](../profile-kernel.md)).
 
-**No oracle yet:** one user exceeding their own limit, such as redeeming a coupon twice. Keep it with `record-lead`
-and leave the cell open, or waive it with that reason. Do not mark it clean.
+### One user beats their own limit
+
+A coupon redeemed twice, a balance spent twice, one invitation too many: use `limitCheck` with `web-limit-bypass` on a lab
+server. It needs no knowledge of the limit, because it compares one request after another with the same requests together:
+
+```json
+{"limitCheck": {
+  "setupSteps": [{"method": "POST", "path": "/signup", "json": {"user": "{phase}"}}],
+  "step": {"method": "POST", "path": "/redeem", "json": {"code": "GIFT25"}},
+  "stateStep": {"path": "/credit", "capture": {"credit": "\"credit\": (\\d+)"}},
+  "requests": 10
+}}
+```
+
+- `{phase}` is a new name for every round, so each round starts with a new user, cart or coupon. `{attempt}` differs per request.
+- `stateStep` captures exactly one number that shows how often the step took effect.
+- It runs the requests in sequence, then together up to 5 times, then in sequence again. It confirms only if the sequence
+  gives the same number both times and the overlap goes past it.
+
+`explore-flow` writes this witness for you when the flow contains `{phase}` and a later `GET` step captures one number.
 
 ## Clean means
 

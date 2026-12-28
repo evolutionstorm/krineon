@@ -23,9 +23,10 @@ from krineon.kernel.oracles import RawTelemetry
 
 
 class SharedSession:
-    def __init__(self, root: Path, *, nonce_hex: str, boundary_cfg: dict[str, Any]) -> None:
+    def __init__(self, root: Path, *, nonce_hex: str, boundary_cfg: dict[str, Any], network: str = "") -> None:
         self.root = root  # mode 0700, so the world-writable children stay private to the Verifier
         self.nonce_hex = nonce_hex
+        self.network = network  # the private container network of this chain, or none
         self.boundary_cfg = boundary_cfg
         self.allowed, self.protected, self._private = (root / n for n in ("allowed", "protected", "private"))
         for path, mode in ((self.allowed, 0o777), (self.protected, 0o777), (self._private, 0o700)):

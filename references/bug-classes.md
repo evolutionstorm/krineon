@@ -52,7 +52,7 @@ point, so it cannot close a campaign alone, and its clean cells do not reopen wh
 | `parser-differential` | [variant-patterns.md](variant-patterns.md) | `web-authz-mutation`, `web-cross-tenant-read`, `web-ssrf-oob`, `native-integrity-bypass` |
 | `path-traversal` | [profile-native.md](profile-native.md) | `native-path-escape`, `native-integrity-bypass` |
 | `prototype-pollution` | [prototype-pollution.md](bug-classes/prototype-pollution.md) | `web-server-rce`, `web-authz-mutation`, `web-xss`, `web-dos` |
-| `race-condition` | [race-condition.md](bug-classes/race-condition.md) | `web-authz-mutation`, `web-cross-tenant-read`, `native-path-escape`, `native-integrity-bypass`, `kcsan-race` |
+| `race-condition` | [race-condition.md](bug-classes/race-condition.md) | `web-limit-bypass`, `web-authz-mutation`, `web-cross-tenant-read`, `native-path-escape`, `native-integrity-bypass`, `kcsan-race` |
 | `request-smuggling` | [http-protocol-harness.md](http-protocol-harness.md) | `web-request-smuggling` |
 | `sandbox-escape` | [variant-patterns.md](variant-patterns.md) | `web-server-rce`, `native-command-exec`, `native-path-escape` |
 | `sql-injection` | [profile-web.md](profile-web.md) | `web-sql-injection` |
