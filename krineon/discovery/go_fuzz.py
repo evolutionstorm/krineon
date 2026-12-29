@@ -125,8 +125,50 @@ class GoTarget:
     tests: str  # the exported function a generated target calls, or ""
 
 
+_GO_BUILD_RE = re.compile(r"(?:^|[/\s;&|])go\s+(?:build|test|install|run)\b")
+_NON_GO_BUILD_RE = re.compile(
+    r"(?:^|[/\s;&|:=}-])(?:clang|gcc|cc|g\+\+|c\+\+|clang\+\+)(?:-\d+)?(?:\s|$|[}\"'/])"
+    r"|\$\{(?:CC|CXX)\b"
+    r"|\b(?:cmake|meson|ninja|autoreconf|autoconf|automake|scons|cargo|rustc|krineon-harness|krineon_harness\.(?:c|cpp))\b"
+    r"|(?:^|[/\s;&|])\./configure\b"
+    r"|-fsanitize="
+    r"|(?:^|[\s\"'/])[^\s\"']+\.(?:c|cc|cpp|cxx)\b",
+    re.IGNORECASE,
+)
+_MAKE_BUILD_RE = re.compile(r"(?:^|[/\s;&|])g?make(?:\s|$)")
+
+
 def is_go_target(spec: TargetSpec) -> bool:
-    return bool(shutil.which("go")) and spec.kind == TargetKind.GIT_BUILD and (Path(spec.source_uri) / "go.mod").is_file()
+    """A Go module target, unless the target itself is a C/C++/Rust build or non-Go harness."""
+    if not shutil.which("go") or spec.kind != TargetKind.GIT_BUILD:
+        return False
+    root = Path(spec.source_uri)
+    if not (root / "go.mod").is_file():
+        return False
+    harness_meta = spec.metadata.get("harness")
+    if isinstance(harness_meta, dict) and harness_meta.get("language") != "go":
+        return False
+    command = " ".join(map(str, spec.build_command or ()))
+    if _GO_BUILD_RE.search(command):
+        return True
+    if _NON_GO_BUILD_RE.search(command):
+        return False
+    if _MAKE_BUILD_RE.search(command):
+        makefile = next((root / name for name in ("Makefile", "GNUmakefile", "makefile") if (root / name).is_file()), None)
+        if makefile is None:
+            return False
+        try:
+            mtext = makefile.read_text(encoding="utf-8", errors="replace")[:65536]
+        except OSError:
+            return False
+        if not _GO_BUILD_RE.search(mtext):
+            return False
+    for p in root.rglob("*.go"):
+        rel = p.relative_to(root)
+        nested = any((parent / "go.mod").is_file() for parent in p.parents if parent != root and root in parent.parents)
+        if not p.is_symlink() and not nested and not ({"vendor", "testdata", ".git"} & set(rel.parts)):
+            return True
+    return False
 
 
 def _parameters(raw: str, *, require_input: bool = True) -> list[str] | None:

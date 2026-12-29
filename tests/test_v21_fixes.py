@@ -672,6 +672,133 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
             self.assertIn("topology-stale-cache-authz", confirmed_rules, solved)
             self.assertIn("topology-second-order-worker", confirmed_rules, solved)
 
+    # Fix 7: C/C++ library repos containing go.mod / Cargo.toml must NOT be misclassified as Go or Rust
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_fix7_c_library_with_gomod_or_cargotoml_not_misclassified(self) -> None:
+        from krineon.discovery.budgeted_hunt import run_budgeted_hunt
+        from krineon.discovery.go_fuzz import is_go_target
+        from krineon.discovery.rust_fuzz import is_rust_target
+
+        clib = self.root / "c-lib-with-gomod"
+        clib.mkdir()
+        (clib / "go.mod").write_text("module example.com/cbindings\n\ngo 1.22\n", encoding="utf-8")
+        (clib / "binding.go").write_text("package cbindings\nfunc Helper(b []byte) int { return len(b) }\n", encoding="utf-8")
+        (clib / "Cargo.toml").write_text('[package]\nname = "cbindings"\nversion = "0.1.0"\n', encoding="utf-8")
+        (clib / "Makefile").write_text("all:\n\t$(CC) -O1 -c parser.c\n", encoding="utf-8")
+        (clib / "parser.h").write_text("#pragma once\n#include <stddef.h>\nint parse_buf(const unsigned char *buf, size_t len);\n", encoding="utf-8")
+        (clib / "parser.c").write_text(
+            '#include "parser.h"\n#include <stdlib.h>\n'
+            "int parse_buf(const unsigned char *buf, size_t len) {\n"
+            "    if (len >= 4 && buf[0] == 'C' && buf[1] == 'B' && buf[2] == 'U' && buf[3] == 'G') {\n"
+            "        char *p = (char *)malloc(2); free(p); return p[0];\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Various C/C++ build commands must NEVER be classified as Go or Rust despite go.mod & Cargo.toml
+        for idx, bcmd in enumerate(
+            [
+                ("clang", "-O1", "-fsanitize=address", "{src}/parser.c", "-o", "{out}/target"),
+                ("cmake", "-B", "build", "{src}"),
+                ("make", "-C", "{src}"),
+                ("sh", "-c", "./configure && make"),
+            ]
+        ):
+            sp = TargetSpec(
+                spec_id=f"c-poly-{idx}",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(clib),
+                revision="7" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=bcmd,
+                benign_baseline=b"ok",
+            )
+            self.assertFalse(is_go_target(sp), f"misclassified C build as Go: {bcmd}")
+            self.assertFalse(is_rust_target(sp), f"misclassified C build as Rust: {bcmd}")
+
+        # Genuine Rust build alongside go.mod -> Rust (not Go)
+        rust_sp = TargetSpec(
+            spec_id="rust-poly",
+            kind=TargetKind.GIT_BUILD,
+            source_uri=str(clib),
+            revision="7" * 40,
+            ingress=IngressSpec(kind="stdin"),
+            build_command=("cargo", "build", "--release"),
+            benign_baseline=b"ok",
+        )
+        self.assertFalse(is_go_target(rust_sp))
+        self.assertTrue(is_rust_target(rust_sp))
+
+        # Genuine Go build -> Go (not Rust), when `go` is installed
+        if shutil.which("go"):
+            go_sp = TargetSpec(
+                spec_id="go-poly",
+                kind=TargetKind.GIT_BUILD,
+                source_uri=str(clib),
+                revision="7" * 40,
+                ingress=IngressSpec(kind="stdin"),
+                build_command=("go", "build", "-o", "{out}/target", "."),
+                benign_baseline=b"ok",
+            )
+            self.assertTrue(is_go_target(go_sp))
+            self.assertFalse(is_rust_target(go_sp))
+
+        # Generated krineon harness on C library with go.mod + Cargo.toml must run libFuzzer (NOT GoHunt/RustHunt) and confirm ASan!
+        kernel = ProofKernel(self.root / "k-fix7")
+        gen = generate_library_targets(kernel, clib, revision="7" * 40, header="parser.h")
+        sid = next(t["specId"] for t in gen["registered"] if t["function"] == "parse_buf")
+        harness_spec = kernel.registry.get(sid)
+        self.assertFalse(is_go_target(harness_spec))
+        self.assertFalse(is_rust_target(harness_spec))
+        with CampaignStore(self.root / "camp-fix7") as store:
+            hunt = run_budgeted_hunt(
+                store,
+                kernel,
+                [sid],
+                oracle_id=OracleId.ASAN_FAULT,
+                budget_minutes=0.15,
+                max_rounds=1,
+                require_sandbox=False,
+                engine="libfuzzer",
+                auto_solve=False,
+            )
+        self.assertEqual(hunt["rounds"][0]["driverMode"], "libfuzzer", hunt)
+        self.assertTrue(hunt["confirmedVerdicts"], hunt)
+
+    # Fix 8: `krineon compose` with prepass-cpg.json / .krineon-cpg.json must not crash on missing json import
+    def test_fix8_compose_cli_with_prepass_cpg_json(self) -> None:
+        import contextlib
+        import io
+        from krineon.cli import main as cli_main
+        from krineon.discovery.prepass import run_prepass
+
+        app_src = self.root / "compose-app"
+        app_src.mkdir()
+        (app_src / "app.py").write_text(
+            "import subprocess\n"
+            "@app.post('/run')\n"
+            "def run_job(req):\n"
+            "    return subprocess.run(['curl', req.args['url']], check=False)\n",
+            encoding="utf-8",
+        )
+        (app_src / ".krineon-cpg.json").write_text(
+            json.dumps({"edges": [["run_job", "curl"]], "dataflowSlices": []}),
+            encoding="utf-8",
+        )
+        camp_dir = self.root / "camp-fix8"
+        with CampaignStore(camp_dir) as store:
+            run_prepass(store, app_src)
+            self.assertTrue((store.root / "cpg" / "prepass-cpg.json").is_file())
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["--compact", "--campaign", str(camp_dir), "compose", "--source", str(app_src)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out.get("stage"), "compose", out)
+        self.assertGreaterEqual(out.get("counts", {}).get("ingresses", 0), 1, out)
+
 
 if __name__ == "__main__":
     unittest.main()

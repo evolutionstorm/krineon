@@ -64,7 +64,17 @@ _FAULT_RE = re.compile(r"(?:ERROR:\s*(AddressSanitizer|MemorySanitizer|ThreadSan
 _FRAME_RE = re.compile(r"^\s+(?:at |#\d+ 0x[0-9a-f]+ in .*? )(\S+\.rs):(\d+)", re.MULTILINE)
 _COV_RE = re.compile(r"\bcov:\s*(\d+)\b")
 _EXECS_RE = re.compile(r"^#(\d+)[:\s]", re.MULTILINE)
-_C_BUILD_RE = re.compile(r"(?:^|[/\s])(?:clang|gcc|cc|g\+\+|c\+\+|clang\+\+)(?:-\d+)?(?:\s|$)")
+_CARGO_BUILD_RE = re.compile(r"(?:^|[/\s;&|])cargo\s+(?:build|test|fuzz|run|check)\b")
+_C_BUILD_RE = re.compile(
+    r"(?:^|[/\s;&|:=}-])(?:clang|gcc|cc|g\+\+|c\+\+|clang\+\+)(?:-\d+)?(?:\s|$|[}\"'/])"
+    r"|\$\{(?:CC|CXX)\b"
+    r"|\b(?:cmake|meson|ninja|autoreconf|autoconf|automake|scons|krineon-harness|krineon_harness\.(?:c|cpp))\b"
+    r"|(?:^|[/\s;&|])\./configure\b"
+    r"|(?:^|[/\s;&|])go\s+(?:build|test|install|run)\b"
+    r"|(?:^|[\s\"'/])[^\s\"']+\.(?:c|cc|cpp|cxx)\b",
+    re.IGNORECASE,
+)
+_MAKE_BUILD_RE = re.compile(r"(?:^|[/\s;&|])g?make(?:\s|$)")
 _FUZZ_DIR = "krineon-fuzz"
 _MAX_REPLAYS = 40
 _MAX_REPAIRS = 4
@@ -143,9 +153,31 @@ def rust_tools() -> tuple[RustTools | None, str]:
 
 
 def is_rust_target(spec: TargetSpec) -> bool:
-    """A Rust source tree, unless the target itself is built with a C compiler."""
+    """A Rust source tree, unless the target itself is built with a C/C++ compiler or non-Rust harness."""
+    if spec.kind != TargetKind.GIT_BUILD:
+        return False
+    root = Path(spec.source_uri)
+    if not (root / "Cargo.toml").is_file():
+        return False
+    harness_meta = spec.metadata.get("harness")
+    if isinstance(harness_meta, dict) and harness_meta.get("language") != "rust":
+        return False
     command = " ".join(map(str, spec.build_command or ()))
-    return spec.kind == TargetKind.GIT_BUILD and (Path(spec.source_uri) / "Cargo.toml").is_file() and not _C_BUILD_RE.search(command)
+    if _CARGO_BUILD_RE.search(command):
+        return True
+    if _C_BUILD_RE.search(command):
+        return False
+    if _MAKE_BUILD_RE.search(command):
+        makefile = next((root / name for name in ("Makefile", "GNUmakefile", "makefile") if (root / name).is_file()), None)
+        if makefile is None:
+            return False
+        try:
+            mtext = makefile.read_text(encoding="utf-8", errors="replace")[:65536]
+        except OSError:
+            return False
+        if not _CARGO_BUILD_RE.search(mtext):
+            return False
+    return True
 
 
 def _split(raw: str) -> list[str]:
