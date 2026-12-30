@@ -526,11 +526,50 @@ def _run_differential_specs(
         finally:
             for srv in live_servers:
                 srv.close()
+    obs_fp = hashlib.sha256(f"diff|{[s.spec_id for s in specs]}|{executions}|{len(behaviors)}|{time.time_ns()}".encode("utf-8")).hexdigest()
+    obs_id = f"OBS-DIFF-{obs_fp[:14]}"
+    store.upsert_node(
+        obs_id,
+        "observation",
+        fingerprint=obs_fp,
+        payload={
+            "category": "differential_run",
+            "origin": "ai-bespoke",
+            "targets": [s.spec_id for s in specs],
+            "executions": executions,
+            "behaviors": len(behaviors),
+            "disagreementCount": len(disagreements),
+        },
+    )
+    state_collapse = len(behaviors) <= 2
+    diff_stalled = (not disagreements) or state_collapse
+    required_follow_ups = {
+        "stalled": diff_stalled,
+        "behaviorsExplored": len(behaviors),
+        "stateCollapse": state_collapse,
+        "nearMissSignals": {
+            "executions": executions,
+            "disagreements": len(disagreements),
+        },
+        "socraticChallenge": (
+            f"Differential run produced {len(disagreements)} disagreements across {len(behaviors)} unique behaviors ({executions} executions). "
+            + (
+                "State collapse (`behaviors <= 2`) means both targets likely rejected inputs at an early outer parser gate — "
+                "supply valid structured seeds or probe the outer framing with `krineon probe`."
+                if state_collapse
+                else "Zero disagreements on current seed pool is not proof of equivalence — add grammar-valid edge seeds (nested encodings, boundary ints, ambiguous headers)."
+            )
+            if diff_stalled
+            else "Differential exploration surfaced confirmed target disagreements."
+        ),
+    }
     return {
         "stage": "differential",
+        "observationId": obs_id,
         "targets": [s.spec_id for s in specs],
         "executions": executions,
         "behaviors": len(behaviors),
+        "requiredFollowUps": required_follow_ups,
         "disagreements": disagreements,
     }
 

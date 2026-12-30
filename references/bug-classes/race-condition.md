@@ -35,6 +35,7 @@ A `parallel` group sends its requests at the same time. It works in `steps` and 
 Races do not win every time, so ask for a rate: `verify ... --repetitions 20 --min-violations 3`.
 
 - Another user's data changes: `web-authz-mutation`. Another user's data is returned: `web-cross-tenant-read`.
+- Cross-visitor state leaks or concurrent interference on a lab server: `web-state-leak` or `web-interference`.
 - A file race: `native-path-escape` or `native-integrity-bypass`.
 - A kernel data race: `kcsan-race` ([profile-kernel.md](../profile-kernel.md)).
 

@@ -22,6 +22,7 @@ from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     SUPPORTED_ECOSYSTEMS,
     cleanroom_search,
+    depth_report,
     explore_flow,
     finish_campaign,
     generate_library_targets,
@@ -32,18 +33,23 @@ from krineon.discovery import (
     isolate_checkout,
     ledger_report,
     list_cleanroom_files,
+    list_hypotheses,
+    list_questions,
     load_hydrated_build_env,
     mine_invariants,
     probe_protocol_differentials,
     probe_topology_consistency,
     prune_campaign,
+    record_hypothesis,
     run_blindspot_audit,
     run_budgeted_hunt,
     run_composition_analysis,
     run_differential,
+    run_experiment,
     run_opt_differential,
     run_pipeline_differential,
     run_prepass,
+    run_probe,
     run_repair_bundle,
     seed_ledger,
     solve_and_promote_dag,
@@ -75,7 +81,14 @@ from krineon.store import (
 from krineon.discovery.chains import load_chain_file, plan_chains
 from krineon.discovery.variants import PATTERNS, run_variants
 from krineon.store.chains import dismiss_chain, record_chain_receipt, record_primitive, standing_chains, undecided_chains
-from krineon.store.coverage import BUG_CLASSES, SURFACE_KINDS, add_surface, coverage_status, mark_cells
+from krineon.store.coverage import (
+    BUG_CLASSES,
+    SURFACE_KINDS,
+    add_surface,
+    build_challenge_packet,
+    coverage_status,
+    mark_cells,
+)
 
 _MANIFEST_FILENAMES = frozenset(
     {
@@ -426,6 +439,7 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
                 actor=args.actor,
                 notes=args.notes,
                 evidence=[*args.evidence, *blobs],
+                guards=list(args.guard or []),
                 source_root=source,
             )
             result = {"changed": len(changed), "cells": changed}
@@ -438,9 +452,97 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
 def _cmd_finish(args: argparse.Namespace) -> int:
     source = Path(args.source).expanduser().resolve() if args.source else None
     with CampaignStore(_campaign_dir(args)) as store:
-        result = finish_campaign(store, source, max_items=args.max_items)
+        result = finish_campaign(store, source, max_items=args.max_items, depth=args.depth)
     _emit(result, compact=args.compact)
     return 0 if result["finished"] else 1
+
+
+def _cmd_hypothesize(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.list:
+            result: dict[str, Any] = {"stage": "hypothesize", "hypotheses": list_hypotheses(store)}
+        else:
+            if not (args.title and args.producer and args.consumer and args.invariant and args.predicted_failure):
+                raise ValueError("hypothesize requires --title, --producer, --consumer, --invariant, and --predicted-failure (or --list)")
+            result = record_hypothesis(
+                store,
+                title=args.title,
+                producer=args.producer,
+                consumer=args.consumer,
+                invariant=args.invariant,
+                predicted_failure=args.predicted_failure,
+                source_root=source,
+                surface_id=args.surface or "",
+                bug_class=args.bug_class or "",
+                question_id=args.question or "",
+                actor=args.actor,
+            )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_experiment(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    raw_in = bytes.fromhex(args.input_hex) if args.input_hex else (args.stdin_text.encode("utf-8") if args.stdin_text else b"")
+    kernel = _kernel(campaign) if args.spec_id else None
+    with CampaignStore(campaign) as store:
+        result = run_experiment(
+            store,
+            kernel,
+            hypothesis_id=args.hypothesis,
+            spec_id=args.spec_id or "",
+            harness_file=args.harness,
+            source_root=source,
+            input_bytes=raw_in,
+            input_file=args.input,
+            flow_file=args.flow,
+            cflags=tuple(args.cflag or ()),
+            link_args=tuple(args.link or ()),
+            sanitizer=args.sanitizer,
+            question_id=args.question or "",
+            actor=args.actor,
+            timeout=float(args.timeout),
+        )
+    _emit(result, compact=args.compact)
+    return 0 if result.get("targetReached") else 1
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    raw_in = bytes.fromhex(args.input_hex) if args.input_hex else (args.stdin_text.encode("utf-8") if args.stdin_text else b"")
+    kernel = _kernel(campaign) if args.spec_id else None
+    with CampaignStore(campaign) as store:
+        result = run_probe(
+            store,
+            kernel,
+            spec_id=args.spec_id or "",
+            driver_file=args.driver,
+            source_root=source,
+            input_bytes=raw_in,
+            input_file=args.input,
+            cflags=tuple(args.cflag or ()),
+            link_args=tuple(args.link or ()),
+            watch_lines=tuple(args.watch_line or ()),
+            sanitizer=args.sanitizer,
+            question_id=args.question or "",
+            actor=args.actor,
+            timeout=float(args.timeout),
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_questions(args: argparse.Namespace) -> int:
+    with CampaignStore(_campaign_dir(args)) as store:
+        qs = list_questions(store)
+        if args.open_only:
+            qs = [q for q in qs if not q.get("answered")]
+        result = {"stage": "questions", "count": len(qs), "questions": qs}
+    _emit(result, compact=args.compact)
+    return 0
 
 
 def _cmd_prune(args: argparse.Namespace) -> int:
@@ -1063,17 +1165,30 @@ def _cmd_lifecycle(args: argparse.Namespace) -> int:
 
 def _cmd_review(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
+    target_id = str(args.cell or args.finding_id or "").strip()
+    if not target_id:
+        raise ValueError("review requires --finding-id or --cell")
+    source = Path(args.source).expanduser().resolve() if args.source else None
     with CampaignStore(campaign) as store:
-        result = record_review(
-            store,
-            args.finding_id,
-            review_kind=args.kind,
-            reviewer=args.reviewer,
-            originator=args.originator,
-            outcome=args.outcome,
-            evidence_sha256=args.evidence_sha256,
-            notes=args.notes,
-        )
+        if args.packet_only:
+            result = build_challenge_packet(store, target_id, source_root=source)
+        else:
+            originator = str(args.originator or "").strip()
+            if args.kind == "challenge-clean" and not originator:
+                pkt = build_challenge_packet(store, target_id, source_root=source)
+                originator = str(pkt.get("originator") or "")
+            if not (args.reviewer and originator and args.outcome and args.evidence_sha256 and args.notes):
+                raise ValueError("review requires --reviewer, --originator, --outcome, --evidence-sha256, and --notes (unless --packet-only)")
+            result = record_review(
+                store,
+                target_id,
+                review_kind=args.kind,
+                reviewer=args.reviewer,
+                originator=originator,
+                outcome=args.outcome,
+                evidence_sha256=args.evidence_sha256,
+                notes=args.notes,
+            )
     _emit(result, compact=args.compact)
     return 0
 
@@ -1509,15 +1624,69 @@ def build_parser() -> argparse.ArgumentParser:
     p_life.add_argument("--expected-revision", type=int)
     p_life.set_defaults(func=_cmd_lifecycle)
 
-    p_review = sub.add_parser("review", aliases=["falsify", "attest-replay"], help="record an originator-disjoint replay or falsification")
-    p_review.add_argument("--finding-id", required=True)
-    p_review.add_argument("--kind", default="blind-replay", choices=("blind-replay", "adversarial-falsification", "corrective-appeal"))
-    p_review.add_argument("--reviewer", required=True)
-    p_review.add_argument("--originator", required=True)
-    p_review.add_argument("--outcome", required=True, choices=("confirmed", "not-reproduced", "refuted"))
-    p_review.add_argument("--evidence-sha256", required=True)
-    p_review.add_argument("--notes", required=True)
+    p_review = sub.add_parser("review", aliases=["falsify", "attest-replay"], help="record an originator-disjoint replay, falsification, or break-my-clean challenge")
+    p_review.add_argument("--finding-id")
+    p_review.add_argument("--cell", help="coverage ledger cell ID (CELL-...) for --kind challenge-clean")
+    p_review.add_argument("--kind", default="blind-replay", choices=("blind-replay", "adversarial-falsification", "corrective-appeal", "challenge-clean"))
+    p_review.add_argument("--reviewer")
+    p_review.add_argument("--originator")
+    p_review.add_argument("--outcome", choices=("confirmed", "not-reproduced", "refuted"))
+    p_review.add_argument("--evidence-sha256")
+    p_review.add_argument("--notes")
+    p_review.add_argument("--source", type=Path)
+    p_review.add_argument("--packet-only", action="store_true", help="emit the challenger packet for a CELL-... without recording a review")
     p_review.set_defaults(func=_cmd_review)
+
+    p_hyp = sub.add_parser("hypothesize", help="record a target-specific cross-layer hypothesis (HYP-*) citing >= 2 code sites")
+    p_hyp.add_argument("--title")
+    p_hyp.add_argument("--producer", help="producer site FILE:LINE")
+    p_hyp.add_argument("--consumer", help="consumer site FILE:LINE")
+    p_hyp.add_argument("--invariant", help="disputed state invariant")
+    p_hyp.add_argument("--predicted-failure", help="predicted dynamic failure mode")
+    p_hyp.add_argument("--source", type=Path)
+    p_hyp.add_argument("--surface", default="")
+    p_hyp.add_argument("--bug-class", default="")
+    p_hyp.add_argument("--question", default="", help="QUESTION-* ID this hypothesis investigates")
+    p_hyp.add_argument("--actor", default="ai")
+    p_hyp.add_argument("--list", action="store_true")
+    p_hyp.set_defaults(func=_cmd_hypothesize)
+
+    p_exp = sub.add_parser("experiment", help="execute an AI-authored bespoke harness/flow for HYP-* and mechanically verify targetReached")
+    p_exp.add_argument("--hypothesis", required=True, help="HYP-* node ID")
+    p_exp.add_argument("--spec-id", default="")
+    p_exp.add_argument("--harness", type=Path, help="AI-authored C/C++/Python micro-harness file")
+    p_exp.add_argument("--source", type=Path)
+    p_exp.add_argument("--input", type=Path)
+    p_exp.add_argument("--input-hex", default="")
+    p_exp.add_argument("--stdin-text", default="")
+    p_exp.add_argument("--flow", type=Path)
+    p_exp.add_argument("--cflag", action="append", default=[])
+    p_exp.add_argument("--link", action="append", default=[])
+    p_exp.add_argument("--sanitizer", default="address", choices=("address", "undefined", "none"))
+    p_exp.add_argument("--question", default="", help="QUESTION-* ID answered by this experiment")
+    p_exp.add_argument("--actor", default="ai")
+    p_exp.add_argument("--timeout", type=float, default=30.0)
+    p_exp.set_defaults(func=_cmd_experiment)
+
+    p_prb = sub.add_parser("probe", help="fast (<2s) target-state microscope returning line hits, branch hits, called functions & sanitizer output")
+    p_prb.add_argument("--spec-id", default="")
+    p_prb.add_argument("--driver", type=Path, help="AI-written micro-driver (.c/.cpp/.py)")
+    p_prb.add_argument("--source", type=Path)
+    p_prb.add_argument("--input", type=Path)
+    p_prb.add_argument("--input-hex", default="")
+    p_prb.add_argument("--stdin-text", default="")
+    p_prb.add_argument("--watch-line", action="append", default=[], help="FILE:LINE to report exact hit counts for")
+    p_prb.add_argument("--cflag", action="append", default=[])
+    p_prb.add_argument("--link", action="append", default=[])
+    p_prb.add_argument("--sanitizer", default="none", choices=("address", "undefined", "none"))
+    p_prb.add_argument("--question", default="", help="QUESTION-* ID answered by this probe")
+    p_prb.add_argument("--actor", default="ai")
+    p_prb.add_argument("--timeout", type=float, default=10.0)
+    p_prb.set_defaults(func=_cmd_probe)
+
+    p_q = sub.add_parser("questions", help="list ranked CPG strange-coupling questions (QUESTION-*) synthesized during prepass")
+    p_q.add_argument("--open-only", action="store_true")
+    p_q.set_defaults(func=_cmd_questions)
 
     p_retract = sub.add_parser("retract", help="withdraw a finding and atomically retract prior exports")
     p_retract.add_argument("--finding-id", required=True)
@@ -1606,10 +1775,12 @@ def build_parser() -> argparse.ArgumentParser:
     cov_mark.add_argument("--status", required=True, choices=("untested", "clean", "vulnerable", "waived"))
     cov_mark.add_argument("--actor", required=True)
     cov_mark.add_argument("--notes", required=True, help="what was tested, or why the cell is waived")
-    cov_mark.add_argument("--evidence", action="append", default=[], help="verdict ID, node ID or blob SHA-256")
+    cov_mark.add_argument("--evidence", action="append", default=[], help="verdict ID, experiment/probe/run node ID, or blob SHA-256")
     cov_mark.add_argument("--evidence-file", action="append", default=[], type=Path)
+    cov_mark.add_argument("--guard", action="append", default=[], help="structured guard citation FILE:START-END enforcing the invariant (required for clean)")
     cov_show = cov.add_parser("show", help="list open cells with their guides and oracles")
-    p_fin = sub.add_parser("finish", help="close the campaign; exits 1 while the ledger is missing, incomplete or open")
+    p_fin = sub.add_parser("finish", help="close the campaign; exits 1 while ledger, blindspots, frontiers, or depth budgets are unmet")
+    p_fin.add_argument("--depth", default="standard", choices=("standard", "deep", "exhaustive"), help="campaign depth budget enforcement tier")
     for parser in (cov_show, p_fin):
         parser.add_argument("--max-items", type=int, default=40)
     for parser in (cov_seed, cov_add, cov_mark, cov_show, p_fin):

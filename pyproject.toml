@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "krineon"
-version = "2.1.1"
+version = "2.2"
 description = "Evidence-driven security research coordinator"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}

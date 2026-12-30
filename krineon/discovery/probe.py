@@ -1,0 +1,570 @@
+"""Fast Target-State Microscope (`krineon probe`) for sub-2-second hypothesis testing (P1-2).
+
+Compiles (with content-addressed caching) an AI-authored micro-driver or pinned target with
+``-fprofile-instr-generate -fcoverage-mapping`` (plus optional sanitizer telemetry), executes
+an AI-crafted input in <2s, and returns exact line hits, branch hits (entered vs. unreached),
+called functions, watched line hit counts, and sanitizer output persisted into ``store/krineon.db``.
+
+Zero imports from legacy ``scripts/``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from krineon.discovery.cleanroom import is_cleanroom_excluded
+from krineon.discovery.fuzz_build import _target_build, _write_shim_dir, run_group
+from krineon.kernel import ExecutionRequest, ProofKernel, TargetKind, TargetSpec
+from krineon.kernel.drivers.http_lab import build_request, exchange, lab_sender, wait_ready
+from krineon.kernel.drivers.server import running_server
+from krineon.runtime.trace import record_trace
+from krineon.store import CampaignStore
+
+_BRANCH_PRED_RE = re.compile(r"^(?:if|else\s+if|while|for|switch)\s*\((.+)\)")
+_FIELD_REF_RE = re.compile(r"\b([A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)\b")
+_SAN_HIT_RE = re.compile(r"(?:ERROR:\s*(?:AddressSanitizer|MemorySanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer)|runtime error:|WARNING:\s*ThreadSanitizer)")
+_MAIN_RE = re.compile(r"\bint\s+main\s*\(")
+_WATCH_RE = re.compile(r"^(.+):(\d+)$")
+
+
+def _extract_state_fields(predicate: str) -> list[str]:
+    return sorted(set(_FIELD_REF_RE.findall(predicate)))[:8]
+
+
+def _library_c_sources(root: Path, *, exclude: Path | None = None) -> list[Path]:
+    out: list[Path] = []
+    ex_res = exclude.resolve() if exclude is not None else None
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if ex_res is not None and path.resolve() == ex_res:
+            continue
+        if path.suffix.lower() not in {".c", ".cc", ".cpp", ".cxx"}:
+            continue
+        rel = path.relative_to(root)
+        low = {p.lower() for p in rel.parts}
+        if is_cleanroom_excluded(rel, exclude_markdown=True) or low & {"test", "tests", "example", "examples", "fuzz", "bench", "benches"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:131072]
+        except OSError:
+            continue
+        if not _MAIN_RE.search(text):
+            out.append(path)
+    return out
+
+
+def _parse_llvm_cov_export(
+    doc: dict[str, Any],
+    src_root: Path,
+) -> dict[str, Any]:
+    """Extract executed lines, branch hits, called functions, and module line coverage % from ``llvm-cov export``."""
+    executed_lines: dict[str, list[int]] = {}
+    line_hits: dict[str, dict[int, int]] = {}
+    branch_hits: list[dict[str, Any]] = []
+    file_cov_pct: dict[str, float] = {}
+    called_functions: list[dict[str, Any]] = []
+    error_hot_spots: list[dict[str, Any]] = []
+    total_inst_lines = 0
+    total_exec_lines = 0
+
+    root_res = src_root.resolve()
+    err_ret_re = re.compile(r"\b(?:return\s+(?:-1|NULL|nullptr|false|0\s*;)|goto\s+(?:err|fail|cleanup|out)\w*)")
+
+    for datum in doc.get("data") or ():
+        for fn in datum.get("functions") or ():
+            cnt = int(fn.get("count") or 0)
+            if cnt <= 0:
+                continue
+            fn_name = str(fn.get("name") or "")
+            fnames = fn.get("filenames") or []
+            rel = ""
+            if fnames:
+                try:
+                    rel = Path(str(fnames[0])).resolve().relative_to(root_res).as_posix()
+                except ValueError:
+                    rel = Path(str(fnames[0])).name
+            if fn_name and not fn_name.startswith("__"):
+                called_functions.append({"name": fn_name, "filePath": rel, "count": cnt})
+
+        for fobj in datum.get("files") or ():
+            fpath = Path(str(fobj.get("filename") or ""))
+            if not fpath.is_file() or fpath.name.startswith("krineon_harness."):
+                continue
+            try:
+                rel = fpath.resolve().relative_to(root_res).as_posix()
+            except ValueError:
+                rel = fpath.name
+            lines_txt = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            lmax: dict[int, int] = {}
+            cur_ln, cur_cnt, cur_has = 1, 0, False
+            for seg in fobj.get("segments") or ():
+                if len(seg) < 5:
+                    continue
+                sln, cnt, has_cnt = int(seg[0]), int(seg[2]), bool(seg[3])
+                if cur_has:
+                    for fill in range(cur_ln, sln):
+                        lmax[fill] = max(lmax.get(fill, 0), cur_cnt)
+                if has_cnt:
+                    lmax[sln] = max(lmax.get(sln, 0), cnt)
+                cur_ln, cur_cnt, cur_has = sln, cnt, has_cnt
+
+            if not lmax:
+                continue
+            exec_lns = sorted(ln for ln, c in lmax.items() if c > 0)
+            executed_lines[rel] = exec_lns
+            line_hits[rel] = lmax
+            total_inst_lines += len(lmax)
+            total_exec_lines += len(exec_lns)
+            file_cov_pct[rel] = round(100.0 * len(exec_lns) / len(lmax), 1)
+
+            for ln in sorted(lmax):
+                if ln > len(lines_txt):
+                    continue
+                src_line = lines_txt[ln - 1].strip()
+                hits = lmax[ln]
+                if hits > 0 and err_ret_re.search(src_line):
+                    error_hot_spots.append({"filePath": rel, "line": ln, "hits": hits, "code": src_line[:120]})
+                if hits > 0 and _BRANCH_PRED_RE.match(src_line):
+                    body_hits = next(
+                        (lmax[c] for c in range(ln + 1, min(len(lines_txt), ln + 4) + 1) if c in lmax),
+                        hits,
+                    )
+                    branch_hits.append(
+                        {
+                            "filePath": rel,
+                            "line": ln,
+                            "predicate": src_line[:160],
+                            "enteringHits": hits,
+                            "passedHits": body_hits,
+                            "unreachedBody": body_hits == 0,
+                            "stateFields": _extract_state_fields(src_line),
+                        }
+                    )
+
+    called_functions.sort(key=lambda item: (-item["count"], item["name"]))
+    error_hot_spots.sort(key=lambda item: (-item["hits"], item["filePath"], item["line"]))
+    pct = round(100.0 * total_exec_lines / total_inst_lines, 1) if total_inst_lines else 0.0
+    return {
+        "executedLines": executed_lines,
+        "lineHitCounts": line_hits,
+        "branchHits": branch_hits[:60],
+        "calledFunctions": called_functions[:40],
+        "errorHotSpots": error_hot_spots[:15],
+        "moduleLineCoveragePct": pct,
+        "fileCoveragePct": file_cov_pct,
+    }
+
+
+def _build_cached_probe_binary(
+    cache_root: Path,
+    *,
+    source_root: Path | None,
+    driver_file: Path | None,
+    spec: TargetSpec | None,
+    kernel: ProofKernel | None,
+    cflags: tuple[str, ...],
+    link_args: tuple[str, ...],
+    sanitizer: str,
+) -> tuple[Path | None, Path | None, str]:
+    """Compile and cache an ``llvm-cov`` instrumented binary for sub-2-second repeat probes."""
+    clang = shutil.which("clang")
+    clangxx = shutil.which("clang++")
+    if not clang:
+        return None, None, "clang is not installed"
+
+    hasher = hashlib.sha256()
+    hasher.update(f"san={sanitizer}|cflags={cflags}|link={link_args}".encode("utf-8"))
+    if spec is not None:
+        hasher.update(spec.canonical_sha256().encode("utf-8"))
+    if driver_file is not None and driver_file.is_file():
+        hasher.update(driver_file.read_bytes())
+    if source_root is not None and source_root.is_dir():
+        for p in sorted(source_root.rglob("*"))[:120]:
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}:
+                rel = p.relative_to(source_root)
+                if not is_cleanroom_excluded(rel, exclude_markdown=True):
+                    hasher.update(rel.as_posix().encode("utf-8"))
+                    hasher.update(str(p.stat().st_mtime_ns).encode("utf-8"))
+    key = hasher.hexdigest()[:16]
+    bdir = cache_root / f"probe-{key}"
+    cov_src = bdir / "src"
+    cov_out = bdir / "out"
+    cov_bin = cov_out / "target"
+    if cov_bin.is_file() and cov_src.is_dir():
+        return cov_bin, cov_src, ""
+
+    bdir.mkdir(parents=True, exist_ok=True)
+    cov_out.mkdir(parents=True, exist_ok=True)
+    san_flags: list[str] = []
+    if sanitizer == "address":
+        san_flags = ["-fsanitize=address"]
+    elif sanitizer == "undefined":
+        san_flags = ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+
+    if driver_file is not None and driver_file.is_file():
+        if not cov_src.exists():
+            if source_root is not None and source_root.is_dir():
+                shutil.copytree(source_root, cov_src, ignore=shutil.ignore_patterns(".git", "build", "target", ".venv"))
+            else:
+                cov_src.mkdir(parents=True, exist_ok=True)
+        drv_dst = cov_src / f"krineon_probe_driver{driver_file.suffix or '.c'}"
+        shutil.copy2(driver_file, drv_dst)
+        lib_srcs = _library_c_sources(cov_src, exclude=drv_dst)
+        all_srcs = [drv_dst, *lib_srcs]
+        has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in all_srcs)
+        cc = (clangxx or clang) if has_cpp else clang
+        includes = [f"-I{cov_src / d}" for d in (".", "include", "src") if (cov_src / d).is_dir()]
+        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + list(cflags) + list(link_args)
+        cmd = [
+            cc,
+            "-O0",
+            "-g",
+            "-fprofile-instr-generate",
+            "-fcoverage-mapping",
+            *san_flags,
+            *includes,
+            *(str(p) for p in all_srcs),
+            *extra,
+            "-o",
+            str(cov_bin),
+            "-lm",
+        ]
+        rc, log = run_group(cmd, cwd=cov_src, env=os.environ.copy(), timeout=45, log_path=bdir / "compile.log")
+        if rc != 0 or not cov_bin.is_file():
+            return None, cov_src, f"probe driver compile failed: {' '.join(log.split())[-300:]}"
+        return cov_bin, cov_src, ""
+
+    if spec is not None and kernel is not None and spec.kind == TargetKind.GIT_BUILD:
+        if not cov_src.exists():
+            kernel._materialize_source(spec, cov_src)
+        shim_root = bdir / "shim-root"
+        shim_root.mkdir(exist_ok=True)
+        shim_dir = _write_shim_dir(
+            shim_root,
+            {
+                "cc": clang,
+                "cxx": clangxx or clang,
+                "driver": "",
+                "compile": ["-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", *san_flags, "-Wno-error", "-Wno-unused-command-line-argument"],
+                "link": ["-fprofile-instr-generate", *san_flags],
+                "strip_sanitizers": sanitizer == "none",
+            },
+        )
+        try:
+            _target_build(spec, kernel, cov_src, cov_out, shim_dir)
+        except Exception as exc:
+            return None, cov_src, f"probe build failed: {exc}"
+        if cov_bin.is_file():
+            return cov_bin, cov_src, ""
+        return None, cov_src, "probe build did not produce {out}/target"
+
+    return None, None, "probe requires --spec-id or --driver"
+
+
+def _run_python_probe(
+    script_path: Path,
+    src_root: Path,
+    input_bytes: bytes,
+    *,
+    timeout: float,
+) -> dict[str, Any]:
+    """Execute a Python target under stdlib ``trace`` to capture exact line execution hits."""
+    wrapper = (
+        "import json, pathlib, runpy, sys, trace\n"
+        "target = sys.argv[1]; out_path = sys.argv[2]\n"
+        "sys.argv = [target]\n"
+        "t = trace.Trace(count=1, trace=0)\n"
+        "err = ''\n"
+        "try:\n"
+        "    t.runfunc(runpy.run_path, target, run_name='__main__')\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "except Exception as exc:\n"
+        "    err = f'{type(exc).__name__}: {exc}'\n"
+        "res = t.results()\n"
+        "counts = {}\n"
+        "for (fn, ln), cnt in res.counts.items():\n"
+        "    counts.setdefault(fn, {})[str(ln)] = cnt\n"
+        "pathlib.Path(out_path).write_text(json.dumps({'counts': counts, 'error': err}))\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="krineon-pyprobe-") as tmp:
+        out_json = Path(tmp) / "trace.json"
+        started = time.monotonic()
+        py_bin = shutil.which("python3") or "python3"
+        proc = subprocess.run(
+            [py_bin, "-c", wrapper, str(script_path), str(out_json)],
+            input=input_bytes,
+            capture_output=True,
+            timeout=max(1.0, timeout),
+            check=False,
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        executed: dict[str, list[int]] = {}
+        line_hits: dict[str, dict[int, int]] = {}
+        branch_hits: list[dict[str, Any]] = []
+        err_msg = ""
+        root_res = src_root.resolve()
+        if out_json.is_file():
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            err_msg = str(doc.get("error") or "")
+            for fn, cmap in (doc.get("counts") or {}).items():
+                try:
+                    rel = Path(fn).resolve().relative_to(root_res).as_posix()
+                except ValueError:
+                    continue
+                hits = {int(k): int(v) for k, v in cmap.items() if int(v) > 0}
+                if hits:
+                    executed[rel] = sorted(hits)
+                    line_hits[rel] = hits
+                    lines_txt = (root_res / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+                    for ln in sorted(hits):
+                        if ln <= len(lines_txt):
+                            st = lines_txt[ln - 1].strip()
+                            if st.startswith(("if ", "elif ", "while ", "for ")):
+                                body_h = next((hits.get(c, 0) for c in range(ln + 1, min(len(lines_txt), ln + 3) + 1)), 0)
+                                branch_hits.append(
+                                    {
+                                        "filePath": rel,
+                                        "line": ln,
+                                        "predicate": st[:160],
+                                        "enteringHits": hits[ln],
+                                        "passedHits": body_h,
+                                        "unreachedBody": body_h == 0,
+                                        "stateFields": _extract_state_fields(st),
+                                    }
+                                )
+        return {
+            "exitCode": proc.returncode,
+            "elapsedMs": elapsed_ms,
+            "stdoutTail": proc.stdout.decode("utf-8", "replace")[-1000:],
+            "stderrTail": (proc.stderr.decode("utf-8", "replace") + ("\n" + err_msg if err_msg else ""))[-1000:],
+            "sanitizerDetected": bool(err_msg),
+            "sanitizerReport": err_msg[:400],
+            "executedLines": executed,
+            "lineHitCounts": line_hits,
+            "branchHits": branch_hits[:40],
+            "calledFunctions": [],
+            "errorHotSpots": [],
+            "moduleLineCoveragePct": 0.0,
+            "fileCoveragePct": {},
+        }
+
+
+def run_probe(
+    store: CampaignStore,
+    kernel: ProofKernel | None = None,
+    *,
+    spec_id: str = "",
+    driver_file: Path | None = None,
+    source_root: Path | None = None,
+    input_bytes: bytes = b"",
+    input_file: Path | None = None,
+    cflags: tuple[str, ...] = (),
+    link_args: tuple[str, ...] = (),
+    watch_lines: tuple[str, ...] = (),
+    sanitizer: str = "none",
+    question_id: str = "",
+    actor: str = "ai",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Run a fast target-state microscope probe and persist ``PRB-*`` into ``store/krineon.db``."""
+    raw_in = input_file.read_bytes() if (input_file is not None and input_file.is_file()) else input_bytes
+    spec: TargetSpec | None = kernel.registry.get(spec_id) if (spec_id and kernel is not None) else None
+    src_root = source_root.expanduser().resolve() if source_root is not None else (
+        Path(spec.source_uri).expanduser().resolve() if (spec is not None and spec.kind == TargetKind.GIT_BUILD and Path(spec.source_uri).is_dir()) else None
+    )
+
+    started = time.monotonic()
+    trace_data: dict[str, Any] = {
+        "exitCode": None,
+        "elapsedMs": 0.0,
+        "stdoutTail": "",
+        "stderrTail": "",
+        "sanitizerDetected": False,
+        "sanitizerReport": "",
+        "executedLines": {},
+        "lineHitCounts": {},
+        "branchHits": [],
+        "calledFunctions": [],
+        "errorHotSpots": [],
+        "moduleLineCoveragePct": 0.0,
+        "fileCoveragePct": {},
+    }
+    mode = "llvm-cov"
+
+    # Mode A: HTTP server TargetSpec single-shot probe
+    if spec is not None and kernel is not None and spec.kind == TargetKind.GIT_BUILD and spec.ingress.kind == "http-server":
+        mode = "http-probe"
+        with tempfile.TemporaryDirectory(prefix="krineon-http-probe-") as tmp:
+            tpath = Path(tmp)
+            s_dir, o_dir = tpath / "src", tpath / "out"
+            kernel._materialize_source(spec, s_dir)
+            binary = kernel._run_build(spec, s_dir, o_dir)
+            req = ExecutionRequest(spec, s_dir, binary, b"{}", "probe")
+            with running_server(req) as srv:
+                wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
+                try:
+                    step = json.loads(raw_in.decode("utf-8")) if raw_in.strip() else {"method": "GET", "path": "/"}
+                except (UnicodeDecodeError, ValueError):
+                    step = {"method": "POST", "path": "/", "body": raw_in.decode("utf-8", "replace")}
+                if not isinstance(step, dict):
+                    step = {"method": "GET", "path": "/"}
+                method, _, wire = build_request(step, {}, host="127.0.0.1")
+                t0 = time.monotonic()
+                rep = exchange(srv.connect, wire, method=method, timeout=min(timeout, 5.0))
+                trace_data["elapsedMs"] = round((time.monotonic() - t0) * 1000.0, 2)
+                trace_data["exitCode"] = 0 if srv.alive() else (srv.process.poll() or 1)
+                trace_data["httpStatus"] = rep.status
+                trace_data["stdoutTail"] = rep.body[:2000]
+                trace_data["stderrTail"] = srv.log().decode("utf-8", "replace")[-1000:]
+                trace_data["sanitizerDetected"] = not srv.alive()
+
+    # Mode B: Python script driver
+    elif driver_file is not None and driver_file.suffix.lower() == ".py" and src_root is not None:
+        mode = "python-trace"
+        trace_data = _run_python_probe(driver_file.expanduser().resolve(), src_root, raw_in, timeout=timeout)
+
+    # Mode C: Native C/C++ micro-driver or C/C++ git-build TargetSpec with cached llvm-cov build
+    else:
+        cache_root = store.root / "probe-cache"
+        cov_bin, cov_src, build_err = _build_cached_probe_binary(
+            cache_root,
+            source_root=src_root,
+            driver_file=driver_file.expanduser().resolve() if driver_file is not None else None,
+            spec=spec,
+            kernel=kernel,
+            cflags=cflags,
+            link_args=link_args,
+            sanitizer=sanitizer,
+        )
+        if cov_bin is None or cov_src is None:
+            raise ValueError(build_err or "probe could not compile target")
+
+        with tempfile.TemporaryDirectory(prefix="krineon-probe-run-") as tmp:
+            tpath = Path(tmp)
+            profraw = tpath / "probe.profraw"
+            profdata = tpath / "probe.profdata"
+            in_path = tpath / "input.bin"
+            in_path.write_bytes(raw_in)
+            penv = {
+                **os.environ,
+                "LLVM_PROFILE_FILE": str(profraw),
+                "ASAN_OPTIONS": "detect_leaks=0:symbolize=1",
+                "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+            }
+            argv = [str(cov_bin)]
+            use_file = spec is not None and spec.ingress.kind == "file" and driver_file is None
+            if spec is not None and driver_file is None:
+                argv.extend(spec.ingress.argv)
+            if use_file:
+                argv.append(str(in_path))
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                argv,
+                input=None if use_file else raw_in,
+                cwd=str(tpath),
+                env=penv,
+                capture_output=True,
+                timeout=max(1.0, timeout),
+                check=False,
+            )
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            out_txt = proc.stdout.decode("utf-8", "replace")
+            err_txt = proc.stderr.decode("utf-8", "replace")
+            san_m = _SAN_HIT_RE.search(err_txt)
+            trace_data.update(
+                exitCode=proc.returncode,
+                elapsedMs=elapsed_ms,
+                stdoutTail=out_txt[-1000:],
+                stderrTail=err_txt[-2000:],
+                sanitizerDetected=bool(san_m) or proc.returncode < 0,
+                sanitizerReport=(err_txt[san_m.start() : san_m.start() + 600] if san_m else ""),
+            )
+            llvm_profdata = shutil.which("llvm-profdata")
+            llvm_cov = shutil.which("llvm-cov")
+            if llvm_profdata and llvm_cov and profraw.is_file() and profraw.stat().st_size > 0:
+                mproc = subprocess.run(
+                    [llvm_profdata, "merge", "-sparse", str(profraw), "-o", str(profdata)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                if mproc.returncode == 0 and profdata.is_file():
+                    eproc = subprocess.run(
+                        [llvm_cov, "export", str(cov_bin), f"-instr-profile={profdata}"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=20,
+                    )
+                    if eproc.returncode == 0 and eproc.stdout.strip():
+                        cov_info = _parse_llvm_cov_export(json.loads(eproc.stdout), cov_src)
+                        trace_data.update(cov_info)
+
+    # Resolve watched lines (`FILE:LINE`)
+    watched: list[dict[str, Any]] = []
+    lhc = trace_data.get("lineHitCounts") or {}
+    for w in watch_lines:
+        wm = _WATCH_RE.match(w.strip())
+        if not wm:
+            continue
+        wfile, wline = wm.group(1).lstrip("./"), int(wm.group(2))
+        fmap = lhc.get(wfile) or next((v for k, v in lhc.items() if k.endswith(f"/{wfile}")), {})
+        hits = int(fmap.get(wline, 0))
+        watched.append({"filePath": wfile, "line": wline, "hits": hits, "reached": hits > 0})
+
+    in_sha = store.put_blob(raw_in)
+    fp = hashlib.sha256(f"{spec_id}|{driver_file}|{in_sha}|{time.time_ns()}".encode("utf-8")).hexdigest()
+    probe_id = f"PRB-{fp[:14]}"
+    payload = {
+        "stage": "probe",
+        "origin": "ai-bespoke",
+        "mode": mode,
+        "actor": actor,
+        "specId": spec_id,
+        "driver": str(driver_file) if driver_file else "",
+        "inputSha256": in_sha,
+        "exitCode": trace_data["exitCode"],
+        "elapsedMs": trace_data["elapsedMs"],
+        "sanitizerDetected": trace_data["sanitizerDetected"],
+        "sanitizerReport": trace_data["sanitizerReport"],
+        "moduleLineCoveragePct": trace_data["moduleLineCoveragePct"],
+        "fileCoveragePct": trace_data["fileCoveragePct"],
+        "executedLines": trace_data["executedLines"],
+        "branchHits": trace_data["branchHits"][:30],
+        "calledFunctions": trace_data["calledFunctions"][:30],
+        "errorHotSpots": trace_data["errorHotSpots"][:10],
+        "watchedLines": watched,
+        "stdoutTail": trace_data["stdoutTail"],
+        "stderrTail": trace_data["stderrTail"],
+        **({"httpStatus": trace_data["httpStatus"]} if "httpStatus" in trace_data else {}),
+    }
+    store.upsert_node(probe_id, "probe", fingerprint=fp, payload=payload, blob_sha256=in_sha)
+    if question_id:
+        store.link_if_exists(probe_id, question_id, "answers")
+    record_trace(
+        store,
+        {
+            "callId": probe_id,
+            "name": "probe",
+            "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "durationMs": round((time.monotonic() - started) * 1000.0, 2),
+            "status": "triggered" if trace_data["sanitizerDetected"] else "ok",
+            "inputBytes": len(raw_in),
+            "outputBytes": len(trace_data["stdoutTail"]) + len(trace_data["stderrTail"]),
+            "origin": "ai-bespoke",
+            "specId": spec_id,
+        },
+    )
+    return {"probeId": probe_id, **payload}

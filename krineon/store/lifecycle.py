@@ -136,6 +136,8 @@ def record_review(
     evidence_sha256: str,
     notes: str,
 ) -> dict[str, Any]:
+    if not reviewer.strip() or not originator.strip():
+        raise ValueError("reviewer and originator must be non-empty")
     if reviewer.strip() == originator.strip():
         raise ValueError("reviewer must be originator-disjoint")
     normalized = outcome.strip().lower()
@@ -150,8 +152,8 @@ def record_review(
         payload={
             "findingId": finding_id,
             "reviewKind": review_kind,
-            "reviewer": reviewer,
-            "originator": originator,
+            "reviewer": reviewer.strip(),
+            "originator": originator.strip(),
             "originatorDisjoint": True,
             "outcome": normalized,
             "evidenceSha256": evidence_sha256,
@@ -159,6 +161,43 @@ def record_review(
         },
     )
     store.link_if_exists(node_id, finding_id, "reviews")
+
+    # P1-1: 'challenge-clean' adversarial gate against a CELL-... coverage ledger node
+    if review_kind == "challenge-clean":
+        cell_node = get_node(store.conn, finding_id)
+        if cell_node is None or cell_node.get("kind") != "coverage_cell":
+            raise ValueError(f"challenge-clean target {finding_id!r} must be a coverage_cell (CELL-...)")
+        cell = dict(cell_node.get("payload") or {})
+        cell_actor = str(cell.get("actor") or "").strip()
+        if cell_actor and reviewer.strip() == cell_actor:
+            raise ValueError("challenger must be originator-disjoint from the cell's recorded actor")
+        if normalized == "refuted":
+            # Challenger broke the clean claim -> reopen cell to untested!
+            past = {k: cell[k] for k in ("status", "actor", "notes", "evidence", "guards") if k in cell}
+            updated_cell = {
+                **cell,
+                "status": "untested",
+                "challengeVerified": False,
+                "challengeReviewId": node_id,
+                "reopenedByChallenge": node_id,
+                "notes": f"reopened by challenge-clean ({reviewer.strip()}): {notes}",
+                "history": [*(cell.get("history") or []), past],
+            }
+            store.upsert_node(finding_id, "coverage_cell", fingerprint=finding_id, payload=updated_cell)
+        elif normalized == "confirmed":
+            # Challenger's counter-experiment failed to break the guard -> clean stands verified!
+            updated_cell = {
+                **cell,
+                "challengeVerified": True,
+                "challengeReviewId": node_id,
+                "challenger": reviewer.strip(),
+            }
+            store.upsert_node(finding_id, "coverage_cell", fingerprint=finding_id, payload=updated_cell)
+        else:
+            updated_cell = {**cell, "challengeReviewId": node_id}
+            store.upsert_node(finding_id, "coverage_cell", fingerprint=finding_id, payload=updated_cell)
+        return {"review": node, "cell": updated_cell, "outcome": normalized}
+
     state = {
         "confirmed": "INDEPENDENTLY_CONFIRMED",
         "not-reproduced": "NOT_REPRODUCED",

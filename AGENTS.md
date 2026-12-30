@@ -4,48 +4,67 @@ Use `scripts/krineon` as the single entry point. It automatically activates `.ve
 and prepends `~/.local/share/krineon/tools/bin` to `PATH` inside every fresh subshell.
 Pass `--compact` for token-efficient single-line JSON output.
 
-## Fast Lifecycle
+## Scientific Investigation Loop
+
+Do not run Krineon as a flat 6-command scan and stop on empty results. Auto-generated harnesses
+(`harness`) and flows (`explore-flow --auto`) are tagged `origin="auto-smoke"` for baseline seeding
+only and cannot mark stateful surfaces `clean`.
 
 ```bash
-# Step 0 (once per host): link clients & preview/install missing helper tools
+# Stage 0 (once per host & campaign intake)
 scripts/krineon setup-clients --client all --apply
 scripts/krineon install-tools --tier core --tier python --apply
-
-# Campaign init, read-only checkout isolation & locked dependency hydration
-scripts/krineon --compact client-info
 scripts/krineon --compact --campaign "$C" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab
 scripts/krineon --compact --campaign "$C" isolate-checkout --source "$TARGET" --revision "$REV"
-scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"        # dry-run; add --apply as a single isolated step if needed
+scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"
 scripts/krineon --compact --campaign "$C" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Clean-room discovery, compositional attack-graph & budgeted hunting (single CAS + 4-table DAG store/krineon.db)
-scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
+# Stage 1: Map polyglot subsystems, CPG constructs & high-entropy strange-coupling questions
 scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" questions --open-only
 scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
-scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
-scripts/krineon --compact --campaign "$C" coverage seed --source "$RO_SRC"      # entry point x bug class ledger, see references/bug-classes.md
-scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"      # open cells with their guides and oracles
-scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5   # libFuzzer + AFL++, Go or Rust fuzzing; check `degraded` and `warnings`
-scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h [--fault-inject] [--threaded]   # C/C++ APIs, 3-tier graphs, OOM fault injection & 2-thread TSan harnesses
-scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
-scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"           # 15 root-cause patterns, multi-line semantic checks, unchecked call paths & object-hierarchy IDORs
-scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC" --like "$LEAD_ID"   # siblings of a finding (or FILE:LINE)
-scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B" [--pipeline | --protocol ws|h2 | --opt-diff]   # parallel, serial Proxy->Upstream, evolutionary WS/H2, or -O0/-O2 UB diff
-scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" [--flow flow.json | --auto --source "$RO_SRC"]   # order, repeats, races, leaks, second-order, cross-visitor read/write IDORs
-scripts/krineon --compact --campaign "$C" record-lead --title "..." --summary "..." --severity High --confidence conditional --file-path "$REL" --fact "..." --assumption "..." --control authFailAndPass=true
+scripts/krineon --compact --campaign "$C" coverage seed --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"
 
-# Hermetic Proof Kernel verification, repair bundle, hygiene & reporting
+# Stage 2: Read cross-layer code & record concrete hypotheses (HYP-* citing >= 2 interacting sites)
+scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
+scripts/krineon --compact --campaign "$C" hypothesize --title "..." --producer "a.c:42" --consumer "b.c:88" --invariant "..." --predicted-failure "..." --source "$RO_SRC"
+
+# Stage 3: Test rapidly with the 2s microscope (probe) & bespoke experiments (must prove targetReached=true)
+scripts/krineon --compact --campaign "$C" probe --driver micro.c --source "$RO_SRC" --input seed.bin --watch-line "b.c:88"
+scripts/krineon --compact --campaign "$C" experiment --hypothesis "$HYP_ID" --harness micro.c --source "$RO_SRC" --input seed.bin
+# If status == INCONCLUSIVE_UNREACHED, inspect `blockedAt` and iterate the harness/input!
+
+# Stage 4: Run fuzzing / flow / differential / invariant passes and act on `requiredFollowUps`
+scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h [--fault-inject] [--threaded] [--sched-fuzz]
+scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5
+scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" differential --spec-id "$SPEC_A" --spec-id "$SPEC_B" [--pipeline | --protocol ws|h2 | --opt-diff]
+scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" [--flow flow.json | --auto --source "$RO_SRC" | --harvest-tests]
+scripts/krineon --compact --campaign "$C" topology --config topology.json
+scripts/krineon --compact --campaign "$C" solve --source "$RO_SRC"
+
+# Stage 5: Mark clean cells ONLY with executable dynamic evidence + --guard, then run Break-My-Clean challenger review
+scripts/krineon --compact --campaign "$C" coverage mark --surface "$SURF_ID" --bug-class memory-safety --status clean --actor originator --notes "..." --evidence "$EXP_ID" --guard "a.c:40-48" --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" review --kind challenge-clean --cell "$CELL_ID" --packet-only --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" review --kind challenge-clean --cell "$CELL_ID" --reviewer challenger-1 --outcome confirmed --evidence-sha256 "$SHA" --notes "..."
+
+# Stage 6: Hermetic Proof Kernel verification, chaining, repair & export
 scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch] [--repetitions 20 --min-violations 3]
-scripts/krineon --compact --campaign "$C" chain plan --output plans/             # which recorded bugs could feed each other
-scripts/krineon --compact --campaign "$C" chain verify --chain plans/CHAIN-X.json   # proves every link necessary, see references/chains.md
+scripts/krineon --compact --campaign "$C" chain plan --output plans/
+scripts/krineon --compact --campaign "$C" chain verify --chain plans/CHAIN-X.json
 scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-path "$REL" --source "$TARGET" --start-line 10 --end-line 25 --justification "..."
 scripts/krineon --compact --campaign "$C" repair --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" --patch fix.patch --source "$TARGET"
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$TARGET" --output report.sarif
 scripts/krineon --compact --campaign "$C" export --format markdown --source "$TARGET" --output report.md
-scripts/krineon --compact --campaign "$C" prune                                  # dry-run; add --apply to remove build caches
-scripts/krineon --compact --campaign "$C" finish --source "$RO_SRC"              # exits 1 until every ledger cell is decided
-scripts/krineon --compact benchmark                                             # 17 cases with fixed twins, see references/rediscovery-benchmark.md
-scripts/krineon tool                                                            # list the helpers in scripts/; `tool NAME --help` runs one
+
+# Stage 7: Fail-closed blindspot, frontier, anomaly & depth-budget gate
+scripts/krineon --compact --campaign "$C" blindspots --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" trace
+scripts/krineon --compact --campaign "$C" finish --source "$RO_SRC" --depth deep
+scripts/krineon --compact benchmark
+scripts/krineon tool
 ```
 
 ## Releases
@@ -64,10 +83,9 @@ release with a new version.
 
 ## Invariants
 
-- Report a campaign as complete only after `finish` exits 0. Never waive a cell to make it pass: a waiver states why the class does not apply or what blocks the test.
+- Report a campaign as complete only after `finish` exits 0 (`--depth deep` for serious audits). Never mark a stateful surface `clean` with prose notes or `origin="auto-smoke"` runs; require dynamic executable evidence + `--guard FILE:START-END` citations, and never bulk-waive bug classes whose constructs exist in `prepass-cpg.json`.
 - Keep authorization, credentials, browser profiles, `TargetSpec` registration, Burp MCP dispatch, and final Proof Kernel verification in the root coordinator or Verifier daemon.
 - Never promote static leads, SMT models, or single-run crashes without Proof Kernel differential verification (benign baseline + N fresh-nonce runs + enforcing controls).
-- Give leads `--requires` and `--produces` so that `chain plan` can connect them. A chain verdict proves that each link is necessary, not that each link is a bug: report `defectLinks`, not the number of steps.
-- Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (enforced mechanically in `krineon/kernel/exclusions.py`).
-- Isolate target checkouts read-only via `scripts/krineon isolate-checkout` and run repo searches via `scripts/krineon search` so `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, and `deny.toml` are automatically excluded and the pinned checkout is never mutated.
-- Keep worker prompts narrow: pass absolute paths, read-only isolated checkout paths, and CAS digests, not full chat history.
+- Unconditionally reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (`krineon/kernel/exclusions.py`).
+- Isolate target checkouts read-only via `scripts/krineon isolate-checkout` and run repo searches via `scripts/krineon search`.
+- Keep worker prompts narrow: pass absolute paths, read-only isolated checkout paths, challenger packets, and CAS digests—not full chat history.

@@ -346,6 +346,233 @@ def _run_optional_external_cpg(
     return None, "", note
 
 
+_CONSTRUCT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unsafe_rust", re.compile(r"\bunsafe\s*(?:\{|fn\b)")),
+    (
+        "concurrency_primitives",
+        re.compile(
+            r"\b(?:pthread_(?:mutex|rwlock|create|cond)|std::(?:mutex|atomic|thread)|sync\.(?:Mutex|RWMutex|WaitGroup|Map)|"
+            r"Atomic(?:Bool|Usize|Isize|U32|U64|I32|I64|Ptr)|Mutex::new|RwLock::new|ThreadingHTTPServer|"
+            r"asyncio\.|threading\.Thread|go\s+func\b|async\s+(?:def|function|fn)\b)"
+        ),
+    ),
+    (
+        "sql_orm_calls",
+        re.compile(
+            r"(?:\b(?:SELECT\s+[^\n]{1,80}\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b|"
+            r"\b(?:cursor\.execute|db\.query|db\.execute|knex\(|sequelize\.query|prisma\.\$queryRaw|sqlite3_exec|PQexec)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "shell_exec_calls",
+        re.compile(
+            r"\b(?:subprocess\.(?:run|Popen|call|check_output)|os\.system|os\.popen|exec\.Command|Command::new|"
+            r"child_process|spawnSync|execFile|popen\(|system\(|execve\(|execvp\()"
+        ),
+    ),
+    (
+        "path_fs_calls",
+        re.compile(
+            r"\b(?:send_file|send_from_directory|tarfile|zipfile|fs\.readFile|fs\.writeFile|os\.path\.join|path\.join|"
+            r"filepath\.Join|fopen\(|openat\(|std::fs::(?:read|write|File::open))"
+        ),
+    ),
+    ("deser_calls", re.compile(r"\b(?:pickle\.loads?|yaml\.(?:unsafe_)?load|marshal\.loads|unserialize\(|ObjectInputStream|BinaryFormatter|bincode::deserialize)")),
+    ("xml_calls", re.compile(r"\b(?:xml\.etree|lxml\.etree|xml\.dom|xml\.sax|DocumentBuilder|SAXParser|xmlParse|xmlReadMemory|libxml)")),
+    ("ssrf_net_calls", re.compile(r"\b(?:urllib\.request|requests\.(?:get|post|request)|httpx\.|aiohttp\.|http\.Get\(|http\.Client|axios\.|fetch\(|curl_easy_setopt|reqwest::)")),
+    ("jwt_calls", re.compile(r"\b(?:jwt\.(?:decode|encode|verify|sign)|jsonwebtoken|PyJWT|jose\.|HS256|RS256)")),
+    ("oauth_calls", re.compile(r"\b(?:redirect_uri|code_verifier|code_challenge|authorization_code|oauth2?|oidc)\b", re.IGNORECASE)),
+    ("template_calls", re.compile(r"\b(?:render_template_string|jinja2\.Template|Environment\(|ejs\.render|pug\.render|Handlebars\.compile|mustache\.render)")),
+)
+_LOOP_RE = re.compile(r"\b(?:for|while)\s*\(|\bfor\s+\w+\s+in\b")
+_CB_INVOKE_RE = re.compile(r"\b(?:cb|callback|handler|visitor|hook|on_[a-zA-Z0-9_]+|fn_ptr)\s*\(|\(\s*\*\s*\w+\s*\)\s*\(|\b\w+\s*\[[^\]]+\]\s*\(")
+_MUTATE_CONTAINER_RE = re.compile(r"\b(?:free|realloc|erase|delete|remove|pop|clear|destroy|reset|shrink|splice|unregister)\b", re.IGNORECASE)
+_GUARD_CALL_RE = re.compile(r"\b(?:check|verify|validate|require|authorize|auth|can_|has_|is_valid|bounds|sanitize|guard)\w*", re.IGNORECASE)
+_WIDE_TYPE_RE = re.compile(r"\b(?:size_t|uint64_t|int64_t|usize|isize|u64|i64|off_t|unsigned\s+long\s+long|long\s+long)\s+([A-Za-z_]\w*)")
+_NARROW_PARAM_RE = re.compile(r"\b(int32_t|uint32_t|int16_t|uint16_t|short|int|i32|u32|i16|u16)\s+([A-Za-z_]\w*)")
+
+
+def _synthesize_coupling_questions(
+    store: CampaignStore,
+    graph: CallGraph,
+    indexed_sources: list[tuple[str, str]],
+    *,
+    max_questions: int = 12,
+) -> list[dict[str, Any]]:
+    """Synthesize high-entropy cross-layer strange-coupling QUESTION-* nodes from CPG + source functions (P1-4)."""
+    questions: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    text_by_file = dict(indexed_sources)
+
+    def _add_question(kind: str, key: str, priority: int, title: str, prompt: str, sites: list[str], extra: dict[str, Any]) -> None:
+        if len(questions) >= max_questions:
+            return
+        qid = f"QUESTION-{hashlib.sha256(f'{kind}:{key}'.encode('utf-8')).hexdigest()[:14]}"
+        if qid in seen_ids:
+            return
+        seen_ids.add(qid)
+        payload = {
+            "stage": "prepass-questions",
+            "questionKind": kind,
+            "priority": priority,
+            "status": "open",
+            "title": title,
+            "question": prompt,
+            "sites": sites,
+            "filePath": sites[0].split(":", 1)[0] if sites else "",
+            **extra,
+        }
+        store.upsert_node(qid, "question", fingerprint=qid, payload=payload)
+        questions.append({"questionId": qid, **payload})
+
+    # 1. Callback re-entrancy loops: A iterates while invoking callback cb, and B in same subsystem mutates/frees state
+    by_dir: dict[str, list[tuple[Any, str]]] = {}
+    for fn in graph.functions:
+        raw_txt = text_by_file.get(fn.file, "")
+        lines = raw_txt.splitlines()
+        end_ln = fn.end if fn.end >= fn.line else min(len(lines), fn.line + 60)
+        body = "\n".join(lines[max(0, fn.line - 1) : min(len(lines), end_ln)]) if lines else ""
+        by_dir.setdefault(Path(fn.file).parent.as_posix(), []).append((fn, body))
+
+    for _, group in sorted(by_dir.items()):
+        iter_cbs = [
+            (fn, body)
+            for fn, body in group
+            if _LOOP_RE.search(body) and _CB_INVOKE_RE.search(body)
+        ]
+        mutators = [
+            (fn, body)
+            for fn, body in group
+            if _MUTATE_CONTAINER_RE.search(fn.name) or _MUTATE_CONTAINER_RE.search(body)
+        ]
+        for fn_a, _ in iter_cbs[:3]:
+            for fn_b, _ in mutators[:3]:
+                if fn_a is fn_b:
+                    continue
+                _add_question(
+                    "coupling-callback-reentrancy",
+                    f"{fn_a.file}:{fn_a.name}:{fn_b.file}:{fn_b.name}",
+                    90,
+                    f"Callback re-entrancy between {fn_a.name} and {fn_b.name}",
+                    (
+                        f"Function `{fn_a.name}` ({fn_a.file}:{fn_a.line}) iterates while invoking a callback, "
+                        f"and `{fn_b.name}` ({fn_b.file}:{fn_b.line}) mutates or frees state in the same subsystem. "
+                        "Can the callback re-enter or invalidate the iterator/collection held by `{0}`?"
+                    ).format(fn_a.name),
+                    [f"{fn_a.file}:{fn_a.line}", f"{fn_b.file}:{fn_b.line}"],
+                    {"producer": f"{fn_a.file}:{fn_a.line}", "consumer": f"{fn_b.file}:{fn_b.line}"},
+                )
+                break
+
+    # 2. Guard-set asymmetry: k >= 2 callers into sink S check a guard G, while another caller E omits G
+    callers_by_sink: dict[int, list[Any]] = {}
+    fn_by_id = {id(fn): fn for fn in graph.functions}
+    for caller_id, targets in graph.callees.items():
+        caller = fn_by_id.get(caller_id)
+        if caller is None:
+            continue
+        for target in targets.values():
+            if target is not None and target is not caller:
+                callers_by_sink.setdefault(id(target), []).append(caller)
+
+    for sink_id, callers in callers_by_sink.items():
+        if len(callers) < 2:
+            continue
+        sink = fn_by_id.get(sink_id)
+        if sink is None or _GUARD_CALL_RE.match(sink.name):
+            continue
+        checked: list[Any] = []
+        unchecked: list[Any] = []
+        for c in callers:
+            if any(_GUARD_CALL_RE.search(lbl) for lbl in c.labels):
+                checked.append(c)
+            else:
+                unchecked.append(c)
+        if len(checked) >= 2 and unchecked:
+            ex = unchecked[0]
+            _add_question(
+                "coupling-guard-asymmetry",
+                f"{sink.file}:{sink.name}:{ex.file}:{ex.name}",
+                88,
+                f"Guard asymmetry on callers of {sink.name}",
+                (
+                    f"{len(checked)}/{len(callers)} callers into `{sink.name}` ({sink.file}:{sink.line}) invoke a guard/check, "
+                    f"but `{ex.name}` ({ex.file}:{ex.line}) calls `{sink.name}` without one. "
+                    "Is the invariant guaranteed upstream of `{0}`, or is this path bypassable?"
+                ).format(ex.name),
+                [f"{ex.file}:{ex.line}", f"{sink.file}:{sink.line}"],
+                {
+                    "sink": sink.name,
+                    "checkedCallers": [c.name for c in checked[:6]],
+                    "uncheckedCallers": [c.name for c in unchecked[:6]],
+                },
+            )
+
+    # 3. Type / width narrowing across call boundaries (64-bit/unsigned -> 32/16-bit signed/narrow param)
+    for fn in graph.functions:
+        raw_txt = text_by_file.get(fn.file, "")
+        lines = raw_txt.splitlines()
+        end_ln = fn.end if fn.end >= fn.line else min(len(lines), fn.line + 60)
+        body = "\n".join(lines[max(0, fn.line - 1) : min(len(lines), end_ln)]) if lines else ""
+        wide_vars = set(_WIDE_TYPE_RE.findall(body))
+        if not wide_vars:
+            continue
+        for label, args in zip(fn.labels, fn.call_args):
+            target = graph.callees.get(id(fn), {}).get(label)
+            if target is None or target is fn:
+                continue
+            t_txt = text_by_file.get(target.file, "")
+            t_lines = t_txt.splitlines()
+            sig_line = " ".join(t_lines[max(0, target.line - 1) : min(len(t_lines), target.line + 2)]) if t_lines else ""
+            narrow_params = dict((pname, ptype) for ptype, pname in _NARROW_PARAM_RE.findall(sig_line))
+            if not narrow_params:
+                continue
+            for idx, arg in enumerate(args):
+                if idx < len(target.params) and target.params[idx] in narrow_params:
+                    arg_tokens = set(re.findall(r"\b[A-Za-z_]\w*\b", arg))
+                    hit_wide = sorted(arg_tokens & wide_vars)
+                    if hit_wide:
+                        pname = target.params[idx]
+                        ptype = narrow_params[pname]
+                        _add_question(
+                            "coupling-width-narrowing",
+                            f"{fn.file}:{fn.name}:{target.file}:{target.name}:{pname}",
+                            85,
+                            f"Integer width narrowing across {fn.name} -> {target.name}",
+                            (
+                                f"64-bit/unsigned variable `{hit_wide[0]}` in `{fn.name}` ({fn.file}:{fn.line}) "
+                                f"narrows into `{ptype} {pname}` of `{target.name}` ({target.file}:{target.line}). "
+                                "Can large/negative values truncate or wrap past allocation/bounds checks?"
+                            ),
+                            [f"{fn.file}:{fn.line}", f"{target.file}:{target.line}"],
+                            {"wideVar": hit_wide[0], "narrowParam": f"{ptype} {pname}"},
+                        )
+                        break
+
+    return questions
+
+
+def list_questions(store: CampaignStore) -> list[dict[str, Any]]:
+    """Return all recorded ``QUESTION-*`` strange-coupling nodes with their answered status."""
+    from krineon.store.dag import list_edges, list_nodes
+
+    answered_by: dict[str, list[str]] = {}
+    for edge in list_edges(store.conn, relation="answers"):
+        answered_by.setdefault(edge["dstId"], []).append(edge["srcId"])
+    out: list[dict[str, Any]] = []
+    for node in list_nodes(store.conn, kind="question"):
+        p = dict(node.get("payload") or {})
+        ans = answered_by.get(node["id"], [])
+        p["answered"] = bool(ans)
+        p["answeredBy"] = ans
+        if ans:
+            p["status"] = "answered"
+        out.append({"questionId": node["id"], **p})
+    out.sort(key=lambda q: (bool(q["answered"]), -int(q.get("priority") or 0), q["questionId"]))
+    return out
+
+
 def _build_unified_cpg_artifact(
     store: CampaignStore,
     root: Path,
@@ -424,12 +651,29 @@ def _build_unified_cpg_artifact(
         if len(slices) < 600:
             slices.append(sl)
 
+    # Compute language/construct counts for CPG-gated waivers (P0-1) & polyglot module indexing (P0-2)
+    constructs: dict[str, int] = {"c_cpp_files": 0}
+    module_files: dict[str, dict[str, Any]] = {}
+    for rel, text in indexed_sources:
+        suf = Path(rel).suffix.lower()
+        if suf in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}:
+            constructs["c_cpp_files"] += 1
+        for cname, pat in _CONSTRUCT_PATTERNS:
+            if pat.search(text):
+                constructs[cname] = constructs.get(cname, 0) + 1
+    for fn in graph.functions:
+        entry = module_files.setdefault(fn.file, {"ext": Path(fn.file).suffix.lower(), "functions": []})
+        if len(entry["functions"]) < 40:
+            entry["functions"].append(fn.name)
+
     cpg_payload: dict[str, Any] = {
         "category": "cpg_evidence",
         "generator": f"krineon-prepass-treesitter+{ext_tool}" if ext_tool else "krineon-prepass-treesitter",
         "edges": edges[:2000],
         "pointsTo": {k: sorted(v) for k, v in sorted(points_to.items())[:800]},
         "dataflowSlices": slices[:600],
+        "constructs": constructs,
+        "moduleFiles": module_files,
         "functionsIndexed": len(graph.functions),
         "filesIndexed": len(parsed),
     }
@@ -443,6 +687,7 @@ def _build_unified_cpg_artifact(
         payload=cpg_payload,
         blob_sha256=store.put_blob(out_path.read_bytes()),
     )
+    questions = _synthesize_coupling_questions(store, graph, indexed_sources)
     return {
         "artifact": str(out_path),
         "filesIndexed": len(parsed),
@@ -450,6 +695,9 @@ def _build_unified_cpg_artifact(
         "edges": len(cpg_payload["edges"]),
         "pointsToSymbols": len(cpg_payload["pointsTo"]),
         "dataflowSlices": len(cpg_payload["dataflowSlices"]),
+        "constructs": constructs,
+        "questionsSynthesized": len(questions),
+        "questions": questions,
         "externalCpgTool": ext_tool or None,
         **({"externalCpgNote": ext_note} if ext_note else {}),
     }
@@ -639,8 +887,8 @@ def run_prepass(
         "sourceFilesIndexed": source_files_indexed,
         "leadsWritten": leads_written,
         "skippedSuppressed": skipped_suppressed,
-        "skippedExcluded": skipped_excluded,
         "manifests": [m["filePath"] for m in manifests[:50]],
-        "cpgSummary": cpg_summary,
+        "cpgSummary": {k: v for k, v in cpg_summary.items() if k != "questions"},
+        "questions": cpg_summary.get("questions") or [],
         "externalAnalyzers": external_analyzers,
     }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -20,8 +21,84 @@ from krineon.store.lifecycle import INVALIDATING_STATES, lifecycle_index
 
 CELL_STATUSES = ("untested", "clean", "vulnerable", "waived")
 SURFACE_KINDS = ("web", "parser", "native", "kernel", "codebase")  # codebase: one row for design-wide classes
-_REVIEWED_KINDS = frozenset({"run", "witness", "review_attestation"})
+_STATEFUL_SURFACE_KINDS = frozenset({"parser", "native", "web", "kernel"})
+_REVIEWED_KINDS = frozenset({"run", "witness", "review_attestation", "experiment", "probe"})
+_EXECUTABLE_KINDS = frozenset({"run", "experiment", "probe"})
+_DYNAMIC_OBS_CATEGORIES = frozenset({"hunt_run", "explore_flow_run", "differential_run", "probe_run"})
 _CLOSURE_ID = "CLOSE-CAMPAIGN"
+_GUARD_SPEC_RE = re.compile(r"^(.+):(\d+)(?:-(\d+))?$")
+
+_WAIVER_CONSTRUCT_RULES: dict[str, tuple[str, tuple[str, ...], re.Pattern[str] | None]] = {
+    "memory-safety": (
+        "C/C++ sources or unsafe Rust blocks exist in the repository",
+        (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"),
+        re.compile(r"\bunsafe\s*(?:\{|fn\b)"),
+    ),
+    "race-condition": (
+        "locks, atomics, threads, goroutines, or concurrent/async handlers exist in the repository",
+        (),
+        re.compile(
+            r"\b(?:pthread_(?:mutex|rwlock|create|cond)|std::(?:mutex|atomic|thread)|sync\.(?:Mutex|RWMutex|WaitGroup|Map)|"
+            r"Atomic(?:Bool|Usize|Isize|U32|U64|I32|I64|Ptr)|Mutex::new|RwLock::new|ThreadingHTTPServer|"
+            r"asyncio\.|threading\.Thread|Worker\(|go\s+func\b|async\s+(?:def|function|fn)\b)"
+        ),
+    ),
+    "sql-injection": (
+        "SQL queries or ORM database calls exist in the repository",
+        (),
+        re.compile(
+            r"(?:\b(?:SELECT\s+[^\n]{1,80}\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b|"
+            r"\b(?:cursor\.execute|db\.query|db\.execute|knex\(|sequelize\.query|prisma\.\$queryRaw|sqlite3_exec|PQexec)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    "command-injection": (
+        "subprocess or OS command execution calls exist in the repository",
+        (),
+        re.compile(
+            r"\b(?:subprocess\.(?:run|Popen|call|check_output)|os\.system|os\.popen|exec\.Command|Command::new|"
+            r"child_process|spawnSync|execFile|popen\(|system\(|execve\(|execvp\()"
+        ),
+    ),
+    "path-traversal": (
+        "filesystem path or archive extraction calls exist in the repository",
+        (),
+        re.compile(
+            r"\b(?:send_file|send_from_directory|tarfile|zipfile|fs\.readFile|fs\.writeFile|os\.path\.join|path\.join|"
+            r"filepath\.Join|fopen\(|openat\(|std::fs::(?:read|write|File::open))"
+        ),
+    ),
+    "deserialization": (
+        "deserialization primitives exist in the repository",
+        (),
+        re.compile(r"\b(?:pickle\.loads?|yaml\.(?:unsafe_)?load|marshal\.loads|unserialize\(|ObjectInputStream|BinaryFormatter|bincode::deserialize)"),
+    ),
+    "xxe": (
+        "XML parser calls exist in the repository",
+        (),
+        re.compile(r"\b(?:xml\.etree|lxml\.etree|xml\.dom|xml\.sax|DocumentBuilder|SAXParser|xmlParse|xmlReadMemory|libxml)"),
+    ),
+    "ssrf": (
+        "outbound HTTP/URL fetch calls exist in the repository",
+        (),
+        re.compile(r"\b(?:urllib\.request|requests\.(?:get|post|request)|httpx\.|aiohttp\.|http\.Get\(|http\.Client|axios\.|fetch\(|curl_easy_setopt|reqwest::)"),
+    ),
+    "jwt": (
+        "JWT signing or verification calls exist in the repository",
+        (),
+        re.compile(r"\b(?:jwt\.(?:decode|encode|verify|sign)|jsonwebtoken|PyJWT|jose\.|HS256|RS256)"),
+    ),
+    "oauth": (
+        "OAuth/OIDC authorization flows exist in the repository",
+        (),
+        re.compile(r"\b(?:redirect_uri|code_verifier|code_challenge|authorization_code|oauth2?|oidc)\b", re.IGNORECASE),
+    ),
+    "template-injection": (
+        "template rendering engines exist in the repository",
+        (),
+        re.compile(r"\b(?:render_template_string|jinja2\.Template|Environment\(|ejs\.render|pug\.render|Handlebars\.compile|mustache\.render)"),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -58,7 +135,7 @@ BUG_CLASSES: dict[str, BugClass] = {
         BugClass("llm-trust", ("codebase",), (O.WEB_SSRF_OOB, O.WEB_CROSS_TENANT_READ, O.WEB_AUTHZ_MUTATION), _PATTERNS),
         BugClass(
             "memory-safety",
-            ("native", "kernel"),
+            ("native", "parser", "kernel"),
             (O.ASAN_FAULT, O.UBSAN_FAULT, O.CONTROLLED_PC, O.KASAN_SPLAT),
             "references/profile-native.md",
         ),
@@ -190,15 +267,112 @@ def _proving(evidence: Iterable[str], class_id: str, valid: dict[str, str]) -> l
     return [item for item in evidence if valid.get(item) in wanted]
 
 
+def parse_guard_citation(raw: str, source_root: Path | None = None) -> dict[str, Any]:
+    """Parse ``FILE:START-END`` (or ``FILE:LINE``) and snippet-hash it when ``source_root`` is given."""
+    text = raw.strip()
+    m = _GUARD_SPEC_RE.match(text)
+    if not m:
+        raise ValueError(f"guard citation {raw!r} must have format FILE:START-END or FILE:LINE")
+    rel = m.group(1).strip().lstrip("./")
+    start = int(m.group(2))
+    end = int(m.group(3) or start)
+    if start < 1 or end < start:
+        raise ValueError(f"guard citation {raw!r} has invalid line range {start}-{end}")
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"guard citation path must be relative inside source root: {rel!r}")
+    digest: str | None = None
+    if source_root is not None:
+        digest = hash_source_snippet(source_root, rel, start_line=start, end_line=end)
+        if digest is None:
+            raise ValueError(f"guard citation {raw!r} could not be resolved in {source_root}")
+    return {"filePath": rel, "startLine": start, "endLine": end, "snippetSha256": digest}
+
+
+def _load_cpg_doc(store: CampaignStore) -> dict[str, Any]:
+    cpg_path = store.root / "cpg" / "prepass-cpg.json"
+    if cpg_path.is_file():
+        try:
+            doc = json.loads(cpg_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                return doc
+        except (OSError, ValueError):
+            pass
+    for node in reversed(list_nodes(store.conn, kind="observation")):
+        p = node.get("payload") or {}
+        if p.get("category") == "cpg_evidence":
+            return p
+    return {}
+
+
+def _check_waiver_constructs(store: CampaignStore, class_id: str, source_root: Path | None) -> str | None:
+    """Return a non-empty reason if CPG or source evidence shows ``class_id`` constructs exist in the repo."""
+    rule = _WAIVER_CONSTRUCT_RULES.get(class_id)
+    if rule is None:
+        return None
+    reason, exts, pattern = rule
+    cpg = _load_cpg_doc(store)
+    constructs = cpg.get("constructs") if isinstance(cpg.get("constructs"), dict) else {}
+    cpg_key_map = {
+        "memory-safety": ("c_cpp_files", "unsafe_rust"),
+        "race-condition": ("concurrency_primitives",),
+        "sql-injection": ("sql_orm_calls",),
+        "command-injection": ("shell_exec_calls",),
+        "path-traversal": ("path_fs_calls",),
+        "deserialization": ("deser_calls",),
+        "xxe": ("xml_calls",),
+        "ssrf": ("ssrf_net_calls",),
+        "jwt": ("jwt_calls",),
+        "oauth": ("oauth_calls",),
+        "template-injection": ("template_calls",),
+    }
+    for ck in cpg_key_map.get(class_id, ()):
+        if int(constructs.get(ck) or 0) > 0:
+            return f"{reason} (prepass-cpg.json: {ck}={constructs[ck]})"
+    # Also inspect CPG pointsTo/edges symbols when constructs dict wasn't populated
+    if cpg and pattern is not None:
+        blob = " ".join(
+            [*(str(k) for k in (cpg.get("pointsTo") or {}).keys()), *(str(e[1]) for e in (cpg.get("edges") or ()) if isinstance(e, list) and len(e) == 2)]
+        )
+        if blob and pattern.search(blob):
+            return f"{reason} (matched in prepass-cpg.json)"
+    if source_root is not None and source_root.is_dir():
+        scanned = 0
+        for path in sorted(source_root.rglob("*")):
+            if scanned >= 300:
+                break
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(source_root)
+            if any(part.startswith(".") or part in {"node_modules", "target", "vendor", "tests", "test", "__tests__"} for part in rel.parts):
+                continue
+            suf = path.suffix.lower()
+            if exts and suf in exts:
+                return f"{reason} (found {rel.as_posix()})"
+            if suf not in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".rb", ".php"}:
+                continue
+            scanned += 1
+            if pattern is not None:
+                try:
+                    txt = path.read_text(encoding="utf-8", errors="replace")[:65536]
+                except OSError:
+                    continue
+                if pattern.search(txt):
+                    return f"{reason} (matched in {rel.as_posix()})"
+    return None
+
+
 def _resolve_evidence(store: CampaignStore, item: str) -> str:
-    """Accept a stored blob, a verdict, or a node someone produced on purpose."""
+    """Accept a stored blob, a verdict, or a machine-recorded dynamic/review node."""
     ref = item.strip()
     if any(ref == verdict["id"] for verdict in list_verdicts(store.conn)):
         return ref
     node = get_node(store.conn, ref)
     if node is not None:
-        analyst_lead = node["kind"] == "lead" and (node.get("payload") or {}).get("stage") == "worker-lead"
-        if node["kind"] in _REVIEWED_KINDS or analyst_lead:
+        payload = node.get("payload") or {}
+        analyst_lead = node["kind"] == "lead" and payload.get("stage") == "worker-lead"
+        dynamic_obs = node["kind"] == "observation" and payload.get("category") in _DYNAMIC_OBS_CATEGORIES
+        if node["kind"] in _REVIEWED_KINDS or analyst_lead or dynamic_obs:
             return ref
         raise ValueError(f"{ref} is {node['kind']} output from a scan, which is not evidence of a review")
     row = store.conn.execute("SELECT size FROM blobs WHERE sha256 = ?", (ref.lower(),)).fetchone()
@@ -207,6 +381,69 @@ def _resolve_evidence(store: CampaignStore, item: str) -> str:
     if not int(row[0]):
         raise ValueError(f"evidence blob {ref} is empty")
     return ref.lower()
+
+
+def _validate_executable_clean_evidence(
+    store: CampaignStore,
+    proof: list[str],
+    *,
+    surface_kind: str,
+    surface_file: str,
+) -> None:
+    """Enforce P0-1 & P0-3: stateful surfaces require non-auto-smoke executable dynamic evidence for ``clean``."""
+    if surface_kind not in _STATEFUL_SURFACE_KINDS:
+        return
+    verdict_ids = {str(v["id"]) for v in list_verdicts(store.conn)}
+    rejection_reasons: list[str] = []
+    for ref in proof:
+        if ref in verdict_ids:
+            return  # Refuted ProofKernel control receipt (confirmed verdicts are rejected separately)
+        node = get_node(store.conn, ref)
+        if node is None:
+            rejection_reasons.append(f"{ref[:12]} is a plain blob/note, not executable dynamic evidence")
+            continue
+        kind = str(node.get("kind") or "")
+        payload = node.get("payload") or {}
+        if payload.get("origin") == "auto-smoke":
+            rejection_reasons.append(
+                f"{ref} has origin='auto-smoke'; auto-generated harnesses/flows cannot mark stateful surfaces clean"
+            )
+            continue
+        if kind == "experiment":
+            if payload.get("targetReached") is not True:
+                rejection_reasons.append(
+                    f"{ref} status is {payload.get('status') or 'INCONCLUSIVE_UNREACHED'} (targetReached is not true)"
+                )
+                continue
+            exec_map = payload.get("executedLinesByFile")
+            if surface_file and isinstance(exec_map, dict) and exec_map and surface_file not in exec_map:
+                if not any(k.endswith(f"/{surface_file}") or surface_file.endswith(f"/{k}") for k in exec_map):
+                    rejection_reasons.append(f"{ref} did not execute any lines in surface file {surface_file!r}")
+                    continue
+            return
+        if kind == "probe":
+            exec_map = payload.get("executedLines")
+            if surface_file and isinstance(exec_map, dict) and exec_map and surface_file not in exec_map:
+                if not any(k.endswith(f"/{surface_file}") or surface_file.endswith(f"/{k}") for k in exec_map):
+                    rejection_reasons.append(f"{ref} did not execute any lines in surface file {surface_file!r}")
+                    continue
+            return
+        if kind == "run":
+            return
+        if kind == "observation" and payload.get("category") in _DYNAMIC_OBS_CATEGORIES:
+            covered = payload.get("coveredFiles") or {}
+            if surface_file and isinstance(covered, dict) and covered and surface_file not in covered:
+                if not any(k.endswith(f"/{surface_file}") or surface_file.endswith(f"/{k}") for k in covered):
+                    rejection_reasons.append(f"{ref} did not measure execution on surface file {surface_file!r}")
+                    continue
+            return
+        if kind == "review_attestation" and payload.get("reviewKind") == "challenge-clean" and payload.get("outcome") == "confirmed":
+            return
+        rejection_reasons.append(f"{ref} ({kind}) is not executable dynamic execution evidence")
+    detail = "; ".join(rejection_reasons) if rejection_reasons else "no executable evidence provided"
+    raise ValueError(
+        f"clean on {surface_kind} surface requires executable dynamic evidence (experiment, probe, hunt/explore-flow/differential run, or refuted ProofKernel receipt): {detail}"
+    )
 
 
 def mark_cells(
@@ -218,6 +455,7 @@ def mark_cells(
     actor: str,
     notes: str,
     evidence: Iterable[str] = (),
+    guards: Iterable[str] = (),
     source_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Decide cells. ``all`` only waives, for one side at a time, and only touches untested cells."""
@@ -235,8 +473,20 @@ def mark_cells(
         if class_id != "all":
             _known_class(class_id)
     proof = [_resolve_evidence(store, item) for item in evidence]
+    parsed_guards = [parse_guard_citation(g, source_root) for g in guards]
     if status == "clean" and not proof:
         raise ValueError("clean requires evidence of what was tested")
+
+    # P0-1: CPG-gated bulk waivers when `--surface all` tries to waive a bug class present in the codebase
+    if status == "waived" and "all" in wanted_surfaces:
+        for class_id in wanted_classes:
+            if class_id != "all":
+                blocked = _check_waiver_constructs(store, class_id, source_root)
+                if blocked:
+                    raise ValueError(
+                        f"cannot bulk-waive {class_id!r} across all surfaces: {blocked}; "
+                        "inspect and decide affected surfaces individually"
+                    )
 
     valid = _valid_verdicts(store)
     nodes = {node["id"]: node for node in list_nodes(store.conn, kind="coverage_cell")}
@@ -269,7 +519,19 @@ def mark_cells(
                 raise ValueError(f"{label} needs a confirmed verdict from one of: {oracles}")
             if status == "clean" and proving:
                 raise ValueError(f"{label} cannot be clean: {proving[0]} confirms it is vulnerable")
-            past = {k: cell[k] for k in ("status", "actor", "notes", "evidence") if k in cell}
+            if status == "clean":
+                _validate_executable_clean_evidence(
+                    store,
+                    proof,
+                    surface_kind=str(surface.get("kind") or ""),
+                    surface_file=str(surface.get("filePath") or ""),
+                )
+                if str(surface.get("kind") or "") in _STATEFUL_SURFACE_KINDS and not parsed_guards:
+                    raise ValueError(
+                        f"{label}: clean on {surface.get('kind')} surface requires at least one structured guard citation "
+                        "(--guard FILE:START-END) naming the code enforcing the invariant"
+                    )
+            past = {k: cell[k] for k in ("status", "actor", "notes", "evidence", "guards") if k in cell}
             file_path = str(surface.get("filePath") or "")
             digest = hash_source_snippet(source_root, file_path) if source_root and file_path else None
             payload = {
@@ -279,6 +541,7 @@ def mark_cells(
                 "actor": actor.strip(),
                 "notes": notes.strip(),
                 "evidence": proof,
+                "guards": parsed_guards,
                 "sourceSha256": digest,
                 "history": [*cell["history"], past],
             }
@@ -294,10 +557,100 @@ def _effective(
     status = str(cell["status"])
     if status == "vulnerable" and not _proving(cell.get("evidence") or [], cell["bugClass"], valid):
         return "untested", "its confirmed verdict no longer stands"
-    if status == "clean" and cell.get("sourceSha256") and source_root is not None:
-        if hash_source_snippet(source_root, surface["filePath"]) != cell["sourceSha256"]:
-            return "untested", "the reviewed file changed"
+    if status == "clean" and source_root is not None:
+        if cell.get("sourceSha256") and surface.get("filePath"):
+            if hash_source_snippet(source_root, surface["filePath"]) != cell["sourceSha256"]:
+                return "untested", "the reviewed file changed"
+        for guard in cell.get("guards") or ():
+            if isinstance(guard, dict) and guard.get("snippetSha256"):
+                cur = hash_source_snippet(
+                    source_root,
+                    str(guard["filePath"]),
+                    start_line=int(guard["startLine"]),
+                    end_line=int(guard["endLine"]),
+                )
+                if cur != guard["snippetSha256"]:
+                    return "untested", f"cited guard {guard['filePath']}:{guard['startLine']}-{guard['endLine']} changed"
     return status, ""
+
+
+def build_challenge_packet(
+    store: CampaignStore,
+    cell_id: str,
+    source_root: Path | None = None,
+) -> dict[str, Any]:
+    """Build an adversarial 'break-my-clean' packet for an originator-disjoint challenger subagent (P1-1)."""
+    cell_node = get_node(store.conn, cell_id)
+    if cell_node is None or cell_node.get("kind") != "coverage_cell":
+        raise ValueError(f"unknown coverage cell: {cell_id!r}")
+    cell = cell_node.get("payload") or {}
+    surf_node = get_node(store.conn, str(cell.get("surfaceId") or ""))
+    surface = (surf_node.get("payload") or {}) if surf_node else {}
+    surf_file = str(surface.get("filePath") or "")
+
+    # (a) Originator's cited guard snippets
+    guards_out: list[dict[str, Any]] = []
+    for g in cell.get("guards") or ():
+        if not isinstance(g, dict):
+            continue
+        item = dict(g)
+        if source_root is not None and source_root.is_dir():
+            gpath = (source_root / str(g["filePath"])).resolve()
+            if gpath.is_file():
+                lines = gpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                lo, hi = max(1, int(g["startLine"])), min(len(lines), int(g["endLine"]))
+                item["snippet"] = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(lo, hi + 1))
+        guards_out.append(item)
+
+    # (b) Unexecuted lines & frontier blockers in the module
+    unreached: list[dict[str, Any]] = []
+    for node in list_nodes(store.conn, kind="lead"):
+        p = node.get("payload") or {}
+        if p.get("ruleId") != "coverage-frontier-blocker":
+            continue
+        fp = str(p.get("filePath") or "")
+        if not surf_file or fp == surf_file or Path(fp).parent == Path(surf_file).parent:
+            unreached.append(
+                {
+                    "leadId": node["id"],
+                    "filePath": fp,
+                    "line": p.get("startLine"),
+                    "predicate": p.get("blockingPredicate") or p.get("predicate") or p.get("summary"),
+                    "hint": p.get("suggestedGrammarHint") or p.get("hint"),
+                }
+            )
+
+    # (c) CPG callers, callbacks & dataflow slices touching this module
+    cpg = _load_cpg_doc(store)
+    module_stem = Path(surf_file).stem.lower() if surf_file else str(surface.get("name") or "").lower()
+    edges = [
+        e for e in (cpg.get("edges") or ())
+        if isinstance(e, list) and len(e) == 2 and (not module_stem or module_stem in str(e[0]).lower() or module_stem in str(e[1]).lower())
+    ][:30]
+    slices = [
+        s for s in (cpg.get("dataflowSlices") or ())
+        if isinstance(s, dict) and (not module_stem or module_stem in str(s.get("caller", "")).lower() or module_stem in str(s.get("callee", "")).lower())
+    ][:20]
+    return {
+        "cellId": cell_id,
+        "surfaceId": cell.get("surfaceId"),
+        "surface": surface.get("name"),
+        "surfaceKind": surface.get("kind"),
+        "filePath": surf_file,
+        "bugClass": cell.get("bugClass"),
+        "status": cell.get("status"),
+        "originator": cell.get("actor", ""),
+        "originatorNotes": cell.get("notes", ""),
+        "originatorEvidence": cell.get("evidence") or [],
+        "guards": guards_out,
+        "unexecutedBranches": unreached[:20],
+        "cpgCallersAndSlices": {"edges": edges, "dataflowSlices": slices},
+        "challengerDirective": (
+            "Design one counter-experiment attempting to bypass the cited guard(s) via re-entrancy, "
+            "integer wrap, partial error-path rollback, or an alternate CPG caller/callback. "
+            "Record outcome='refuted' if bypassed (reopens cell) or outcome='confirmed' if the guard held."
+        ),
+    }
 
 
 def audit_ledger(store: CampaignStore, source_root: Path | None = None) -> dict[str, Any]:
@@ -315,12 +668,16 @@ def audit_ledger(store: CampaignStore, source_root: Path | None = None) -> dict[
             "cellId": node["id"],
             "surfaceId": cell["surfaceId"],
             "surface": surface["name"],
+            "surfaceKind": surface["kind"],
             "filePath": surface["filePath"],
             "bugClass": cell["bugClass"],
             "status": status,
             "actor": cell.get("actor", ""),
             "notes": cell.get("notes", ""),
             "evidence": cell.get("evidence", []),
+            "guards": cell.get("guards", []),
+            "challengeVerified": bool(cell.get("challengeVerified")),
+            "challengeReviewId": cell.get("challengeReviewId"),
         }
         cells.append({**item, "reopened": reopened} if reopened else item)
     cells.sort(key=lambda item: (item["surface"], item["filePath"], item["bugClass"]))

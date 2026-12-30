@@ -181,6 +181,9 @@ class _TargetState:
     fork_isolate: bool = False
     prefer_afl: bool = False
     frontier_exported: bool = False
+    module_line_cov_pct: float | None = None
+    covered_files: dict[str, float] = field(default_factory=dict)
+    error_hot_spots: list[dict[str, Any]] = field(default_factory=list)
     checksum_fuzz: FuzzBuild = field(default_factory=FuzzBuild)
     checksum_tried: bool = False
 
@@ -791,6 +794,10 @@ def export_coverage_frontier(
                         )
                         if proc.returncode == 0 and proc.stdout.strip():
                             doc = json.loads(proc.stdout)
+                            total_inst = 0
+                            total_exec = 0
+                            err_ret_re = re.compile(r"\b(?:return\s+(?:-1|NULL|nullptr|false|0\s*;)|goto\s+(?:err|fail|cleanup|out)\w*)")
+                            field_re = re.compile(r"\b([A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)\b")
                             for datum in doc.get("data") or ():
                                 for fobj in datum.get("files") or ():
                                     fpath = Path(str(fobj.get("filename") or ""))
@@ -816,12 +823,23 @@ def export_coverage_frontier(
                                             if cnt == 0 and is_entry:
                                                 line_zero_branch.add(sln)
                                         cur_ln, cur_cnt, cur_has = sln, cnt, has_cnt
+                                    if line_max:
+                                        exec_n = sum(1 for c in line_max.values() if c > 0)
+                                        total_inst += len(line_max)
+                                        total_exec += exec_n
+                                        state.covered_files[rel] = round(100.0 * exec_n / len(line_max), 1)
                                     for ln in sorted(line_max):
-                                        if len(blockers) >= max_blockers:
-                                            break
-                                        if line_max[ln] <= 0 or ln > len(lines_txt):
+                                        if ln > len(lines_txt):
                                             continue
                                         src_line = lines_txt[ln - 1].strip()
+                                        if line_max[ln] > 0 and err_ret_re.search(src_line) and len(state.error_hot_spots) < 12:
+                                            state.error_hot_spots.append(
+                                                {"filePath": rel, "line": ln, "hits": line_max[ln], "code": src_line[:120]}
+                                            )
+                                        if len(blockers) >= max_blockers:
+                                            continue
+                                        if line_max[ln] <= 0:
+                                            continue
                                         if not _FRONTIER_PRED_RE.match(src_line):
                                             continue
                                         unreached_ln = next(
@@ -842,11 +860,16 @@ def export_coverage_frontier(
                                                     "startLine": ln,
                                                     "unreachedLine": unreached_ln,
                                                     "reachedCount": line_max[ln],
+                                                    "enteringHits": line_max[ln],
+                                                    "passedHits": 0,
+                                                    "stateFields": sorted(set(field_re.findall(src_line)))[:8],
                                                     "blockingPredicate": src_line[:220],
                                                     "unreachedSnippet": lines_txt[unreached_ln - 1].strip()[:180],
                                                     "suggestedGrammarHint": _grammar_hint_for_predicate(src_line),
                                                 }
                                             )
+                            if total_inst > 0:
+                                state.module_line_cov_pct = round(100.0 * total_exec / total_inst, 1)
         except Exception:
             pass
 
@@ -1529,6 +1552,78 @@ def run_budgeted_hunt(
         for v in dag_solver_result.get("cpgBridgedVerdicts") or ():
             confirmed_verdicts.append(v)
 
+    # P0-4: Socratic "Why You Stalled" requiredFollowUps + persist dynamic hunt_run observations
+    measured_pcts = [st.module_line_cov_pct for st in states.values() if st.module_line_cov_pct is not None]
+    overall_cov_pct = round(sum(measured_pcts) / len(measured_pcts), 1) if measured_pcts else None
+    merged_covered_files: dict[str, float] = {}
+    all_hot_spots: list[dict[str, Any]] = []
+    hunt_obs_ids: list[str] = []
+    for sid, st in states.items():
+        merged_covered_files.update(st.covered_files)
+        all_hot_spots.extend(st.error_hot_spots)
+        origin = str(st.spec.metadata.get("origin") or ("auto-smoke" if (st.spec.metadata.get("harness") or {}).get("origin") == "auto-smoke" else "ai-bespoke"))
+        obs_fp = hashlib.sha256(f"{sid}|{oracle_id.value}|{len(round_history)}|{time.time_ns()}".encode("utf-8")).hexdigest()
+        obs_id = f"OBS-HUNT-{obs_fp[:14]}"
+        store.upsert_node(
+            obs_id,
+            "observation",
+            fingerprint=obs_fp,
+            payload={
+                "category": "hunt_run",
+                "origin": origin,
+                "specId": sid,
+                "oracleId": oracle_id.value,
+                "roundsCompleted": len(round_history),
+                "executions": sum(int(r.get("executions") or 0) for r in round_history if r.get("specId") == sid),
+                "moduleLineCoveragePct": st.module_line_cov_pct,
+                "coveredFiles": dict(st.covered_files),
+                "confirmedCount": sum(1 for v in confirmed_verdicts if v.get("specId") == sid),
+                "frontierBlockerCount": len(frontier_blockers),
+            },
+        )
+        hunt_obs_ids.append(obs_id)
+
+    all_hot_spots.sort(key=lambda h: (-int(h.get("hits") or 0), str(h.get("filePath") or "")))
+    top_guards = [
+        {
+            "filePath": b.get("filePath"),
+            "line": b.get("startLine"),
+            "predicate": b.get("blockingPredicate") or b.get("predicate"),
+            "enteringHits": b.get("enteringHits", b.get("reachedCount")),
+            "passedHits": b.get("passedHits", 0),
+            "stateFields": b.get("stateFields") or [],
+            "hint": b.get("suggestedGrammarHint") or b.get("hint"),
+        }
+        for b in frontier_blockers[:5]
+    ]
+    stalled = (not confirmed_verdicts) or (overall_cov_pct is not None and overall_cov_pct < 80.0) or bool(top_guards)
+    required_follow_ups: dict[str, Any] = {
+        "stalled": stalled,
+        "moduleLineCoveragePct": overall_cov_pct,
+        "coveredFiles": merged_covered_files,
+        "topBlockingGuards": top_guards,
+        "nearMissSignals": {
+            "errorReturnHotSpots": all_hot_spots[:5],
+            "costlyLeads": sum(1 for ld in leads.values() if "slow" in str(ld.get("summary") or "").lower() or "memory" in str(ld.get("summary") or "").lower()),
+            "otherArtifacts": {
+                k: sum(int((r.get("otherArtifacts") or {}).get(k, 0)) for r in round_history)
+                for k in sorted({kk for r in round_history for kk in (r.get("otherArtifacts") or {})})
+            },
+        },
+        "socraticChallenge": (
+            f"0 confirmed verdicts is NOT proof of safety"
+            + (f" (measured module line coverage: {overall_cov_pct}%)" if overall_cov_pct is not None else "")
+            + (
+                f". Top blocking guard: {top_guards[0]['filePath']}:{top_guards[0]['line']} `{top_guards[0]['predicate']}` "
+                "— record a `krineon hypothesize` and run a bespoke `krineon probe` / `krineon experiment` to break past this frontier."
+                if top_guards
+                else ". Inspect unexamined code paths, record a cross-layer `krineon hypothesize`, and test it with `krineon experiment`."
+            )
+            if stalled
+            else "All tracked lines reached and verdicts confirmed."
+        ),
+    }
+
     return {
         "stage": "hunt",
         "backends": probe_compiler_backends(),
@@ -1539,6 +1634,8 @@ def run_budgeted_hunt(
         "confirmedVerdicts": confirmed_verdicts,
         "leads": list(leads.values()),
         "coverageFrontier": frontier_blockers,
+        "huntObservationIds": hunt_obs_ids,
+        "requiredFollowUps": required_follow_ups,
         "dagSolver": dag_solver_result,
         "leadFilesUsed": {sid: st.lead_files[:20] for sid, st in states.items() if st.lead_files},
         "degraded": bool(warnings),

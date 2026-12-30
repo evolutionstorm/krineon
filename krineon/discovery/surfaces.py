@@ -1,21 +1,28 @@
-"""Entry-point discovery for the coverage ledger, and the fail-closed finish gate."""
+"""Entry-point discovery for the coverage ledger, polyglot module partitioning, and fail-closed finish gate."""
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 
-from krineon.discovery.blindspots import TEST_PATH_RE, resolve_source_root
+from krineon.discovery.blindspots import TEST_PATH_RE, resolve_source_root, run_blindspot_audit
+from krineon.discovery.chains import plan_chains
 from krineon.discovery.cleanroom import list_cleanroom_files
 from krineon.discovery.compose import _ROUTE_PATTERNS
-from krineon.discovery.chains import plan_chains
+from krineon.discovery.prepass import list_questions
+from krineon.store import CampaignStore, list_edges, list_nodes
 from krineon.store.chains import undecided_chains
-from krineon.store import CampaignStore, list_nodes
 from krineon.store.coverage import BUG_CLASSES, add_surface, audit_ledger, record_closure, surface_key
+from krineon.store.dag import find_active_suppression
+from krineon.store.lifecycle import INVALIDATING_STATES, lifecycle_index
 
 _JS_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
-_SCANNED_EXTS = _JS_EXTS | {".py", ".go", ".rs"}
+_NATIVE_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx"})
+_HEADER_EXTS = frozenset({".h", ".hpp"})
+_SYSTEMS_EXTS = _NATIVE_EXTS | {".rs", ".go"}
+_SCANNED_EXTS = _JS_EXTS | _NATIVE_EXTS | _HEADER_EXTS | {".py", ".go", ".rs"}
 _MAX_FILE_BYTES = 1_000_000
 _APP_FILE_RE = re.compile(r"(?:^|/)app/(?:(.*)/)?(route|page)\.[jt]sx?$")
 _PAGES_FILE_RE = re.compile(r"(?:^|/)pages/((?!_)(?:.+/)?[^/_][^/]*)\.[jt]sx?$")
@@ -28,6 +35,39 @@ _PAGE_INPUT_RE = re.compile(
     r"\b(?:searchParams|params|useSearchParams|getServerSideProps|getInitialProps)\b|\b(?:cookies|headers|draftMode|useRouter)\(\)"
 )
 _PROXY_EXPORT_RE = re.compile(r"next/server|export\s+(?:default\s+)?(?:async\s+)?(?:function|const)\s+(?:middleware|proxy)\b")
+_PARSER_HINT_RE = re.compile(
+    r"\b(?:parse|decode|unmarshal|deserialize|lexer|tokenize|inflate|decompress|frame|packet|header|hpack|protobuf|asn1|cbor|xml|json|yaml)\w*",
+    re.IGNORECASE,
+)
+_KERNEL_HINT_RE = re.compile(r"\b(?:module_init|MODULE_LICENSE|unlocked_ioctl|file_operations|copy_from_user|netlink_rcv|kfree|kmalloc)\b")
+_FUNC_DEF_RE = re.compile(
+    r"(?m)^(?:[A-Za-z_][\w\s\*]+?\s+\*?[A-Za-z_]\w*\s*\([^;{}]*\)\s*\{|\s*(?:pub\s+)?(?:async\s+)?fn\s+\w+|\s*func\s+(?:\([^)]*\)\s*)?\w+|\s*(?:async\s+)?def\s+\w+)"
+)
+_STATEFUL_KINDS = frozenset({"parser", "native", "web", "kernel"})
+
+_DEPTH_THRESHOLDS: dict[str, dict[str, float | int | bool]] = {
+    "standard": {
+        "minStatefulBespokePct": 0.0,
+        "minCrossLayerHypotheses": 0,
+        "minPlateauAdaptations": 0,
+        "requireChallengeClean": False,
+        "minCoverageRatio": 0.0,
+    },
+    "deep": {
+        "minStatefulBespokePct": 50.0,
+        "minCrossLayerHypotheses": 2,
+        "minPlateauAdaptations": 2,
+        "requireChallengeClean": True,
+        "minCoverageRatio": 0.5,
+    },
+    "exhaustive": {
+        "minStatefulBespokePct": 80.0,
+        "minCrossLayerHypotheses": 4,
+        "minPlateauAdaptations": 3,
+        "requireChallengeClean": True,
+        "minCoverageRatio": 0.8,
+    },
+}
 
 
 def _next_route(folder: str) -> str:
@@ -60,25 +100,77 @@ def _file_surfaces(rel: str, text: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _load_cpg_modules(store: CampaignStore) -> dict[str, dict[str, Any]]:
+    cpg_path = store.root / "cpg" / "prepass-cpg.json"
+    if cpg_path.is_file():
+        try:
+            doc = json.loads(cpg_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("moduleFiles"), dict):
+                return doc["moduleFiles"]
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _classify_module_kind(rel: str, text: str) -> str:
+    if _KERNEL_HINT_RE.search(text):
+        return "kernel"
+    if _PARSER_HINT_RE.search(Path(rel).stem) or len(_PARSER_HINT_RE.findall(text[:8192])) >= 2:
+        return "parser"
+    return "native"
+
+
 def discover_surfaces(store: CampaignStore, source_root: Path | None) -> dict[str, Any]:
-    """List the entry points the ledger must account for: source routes and registered targets."""
+    """List the entry points and polyglot subsystem modules the ledger must account for."""
     found: list[dict[str, str]] = []
     skipped: list[str] = []
+    seen_web_files: set[str] = set()
+    module_candidates: list[tuple[str, str]] = []  # (rel, kind)
+
     if source_root is not None:
         found.append({"kind": "codebase", "name": "whole codebase", "filePath": "", "specId": ""})
+        cpg_modules = _load_cpg_modules(store)
         listing = list_cleanroom_files(source_root)
         if listing.get("truncated"):
             skipped.append("the file listing was truncated")
         for rel in listing.get("files") or []:
             path = source_root / rel
-            generated = any(part.startswith(".") for part in path.relative_to(source_root).parts)  # .next, .vercel
-            if path.suffix not in _SCANNED_EXTS or generated or TEST_PATH_RE.search(rel):
+            generated = any(part.startswith(".") for part in path.relative_to(source_root).parts)
+            suf = path.suffix.lower()
+            if suf not in _SCANNED_EXTS or generated or TEST_PATH_RE.search(rel):
                 continue
             if path.stat().st_size > _MAX_FILE_BYTES:
                 skipped.append(rel)
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            found += [{"kind": "web", "name": name, "filePath": rel, "specId": ""} for name in _file_surfaces(rel, text)]
+            web_names = _file_surfaces(rel, text)
+            if web_names:
+                seen_web_files.add(rel)
+                found += [{"kind": "web", "name": name, "filePath": rel, "specId": ""} for name in web_names]
+                continue
+            # P0-2: Auto-partition C/C++/Rust/Go (and stateful parser/daemon Python) modules into subsystem surfaces
+            in_cpg = rel in cpg_modules and bool((cpg_modules[rel] or {}).get("functions"))
+            if suf in _SYSTEMS_EXTS and (in_cpg or _FUNC_DEF_RE.search(text)):
+                module_candidates.append((rel, _classify_module_kind(rel, text)))
+            elif suf == ".py" and (in_cpg or _FUNC_DEF_RE.search(text)) and (
+                _PARSER_HINT_RE.search(Path(rel).stem) or _PARSER_HINT_RE.search(text[:4096]) or "subprocess" in text
+            ):
+                module_candidates.append((rel, _classify_module_kind(rel, text)))
+
+        # If a large polyglot repo has > 24 native/parser files, group cleanly by subsystem directory
+        if len(module_candidates) > 24:
+            by_sub: dict[str, tuple[str, str]] = {}
+            for rel, mkind in module_candidates:
+                parts = Path(rel).parts
+                sub = "/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else Path(rel).stem)
+                if sub not in by_sub:
+                    by_sub[sub] = (rel, mkind)
+            for sub, (rep_rel, mkind) in sorted(by_sub.items()):
+                found.append({"kind": mkind, "name": f"module {sub}", "filePath": rep_rel, "specId": ""})
+        else:
+            for rel, mkind in module_candidates:
+                found.append({"kind": mkind, "name": f"module {rel}", "filePath": rel, "specId": ""})
+
     for node in list_nodes(store.conn, kind="target_spec"):
         spec = node.get("payload") or {}
         kind = {"web-contract": "web", "kernel-image": "kernel"}.get(str(spec.get("kind")), "native")
@@ -121,8 +213,167 @@ def ledger_report(store: CampaignStore, source_root: Path | None, *, max_items: 
     }
 
 
-def finish_campaign(store: CampaignStore, source_root: Path | None = None, *, max_items: int = 40) -> dict[str, Any]:
+def _unaddressed_frontiers_and_anomalies(
+    store: CampaignStore,
+    root: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Find high-priority unaddressed coverage-frontier blockers and un-triaged invariant/variant anomalies."""
+    states = lifecycle_index(store)
+    experiments = [n.get("payload") or {} for n in list_nodes(store.conn, kind="experiment")]
+    probes = [n.get("payload") or {} for n in list_nodes(store.conn, kind="probe")]
+    reviews = {
+        str((n.get("payload") or {}).get("findingId") or "")
+        for n in list_nodes(store.conn, kind="review_attestation")
+    }
+    linked_targets = {e["dstId"] for e in list_edges(store.conn)}
+
+    def _reached_by_dynamic(fp: str, line_no: int) -> bool:
+        for obj in (*experiments, *probes):
+            emap = obj.get("executedLinesByFile") or obj.get("executedLines") or {}
+            if not isinstance(emap, dict):
+                continue
+            lines = emap.get(fp) or next((v for k, v in emap.items() if k.endswith(f"/{fp}")), [])
+            if any(abs(int(ln) - line_no) <= 2 for ln in lines):
+                return True
+        return False
+
+    frontier_open: list[dict[str, Any]] = []
+    anomaly_open: list[dict[str, Any]] = []
+    for node in list_nodes(store.conn, kind="lead"):
+        nid = str(node["id"])
+        if states.get(nid) in INVALIDATING_STATES or nid in reviews or nid in linked_targets:
+            continue
+        p = node.get("payload") or {}
+        rule_id = str(p.get("ruleId") or "")
+        stage = str(p.get("stage") or "")
+        prio = int(p.get("priority") or 0)
+        fp = str(p.get("filePath") or "")
+        ln = int(p.get("startLine") or 0)
+        if root is not None and fp and find_active_suppression(store.conn, oracle_id=str(p.get("oracleId") or "semantic-review"), file_path=fp, source_root=root):
+            continue
+        if rule_id == "coverage-frontier-blocker" and prio >= 70:
+            unreached_ln = int(p.get("unreachedLine") or ln)
+            if fp and unreached_ln and _reached_by_dynamic(fp, unreached_ln):
+                continue
+            frontier_open.append({"leadId": nid, "filePath": fp, "line": ln, "predicate": p.get("blockingPredicate") or p.get("summary")})
+        elif (stage in {"mine-invariants", "variants"} or rule_id.startswith(("invariant-", "variant-"))) and prio >= 75:
+            if fp and ln and _reached_by_dynamic(fp, ln):
+                continue
+            anomaly_open.append({"leadId": nid, "ruleId": rule_id, "filePath": fp, "line": ln, "summary": p.get("summary")})
+    return frontier_open, anomaly_open
+
+
+def depth_report(
+    store: CampaignStore,
+    source_root: Path | None,
+    *,
+    depth: str = "standard",
+) -> dict[str, Any]:
+    """Evaluate measurable campaign depth & iteration budgets for ``--depth standard|deep|exhaustive`` (P1-3)."""
+    if depth not in _DEPTH_THRESHOLDS:
+        raise ValueError(f"depth must be one of {', '.join(_DEPTH_THRESHOLDS)}")
+    cfg = _DEPTH_THRESHOLDS[depth]
+    ledger = audit_ledger(store, source_root)
+    surfaces = [n for n in list_nodes(store.conn, kind="coverage_surface")]
+    stateful = [n for n in surfaces if (n.get("payload") or {}).get("kind") in _STATEFUL_KINDS]
+
+    exps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="experiment")]
+    bespoke_reached_exps = [e for e in exps if e.get("origin") == "ai-bespoke" and e.get("targetReached") is True]
+    hyps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="hypothesis") if (n.get("payload") or {}).get("stage") == "hypothesize"]
+    cross_hyps_tested = [h for h in hyps if h.get("crossModule") and (h.get("experiments") or [])]
+
+    covered_stateful = 0
+    for snode in stateful:
+        sp = snode.get("payload") or {}
+        sfile = str(sp.get("filePath") or "")
+        sspec = str(sp.get("specId") or "")
+        matched = False
+        for e in bespoke_reached_exps:
+            emap = e.get("executedLinesByFile") or {}
+            if (sspec and e.get("specId") == sspec) or (
+                sfile and (sfile in emap or sfile in (e.get("touchedFiles") or []) or any(k.endswith(f"/{sfile}") for k in emap))
+            ):
+                matched = True
+                break
+        if matched:
+            covered_stateful += 1
+    stateful_pct = round(100.0 * covered_stateful / len(stateful), 1) if stateful else 100.0
+
+    # Frontier adaptation iterations for any target plateaued below 40% module line coverage
+    hunt_runs = [
+        n.get("payload") or {}
+        for n in list_nodes(store.conn, kind="observation")
+        if (n.get("payload") or {}).get("category") == "hunt_run"
+    ]
+    probes = [n.get("payload") or {} for n in list_nodes(store.conn, kind="probe")]
+    plateau_targets: list[dict[str, Any]] = []
+    by_spec_cov: dict[str, list[float]] = {}
+    for hr in hunt_runs:
+        sid = str(hr.get("specId") or "")
+        cov = hr.get("moduleLineCoveragePct")
+        if sid and cov is not None:
+            by_spec_cov.setdefault(sid, []).append(float(cov))
+    for sid, covs in by_spec_cov.items():
+        best = max(covs)
+        if best < 40.0:
+            adaptations = (
+                sum(1 for e in exps if e.get("specId") == sid or e.get("origin") == "ai-bespoke")
+                + sum(1 for pr in probes if pr.get("specId") == sid or pr.get("origin") == "ai-bespoke")
+                + max(0, len(covs) - 1)
+            )
+            plateau_targets.append({"specId": sid, "bestCoveragePct": best, "adaptationIterations": adaptations})
+
+    unchallenged_clean = [
+        c["cellId"]
+        for c in ledger["items"]
+        if c["status"] == "clean" and c.get("surfaceKind") in _STATEFUL_KINDS and not c.get("challengeVerified")
+    ]
+
+    depth_blockers: list[str] = []
+    min_pct = float(cfg["minStatefulBespokePct"])
+    if stateful and stateful_pct < min_pct:
+        depth_blockers.append(
+            f"depth={depth}: only {stateful_pct}% ({covered_stateful}/{len(stateful)}) of stateful surfaces have a targetReached=true AI experiment (requires >= {min_pct:.0f}%)"
+        )
+    req_hyps = min(int(cfg["minCrossLayerHypotheses"]), max(1, len(stateful))) if stateful and int(cfg["minCrossLayerHypotheses"]) > 0 else 0
+    if req_hyps and len(cross_hyps_tested) < req_hyps:
+        depth_blockers.append(
+            f"depth={depth}: only {len(cross_hyps_tested)} cross-layer HYP-* tested dynamically (requires >= {req_hyps})"
+        )
+    min_adapt = int(cfg["minPlateauAdaptations"])
+    if min_adapt > 0:
+        for pt in plateau_targets:
+            if pt["adaptationIterations"] < min_adapt:
+                depth_blockers.append(
+                    f"depth={depth}: target {pt['specId']} plateaued at {pt['bestCoveragePct']}% line coverage with only {pt['adaptationIterations']} frontier-adaptation iteration(s) (requires >= {min_adapt})"
+                )
+    if bool(cfg["requireChallengeClean"]) and unchallenged_clean:
+        depth_blockers.append(
+            f"depth={depth}: {len(unchallenged_clean)} stateful clean cell(s) lack originator-disjoint `review --kind challenge-clean`: {', '.join(unchallenged_clean[:5])}"
+        )
+
+    return {
+        "depth": depth,
+        "statefulSurfaces": len(stateful),
+        "statefulSurfacesWithReachedExperiment": covered_stateful,
+        "statefulBespokeCoveragePct": stateful_pct,
+        "crossLayerHypothesesTested": len(cross_hyps_tested),
+        "plateauTargets": plateau_targets,
+        "unchallengedCleanCells": unchallenged_clean[:20],
+        "depthBlockers": depth_blockers,
+    }
+
+
+def finish_campaign(
+    store: CampaignStore,
+    source_root: Path | None = None,
+    *,
+    max_items: int = 40,
+    depth: str = "standard",
+) -> dict[str, Any]:
     """Close the campaign, or list every reason it cannot be closed. Anything missing is a refusal."""
+    if depth not in _DEPTH_THRESHOLDS:
+        raise ValueError(f"depth must be one of {', '.join(_DEPTH_THRESHOLDS)}")
     root = source_root
     if root is None:
         try:
@@ -134,6 +385,7 @@ def finish_campaign(store: CampaignStore, source_root: Path | None = None, *, ma
     discovered = discover_surfaces(store, root)
     missing = _missing_surfaces(store, discovered["surfaces"])
     report = ledger_report(store, root, max_items=max_items)
+    dreport = depth_report(store, root, depth=depth)
 
     blockers: list[str] = []
     if not report["cells"]:
@@ -146,6 +398,46 @@ def finish_campaign(store: CampaignStore, source_root: Path | None = None, *, ma
         blockers.append(f"{len(missing)} entry point(s) are not in the ledger: run `coverage seed`")
     if report["openCells"]:
         blockers.append(f"{report['openCells']} of {report['cells']} cells are untested")
+
+    # P0-2: Hard blindspot + zero-coverage package + frontier + anomaly + question gates
+    blindspot_summary: dict[str, Any] | None = None
+    if root is not None and root.is_dir():
+        bs = run_blindspot_audit(store, root)
+        cov = bs["coverage"]
+        blindspot_summary = {
+            "coverageRatio": cov["coverageRatio"],
+            "examinedProductionFiles": cov["examinedProductionFiles"],
+            "totalProductionFiles": cov["totalProductionFiles"],
+            "zeroCoveragePackages": cov["zeroCoveragePackages"][:10],
+        }
+        if cov["zeroCoveragePackages"]:
+            pkgs = ", ".join(f"{p['package']} ({p['productionFiles']})" for p in cov["zeroCoveragePackages"][:5])
+            blockers.append(f"blindspots: {len(cov['zeroCoveragePackages'])} production package(s) have 0% examination: {pkgs}")
+        min_cov = float(_DEPTH_THRESHOLDS[depth]["minCoverageRatio"])
+        if cov["totalProductionFiles"] > 0 and min_cov > 0 and cov["coverageRatio"] < min_cov:
+            blockers.append(
+                f"blindspots: production file examination ratio is {cov['coverageRatio']:.0%} (depth={depth} requires >= {min_cov:.0%})"
+            )
+
+    frontier_open, anomaly_open = _unaddressed_frontiers_and_anomalies(store, root)
+    if frontier_open:
+        sample = ", ".join(f"{f['filePath']}:{f['line']}" for f in frontier_open[:4])
+        blockers.append(
+            f"{len(frontier_open)} high-priority coverage-frontier blocker(s) sit at 0 hits without an unblocking experiment or guard citation ({sample})"
+        )
+    if anomaly_open:
+        sample = ", ".join(f"{a['leadId']}({a['ruleId']})" for a in anomaly_open[:4])
+        blockers.append(
+            f"{len(anomaly_open)} high-priority invariant/variant anomaly lead(s) remain un-triaged ({sample})"
+        )
+
+    open_questions = [q for q in list_questions(store) if not q["answered"] and int(q.get("priority") or 0) >= 85]
+    if open_questions and depth in {"deep", "exhaustive"}:
+        sample = ", ".join(q["questionId"] for q in open_questions[:4])
+        blockers.append(f"{len(open_questions)} high-priority strange-coupling question(s) remain unanswered via probe/experiment ({sample})")
+
+    blockers.extend(dreport["depthBlockers"])
+
     plan_chains(store)
     undecided = undecided_chains(store)
     if undecided:
@@ -157,10 +449,16 @@ def finish_campaign(store: CampaignStore, source_root: Path | None = None, *, ma
         record_closure(store, ledger, root)
     return {
         "stage": "finish",
+        "depth": depth,
         "finished": not blockers,
         "blockers": blockers,
         "missingSurfaces": missing[:max_items],
         "skippedFiles": discovered["skipped"][:max_items],
+        "blindspots": blindspot_summary,
+        "unaddressedFrontiers": frontier_open[:max_items],
+        "untriagedAnomalies": anomaly_open[:max_items],
+        "openQuestions": open_questions[:max_items],
+        "depthReport": dreport,
         "source": str(root) if root else None,
         **report,
     }

@@ -119,11 +119,16 @@ scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$NAME" --source 
 scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source "$TARGET" --revision "$REV"
 scripts/krineon --compact --campaign "$CAMPAIGN" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Clean-room discovery, budgeted hunt, and ProofKernel verification
+# Clean-room discovery, strange-coupling questions, scientific probe/experiment loop & ProofKernel verification
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
 scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"
+scripts/krineon --compact --campaign "$CAMPAIGN" questions --open-only
+scripts/krineon --compact --campaign "$CAMPAIGN" hypothesize --title "..." --producer "a.c:42" --consumer "b.c:88" --invariant "..." --predicted-failure "..." --source "$RO_SRC"
+scripts/krineon --compact --campaign "$CAMPAIGN" probe --driver micro.c --source "$RO_SRC" --input seed.bin
+scripts/krineon --compact --campaign "$CAMPAIGN" experiment --hypothesis "$HYP_ID" --harness micro.c --source "$RO_SRC" --input seed.bin
 scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10
 scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID" --oracle asan-fault --witness "$WITNESS"
+scripts/krineon --compact --campaign "$CAMPAIGN" finish --source "$RO_SRC" --depth deep
 ```
 
-For independent review, dispatch a fresh `spawn_agent(fork_turns="none")` rather than `followup_task`, passing only the pinned `TargetSpec` digest, pure-data witness, and `scripts/krineon verify`.
+For independent finding replay or break-my-clean challenges (`review --kind challenge-clean --cell "$CELL_ID"`), dispatch a fresh `spawn_agent(fork_turns="none")` rather than `followup_task`, passing only the pinned `TargetSpec` digest / challenger packet (`review --kind challenge-clean --cell "$CELL_ID" --packet-only --source "$RO_SRC"`), pure-data witness, and `scripts/krineon verify`.

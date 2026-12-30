@@ -60,6 +60,7 @@ class _Reply:
     digest: str
     values: dict[str, str]
     text: str = field(default="", repr=False)  # headers and body, to look for another visitor's data
+    body: str = field(default="", repr=False)
 
     @property
     def ok(self) -> bool:
@@ -89,7 +90,7 @@ def _signature(reply: HttpReply) -> _Reply:
     except ValueError:
         values = {f"number {i + 1}": v for i, v in enumerate(_VARIABLE_RE.findall(reply.body)[:200])}
     seen = "\n".join([*(f"{name}: {value}" for name, value in reply.headers), reply.body])
-    return _Reply(reply.status, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], values, seen)
+    return _Reply(reply.status, hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], values, seen, reply.body)
 
 
 def _flat(order: Order) -> list[int]:
@@ -559,6 +560,8 @@ def synthesize_flows(
                 ],
             }
         )
+    for f in flows:
+        f.setdefault("origin", "auto-smoke")
     return flows
 
 
@@ -1449,9 +1452,68 @@ def explore_flow(
                     }
                 },
             )
+    # P0-4: Socratic follow-ups for explore-flow + persist dynamic explore_flow_run observation
+    validation_blockers: list[dict[str, Any]] = []
+    for i, reply in enumerate(happy):
+        if reply.status in {400, 401, 403, 409, 422}:
+            raw_txt = getattr(reply, "body", "") or reply.text or ""
+            body_txt = (raw_txt.split("\n\n", 1)[1] if "\n\n" in raw_txt else raw_txt).strip()
+            validation_blockers.append(
+                {
+                    "step": names[i] if i < len(names) else f"step-{i}",
+                    "status": reply.status,
+                    "bodySample": body_txt[:200],
+                }
+            )
+    state_collapse = len(seen_state_hashes) <= 2
+    flow_stalled = (not findings) or state_collapse or bool(validation_blockers)
+    flow_origin = str(flow.get("origin") or "ai-bespoke")
+    obs_fp = hashlib.sha256(f"{spec_id}|{len(replayed)}|{len(seen_state_hashes)}|{time.time_ns()}".encode("utf-8")).hexdigest()
+    obs_id = f"OBS-FLOW-{obs_fp[:14]}"
+    store.upsert_node(
+        obs_id,
+        "observation",
+        fingerprint=obs_fp,
+        payload={
+            "category": "explore_flow_run",
+            "origin": flow_origin,
+            "specId": spec_id,
+            "flowsReplayed": len(replayed),
+            "uniqueStatesExplored": len(seen_state_hashes),
+            "findingCount": len(findings),
+            "validationBlockerCount": len(validation_blockers),
+        },
+    )
+    required_follow_ups = {
+        "stalled": flow_stalled,
+        "uniqueStatesExplored": len(seen_state_hashes),
+        "stateCollapse": state_collapse,
+        "blockingValidationErrors": validation_blockers[:5],
+        "nearMissSignals": {
+            "flowsSkipped": skipped,
+            "enforcedStepsCount": len([names[i] for i in before if not any(i in s for s in open_sets)]),
+            "racedAccepted": {names[i]: count for i, count in accepted.items()},
+        },
+        "socraticChallenge": (
+            f"Flow exploration stalled ({len(findings)} findings, uniqueStatesExplored={len(seen_state_hashes)}). "
+            + (
+                f"Step `{validation_blockers[0]['step']}` returned HTTP {validation_blockers[0]['status']} "
+                f"({validation_blockers[0]['bodySample'][:100]!r}) — fix DTO/auth/CSRF preconditions or harvest real test traffic (`--harvest-tests`)."
+                if validation_blockers
+                else "State-hash collapse (`uniqueStatesExplored <= 2`) indicates shallow workflow coverage — author a targeted multi-actor flow or `krineon hypothesize`."
+                if state_collapse
+                else "Zero findings on one flow does not prove absence of cross-actor or lifecycle bugs — probe alternative state transitions."
+            )
+            if flow_stalled
+            else "Multi-state flow exploration surfaced actionable findings."
+        ),
+    }
+
     return {
         "stage": "explore-flow",
         "specId": spec_id,
+        "origin": flow_origin,
+        "observationId": obs_id,
         "flowsReplayed": len(replayed),
         "flowsSkipped": skipped,
         "enforcedSteps": [names[i] for i in before if not any(i in s for s in open_sets)],
@@ -1462,5 +1524,6 @@ def explore_flow(
         "invariantsChecked": len(flow.get("invariants") or []),
         "uniqueStatesExplored": len(seen_state_hashes),
         "leakCheck": leak_check,
+        "requiredFollowUps": required_follow_ups,
         "findings": findings,
     }

@@ -43,12 +43,24 @@ def trace_report(store: CampaignStore) -> dict[str, Any]:
             return None
         return sum(int(value) for value in values)
 
+    exps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="experiment")]
+    probes = [n.get("payload") or {} for n in list_nodes(store.conn, kind="probe")]
+    hyps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="hypothesis") if (n.get("payload") or {}).get("stage") == "hypothesize"]
+    questions = list_nodes(store.conn, kind="question")
     return {
         "schemaVersion": "expert-trace/v1",
         "events": ordered,
         "eventCount": len(ordered),
         "slowest": slowest,
         "reworkLoops": {name: count for name, count in attempts.items() if count > 1},
+        "depthMetrics": {
+            "hypothesesRecorded": len(hyps),
+            "crossLayerHypotheses": sum(1 for h in hyps if h.get("crossModule")),
+            "experimentsRun": len(exps),
+            "experimentsReachedTarget": sum(1 for e in exps if e.get("targetReached") is True),
+            "probesRun": len(probes),
+            "questionsSynthesized": len(questions),
+        },
         "metering": {
             "inputBytes": sum_known("inputBytes"),
             "outputBytes": sum_known("outputBytes"),

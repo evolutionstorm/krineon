@@ -2789,7 +2789,15 @@ def generate_library_targets(
                     "-lm",
                 ),
                 benign_baseline=b"" if is_threaded_target else b"0\n",
-                metadata={"harness": {"header": header, "function": name, "assumptions": harness.assumptions}},
+                metadata={
+                    "origin": "auto-smoke",
+                    "harness": {
+                        "header": header,
+                        "function": name,
+                        "origin": "auto-smoke",
+                        "assumptions": harness.assumptions,
+                    },
+                },
             )
             digest = kernel.registry.register(spec)
         except KernelError as exc:

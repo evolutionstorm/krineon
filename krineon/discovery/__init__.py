@@ -53,20 +53,22 @@ from krineon.discovery.compose import (
 from krineon.discovery.dag_solver import solve_and_promote_dag
 from krineon.discovery.dto_schema import extract_dto_schemas, sample_from_dto
 from krineon.discovery.harness_gen import generate_library_targets
+from krineon.discovery.hypotheses import list_hypotheses, record_hypothesis, run_experiment
 from krineon.discovery.hydrate import (
     SUPPORTED_ECOSYSTEMS,
     hydrate_dependencies,
     load_hydrated_build_env,
     plan_dependency_hydration,
 )
-from krineon.discovery.prepass import MANIFEST_FILENAMES, run_prepass
+from krineon.discovery.prepass import MANIFEST_FILENAMES, list_questions, run_prepass
+from krineon.discovery.probe import run_probe
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.flows import explore_flow, synthesize_flows
 from krineon.discovery.rust_fuzz import prepare_loom_crate_copy, rewrite_source_for_loom
 from krineon.discovery.semantic import mine_invariants, run_differential, run_opt_differential, run_pipeline_differential
 from krineon.discovery.variants import run_variants
-from krineon.discovery.surfaces import discover_surfaces, finish_campaign, ledger_report, seed_ledger
+from krineon.discovery.surfaces import depth_report, discover_surfaces, finish_campaign, ledger_report, seed_ledger
 from krineon.discovery.topology import (
     RunningTopology,
     boot_topology,

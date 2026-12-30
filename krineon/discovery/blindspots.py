@@ -87,16 +87,23 @@ def _detect_lockfile_drift(root: Path) -> dict[str, Any]:
 
 
 def _reviewed_files(store: CampaignStore, ledger: dict[str, Any]) -> set[str]:
-    """Files someone verified, patched, wrote a lead about, suppressed or decided in the ledger.
+    """Files someone verified, dynamically probed/experimented on, patched, wrote a lead about, suppressed or decided.
 
     Pre-pass, compose, invariant and sibling-sweep nodes are pattern matches, not reviews.
     """
     reviewed = {c["filePath"] for c in ledger["items"] if c["status"] in {"clean", "vulnerable"}}
     for node in list_nodes(store.conn):
         payload = node.get("payload") or {}
-        analyst_lead = node["kind"] == "lead" and payload.get("stage") == "worker-lead"
-        if node["kind"] in {"run", "patch", "suppression"} or analyst_lead:
+        kind = str(node.get("kind") or "")
+        analyst_lead = kind == "lead" and payload.get("stage") == "worker-lead"
+        dynamic_exp = kind == "experiment" and (payload.get("targetReached") is True or bool(payload.get("executedLinesByFile")))
+        dynamic_probe = kind == "probe" and bool(payload.get("executedLines"))
+        dynamic_hunt = kind == "observation" and payload.get("category") == "hunt_run" and payload.get("origin") != "auto-smoke"
+        if kind in {"run", "patch", "suppression"} or analyst_lead or dynamic_exp or dynamic_probe or dynamic_hunt:
             reviewed.update([payload.get("filePath"), *(payload.get("touchedFiles") or [])])
+            for fmap in (payload.get("executedLinesByFile"), payload.get("executedLines"), payload.get("coveredFiles")):
+                if isinstance(fmap, dict):
+                    reviewed.update(fmap.keys())
     return {str(rel).strip() for rel in reviewed if rel}
 
 

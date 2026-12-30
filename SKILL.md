@@ -9,48 +9,43 @@ Use Krineon only on a pinned checkout, an owned lab or an authorized environment
 
 ## Architecture Contract
 
-Krineon separates untrusted discovery from a minimal Trusted Computing Base
-(`krineon/kernel/`). Discovery workers produce pure-data candidate derivations:
+Krineon separates untrusted discovery from a minimal Trusted Computing Base (`krineon/kernel/`). Discovery workers produce pure-data derivations:
 
 ```text
 Derivation = (TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)
 Chain = ordered links + one terminal OracleId (references/chains.md)
 ```
 
-The Proof Kernel evaluates every derivation hermetically:
-1. Resolves immutable `TargetSpec` strictly inside the Verifier registry.
-2. Runs benign baseline on stock ingress (must PASS).
-3. Runs `WitnessBlob` across `N` isolated fresh-nonce runs (must trigger `OracleId` identically).
-4. If `PatchBlob` is supplied: applies the path-confined diff (no traversal or pinned test edits), rebuilds, and requires `WitnessBlob` and pinned upstream tests to PASS.
-5. Computes `ProofTier` (`stock-ingress` | `library-api` | `harness-only` | `non-default-config`) and signs verdicts only inside an isolated verifier boundary (`local-unisolated` stays unsigned).
+The Proof Kernel evaluates every derivation hermetically: resolves immutable `TargetSpec`, verifies benign baseline, triggers `OracleId` across `N` fresh-nonce runs, validates confined patches + pinned tests, computes `ProofTier`, and signs verdicts inside an isolated boundary.
 
-## Six Core CLI Verbs
+## The Scientific Investigation Loop
 
-```sh
-scripts/krineon --compact --campaign "$C" init --target "$NAME" --confirm-local-lab
-scripts/krineon --compact --campaign "$C" prepass --source "$SRC"
-scripts/krineon --compact --campaign "$C" hunt --source "$SRC"
-scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS" [--patch "$PATCH"]
-scripts/krineon --compact --campaign "$C" suppress --oracle "$ORACLE" --file-path "$REL" --source "$SRC" --justification "$REASON"
-scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
-```
+Never run Krineon as a flat 6-command scan and quit on empty results. Auto-generated `harness` / `explore-flow --auto` runs are tagged `origin="auto-smoke"` and cannot mark stateful surfaces `clean`.
 
-Decide entry point x bug class cells with `coverage`; stop only when `finish` exits 0 ([guides](references/bug-classes.md)).
-
-Also: `chain`, `register-target`, `isolate-checkout`, `search`, `hydrate-deps`, `compose`, `blindspots`, `repair`, `variants`, `tool`, `status`.
+1. **Map Subsystems & Strange-Coupling Questions:**
+   `scripts/krineon --compact --campaign "$C" prepass --source "$SRC"` · `questions --open-only` · `coverage seed --source "$SRC"` · `compose --source "$SRC"`
+2. **Read Cross-Layer Code & Hypothesize:** Use `search` and record cross-file theses citing >=2 interacting sites:
+   `scripts/krineon --compact --campaign "$C" hypothesize --title "..." --producer "a.c:42" --consumer "b.c:88" --invariant "..." --predicted-failure "..." --source "$SRC"`
+3. **Probe & Experiment (`targetReached=true`):** Test hypotheses in <2s with `probe`, then run bespoke `experiment` drivers. On `INCONCLUSIVE_UNREACHED`, inspect `blockedAt` and iterate:
+   `scripts/krineon --compact --campaign "$C" probe --driver drv.c --source "$SRC" --input in.bin`
+   `scripts/krineon --compact --campaign "$C" experiment --hypothesis HYP-X --harness drv.c --source "$SRC" --input in.bin`
+4. **Read Stall Telemetry & Adapt:** Read `requiredFollowUps` (`moduleLineCoveragePct`, `topBlockingGuards`, `nearMissSignals`) from `hunt`, `explore-flow`, and `differential`; adapt seeds/harnesses.
+5. **Challenger "Break-My-Clean" Review:** Stateful `clean` marks require executable dynamic evidence + `--guard FILE:START-END`, plus originator-disjoint review:
+   `scripts/krineon --compact --campaign "$C" review --kind challenge-clean --cell CELL-X --packet-only --source "$SRC"`
+6. **Verify, Chain & Repair:**
+   `scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS"`
+7. **Depth-Gated Finish:** Stop only when `finish` exits 0 ([guides](references/bug-classes.md)):
+   `scripts/krineon --compact --campaign "$C" finish --source "$SRC" --depth deep`
 
 ## Non-Negotiable Rules
 
-1. **Single store:** All blobs live in `store/blobs/sha256/<aa>/<digest>`; all state lives in `store/krineon.db` (`blobs`, `nodes`, `edges`, `verdicts`, `schema_migrations`, `nodes_fts`).
-2. **Fail-closed isolation:** Set `KRINEON_SANDBOX=require` in CI or production; missing Docker/nsjail/KVM returns `not-verified` rather than downgrading.
-3. **No raw stdout/stderr spoofing:** Sanitizer oracles read exclusively from verifier-private log paths or MicroVM serial logs.
-4. **Automatic suppression freshness:** Suppressions hash the normalized source snippet and re-open if the snippet changes.
-5. **Credential custody:** Web credentials and sessions stay inside `WebBrokerDriver`'s `PrincipalVault`; stored blobs are redacted.
-6. **Mandatory rejections (non-waivable):** Reject any finding that requires a user to clone or download untrusted code/repositories, or that impacts only a development server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/__open-in-editor`).
-7. **Read-only clean-room isolation:** Isolate target checkouts with `isolate-checkout` (`0444`/`0555`, `:ro` mounts) and search only via `search` (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`).
+1. **Single store:** Blobs in `store/blobs/sha256/<aa>/<digest>`; DAG state in `store/krineon.db` (`<= 6` tables).
+2. **Fail-closed:** Set `KRINEON_SANDBOX=require` in CI; prose-only `clean` marks and CPG-contradicted bulk waivers are refused.
+3. **Freshness & anti-spoofing:** Oracles read verifier-private logs; suppressions and `--guard` citations auto-reopen on edits.
+4. **Rejections:** Reject untrusted-clone findings and dev-server-only issues (`vite dev`, `next dev`, HMR).
+5. **Clean-room:** Isolate via `isolate-checkout`; search only via `search`.
 
-## On-Demand Profile Cards & Client Adapters
+## Profiles & Adapters
 
-- Profiles (<100L each): [native](references/profile-native.md) · [discovery](references/profile-discovery.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [control-plane](references/profile-control-plane.md) · [protocol](references/profile-protocol-audit.md)
-- Safety policy: [references/safety.md](references/safety.md)
-- Client adapters: [Codex](references/codex.md) (`fork_turns="none"` for isolated workers) · [OpenCode](references/opencode.md) · [OMP](references/omp.md) · [Antigravity](references/antigravity.md)
+- Profiles: [native](references/profile-native.md) · [discovery](references/profile-discovery.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [control-plane](references/profile-control-plane.md) · [protocol](references/profile-protocol-audit.md) · [safety](references/safety.md)
+- Adapters: [Codex](references/codex.md) (`fork_turns="none"`) · [OpenCode](references/opencode.md) · [OMP](references/omp.md) · [Antigravity](references/antigravity.md)
