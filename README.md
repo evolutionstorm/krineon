@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v2.6.1)
+## The Researcher-Referee Contract (v2.6.2)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -301,7 +301,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v2.6.1 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v2.6.2 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -646,7 +646,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v2.6.1 https://github.com/evolutionstorm/krineon.git
+git clone --branch v2.6.2 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```

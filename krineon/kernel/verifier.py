@@ -536,14 +536,35 @@ class ProofKernel:
             escape_eval = (
                 evaluate_oracle(OracleId.NATIVE_PATH_ESCAPE, tel) if needs_boundary else None
             )
+            is_daemon_session = bool(
+                tel.web_observations.get("serverSession")
+                or tel.boundary_observations.get("electronSession")
+            )
+            raw_allowed = spec.metadata.get("allowedBaselineExitCodes")
+            allowed_exits = (
+                tuple(int(x) for x in raw_allowed)
+                if isinstance(raw_allowed, (list, tuple)) and len(raw_allowed) > 0
+                else (0,)
+            )
+            exit_ok = (
+                (tel.exit_code is None or tel.exit_code in allowed_exits)
+                if is_daemon_session
+                else (tel.exit_code in allowed_exits)
+            )
+            web_errors = [
+                *[str(e) for e in (tel.web_observations.get("errors") or ()) if e],
+                *[str(e) for e in (tel.web_observations.get("stepErrors") or ()) if e],
+            ]
             baseline_clean = (
-                not tel.timed_out
+                exit_ok
+                and not web_errors
+                and not tel.timed_out
                 and tel.signal_name is None
                 and not asan_eval.violated
                 and not ubsan_eval.violated
                 and not (escape_eval is not None and escape_eval.violated)
             )
-            return {
+            result: dict[str, Any] = {
                 "ok": baseline_clean,
                 "specId": spec.spec_id,
                 "specSha256": spec.canonical_sha256(),
@@ -556,9 +577,20 @@ class ProofKernel:
                 "error": (
                     ""
                     if baseline_clean
-                    else f"benign baseline failed (timedOut={tel.timed_out}, signal={tel.signal_name}, asan={asan_eval.violated}, ubsan={ubsan_eval.violated}, pathEscape={bool(escape_eval and escape_eval.violated)})"
+                    else (
+                        f"benign baseline failed (exitCode={tel.exit_code}, "
+                        f"allowedExits={list(allowed_exits)}, webErrors={len(web_errors)}, "
+                        f"timedOut={tel.timed_out}, signal={tel.signal_name}, "
+                        f"asan={asan_eval.violated}, ubsan={ubsan_eval.violated}, "
+                        f"pathEscape={bool(escape_eval and escape_eval.violated)})"
+                    )
                 ),
             }
+            if not baseline_clean:
+                result["stderrTail"] = tel.stderr.decode("utf-8", "replace")[-500:]
+                if web_errors:
+                    result["webErrors"] = web_errors[:5]
+            return result
 
     def verify_chain(self, document: dict[str, Any], **options: Any) -> VerdictReceipt:
         """Verify that several links together, and only together, violate one oracle."""

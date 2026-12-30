@@ -1105,7 +1105,8 @@ def promote_probe_to_target(
     preflight = kernel.verify_target_baseline(spec.spec_id, expected_spec_sha256=digest)
     if not preflight.get("ok"):
         (kernel.registry.targets_dir / f"{spec.spec_id}.json").unlink(missing_ok=True)
-        raise KernelError(f"promoted probe driver failed baseline preflight: {preflight.get('error')}")
+        stderr_hint = f" | stderrTail: {preflight['stderrTail']}" if preflight.get("stderrTail") else ""
+        raise KernelError(f"promoted probe driver failed baseline preflight: {preflight.get('error')}{stderr_hint}")
     store.upsert_node(
         f"SPEC-TGT-{digest[:14]}",
         "target_spec",

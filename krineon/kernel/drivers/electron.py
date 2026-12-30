@@ -208,6 +208,8 @@ def _default_electron_runner(
     )
     cdp_info: dict[str, Any] = {"cdpConnected": False, "navigated": False, "evalOutput": ""}
     timed_out = False
+    own_exit: int | None = None
+    driver_stopped = False
     need_cdp = bool(witness_doc.get("url") or witness_doc.get("evalJs"))
     deadline = time.monotonic() + max(1.0, timeout)
 
@@ -220,7 +222,9 @@ def _default_electron_runner(
             cdp_info = drive_cdp_session(cdp_port, witness_doc, canary_bin=canary_bin, timeout=2.0)
             if cdp_info.get("cdpConnected"):
                 time.sleep(0.2)
-                if proc.poll() is None:
+                own_exit = proc.poll()
+                if own_exit is None:
+                    driver_stopped = True
                     try:
                         os.killpg(proc.pid, signal.SIGTERM)
                     except (ProcessLookupError, PermissionError):
@@ -238,7 +242,8 @@ def _default_electron_runner(
         except (ProcessLookupError, PermissionError):
             proc.kill()
         out, err = proc.communicate()
-    return proc.returncode, out, err, timed_out, cdp_info
+    reported_rc = own_exit if driver_stopped else proc.returncode
+    return reported_rc, out, err, timed_out, cdp_info
 
 
 class ElectronDriver(Driver):
