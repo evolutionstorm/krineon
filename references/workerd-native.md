@@ -14,7 +14,7 @@ Where JavaScript and C++ share objects in workerd and V8, and how to test it. Us
 | IoContext | a callback runs in another request's context | objects kept in globals or passed between requests without `IoOwn` |
 
 `scripts/krineon --compact search --source "$RO_SRC" --pattern "visitForGc|asArrayPtr|\.then\(|IoOwn"` gives places to read.
-`variants --like FILE:LINE` finds functions like one you suspect.
+After recording a `MAP-*` chunk with `map record`, use `scripts/krineon cpg query --from-map "$MAP_ID" --kind callers --target visitForGc --source "$RO_SRC"` to trace callers, and `scripts/krineon probe --exec-bin out/cov/workerd --source "$RO_SRC"` to measure C++ line reach.
 
 ## Prove it
 

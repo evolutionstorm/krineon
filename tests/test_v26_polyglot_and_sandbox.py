@@ -364,7 +364,9 @@ class KrineonV26Tests(unittest.TestCase):
                     "$KRINEON_CANARY_BIN"
                 fi
                 if grep -q "leak_preload" "$WITNESS"; then
-                    printf "RENDERER_LEAK:%s\\n" "$KRINEON_PRELOAD_SECRET"
+                    SECRET=$(cat "$KRINEON_PRELOAD_SECRET_FILE")
+                    rm -f "$KRINEON_PRELOAD_SECRET_FILE"
+                    printf "RENDERER_LEAK:%s\\n" "$SECRET"
                 fi
                 exit 0
                 """
@@ -429,14 +431,18 @@ class KrineonV26Tests(unittest.TestCase):
 
         def _mock_qemu(cmd: list[str], *, timeout: float):
             append = cmd[cmd.index("-append") + 1]
-            nonce = [tok.split("=", 1)[1] for tok in append.split() if tok.startswith("krineon.nonce=")][0]
+            # Verify no secret or nonce is ever leaked on /proc/cmdline (-append)
+            assert "krineon.nonce" not in append
+            hc_arg = [tok for tok in cmd if "host-canary.raw" in tok][0]
+            hc_path = Path(hc_arg.split("file=", 1)[1].split(",", 1)[0])
+            hc_secret = hc_path.read_text(encoding="utf-8", errors="replace").rstrip("\x00").strip().split(":", 1)[1]
             w_arg = [tok for tok in cmd if "witness.raw" in tok][0]
             w_path = Path(w_arg.split("file=", 1)[1].split(",", 1)[0])
             w_bytes = w_path.read_bytes().rstrip(b"\x00")
             if b"ESCAPE_CONTAINER" in w_bytes:
-                return 0, f"KRINEON_HOST_CANARY_ESCAPED:{nonce}\n".encode(), b"", False
+                return 0, f"KRINEON_HOST_CANARY_ESCAPED:{hc_secret}\n".encode(), b"", False
             if b"DO_KERNEL_LPE" in w_bytes:
-                return 0, f"KRINEON_UID_BEFORE:1000\nKRINEON_LPE_ROOT:{nonce}:uid=0\n".encode(), b"", False
+                return 0, f"KRINEON_UID_BEFORE:1000\nKRINEON_LPE_ROOT:{hc_secret}:uid=0\n".encode(), b"", False
             return 0, b"KRINEON_UID_BEFORE:1000\nBENIGN_OK\n", b"", False
 
         vm_drv = MicroVMDriver(

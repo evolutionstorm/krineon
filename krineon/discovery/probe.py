@@ -25,6 +25,7 @@ from typing import Any
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.fuzz_build import _target_build, _write_shim_dir, run_group
 from krineon.discovery.probe_polyglot import (
+    build_kcov_wrapped_reproducer,
     parse_kcov_serial_and_symbolize,
     parse_v8_coverage_dir,
     run_compose_probe,
@@ -690,7 +691,7 @@ def run_probe(
     mode = "llvm-cov"
     drv_suf = driver_file.suffix.lower() if driver_file is not None else ""
 
-    # Mode H: Multi-service docker-compose probe with server-side coverage capture (v2.6 Pillar 5)
+    # Mode H: Multi-service docker-compose probe with auto-mounted coverage override (v2.6.1 P0-2)
     if compose_file is not None:
         mode = "compose-probe"
         trace_data = run_compose_probe(
@@ -699,10 +700,12 @@ def run_probe(
             raw_in=raw_in,
             target_url=target_url,
             tcp_addr=tcp_addr,
+            exec_bin=exec_bin,
+            parse_llvm_cov_fn=_parse_llvm_cov_export,
             timeout=timeout,
         )
 
-    # Mode F: Linux Kernel kcov MicroVM probe (v2.6 Pillar 2)
+    # Mode F: Linux Kernel kcov MicroVM probe with auto-wrapped kcov guest collector (v2.6.1 P1-2)
     elif microvm_spec and kernel is not None:
         mode = "kernel-kcov-probe"
         vm_spec = kernel.registry.get(microvm_spec)
@@ -710,11 +713,18 @@ def run_probe(
         if vm_driver is None:
             raise ValueError("MicroVMDriver is unavailable on ProofKernel")
         witness_payload = raw_in
-        if driver_file is not None and driver_file.is_file():
-            witness_payload = driver_file.read_bytes()
-        req = ExecutionRequest(vm_spec, None, None, witness_payload, f"kcov-{int(time.time())}", timeout_seconds=max(5.0, timeout))
-        t0 = time.monotonic()
-        tel = vm_driver.execute(req)
+        kcov_wrapped = False
+        with tempfile.TemporaryDirectory(prefix="krineon-kcov-wrap-") as ktmp:
+            if driver_file is not None and driver_file.is_file():
+                if driver_file.suffix.lower() == ".c":
+                    _, wrapped_artifact = build_kcov_wrapped_reproducer(driver_file, Path(ktmp))
+                    witness_payload = wrapped_artifact.read_bytes()
+                    kcov_wrapped = True
+                else:
+                    witness_payload = driver_file.read_bytes()
+            req = ExecutionRequest(vm_spec, None, None, witness_payload, f"kcov-{int(time.time())}", timeout_seconds=max(5.0, timeout))
+            t0 = time.monotonic()
+            tel = vm_driver.execute(req)
         serial_txt = tel.vm_serial_log.decode("utf-8", "replace")
         kcov_data = parse_kcov_serial_and_symbolize(serial_txt, vmlinux=vmlinux, source_root=src_root)
         trace_data.update(
@@ -722,6 +732,7 @@ def run_probe(
             elapsedMs=round((time.monotonic() - t0) * 1000.0, 2),
             stdoutTail=serial_txt[-1000:],
             stderrTail=tel.stderr.decode("utf-8", "replace")[-1000:],
+            kcovWrapped=kcov_wrapped,
             **kcov_data,
         )
 

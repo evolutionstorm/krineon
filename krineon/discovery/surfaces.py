@@ -43,10 +43,6 @@ _PAGE_INPUT_RE = re.compile(
     r"\b(?:searchParams|params|useSearchParams|getServerSideProps|getInitialProps)\b|\b(?:cookies|headers|draftMode|useRouter)\(\)"
 )
 _PROXY_EXPORT_RE = re.compile(r"next/server|export\s+(?:default\s+)?(?:async\s+)?(?:function|const)\s+(?:middleware|proxy)\b")
-_PARSER_HINT_RE = re.compile(
-    r"\b(?:parse|decode|unmarshal|deserialize|lexer|tokenize|inflate|decompress|frame|packet|header|hpack|protobuf|asn1|cbor|xml|json|yaml)\w*",
-    re.IGNORECASE,
-)
 _KERNEL_HINT_RE = re.compile(r"\b(?:module_init|MODULE_LICENSE|unlocked_ioctl|file_operations|copy_from_user|netlink_rcv|kfree|kmalloc)\b")
 _FUNC_DEF_RE = re.compile(
     r"(?m)^(?:[A-Za-z_][\w\s\*]+?\s+\*?[A-Za-z_]\w*\s*\([^;{}]*\)\s*\{|\s*(?:pub\s+)?(?:async\s+)?fn\s+\w+|\s*func\s+(?:\([^)]*\)\s*)?\w+|\s*(?:async\s+)?def\s+\w+)"
@@ -123,8 +119,6 @@ def _load_cpg_modules(store: CampaignStore) -> dict[str, dict[str, Any]]:
 def _classify_module_kind(rel: str, text: str) -> str:
     if _KERNEL_HINT_RE.search(text):
         return "kernel"
-    if _PARSER_HINT_RE.search(Path(rel).stem) or len(_PARSER_HINT_RE.findall(text[:8192])) >= 2:
-        return "parser"
     return "native"
 
 
@@ -186,9 +180,7 @@ def discover_surfaces(
             in_cpg = rel in cpg_modules and bool((cpg_modules[rel] or {}).get("functions"))
             if suf in _SYSTEMS_EXTS and (in_cpg or _FUNC_DEF_RE.search(text)):
                 module_candidates.append((rel, _classify_module_kind(rel, text)))
-            elif suf == ".py" and (in_cpg or _FUNC_DEF_RE.search(text)) and (
-                _PARSER_HINT_RE.search(Path(rel).stem) or _PARSER_HINT_RE.search(text[:4096]) or "subprocess" in text
-            ):
+            elif suf == ".py" and (in_cpg or _FUNC_DEF_RE.search(text)):
                 module_candidates.append((rel, _classify_module_kind(rel, text)))
 
         # If a large polyglot repo has > 24 native/parser files, group cleanly by subsystem directory

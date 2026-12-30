@@ -223,7 +223,7 @@ class ScientificLoopV22Tests(unittest.TestCase):
         self.assertIn("mod_a/decoder.c", files_seeded)
         self.assertIn("mod_b/engine.c", files_seeded)
         kinds = {s["filePath"]: s["kind"] for s in disc["surfaces"] if s["filePath"]}
-        self.assertEqual(kinds["mod_a/decoder.c"], "parser")
+        self.assertEqual(kinds["mod_a/decoder.c"], "native")
         self.assertEqual(kinds["mod_b/engine.c"], "native")
 
         seed_ledger(self.store, src)

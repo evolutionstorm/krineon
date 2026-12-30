@@ -67,23 +67,9 @@ _BANNED_CODEQL_PACK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Language detection extensions for backend routing
+# Language detection extensions for backend routing (pure graph structure; zero sink-regex heuristics)
 _JOERN_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt"})
 _AISEC_EXTS = frozenset({".rs", ".go", ".py", ".ll", ".bc"})
-_CONSTRUCT_PATTERNS: dict[str, tuple[tuple[str, ...], re.Pattern[str] | None]] = {
-    "c_cpp_files": ((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"), None),
-    "unsafe_rust": ((".rs",), re.compile(r"\bunsafe\s*[\{\(]")),
-    "concurrency_primitives": ((), re.compile(r"\b(?:pthread_|std::mutex|Mutex|RwLock|Atomic|sync\.Mutex|go\s+func|async\s+def|Promise\.all)")),
-    "sql_orm_calls": ((), re.compile(r"\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|sqlite3_exec|cursor\.execute)")),
-    "shell_exec_calls": ((), re.compile(r"\b(?:system|popen|execve|execvp|subprocess\.|child_process\.|os\.system)\s*\(")),
-    "path_fs_calls": ((), re.compile(r"\b(?:fopen|openat|realpath|readFile|createReadStream|os\.path\.join|filepath\.Join)\s*\(")),
-    "deser_calls": ((), re.compile(r"\b(?:pickle\.loads|yaml\.load|ObjectInputStream|unserialize|Marshal\.load)\b")),
-    "xml_calls": ((), re.compile(r"\b(?:xmlParse|DocumentBuilder|etree\.fromstring|SAXParser|libxml)\b")),
-    "ssrf_net_calls": ((), re.compile(r"\b(?:curl_easy_setopt|requests\.get|urllib\.request|http\.Get|fetch\()\b")),
-    "jwt_calls": ((), re.compile(r"\b(?:jwt\.decode|jsonwebtoken|verifyJwt|ParseWithClaims)\b")),
-    "oauth_calls": ((), re.compile(r"\b(?:oauth2?|redirect_uri|authorization_code|pkce|code_verifier)\b", re.IGNORECASE)),
-    "template_calls": ((), re.compile(r"\b(?:render_template_string|Jinja2|Handlebars\.compile|ejs\.render|pug\.render)\b")),
-}
 
 
 def probe_available_microscopes() -> dict[str, Any]:
@@ -239,13 +225,13 @@ def _record_inert_tool_obs(
 # ---------------------------------------------------------------------------
 # P0-3: Unified `krineon cpg index` & `krineon cpg query`
 # ---------------------------------------------------------------------------
-def _scan_constructs_and_languages(
+def _scan_source_languages(
     root: Path,
     *,
     scope_dirs: tuple[str, ...] = (),
     scope_subsystems: tuple[str, ...] = (),
-) -> tuple[dict[str, int], dict[str, int], list[str], bool]:
-    """Enumerate cleanroom source files (respecting optional scope, no 600-file truncation)."""
+) -> tuple[dict[str, int], list[str], bool]:
+    """Enumerate cleanroom source files by language family (pure graph input; zero sink regexes)."""
     truncated_listing = False
     if scope_dirs:
         rel_candidates: list[str] = []
@@ -270,7 +256,6 @@ def _scan_constructs_and_languages(
         truncated_listing = bool(listing.get("truncated"))
         rel_iter = sorted(listing.get("files") or ())
 
-    constructs: dict[str, int] = {k: 0 for k in _CONSTRUCT_PATTERNS}
     lang_counts: dict[str, int] = {"joern": 0, "aisec": 0, "go": 0}
     indexed_files: list[str] = []
     for rel in rel_iter:
@@ -294,18 +279,7 @@ def _scan_constructs_and_languages(
             if suf == ".go":
                 lang_counts["go"] += 1
             indexed_files.append(rel)
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")[:65536]
-        except OSError:
-            continue
-        for ck, (exts, pat) in _CONSTRUCT_PATTERNS.items():
-            if exts and suf not in exts:
-                continue
-            if pat is None:
-                constructs[ck] += 1
-            elif pat.search(text):
-                constructs[ck] += 1
-    return constructs, lang_counts, indexed_files, truncated_listing
+    return lang_counts, indexed_files, truncated_listing
 
 
 def _run_external_cpg_backends(
@@ -474,7 +448,7 @@ def cpg_index(
     sc = get_campaign_scope(store, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
     s_dirs = tuple(sc["scopeDirs"])
     s_subs = tuple(sc["scopeSubsystems"])
-    constructs, lang_counts, indexed_files, listing_truncated = _scan_constructs_and_languages(
+    lang_counts, indexed_files, listing_truncated = _scan_source_languages(
         root, scope_dirs=s_dirs, scope_subsystems=s_subs
     )
     truncated = listing_truncated
@@ -597,7 +571,6 @@ def cpg_index(
         "totalCandidateFiles": len(indexed_files),
         "functionCount": len(all_fns),
         "edgeCount": len(edges),
-        "constructs": constructs,
         "symbols": symbols,
         "edges": edges,
         "guardsByFunction": guards_by_fn,
@@ -625,7 +598,6 @@ def cpg_index(
             "indexedFileCount": len(files_to_parse),
             "functionCount": len(all_fns),
             "edgeCount": len(edges),
-            "constructs": constructs,
         },
         counts_toward_throttle=False,
     )

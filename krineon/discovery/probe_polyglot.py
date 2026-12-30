@@ -39,6 +39,182 @@ _SAN_HIT_RE = re.compile(
     r"runtime error:|WARNING:\s*DATA RACE|V8 sandbox violation detected|panicked at)",
     re.IGNORECASE,
 )
+_SOURCEMAP_URL_RE = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)\s*$", re.MULTILINE)
+_VLQ_ALPHABET = {ch: idx for idx, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+
+# Self-contained Linux kcov guest wrapper automatically wrapped around AI C syscall reproducers (v2.6.1 P1-2).
+KCOV_GUEST_WRAPPER_C = r"""
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define KR_KCOV_INIT_TRACE _IOR('c', 1, unsigned long)
+#define KR_KCOV_ENABLE     _IO('c', 100)
+#define KR_KCOV_DISABLE    _IO('c', 101)
+#define KR_KCOV_COVER_SIZE (64UL * 1024UL)
+
+extern int krineon_repro_main(int argc, char **argv);
+
+int main(int argc, char **argv) {
+    int fd = open("/sys/kernel/debug/kcov", O_RDWR);
+    unsigned long *cover = NULL;
+    if (fd >= 0) {
+        if (ioctl(fd, KR_KCOV_INIT_TRACE, KR_KCOV_COVER_SIZE) == 0) {
+            cover = (unsigned long *)mmap(
+                NULL, KR_KCOV_COVER_SIZE * sizeof(unsigned long),
+                PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0
+            );
+            if (cover == MAP_FAILED) cover = NULL;
+        }
+        if (cover) {
+            __atomic_store_n(&cover[0], 0UL, __ATOMIC_RELAXED);
+            ioctl(fd, KR_KCOV_ENABLE, 0);
+        }
+    }
+    int rc = krineon_repro_main(argc, argv);
+    if (fd >= 0 && cover) {
+        unsigned long n = __atomic_load_n(&cover[0], __ATOMIC_RELAXED);
+        ioctl(fd, KR_KCOV_DISABLE, 0);
+        if (n >= KR_KCOV_COVER_SIZE) n = KR_KCOV_COVER_SIZE - 1;
+        for (unsigned long i = 0; i < n; i++) {
+            printf("[KRINEON_KCOV] 0x%lx\n", cover[i + 1]);
+        }
+        fflush(stdout);
+        munmap(cover, KR_KCOV_COVER_SIZE * sizeof(unsigned long));
+    }
+    if (fd >= 0) close(fd);
+    return rc;
+}
+"""
+
+
+def build_kcov_wrapped_reproducer(driver_c: Path, out_dir: Path) -> tuple[Path, Path]:
+    """Wrap an AI-written C syscall reproducer in Linux ``/sys/kernel/debug/kcov`` PC collection."""
+    src_text = driver_c.expanduser().resolve().read_text(encoding="utf-8", errors="replace")
+    wrapped_user = re.sub(r"\bint\s+main\s*\(", "int krineon_repro_main(", src_text, count=1)
+    if "krineon_repro_main" not in wrapped_user:
+        wrapped_user += "\nint krineon_repro_main(int argc, char **argv) { (void)argc; (void)argv; return 0; }\n"
+    combined_c = out_dir / "krineon_kcov_repro.c"
+    combined_c.write_text(wrapped_user + "\n" + KCOV_GUEST_WRAPPER_C, encoding="utf-8")
+    out_bin = out_dir / "krineon_kcov_repro"
+    cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+    if cc:
+        proc = subprocess.run([cc, "-O1", str(combined_c), "-o", str(out_bin)], capture_output=True, text=True, check=False, timeout=20)
+        if proc.returncode == 0 and out_bin.is_file():
+            return combined_c, out_bin
+    return combined_c, combined_c
+
+
+def _decode_vlq_segment(seg: str) -> list[int]:
+    vals: list[int] = []
+    shift = 0
+    acc = 0
+    for ch in seg:
+        digit = _VLQ_ALPHABET.get(ch)
+        if digit is None:
+            return vals
+        cont = digit & 32
+        acc += (digit & 31) << shift
+        if cont:
+            shift += 5
+        else:
+            neg = acc & 1
+            val = acc >> 1
+            vals.append(-val if neg else val)
+            acc = 0
+            shift = 0
+    return vals
+
+
+def _normalize_sourcemap_source(raw_src: str, js_path: Path, source_root: Path | None, sm_source_root: str = "") -> str:
+    s = raw_src.strip()
+    if sm_source_root and not s.startswith(("webpack://", "file://", "/")):
+        s = sm_source_root.rstrip("/") + "/" + s.lstrip("./")
+    if s.startswith("webpack://"):
+        s = re.sub(r"^webpack://[^/]*/", "", s)
+    elif s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    s = s.split("?", 1)[0]
+    p = Path(s)
+    if source_root is not None:
+        if p.is_absolute():
+            try:
+                return p.resolve().relative_to(source_root).as_posix()
+            except ValueError:
+                return p.name
+        cand = (js_path.parent / p).resolve()
+        try:
+            return cand.relative_to(source_root).as_posix()
+        except ValueError:
+            cleaned = s.lstrip("./")
+            while cleaned.startswith("../"):
+                cleaned = cleaned[3:]
+            return cleaned or p.name
+    return s.lstrip("./")
+
+
+def _load_sourcemap_line_map(js_path: Path, js_text: str, source_root: Path | None) -> dict[int, list[tuple[str, int]]]:
+    """Load inline or adjacent v3 source map and map 1-based generated JS line -> [(orig_file, orig_line)]."""
+    sm_doc: dict[str, Any] | None = None
+    m = _SOURCEMAP_URL_RE.search(js_text)
+    if m:
+        url = m.group(1).strip()
+        if url.startswith("data:application/json") and "base64," in url:
+            try:
+                b64 = url.split("base64,", 1)[1]
+                sm_doc = json.loads(base64.b64decode(b64).decode("utf-8", "replace"))
+            except Exception:
+                sm_doc = None
+        else:
+            cand = (js_path.parent / urllib.parse.unquote(url)).resolve()
+            if cand.is_file():
+                try:
+                    sm_doc = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    sm_doc = None
+    if sm_doc is None:
+        adj = js_path.with_name(js_path.name + ".map")
+        if adj.is_file():
+            try:
+                sm_doc = json.loads(adj.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                sm_doc = None
+    if not isinstance(sm_doc, dict) or not sm_doc.get("mappings") or not sm_doc.get("sources"):
+        return {}
+
+    sources = [
+        _normalize_sourcemap_source(str(s), js_path, source_root, str(sm_doc.get("sourceRoot") or ""))
+        for s in (sm_doc.get("sources") or ())
+    ]
+    mappings = str(sm_doc.get("mappings") or "")
+    line_map: dict[int, list[tuple[str, int]]] = {}
+    src_idx = 0
+    orig_line = 0
+    orig_col = 0
+    for gen_line_0, line_str in enumerate(mappings.split(";")):
+        if not line_str:
+            continue
+        gen_line = gen_line_0 + 1
+        targets: list[tuple[str, int]] = []
+        for seg in line_str.split(","):
+            if not seg:
+                continue
+            fields = _decode_vlq_segment(seg)
+            if len(fields) >= 4:
+                src_idx += fields[1]
+                orig_line += fields[2]
+                orig_col += fields[3]
+                if 0 <= src_idx < len(sources):
+                    pair = (sources[src_idx], orig_line + 1)
+                    if pair not in targets:
+                        targets.append(pair)
+        if targets:
+            line_map[gen_line] = targets
+    return line_map
 
 
 def _line_offsets(text: str) -> list[int]:
@@ -156,10 +332,28 @@ def parse_v8_coverage_dir(cov_dir: Path, source_root: Path | None = None) -> dic
                     )
 
             l_counts = line_hits.setdefault(rel, {})
+            sm_line_map = _load_sourcemap_line_map(spath, text, root)
             for ln_no, cnt in script_line_counts.items():
                 if cnt > 0:
-                    executed.setdefault(rel, set()).add(ln_no)
-                    l_counts[ln_no] = max(l_counts.get(ln_no, 0), cnt)
+                    if sm_line_map and ln_no in sm_line_map:
+                        for orig_rel, orig_ln in sm_line_map[ln_no]:
+                            executed.setdefault(orig_rel, set()).add(orig_ln)
+                            ol_counts = line_hits.setdefault(orig_rel, {})
+                            ol_counts[orig_ln] = max(ol_counts.get(orig_ln, 0), cnt)
+                            if orig_rel not in file_totals and root is not None and (root / orig_rel).is_file():
+                                try:
+                                    file_totals[orig_rel] = len((root / orig_rel).read_text(encoding="utf-8", errors="replace").splitlines())
+                                except OSError:
+                                    pass
+                    else:
+                        executed.setdefault(rel, set()).add(ln_no)
+                        l_counts[ln_no] = max(l_counts.get(ln_no, 0), cnt)
+            if sm_line_map:
+                for bh in branch_hits:
+                    if bh.get("filePath") == rel and int(bh.get("line") or 0) in sm_line_map:
+                        orig_rel, orig_ln = sm_line_map[int(bh["line"])][0]
+                        bh["filePath"] = orig_rel
+                        bh["line"] = orig_ln
 
     exec_out = {k: sorted(v) for k, v in executed.items() if v}
     tot_cov = 0
@@ -765,6 +959,56 @@ def run_tcp_server_probe(
         }
 
 
+def _parse_compose_services(compose_file: Path) -> list[str]:
+    """Extract top-level service names under ``services:`` from a docker-compose YAML file."""
+    text = compose_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        import yaml  # type: ignore[import-not-found]
+
+        doc = yaml.safe_load(text)
+        if isinstance(doc, dict) and isinstance(doc.get("services"), dict):
+            return [str(k) for k in doc["services"].keys() if str(k).strip()]
+    except Exception:
+        pass
+    services: list[str] = []
+    in_services = False
+    svc_indent: int | None = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            in_services = stripped == "services:"
+            svc_indent = None
+            continue
+        if in_services and stripped.endswith(":") and not stripped.startswith("-"):
+            if svc_indent is None:
+                svc_indent = indent
+            if indent == svc_indent:
+                services.append(stripped[:-1].strip())
+    return services
+
+
+def build_compose_coverage_override(compose_file: Path, cov_dir: Path, out_path: Path) -> Path:
+    """Emit an ephemeral docker-compose override YAML auto-mounting ``cov_dir:/krineon-cov`` into every service."""
+    services = _parse_compose_services(compose_file)
+    lines = ["services:"]
+    for svc in services:
+        lines.extend(
+            [
+                f"  {svc}:",
+                "    environment:",
+                "      NODE_V8_COVERAGE: /krineon-cov",
+                "      LLVM_PROFILE_FILE: /krineon-cov/probe-%p.profraw",
+                "    volumes:",
+                f"      - {cov_dir.resolve()}:/krineon-cov",
+            ]
+        )
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
 def run_compose_probe(
     *,
     compose_file: Path,
@@ -772,9 +1016,11 @@ def run_compose_probe(
     raw_in: bytes,
     target_url: str = "",
     tcp_addr: str = "",
+    exec_bin: Path | None = None,
+    parse_llvm_cov_fn: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Boot a disposable multi-service ``docker-compose`` stack, run the probe, and harvest server coverage."""
+    """Boot a disposable multi-service ``docker-compose`` stack with auto-mounted coverage override & harvest V8 + LLVM coverage."""
     docker = shutil.which("docker")
     if not docker:
         raise ValueError("`docker` with `docker compose` is required for --compose-file multi-service probes")
@@ -783,17 +1029,20 @@ def run_compose_probe(
         raise ValueError(f"--compose-file not found: {cfile}")
 
     with tempfile.TemporaryDirectory(prefix="krineon-compose-") as tmp:
-        cov_dir = Path(tmp) / "cov"
+        tpath = Path(tmp)
+        cov_dir = tpath / "cov"
         cov_dir.mkdir(parents=True, exist_ok=True)
+        override_yml = build_compose_coverage_override(cfile, cov_dir, tpath / "krineon-cov-override.yml")
         proj = f"krineon_{int(time.time())}_{os.getpid()}"
         env = {
             **os.environ,
             "KRINEON_COVERAGE_DIR": str(cov_dir),
             "NODE_V8_COVERAGE": "/krineon-cov",
-            "LLVM_PROFILE_FILE": "/krineon-cov/probe.profraw",
+            "LLVM_PROFILE_FILE": "/krineon-cov/probe-%p.profraw",
         }
+        compose_base = [docker, "compose", "-p", proj, "-f", str(cfile), "-f", str(override_yml)]
         up = subprocess.run(
-            [docker, "compose", "-p", proj, "-f", str(cfile), "up", "-d"],
+            [*compose_base, "up", "-d"],
             cwd=cfile.parent,
             env=env,
             capture_output=True,
@@ -821,7 +1070,7 @@ def run_compose_probe(
             stderr_tail = str(exc)
         finally:
             subprocess.run(
-                [docker, "compose", "-p", proj, "-f", str(cfile), "down", "-v", "--remove-orphans"],
+                [*compose_base, "down", "-v", "--remove-orphans"],
                 cwd=cfile.parent,
                 env=env,
                 capture_output=True,
@@ -829,6 +1078,25 @@ def run_compose_probe(
                 timeout=30,
             )
         cov = parse_v8_coverage_dir(cov_dir, source_root)
+        # Also harvest any LLVM .profraw outputs written into /krineon-cov by native C/C++/Rust services
+        profraws = sorted(cov_dir.glob("*.profraw"))
+        if profraws and exec_bin is not None and exec_bin.expanduser().resolve().is_file() and parse_llvm_cov_fn:
+            llvm_profdata = shutil.which("llvm-profdata")
+            llvm_cov = shutil.which("llvm-cov")
+            if llvm_profdata and llvm_cov:
+                profdata = tpath / "compose.profdata"
+                mp = subprocess.run([llvm_profdata, "merge", "-sparse", *[str(p) for p in profraws], "-o", str(profdata)], capture_output=True, check=False, timeout=15)
+                if mp.returncode == 0 and profdata.is_file():
+                    ep = subprocess.run([llvm_cov, "export", str(exec_bin.expanduser().resolve()), f"-instr-profile={profdata}"], capture_output=True, text=True, check=False, timeout=20)
+                    if ep.returncode == 0 and ep.stdout.strip():
+                        cov_root = source_root.expanduser().resolve() if (source_root and source_root.is_dir()) else cfile.parent
+                        lcov = parse_llvm_cov_fn(json.loads(ep.stdout), cov_root)
+                        merged_exec = dict(cov.get("executedLines") or {})
+                        for k, v in (lcov.get("executedLines") or {}).items():
+                            merged_exec[k] = sorted(set(merged_exec.get(k, [])) | set(v))
+                        cov["executedLines"] = merged_exec
+                        if lcov.get("branchHits"):
+                            cov["branchHits"] = [*(cov.get("branchHits") or []), *lcov["branchHits"]][:40]
         return {
             "exitCode": 0 if not stderr_tail else 1,
             "elapsedMs": round((time.monotonic() - t0) * 1000.0, 2),

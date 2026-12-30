@@ -741,9 +741,18 @@ def _eval_electron_preload_escape(telemetry: RawTelemetry) -> OracleEvaluation:
     )
 
 
+_V8_FATAL_SIGNALS = frozenset({"SIGABRT", "SIGSEGV", "SIGILL", "SIGTRAP", "SIGBUS"})
+
+
 def _eval_v8_sandbox_violation(telemetry: RawTelemetry) -> OracleEvaluation:
-    if not _abnormal_termination(telemetry):
-        return OracleEvaluation(False, "v8-sandbox-violation requires abnormal termination (crash/trap)")
+    # Security invariant (v2.6.1 P0-1): require a genuine fatal crash/abort signal (OS::Abort / trap).
+    # Rejects JS stderr spoofing like `console.error("## V8 sandbox violation detected!"); quit(1)`.
+    if telemetry.signal_name not in _V8_FATAL_SIGNALS:
+        return OracleEvaluation(
+            False,
+            f"v8-sandbox-violation requires a fatal crash/abort signal ({', '.join(sorted(_V8_FATAL_SIGNALS))}); "
+            f"got signal={telemetry.signal_name!r}, exit_code={telemetry.exit_code!r}",
+        )
     obs = telemetry.boundary_observations
     if obs.get("inSandboxOnly") is True:
         return OracleEvaluation(False, "crash occurred strictly inside the V8 sandbox cage (not a sandbox escape)")
@@ -781,21 +790,22 @@ def _eval_container_escape(telemetry: RawTelemetry) -> OracleEvaluation:
     if not telemetry.sandbox_kind.startswith("microvm-"):
         return OracleEvaluation(False, "container-escape must be verified inside a disposable MicroVMDriver KVM host")
     obs = telemetry.boundary_observations
-    serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
-    nonce = telemetry.nonce_hex
-    matched = bool(obs.get("containerEscapeCanaryMatched")) or (
-        bool(nonce) and f"KRINEON_HOST_CANARY_ESCAPED:{nonce}" in serial_txt
-    )
-    if not matched:
+    # Security invariant (v2.6.1 P0-1): secret must come exclusively from verifier-private virtio disk (never /proc/cmdline).
+    if obs.get("hostCanarySecretSource") != "virtio-disk-only":
         return OracleEvaluation(
             False,
-            "no nonce-bound host-VM canary breakout (`KRINEON_HOST_CANARY_ESCAPED:<nonce>`) observed from unprivileged container",
+            "container-escape requires verifier-private host-canary virtio disk (metadata.containerLab/hostCanary); cmdline nonces are rejected",
+        )
+    if obs.get("containerEscapeCanaryMatched") is not True:
+        return OracleEvaluation(
+            False,
+            "unprivileged container did not prove access to verifier-private host-VM virtio canary secret",
         )
     return OracleEvaluation(
         True,
         "container-escape",
         {
-            "source": "microvm-host-canary",
+            "source": "microvm-host-canary-virtio",
             "sandboxKind": telemetry.sandbox_kind,
             "containerEscapeCanaryMatched": True,
         },
@@ -806,28 +816,26 @@ def _eval_kernel_lpe(telemetry: RawTelemetry) -> OracleEvaluation:
     if not telemetry.sandbox_kind.startswith("microvm-"):
         return OracleEvaluation(False, "kernel-lpe must be verified inside a disposable MicroVMDriver KVM guest")
     obs = telemetry.boundary_observations
-    serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
-    nonce = telemetry.nonce_hex
+    # Security invariant (v2.6.1 P0-1): secret must come exclusively from verifier-private 0400 root:root / virtio canary (never /proc/cmdline).
+    if obs.get("hostCanarySecretSource") != "virtio-disk-only":
+        return OracleEvaluation(
+            False,
+            "kernel-lpe requires verifier-private root-only canary virtio disk (metadata.lpeLab/hostCanary); cmdline nonces are rejected",
+        )
     uid_before = obs.get("kernelLpeUidBefore")
     if uid_before is None:
+        serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
         m = re.search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
         uid_before = int(m.group(1)) if m else None
     if uid_before is None or int(uid_before) == 0:
         return OracleEvaluation(False, f"kernel-lpe requires unprivileged starting uid != 0 (got {uid_before!r})")
-    confirmed = bool(obs.get("kernelLpeConfirmed")) or (
-        bool(nonce)
-        and (
-            f"KRINEON_LPE_ROOT:{nonce}:uid=0" in serial_txt
-            or f"KRINEON_HOST_CANARY_READ:{nonce}" in serial_txt
-        )
-    )
-    if not confirmed:
-        return OracleEvaluation(False, "unprivileged guest process did not achieve nonce-bound uid=0 / root-canary read")
+    if obs.get("kernelLpeConfirmed") is not True:
+        return OracleEvaluation(False, "unprivileged guest process did not prove root-only canary read / uid=0 escalation")
     return OracleEvaluation(
         True,
         "kernel-lpe",
         {
-            "source": "microvm-kernel-lpe-serial",
+            "source": "microvm-kernel-lpe-virtio",
             "sandboxKind": telemetry.sandbox_kind,
             "uidBefore": int(uid_before),
             "uidAfter": 0,

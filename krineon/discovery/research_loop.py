@@ -515,19 +515,32 @@ def _uncovered_ranges(total_lines: int, covered: list[tuple[int, int]]) -> list[
     return gaps
 
 
-_INGRESS_PATH_RE = re.compile(r"(?:^|/)(?:route|routes|router|handler|handlers|api|server|http|rpc|grpc|cli|main|cmd|ingress|endpoint|controller|middleware|proxy|app)\b", re.IGNORECASE)
-_PARSER_PATH_RE = re.compile(r"(?:^|/)(?:parse|parser|decode|decoder|frame|codec|wire|hpack|lexer|token|json|xml|proto|asn1|mime|multipart|compress|deflate|gzip|unpack)\b", re.IGNORECASE)
-_STATE_PATH_RE = re.compile(r"(?:^|/)(?:session|state|auth|authz|sched|scheduler|pool|engine|store|cache|queue|tx|transaction|stream|conn|connection|lock|sync|worker|vm)\b", re.IGNORECASE)
+_FRAMEWORK_ROUTE_FILE_RE = re.compile(
+    r"(?:^|/)(?:app/(?:.+/)?route\.[jt]sx?|pages/api/.+\.[jt]sx?|(?:middleware|proxy)\.[jt]s)$"
+)
+_USE_SERVER_DIRECTIVE_RE = re.compile(r"""^\s*['"]use server['"]""", re.MULTILINE)
+
+
+def _is_framework_entrypoint(root: Path, rel: str) -> bool:
+    """Identify only explicit framework route exports (Next.js App/Pages/middleware/Server Actions); zero filename guessing."""
+    if _FRAMEWORK_ROUTE_FILE_RE.search(rel):
+        return True
+    p = root / rel
+    if p.suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"} and p.is_file():
+        try:
+            head = p.read_text(encoding="utf-8", errors="replace")[:4096]
+        except OSError:
+            return False
+        if _USE_SERVER_DIRECTIVE_RE.search(head):
+            return True
+    return False
 
 
 def _reading_layer(rel: str, entrypoint_files: set[str]) -> tuple[int, str]:
-    if rel in entrypoint_files or _INGRESS_PATH_RE.search(rel):
-        return (0, "external-ingress")
-    if _PARSER_PATH_RE.search(rel):
-        return (1, "parser")
-    if _STATE_PATH_RE.search(rel):
-        return (2, "state-machine")
-    return (3, "leaf-helper")
+    """Pure neutral ordering: real Trailmark/framework entrypoints first; all other files neutral (`unclassified`)."""
+    if rel in entrypoint_files:
+        return (0, "entrypoint")
+    return (1, "unclassified")
 
 
 def _probe_trailmark_entrypoints(root: Path, *, timeout: float = 10.0) -> dict[str, Any]:
@@ -647,25 +660,24 @@ def territory_status(
     extra: dict[str, Any] = {}
     if include_entrypoints:
         tm = _probe_trailmark_entrypoints(root)
-        ep_files = set(tm["entrypointFiles"])
-        # Sort unmapped files & ranges strictly outside-in (external ingress -> parsers -> state machines -> leaf helpers)
+        fw_eps = {f["filePath"] for f in files if _is_framework_entrypoint(root, f["filePath"])}
+        ep_files = set(tm["entrypointFiles"]) | fw_eps
+        # Neutral ordering: verified Trailmark / framework route entrypoints first; all other files sorted neutrally
         unmapped_files.sort(key=lambda r: (_reading_layer(r, ep_files)[0], r))
         for item in unmapped_ranges:
             rank, layer_name = _reading_layer(item["filePath"], ep_files)
             item["readingLayer"] = layer_name
             item["readingRank"] = rank
-        unmapped_ranges.sort(key=lambda it: (int(it.get("readingRank", 3)), it["filePath"]))
+        unmapped_ranges.sort(key=lambda it: (int(it.get("readingRank", 1)), it["filePath"]))
         seeded_files = {
             str((n.get("payload") or {}).get("filePath") or "")
             for n in list_nodes(store.conn, kind="coverage_surface")
             if (n.get("payload") or {}).get("filePath")
         }
-        detected_ingress = sorted(
-            ep_files | {f["filePath"] for f in files if _reading_layer(f["filePath"], ep_files)[0] == 0}
-        )
+        detected_ingress = sorted(ep_files)
         unseeded = [fp for fp in detected_ingress if fp not in seeded_files]
         extra = {
-            "readingOrder": "outside-in (external-ingress -> parser -> state-machine -> leaf-helper)",
+            "readingOrder": "entrypoints-first (Trailmark / framework route exports -> neutral unclassified)",
             "trailmarkAvailable": tm["trailmarkAvailable"],
             "trailmarkEntrypoints": tm["entrypoints"],
             "trailmarkSummary": tm["summary"],

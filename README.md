@@ -1,34 +1,62 @@
 # Krineon
 
-Krineon coordinates authorized source and web application research. Source,
-native, browser, and sandbox campaigns search for complete Critical
-vulnerabilities, remote code execution (RCE), sandbox escapes, and zero-days.
-Web-application campaigns additionally accept independently reproduced,
-program-eligible High-severity security invariant violations.
+Krineon is a **Researcher-Referee security verification platform** for authorized
+source, native library, web framework, desktop (Electron), V8/browser, container,
+and Linux kernel research. Source, native, browser, and sandbox campaigns hunt
+for complete Critical vulnerabilities, remote code execution (RCE), sandbox
+escapes, and zero-days. Web-application campaigns additionally accept
+independently reproduced, program-eligible High-severity security invariant
+violations.
 
-## Division of labor
+## The Researcher-Referee Contract (v2.6.1)
 
-Krineon is a research coordinator, falsification system, and evidence gate; it
-is not a standalone semantic vulnerability oracle. Its built-in extractors and
-adapters produce bounded, provenance-linked signals and coverage gaps. A
-frontier reasoning model still supplies most target-specific semantic analysis,
-cross-component chain construction, and custom harness work, including Joern
-queries, debugger or bpftrace probes, and C, JavaScript, or Python reproducers.
-An empty extractor result never means that a target is safe.
+Krineon enforces a strict separation between **research** and **verification**:
 
-This division of labor has already supported campaigns that produced concrete
-results such as the MongoDB 9.0.2 WiredTiger backup-metadata RCE, Node.js 26.2.0
+- **The AI (or human researcher) is 100% of the researcher:** Zero canned pattern
+  scanners (`semgrep`, `opengrep`, `cppcheck`, `joern-scan`, stock CodeQL packs
+  are hard-removed) and zero auto-harness generators exist in the CLI. You read
+  every production file in bounded `<= 300`-line chunks, build the mental model,
+  spot creepy cross-layer seams, and write every micro-driver, harness, and chain.
+- **Krineon is your odometer, blackboard, read-before-query microscope, peer-review
+  harness & Proof Kernel (`krineon/kernel/`):**
+  1. **Territory Odometer & Scoped Campaigns (`map`, `--scope-dir`):** Tracks unread
+     production LoC in `<= 300`-line chunks (`<= 2,500`-LoC challengeable subsystems),
+     with `--scope-dir` / `--scope-subsystem` so massive monorepos (`V8`, `MongoDB`,
+     `Next.js`, `Node.js`, `Linux Kernel`) focus on 100% of the pinned attack surface.
+  2. **Compounded Blackboard & Mapped-Both-Ends Queue (`notebook`, `queue`, `hypothesize`):**
+     Persists invariants/ownership notes across fresh stateless (`fork_turns="none"`)
+     workers and refuses `queue push` / `hypothesize` until **both** cited `FILE:LINE`
+     endpoints are mapped via `map record`.
+  3. **Read-Before-Query Microscopes (`cpg`, `z3-solve`, `rea`, `sweep`, `challenge infer`):**
+     Gated by `--from-map MAP-*`, exact symbol names, and a 3-query per-actor throttle
+     resetting only on a new `MAP-*` read or dynamic `probe`. All tool outputs are inert
+     `OBS-TOOL-*` observations granting **0 leads, 0 map credit, and 0 safety credit**.
+  4. **Polyglot Execution-Reach Odometer (`probe`, `run-experiment`, `hunt`):** Executes
+     AI-authored drivers across C/C++ (`llvm-cov` + `#include "krineon_fuzz.h"` SDK),
+     JS/TS/Node/Next.js (`NODE_V8_COVERAGE` + v3 source-map remapping), prebuilt
+     instrumented binaries (`--exec-bin` for `d8`/`workerd`/`mongod`), Cargo Rust
+     (`-C instrument-coverage`), Go (`go test -race -coverprofile`), Linux Kernel
+     (auto-wrapped `kcov` + `addr2line`), Python, binary TCP (`--tcp-addr`/`--server-cmd`),
+     and `docker-compose` stacks (`--compose-file`)—mechanically proving `reached: true/false`
+     and promoting bespoke drivers to bounded 5-minute `hunt` bursts tied to a `TENSION-*`/`HYP-*`.
+  5. **3 Mandatory Epochs & Originator-Disjoint Challengers (`epoch`, `challenge`, `finish`):**
+     Locks `finish` until Epoch 3 is active, `unmappedCode == 0`, `openTensions == 0`,
+     and every subsystem has an originator-disjoint `ATTEST_DEEP` backed by the
+     Challenger's own counter-experiment (issuing `REJECT_SHALLOW` if Worker A merely
+     echoed static tool edges).
+  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 26 fixed
+     out-of-band oracles across `ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`,
+     and `ElectronDriver`, with differential benign baselines, fresh nonces, confined
+     patch verification, and SARIF 2.1.0 / Markdown export.
+
+This methodology has supported campaigns uncovering concrete multi-layer bugs
+such as the MongoDB 9.0.2 WiredTiger backup-metadata RCE, Node.js 26.2.0
 static-`onread` buffer aliasing through UAF/RCE, an upb stale `StringView` after
 failed `oneof` decode, gVisor hostinet `SO_REUSEPORT` UID collapse, and React
-Flight/Next.js serialization and cache chains. Krineon's contribution is the
-methodology that keeps that model-led work falsifiable: pinned artifacts,
-explicit invariants, enforcing controls, independent replay, retained raw
-evidence, and promotion gates. Improving the built-in semantic tooling reduces
-manual model work; it is not a prerequisite for the methodology to produce
-high-quality results.
+Flight/Next.js serialization and cache chains.
 
-For shipped binaries, generated bundles and Electron packages, you can run REA
-separately and record what it shows as facts for a lead. Krineon does not run it. See
+For shipped binaries, generated bundles, and Electron `.asar` packages, run REA
+separately and ingest pinned Evidence via `scripts/krineon rea ingest`. See
 [REA evidence](references/rea.md).
 
 ## Requirements
@@ -56,8 +84,8 @@ Run `scripts/krineon install-tools` to preview and optionally install the helper
 scripts/krineon install-tools
 scripts/krineon install-tools --tier all
 
-# 2. Install base native/fuzzing/debug/SMT + Python AST modules
-scripts/krineon install-tools --tier core --tier python --apply
+# 2. Install base native/fuzzing/debug/SMT + Python AST + static microscopes
+scripts/krineon install-tools --tier core --tier python --tier static --apply
 
 # 3. Or install the full stack (core + python + static + web + kernel + rust)
 scripts/krineon install-tools --tier all --apply
@@ -138,24 +166,25 @@ Trace metering records duration, dependency/rework context, byte/token usage,
 slowest calls, and duplicate context projections. Missing usage remains
 `null`; it is never silently summed as zero.
 
-### Source facts and helper scripts
+### Source decomposition, blackboard & read-before-query microscopes
 
-Record what you read in the source as facts, and what you did not check as assumptions:
+Record bounded `<= 300`-line source reads, compound invariants in the shared
+blackboard, and use exact-symbol microscopes only after reading code:
 
 ```bash
-scripts/krineon --campaign "$C" record-lead --title 'length is narrowed before allocation' \
-  --summary 'decode_frame casts a 64-bit length to int' --file-path src/parser.cc --start-line 40 \
-  --fact 'cast at line 41' --assumption 'the caller does not limit the length'
-scripts/krineon --campaign "$C" map status --source "$SRC"                     # unmapped files & line ranges
+scripts/krineon --campaign "$C" map status --source "$SRC" --entrypoints       # unmapped ranges + framework/Trailmark entrypoints
+scripts/krineon --campaign "$C" map record --source "$SRC" --file-path src/a.c --start-line 1 --end-line 200 --actor worker-a --invariants "..." --state-flow "..."
 scripts/krineon --campaign "$C" notebook show                                  # compounded AI invariants & ownership
-python3 scripts/cpg_query_service.py --help                                    # optional standalone helper script
+scripts/krineon --campaign "$C" cpg index --source "$SRC"                      # pure graph index (Joern/AISEC/Go-callgraph; zero leads)
+scripts/krineon --campaign "$C" cpg query --from-map "$MAP_ID" --kind callers --target decode_frame --source "$SRC"
+scripts/krineon --campaign "$C" z3-solve --from-map "$MAP_ID" --spec guard.json --source "$SRC" --emit-dir seeds/
+scripts/krineon --campaign "$C" rea ingest --artifact app.so --evidence-json rea.json --operation native-inspect --source "$SRC"
 ```
 
-`cpg_query_service` indexes a Joern or AISEC export and answers questions about
-slices, callers, callees, aliases, guards and integer narrowing. Its `serve` mode
-accepts JSON lines without rebuilding the index. Several languages in one
-repository are analyzed one by one. SVF and PhASAR output is normalized into
-pointer pairs and cross-boundary flows. These are leads, never findings.
+All microscope commands emit inert `OBS-TOOL-*` observations (zero auto-leads,
+zero map/safety credit, 3-query per-actor throttle on `cpg query` and `sweep`).
+Every cited `FILE:LINE` must be read and recorded via `map record` before it can
+enter `queue push` or `hypothesize`.
 
 ### Build, runtime, and fuzzing helpers
 
@@ -272,265 +301,273 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon verification lifecycle—Step 0
-tool check, single-CAS + 4-table DAG `init`, immutable `TargetSpec` registration,
-`<5s` Stage-0 `prepass`, stateless compiler-native budgeted `hunt` (libFuzzer
-`-fsanitize-coverage=trace-cmp`, AFL++/CmpLog, CAS corpus persistence, plateau
-rotation), client-native multi-agent isolation, hermetic `ProofKernel`
-differential `verify` (native `ContainerDriver`, Linux `MicroVMDriver`, or
-`WebBrokerDriver`), snippet-hashed `suppress`, one-command `repair` bundle
-(confined patch counterfactual + pinned tests + sibling sweep), and stateless
-SARIF 2.1.0 / Markdown `export`—in one authorized campaign.
+**OpenCode**, or **OMP** to run the full Krineon v2.6.1 Researcher-Referee
+lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
+`--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
++ `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
+`queue` + polyglot `probe`/`run-experiment` `reached: true` + bounded 5-minute
+AI-authored `hunt` + originator-disjoint `challenge` with Epoch 3 `challenge infer`),
+client-native stateless subagent isolation, hermetic `ProofKernel` differential
+`verify` (`ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`, `ElectronDriver`),
+`chain verify`, one-command `repair` bundle, and stateless SARIF 2.1.0 / Markdown
+`export`—in one authorized campaign.
 
 ### Antigravity (`agy` CLI / Antigravity 2.0 / IDE)
 
 ```text
 Use the krineon skill and follow SKILL.md + references/antigravity.md +
-references/profile-native.md to run a full security verification campaign on
-this pinned checkout (read PROGRAM_RULES.md if present). Stay strictly
-first-principles (no git history, blame, advisories, or patch-diff mining) and
-test only inside this owned local environment.
+references/profile-native.md to run a full first-principles zero-day research
+campaign on this pinned checkout (read PROGRAM_RULES.md if present). Stay
+strictly first-principles (no git history, blame, advisories, or patch-diff
+mining) and test only inside this owned local environment.
 
-Execute the complete Krineon lifecycle inside Standard Sandbox Mode
+Follow the Researcher-Referee Contract (zero canned scanners or auto-harnesses;
+you read every production line, model invariants, author every micro-driver, and
+verify every bug through the Proof Kernel) inside Standard Sandbox Mode
 (BypassSandbox: false for builds, probes, and tests):
-1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
-   dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store, hydrate locked dependencies if needed, & pin
-   immutable TargetSpec: run
+1. Check runtime, tools & scope: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools --tier core --tier python --tier static`
+   (ask before installing anything). Initialize the campaign via
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab`. If lockfile deps
-   (`Cargo.lock`, `go.sum`, `package-lock.json`) are missing from local cache,
-   dry-run `scripts/krineon --compact --campaign "$CAMPAIGN" hydrate-deps
-   --source .` and ask permission to run `--apply` as a single isolated step
-   (never chained with builds/fuzzing). Then register the unmodified target via
-   `scripts/krineon --compact --campaign "$CAMPAIGN" register-target
-   --spec-json target-spec.json --use-hydrated-env` (stock ingress, build
-   command, pinned upstream test command, benign baseline).
-3. Read-only isolation, clean-room search & Stage-0 Pre-Pass (<5s): isolate the
-   pinned checkout read-only via
-   `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source .
-   --revision "$COMMIT"` (zero `.git/`, `0444`/`0555`, `:ro` mount spec), use
-   `scripts/krineon --compact search --source "$RO_SRC"` for all code searches
-   (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`,
-   `deny.toml`), and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
-   to index manifests/lockfiles, structural leads, and compositional control-plane
-   chains (routes, systemd/proxy authority, list-based subprocess option injection,
-   IPC authority switches, persistent writes, and lifecycle reload triggers) into
-   `store/krineon.db` while skipping active snippet-hashed suppressions.
-4. Stateless compiler-native discovery: run budgeted multi-round fuzzing via
+   --source . --revision "$COMMIT" --confirm-local-lab` (pass
+   `--scope-dir <SUBDIR>` on huge monorepos like V8/MongoDB/Next.js/Linux),
+   hydrate locked deps if needed (`hydrate-deps --source .`), isolate read-only
+   via `isolate-checkout --source . --revision "$COMMIT"`, and pin the unmodified
+   target via `register-target --spec-json target-spec.json --use-hydrated-env
+   --verify-baseline`.
+2. Epoch 1 — Architecture & Invariant Mapping (`finish` locked): search only via
+   `scripts/krineon --compact search --source "$RO_SRC"`. Inspect unread code
+   with `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source
+   "$RO_SRC" --entrypoints`, read every file in bounded <=300-line chunks via
+   `map record --file-path ... --start-line ... --end-line ... --actor worker-a
+   --invariants "..." --state-flow "..." --creepy "..."`, compound invariants in
+   `notebook add`, optionally run `cpg index --source "$RO_SRC"` and exact-symbol
+   `cpg query --from-map "$MAP_ID" --kind callers --target <EXACT_SYMBOL>`
+   (3-query throttle; inert OBS-TOOL-* notes grant 0 map/safety credit), push
+   cross-file theses ONLY after mapping BOTH endpoints via `queue push --site
+   "a:10" --second-site "b:42" ...`, record normative rules via `spec`, and
+   advance via `epoch --source "$RO_SRC" --advance`.
+3. Epoch 2 — Cross-Layer Synthesis & Bespoke Experimentation (`finish` locked):
+   remain root coordinator and dispatch stateless workers via `invoke_subagent`
+   (`TypeName="self"`, `Workspace="share"`) or `run_workflow` claiming tasks via
+   `queue claim --worker worker-b --source "$RO_SRC"`. Author bespoke drivers
+   (C/C++ `#include "krineon_fuzz.h"`, JS/TS `NODE_V8_COVERAGE` + source maps,
+   prebuilt `--exec-bin` `llvm-cov`, Rust/Go cov, Kernel `kcov`, TCP/compose)
+   and iterate `probe` + `run-experiment --tension "$TENSION_ID"` until
+   `reached: true`. Use `z3-solve --from-map "$MAP_ID"` / `rea ingest` / custom
+   `.ql`/`.pysa` `sweep` only on concrete friction. Promote bespoke drivers via
+   `probe --promote "$SPEC_ID"` and run bounded 5-min bursts:
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (persists corpus and
-   candidate WitnessBlobs in `store/blobs/sha256/...`, rotates on coverage
-   plateaus, and submits witnesses directly to the Proof Kernel).
-5. Multi-agent isolation: stay root coordinator owning authorization, TargetSpec
-   registration, credentials, and final verification. Dispatch narrow stateless
-   workers via `invoke_subagent` (`TypeName="self"`, `Workspace="share"` for
-   isolated code/harness discovery; `TypeName="research"` for read-only
-   analysis) or `run_workflow` for multi-module fan-outs. Workers return only
-   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
-6. Hermetic verification, repair bundle & SARIF export: never promote static
-   leads or unverified crashes, and unconditionally reject any finding that
-   requires a user to clone/download untrusted code or that impacts only a
-   dev server. Verify every candidate via
-   `scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID"
-   --oracle "$ORACLE" --witness "$WITNESS"` (supports memory-safety oracles
-   `asan-fault`/`ubsan-fault`/`controlled-pc` AND out-of-band native integrity/
-   boundary oracles `native-path-escape`, `native-integrity-bypass`,
-   `native-command-exec`; set `KRINEON_SANDBOX=require` when an isolated
-   container/KVM sandbox is available). Record reviewed suppressions
-   with `suppress` (auto-invalidates if the source snippet changes). For
-   confirmed defects with a fix diff, run the one-command repair bundle:
-   `scripts/krineon --compact --campaign "$CAMPAIGN" repair --spec-id "$SPEC_ID"
-   --oracle "$ORACLE" --witness "$WITNESS" --patch fix.patch --source .`
-   (verifies confined patch + pinned regression tests + sibling sweep + SARIF
-   2.1.0 & Markdown export), or export reports directly via `export --format
-   sarif --source . --output report.sarif` and `export --format markdown`.
-7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
-   point x bug class cell with evidence (guides and oracles in
-   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
-   exits 0.
+   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5`.
+   Close tensions via `queue submit` (`VRD-*` or `reached: true` `EXP-*` +
+   `--guard`), then advance via `epoch --source "$RO_SRC" --advance`.
+4. Epoch 3 — Adversarial Challenge, ProofKernel Verification & Finish: spawn
+   fresh originator-disjoint Challengers (`invoke_subagent`) with
+   `challenge packet --subsystem <SUB> --source "$RO_SRC"` (blind-read raw files
+   first; optional Epoch 3 `challenge infer`; issue `REJECT_SHALLOW` if Worker A
+   merely echoed static edges without reading both ends & reaching lines via
+   `probe`, or `ATTEST_DEEP` with the Challenger's own counter-experiment).
+   Never promote static leads or unverified crashes, and reject untrusted-clone
+   or dev-server-only findings. Prove every bug via `verify --spec-id "$SPEC_ID"
+   --oracle "$ORACLE" --witness "$WITNESS"` (memory/native/web oracles plus
+   `electron-ipc-rce`, `electron-preload-escape`, `v8-sandbox-violation`,
+   `container-escape`, `kernel-lpe`, `kasan-splat`, `kcsan-race`), `chain verify`,
+   and `repair` for patch counterfactuals + SARIF 2.1.0 / Markdown `export`.
+5. Close only after `coverage seed --source "$RO_SRC"`, deciding every cell with
+   executable evidence + `--guard` (no prose-only `clean`, no `--surface all`
+   bulk waivers), and `finish --source "$RO_SRC" --depth deep` exiting 0.
 ```
 
 ### Codex (`$krineon`)
 
 ```text
 $krineon Follow SKILL.md, references/codex.md, and references/profile-native.md
-to run a full security verification campaign on this pinned checkout (read
-PROGRAM_RULES.md if present). Stay strictly first-principles (no git history,
-blame, advisories, or patch-diff mining) and test only in an owned local
-environment (never live systems).
+to run a full first-principles zero-day research campaign on this pinned
+checkout (read PROGRAM_RULES.md if present). Stay strictly first-principles (no
+git history, blame, advisories, or patch-diff mining) and test only in an owned
+local environment (never live systems).
 
-Execute the complete Krineon lifecycle:
-1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
-   dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store & pin immutable TargetSpec: run
+Execute the complete Researcher-Referee lifecycle (zero canned scanners or
+auto-harnesses; 100% AI reading, modeling, and bespoke experimentation):
+1. Check runtime, tools & scope: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools --tier core --tier python --tier static`
+   (ask before installing anything). Run
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab` and register the
-   unmodified target inside Verifier state via `register-target --spec-json
-   target-spec.json` (stock ingress, build command, pinned test command, benign
-   baseline).
-3. Read-only isolation, clean-room search & Stage-0 Pre-Pass (<5s): isolate the
-   checkout read-only via `isolate-checkout --source . --revision "$COMMIT"`,
-   use `scripts/krineon --compact search --source "$RO_SRC"` for all repo
-   searches (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`,
-   `README*`, `deny.toml`), and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
-   to write prioritized `lead` nodes and compositional attack-graph chains
-   (ingress, service/systemd authority, argv option injection, IPC switches,
-   writers/consumers, and reload triggers) into `store/krineon.db` while
-   skipping active snippet-hashed suppressions.
-4. Stateless compiler-native discovery: run
+   --source . --revision "$COMMIT" --confirm-local-lab` (add `--scope-dir` on
+   huge monorepos), isolate read-only via `isolate-checkout --source .
+   --revision "$COMMIT"`, and pin the unmodified target via `register-target
+   --spec-json target-spec.json --use-hydrated-env --verify-baseline`.
+2. Epoch 1 — Architecture & Invariant Mapping (`finish` locked): search strictly
+   via `scripts/krineon --compact search --source "$RO_SRC"`, run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source
+   "$RO_SRC" --entrypoints`, read every file in <=300-line chunks (`map record`
+   with substantive `--invariants` & `--state-flow`), build the shared mental
+   model (`notebook add`), optionally use read-before-query `cpg index` /
+   `cpg query --from-map "$MAP_ID"` (exact symbols, 3-query throttle, 0 leads/
+   credit), push Mapped-Both-Ends cross-file theses (`queue push`), record RFC/
+   contract rules (`spec`), and run `epoch --source "$RO_SRC" --advance`.
+3. Epoch 2 — Cross-Layer Synthesis & Bespoke Experimentation (`finish` locked):
+   remain root coordinator, inspect capacity with `list_agents`, and spawn
+   stateless workers via `spawn_agent(fork_turns="none")` claiming `queue claim`.
+   Write bespoke drivers (C/C++ `krineon_fuzz.h`, JS/TS `NODE_V8_COVERAGE` +
+   source maps, prebuilt `--exec-bin` `llvm-cov`, Go/Rust cov, Kernel `kcov`,
+   TCP/compose) and iterate `probe` / `run-experiment --tension "$TENSION_ID"`
+   until `reached: true` (use `z3-solve --from-map`, `rea ingest`, or custom
+   `.ql`/`.pysa` `sweep` only on friction). Promote bespoke drivers via
+   `probe --promote "$SPEC_ID"` and run bounded 5-min bursts:
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (libFuzzer
-   `-fsanitize-coverage=trace-cmp`, single-CAS corpus persistence, plateau
-   rotation, direct Proof Kernel submission).
-5. Multi-agent isolation: remain root coordinator, inspect capacity with
-   `list_agents`, and spawn isolated stateless workers via
-   `spawn_agent(fork_turns="none")` (steer with `send_message`; cancel
-   superseded work with `interrupt_agent`). Workers return only pure-data
-   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
-6. Hermetic verification, repair bundle & SARIF export: never promote static
-   leads or unverified crashes, and unconditionally reject any finding that
-   requires a user to clone/download untrusted code or that impacts only a
-   dev server. Verify every candidate with `verify --spec-id
-   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (using
-   `KRINEON_SANDBOX=require` in isolated runs), record reviewed suppressions
-   with `suppress`, run `repair --spec-id "$SPEC_ID" --oracle "$ORACLE"
-   --witness "$WITNESS" --patch fix.patch --source .` for confirmed patch
-   counterfactual + sibling sweep, and export SARIF 2.1.0 + Markdown via
-   `export --format sarif --source . --output report.sarif`.
-7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
-   point x bug class cell with evidence (guides and oracles in
-   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
-   exits 0.
+   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5`.
+   Close tensions via `queue submit`, then advance via `epoch --advance`.
+4. Epoch 3 — Adversarial Challenge, ProofKernel Verification & Finish: dispatch
+   fresh `spawn_agent(fork_turns="none")` Challengers with `challenge packet
+   --subsystem <SUB> --source "$RO_SRC"` (blind-read raw files first; optional
+   Epoch 3 `challenge infer`; `REJECT_SHALLOW` on tool-parroted or shallow work;
+   `ATTEST_DEEP` with Challenger's own counter-experiment). Reject untrusted-
+   clone and dev-server-only findings. Verify every candidate via `verify`
+   (`KRINEON_SANDBOX=require` when available; supports native/web/kernel plus
+   `electron-ipc-rce`, `electron-preload-escape`, `v8-sandbox-violation`,
+   `container-escape`, `kernel-lpe`), `chain verify`, `repair`, and `export
+   --format sarif`.
+5. Close only after `coverage seed --source "$RO_SRC"`, deciding every cell with
+   executable evidence + `--guard`, and `finish --source "$RO_SRC" --depth deep`
+   exiting 0.
 ```
 
 ### OpenCode (`@krineon`)
 
 ```text
 @krineon Follow SKILL.md, references/opencode.md, and
-references/profile-native.md to run a full security verification campaign on
-this pinned checkout (read PROGRAM_RULES.md if present). Stay strictly
-first-principles (no git history, blame, advisories, or patch-diff mining) and
-test only in an owned local environment (never live systems).
+references/profile-native.md to run a full first-principles zero-day research
+campaign on this pinned checkout (read PROGRAM_RULES.md if present). Stay
+strictly first-principles (no git history, blame, advisories, or patch-diff
+mining) and test only in an owned local environment (never live systems).
 
-Execute the complete Krineon lifecycle:
-1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
-   dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store, isolate checkout, hydrate locked deps if needed, &
-   pin immutable TargetSpec: run
+Execute the complete Researcher-Referee lifecycle (zero canned scanners or
+auto-harnesses; 100% AI reading, modeling, and bespoke experimentation):
+1. Check runtime, tools & scope: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools --tier core --tier python --tier static`
+   (ask before installing anything). Initialize via
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab` and
-   `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source .
-   --revision "$COMMIT"`. If lockfile deps are missing offline, dry-run
-   `hydrate-deps --source .` and ask permission to run `--apply` as a single
-   isolated step. Then pin via `register-target --spec-json target-spec.json
-   --use-hydrated-env --verify-baseline`.
-3. Clean-room search & Stage-0 Pre-Pass (<5s): search strictly via
-   `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
-   `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
-   into `store/krineon.db` (manifests, structural leads, and compositional
-   control-plane attack chains).
-4. Stateless compiler-native discovery: run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (single-CAS corpus
-   persistence, plateau rotation, direct Proof Kernel submission). Record any
-   conditional/non-Critical leads via `record-lead`.
-5. Multi-agent isolation: remain primary coordinator and dispatch bounded
-   parallel `task` workers (`krineon-researcher` for isolated source/fuzzing
-   discovery, `explore` for read-only analysis). Workers return only pure-data
-   candidate 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
-6. Hermetic verification, repair bundle, hygiene & SARIF export: unconditionally
-   reject any finding that requires a user to clone/download untrusted code or
-   that impacts only a dev server. Verify every candidate via `verify --spec-id
-   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (memory-safety oracles
-   and native integrity/boundary oracles `native-path-escape`,
-   `native-integrity-bypass`, `native-command-exec`), manage snippet-hashed
-   suppressions via `suppress`, run `repair` for patch verification + sibling
-   sweep, prune build caches via `prune --apply`, and export SARIF 2.1.0 +
-   Markdown via `export`.
-7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
-   point x bug class cell with evidence (guides and oracles in
-   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
-   exits 0.
+   --source . --revision "$COMMIT" --confirm-local-lab` (pass `--scope-dir` on
+   monorepos), isolate read-only via `isolate-checkout --source . --revision
+   "$COMMIT"`, dry-run `hydrate-deps --source .` if offline deps are missing,
+   and pin via `register-target --spec-json target-spec.json --use-hydrated-env
+   --verify-baseline`.
+2. Epoch 1 — Architecture & Invariant Mapping (`finish` locked): search strictly
+   via `scripts/krineon --compact search --source "$RO_SRC"`, run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source
+   "$RO_SRC" --entrypoints`, read every file in <=300-line chunks (`map record`
+   with substantive `--invariants` & `--state-flow`), compound invariants in
+   `notebook add`, optionally run `cpg index` / `cpg query --from-map "$MAP_ID"`
+   (exact symbols, 3-query throttle, inert `OBS-TOOL-*`), push Mapped-Both-Ends
+   theses via `queue push`, record `spec` rules, and advance via `epoch
+   --source "$RO_SRC" --advance`.
+3. Epoch 2 — Cross-Layer Synthesis & Bespoke Experimentation (`finish` locked):
+   remain primary coordinator and dispatch bounded parallel `task` workers
+   (`krineon-researcher` / `explore`) claiming `queue claim`. Author bespoke
+   drivers across C/C++, JS/TS (`NODE_V8_COVERAGE` + source maps), prebuilt
+   `--exec-bin`, Go/Rust cov, Kernel `kcov`, or TCP/compose, iterating `probe`
+   and `run-experiment --tension "$TENSION_ID"` until `reached: true` (using
+   `z3-solve --from-map`, `rea ingest`, or custom `sweep` only on friction).
+   Promote bespoke drivers via `probe --promote "$SPEC_ID"` and run bounded
+   5-min bursts: `scripts/krineon --compact --campaign "$CAMPAIGN" hunt
+   --spec-id "$SPEC_ID" --tension "$TENSION_ID" --oracle asan-fault
+   --budget-minutes 5 --max-rounds 5`. Close tensions via `queue submit` and
+   advance via `epoch --advance`.
+4. Epoch 3 — Adversarial Challenge, ProofKernel Verification & Finish: dispatch
+   fresh originator-disjoint Challengers with `challenge packet --subsystem
+   <SUB> --source "$RO_SRC"` (blind-read first; optional Epoch 3 `challenge
+   infer`; `REJECT_SHALLOW` on tool-parroting; `ATTEST_DEEP` with own
+   counter-experiment). Reject untrusted-clone and dev-server-only findings.
+   Verify candidates via `verify` (native/web/kernel plus `electron-ipc-rce`,
+   `electron-preload-escape`, `v8-sandbox-violation`, `container-escape`,
+   `kernel-lpe`), `chain verify`, `repair`, `prune --apply`, and `export`.
+5. Close only after `coverage seed --source "$RO_SRC"`, deciding every cell with
+   executable evidence + `--guard`, and `finish --source "$RO_SRC" --depth deep`
+   exiting 0.
 ```
 
 ### OMP (`/skill:krineon`)
 
 ```text
 /skill:krineon Read skill://krineon/SKILL.md, skill://krineon/references/omp.md,
-and skill://krineon/references/profile-native.md to run a full security
-verification campaign on this pinned checkout (read PROGRAM_RULES.md if
+and skill://krineon/references/profile-native.md to run a full first-principles
+zero-day research campaign on this pinned checkout (read PROGRAM_RULES.md if
 present). Stay strictly first-principles (no git history, blame, advisories, or
 patch-diff mining) and test only in an owned local environment (never live
 systems).
 
-Execute the complete Krineon lifecycle:
-1. Check runtime and helpers: run `scripts/krineon --compact client-info` and
-   dry-run `scripts/krineon install-tools` (ask before installing anything).
-2. Initialize single store, isolate checkout, hydrate locked deps if needed, &
-   pin immutable TargetSpec: run
+Execute the complete Researcher-Referee lifecycle (zero canned scanners or
+auto-harnesses; 100% AI reading, modeling, and bespoke experimentation):
+1. Check runtime, tools & scope: run `scripts/krineon --compact client-info` and
+   dry-run `scripts/krineon install-tools --tier core --tier python --tier static`
+   (ask before installing anything). Initialize via
    `scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$TARGET"
-   --source . --revision "$COMMIT" --confirm-local-lab` and
-   `scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source .
-   --revision "$COMMIT"`. If lockfile deps are missing offline, dry-run
-   `hydrate-deps --source .` and ask permission to run `--apply` as a single
-   isolated step. Then pin via `register-target --spec-json target-spec.json
-   --use-hydrated-env --verify-baseline`.
-3. Clean-room search & Stage-0 Pre-Pass (<5s): search strictly via
-   `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
-   `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
-   into `store/krineon.db` (manifests, structural leads, and compositional
-   control-plane attack chains).
-4. Stateless compiler-native discovery: run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (single-CAS corpus
-   persistence, plateau rotation, direct Proof Kernel submission). Record any
-   conditional/non-Critical leads via `record-lead`.
-5. Multi-agent isolation: remain top-level coordinator and dispatch parallel
-   `task` batches with shared `context`. Workers stay stateless and return only
-   pure-data 4-tuples `(TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)` or chain files (`references/chains.md`).
-6. Hermetic verification, repair bundle, hygiene & SARIF export: unconditionally
-   reject any finding that requires a user to clone/download untrusted code or
-   that impacts only a dev server. Verify every candidate via `verify --spec-id
-   "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"` (memory-safety oracles
-   and native integrity/boundary oracles `native-path-escape`,
-   `native-integrity-bypass`, `native-command-exec`), manage snippet-hashed
-   suppressions via `suppress`, run `repair` for patch verification + sibling
-   sweep, prune build caches via `prune --apply`, and export SARIF 2.1.0 +
-   Markdown via `export`.
-7. Close the campaign: run `coverage seed --source "$RO_SRC"`, decide every entry
-   point x bug class cell with evidence (guides and oracles in
-   references/bug-classes.md), and stop only when `finish --source "$RO_SRC"`
-   exits 0.
+   --source . --revision "$COMMIT" --confirm-local-lab` (pass `--scope-dir` on
+   monorepos), isolate read-only via `isolate-checkout --source . --revision
+   "$COMMIT"`, dry-run `hydrate-deps --source .` if needed, and pin via
+   `register-target --spec-json target-spec.json --use-hydrated-env
+   --verify-baseline`.
+2. Epoch 1 — Architecture & Invariant Mapping (`finish` locked): search strictly
+   via `scripts/krineon --compact search --source "$RO_SRC"`, run
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source
+   "$RO_SRC" --entrypoints`, read every file in <=300-line chunks (`map record`
+   with substantive `--invariants` & `--state-flow`), compound invariants in
+   `notebook add`, optionally run `cpg index` / `cpg query --from-map "$MAP_ID"`
+   (exact symbols, 3-query throttle, inert `OBS-TOOL-*`), push Mapped-Both-Ends
+   theses via `queue push`, record `spec` rules, and advance via `epoch
+   --source "$RO_SRC" --advance`.
+3. Epoch 2 — Cross-Layer Synthesis & Bespoke Experimentation (`finish` locked):
+   remain top-level coordinator and dispatch parallel stateless `task` batches
+   with shared `context` claiming `queue claim`. Author bespoke drivers across
+   C/C++, JS/TS (`NODE_V8_COVERAGE` + source maps), prebuilt `--exec-bin`,
+   Go/Rust cov, Kernel `kcov`, or TCP/compose, iterating `probe` and
+   `run-experiment --tension "$TENSION_ID"` until `reached: true` (using
+   `z3-solve --from-map`, `rea ingest`, or custom `sweep` only on friction).
+   Promote bespoke drivers via `probe --promote "$SPEC_ID"` and run bounded
+   5-min bursts: `scripts/krineon --compact --campaign "$CAMPAIGN" hunt
+   --spec-id "$SPEC_ID" --tension "$TENSION_ID" --oracle asan-fault
+   --budget-minutes 5 --max-rounds 5`. Close tensions via `queue submit` and
+   advance via `epoch --advance`.
+4. Epoch 3 — Adversarial Challenge, ProofKernel Verification & Finish: dispatch
+   fresh originator-disjoint Challengers with `challenge packet --subsystem
+   <SUB> --source "$RO_SRC"` (blind-read first; optional Epoch 3 `challenge
+   infer`; `REJECT_SHALLOW` on tool-parroting; `ATTEST_DEEP` with own
+   counter-experiment). Reject untrusted-clone and dev-server-only findings.
+   Verify candidates via `verify` (native/web/kernel plus `electron-ipc-rce`,
+   `electron-preload-escape`, `v8-sandbox-violation`, `container-escape`,
+   `kernel-lpe`), `chain verify`, `repair`, `prune --apply`, and `export`.
+5. Close only after `coverage seed --source "$RO_SRC"`, deciding every cell with
+   executable evidence + `--guard`, and `finish --source "$RO_SRC" --depth deep`
+   exiting 0.
 ```
 
 > **Tip (other target profiles):** Swap `references/profile-native.md` for the
 > matching on-demand profile card:
 > - **Browser / V8 / JS runtime:** `references/profile-v8.md` (stock flags only
->   for `stock-ingress`; debug/natives flags automatically downgrade `ProofTier`
->   to `non-default-config`).
+>   for `stock-ingress`; `v8-sandbox-violation` requiring fatal signal under
+>   `--sandbox-testing`; `--scope-dir` + `--exec-bin out/cov/d8` probes).
 > - **Linux kernel MicroVM:** `references/profile-kernel.md` (offline QEMU/KVM
 >   `MicroVMDriver` with `-net none`, pinned `bzImage`/rootfs SHA-256 digests,
->   disposable qcow2 overlays, `kasan-splat` / `kcsan-race` serial telemetry,
->   and kernel patch rebuild counterfactuals).
+>   disposable qcow2 overlays, `kasan-splat` / `kcsan-race` / virtio-canary
+>   `kernel-lpe`, auto-wrapped `kcov` probes, and kernel patch counterfactuals).
+> - **Desktop / Electron apps:** `references/profile-electron.md` (disposable
+>   headless `ElectronDriver` with CDP `Page.navigate`/`Runtime.evaluate`,
+>   `electron-ipc-rce`, mode-0600 file-only `electron-preload-escape`, and
+>   `rea ingest --operation javascript-application`).
+> - **Container escapes (`runc` / `containerd`):** `references/profile-container.md`
+>   (disposable KVM host VM with verifier-private `host-canary.raw` virtio disk,
+>   `container-escape` oracle, `--scope-dir`, and `go test -race -coverprofile`).
 > - **Authorized web applications:** `references/profile-web.md` (owner-approved
 >   `web-contract` `TargetSpec`, out-of-band `PrincipalVault` credential custody
 >   inside `WebBrokerDriver`, isolated per-principal sessions, automatic secret
 >   redaction, `web-cross-tenant-read` / `web-authz-mutation` / `web-ssrf-oob`
 >   oracles, and minimal post-`Confirmed` `PolicySignOff`).
 > - **Privileged control planes & compositional chains:**
->   `references/profile-control-plane.md` (`krineon compose` attack-graph pass
->   correlating routes, systemd/proxy/D-Bus configs, list-based subprocess option
->   injection, IPC authority switches, persistent writers, lifecycle triggers,
->   numeric UID canary oracle, and fact-vs-assumption separation).
+>   `references/profile-control-plane.md` (manual source mapping of routes,
+>   systemd/proxy/D-Bus configs, argv option injection, IPC authority switches,
+>   persistent writers, lifecycle triggers, numeric UID canary oracle, and
+>   fact-vs-assumption separation).
 > - **Bug chains:** `references/chains.md` (`krineon chain` plans multi-step
 >   chains from what each bug needs and gives, then proves every link necessary
 >   by removing them one at a time).
@@ -567,14 +604,11 @@ of the application can also be registered as a `web-contract` on `http://127.0.0
 Start your client in the target's directory and name the task, for example
 `$krineon Test this authorized web application under the supplied rules.` The agent then:
 
-1. registers the target and lists its entry points with `coverage seed`;
-2. looks for candidates with `compose`, `variants`, `mine-invariants` and `explore-flow`;
-3. writes each candidate as a list of HTTP requests, the witness;
-4. runs `verify` with the oracle that fits, and records what it could not prove with `record-lead`;
-5. decides every entry point and bug class, until `finish` exits 0.
-
-`explore-flow` works on lab servers. It skips, reorders, repeats and overlaps the steps of a
-normal use, sends each step as another user, and looks for one user's values in the replies to the next.
+1. registers the target, pins scope (`--scope-dir` if needed), and seeds entry points with `coverage seed`;
+2. maps source in bounded `<= 300`-line chunks (`map record`), compounds auth/state invariants (`notebook add`), and pushes Mapped-Both-Ends cross-layer theses (`queue push`);
+3. tests line reach with `probe` / `run-experiment` (`NODE_V8_COVERAGE` + v3 source-map remapping for Next.js/React/Node, `--compose-file` for multi-tier labs, or `--flow` for multi-step HTTP permutations) until `reached: true`;
+4. runs `verify` with the matching ProofKernel oracle (and `chain verify` for multi-step chains), and subjects every subsystem to an originator-disjoint Challenger (`challenge packet`/`submit`);
+5. decides every entry point and bug class with executable evidence + `--guard`, until `finish --depth deep` exits 0.
 
 ### Know the limits
 
@@ -612,7 +646,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v1.3 https://github.com/evolutionstorm/krineon.git
+git clone --branch v2.6.1 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```
@@ -622,25 +656,22 @@ by anyone who controls the repository, a commit hash cannot. Releases are not si
 
 ## What Krineon does
 
-Krineon has two halves. Discovery suggests bugs and may be wrong. The Proof Kernel runs
-each suggestion and decides.
+Krineon separates **AI-led research discipline** from **Proof Kernel truth**. The AI
+performs 100% of code reading, threat modeling, and bespoke driver authoring; Krineon
+provides bookkeeping, execution-reach odometers, read-before-query microscopes,
+originator-disjoint peer review, and hermetic Proof Kernel verification.
 
-### Discovery: leads
+### Researcher-Referee Workflow & Microscopes
 
 | Command | What it does |
 | --- | --- |
-| `prepass`, `compose` | Reads manifests, routes, service files and dangerous calls, and links the ones that could feed each other |
-| `variants` | Looks for 15 known root causes, call paths that skip a check, checks of the wrong object, and siblings of a known bug ([guide](references/variant-patterns.md)) |
-| `mine-invariants` | Finds code that skips a check most similar code makes |
-| `hunt` | Fuzzes C and C++ with libFuzzer and AFL++, Go modules with Go's own fuzzer, and Rust crates with `cargo-fuzz`. Slow and memory-heavy inputs become leads too. Other languages only get blind mutation |
-| `harness` | Writes fuzz targets for a C or C++ library from its header: single calls, call sequences, and parent-to-child handle graphs |
-| `differential` | Searches for inputs on which two programs or live HTTP servers disagree—including odd JSON, numbers, Unicode, and nested JWT/Base64/gzip/multipart encodings—plus `--opt-diff` (`-O0` vs `-O2`) |
-| `explore-flow` | Skips, reorders, repeats and overlaps HTTP steps, switches users, and looks for cross-visitor read/write IDORs, header-carried IDs, data leaks, and silent concurrent state corruption |
-| `ingest-artifact`, `inventory-interfaces` | Unpacks packages safely and lists the interfaces they describe |
-
-The source commands read text and simple structure, not full program semantics. They miss
-dynamic calls, framework magic and unusual names. Most of the reasoning about a target is still
-done by the agent or by you. An empty result never means that a target is safe.
+| `init`, `isolate-checkout`, `search` | Creates the single CAS + 4-table DAG store (with optional `--scope-dir` / `--scope-subsystem`), isolates the pinned checkout read-only, and searches cleanly without `.git/` or docs |
+| `map`, `notebook`, `queue`, `hypothesize`, `spec`, `assume`, `model` | Pure bookkeeping odometer (`<= 300`-line reads, `<= 2,500`-LoC subsystems, optional `--entrypoints` compass), compounded AI invariant blackboard, Mapped-Both-Ends cross-file tension queue, normative `SPEC-*` must-reject rules, and global `ASSUME-*` contract breakers |
+| `cpg`, `z3-solve`, `rea`, `sweep` | Read-before-query microscopes gated by `--from-map MAP-*`, exact symbols, and a 3-query throttle: untruncated Joern/AISEC/Go-callgraph + SVF/PhASAR (`cpg`), source-bound Z3 seed solving (`z3-solve`), CAS-pinned untrusted REA artifact differentials (`rea`), and AI-authored custom `.ql`/`.pysa` sweeps (`sweep`). All emit inert `OBS-TOOL-*` notes (0 leads, 0 map/safety credit) |
+| `probe`, `run-experiment`, `build-context` | Polyglot execution-reach odometer (`reached: true/false` + `blockedAt`) across C/C++ (`llvm-cov` + `#include "krineon_fuzz.h"` OOM/I/O/sched/socketpair SDK), JS/TS/Next.js (`NODE_V8_COVERAGE` + v3 source-map remapping), prebuilt binaries (`--exec-bin` `llvm-cov`), Cargo Rust (`-C instrument-coverage`), Go (`go test -race -coverprofile`), Linux Kernel (auto-wrapped `kcov` + `addr2line`), Python, TCP (`--tcp-addr`/`--server-cmd`), and multi-service `docker-compose` (`--compose-file`) |
+| `hunt` | Bounded (`<= 5`-minute burst, tied to `--tension` or `--hypothesis`) libFuzzer / AFL++ fuzzing strictly on AI-authored targets promoted via `probe --promote` (auto-smoke targets refused; supports `LLVMFuzzerCustomMutator` and persistent fault auto-disarm) |
+| `epoch`, `challenge`, `review`, `coverage`, `finish` | Enforces 3 Mandatory Epochs, originator-disjoint Challenger blind-reads (`challenge packet`, Epoch 3 `challenge infer`, `REJECT_SHALLOW` on tool-parroting, `ATTEST_DEEP` with Challenger's own counter-experiment), and fail-closed `finish` (no prose-only `clean`, no `--surface all` bulk waivers) |
+| `ingest-artifact`, `inventory-interfaces` | Unpacks `.asar`/`.war`/`.zip`/binary packages safely under traversal/ratio limits and inventories nested interfaces |
 
 ### Proof Kernel: verdicts
 
@@ -654,7 +685,11 @@ done by the agent or by you. An empty result never means that a target is safe.
 5. records the result with a tier that says how realistic the setup was: `stock-ingress`,
    `library-api`, `harness-only` or `non-default-config`.
 
-There are 21 oracles, for memory errors, file and command boundaries, kernel faults, and web/state/interference/cost bugs.
+There are **26 out-of-band oracles** covering native memory errors (`asan-fault`, `ubsan-fault`,
+`controlled-pc`), native boundary/integrity/exec (`native-path-escape`, `native-integrity-bypass`,
+`native-command-exec`), kernel & container escapes (`kasan-splat`, `kcsan-race`, `kernel-lpe`,
+`container-escape`), V8 sandbox escapes (`v8-sandbox-violation`), desktop Electron escapes
+(`electron-ipc-rce`, `electron-preload-escape`), and 13 web/state/interference/cost/XSS oracles.
 A bug that none of them can observe stays a lead.
 
 `chain verify` runs several bugs together (including `tcp-server` targets, persistent `interactive` stdio sessions, and cross-step `parallelGroup` races) and removes each one in turn, to show that every link
@@ -662,26 +697,23 @@ is needed ([guide](references/chains.md)).
 
 ### Around it
 
-- One database and one blob store per campaign hold leads, verdicts, reviews and reports.
-- The coverage ledger lists each entry point against each bug class. `finish` refuses until every
-  cell is decided with evidence or a reason ([guide](references/bug-classes.md)).
-- `review` records a second person's result. A refuted or withdrawn finding leaves the reports,
-  and so does everything that depends on it. The outcome `not-reproduced` alone does not remove it.
-- `export` writes SARIF or Markdown. `repair` checks a patch and looks for similar code.
+- One database (`<= 6` logical tables) and one CAS blob store per campaign hold maps, notebook entries, tensions, inert microscope observations, probes, verdicts, challenges, and reports.
+- The coverage ledger lists each entry point against each bug class. `finish` refuses until Epoch 3 is active, `unmappedCode == 0`, `openTensions == 0`, `unchallengedSubsystems == 0`, and every cell is decided with executable evidence + `--guard` ([guide](references/bug-classes.md)).
+- `review` and `challenge` enforce originator-disjoint peer critique. A refuted or withdrawn finding leaves exports, and transitively stales everything that depends on it.
+- `export` writes SARIF 2.1.0 or Markdown. `repair` verifies a confined patch counterfactual against pinned upstream tests and sweeps sibling patterns.
 - `benchmark` runs ten cases with known answers, including deeply nested inter-procedural, parent-child UAF, and nested-encoding cases ([guide](references/rediscovery-benchmark.md)).
 
 ## Research coverage
 
 | Target | Support |
 | --- | --- |
-| C and C++ programs and C libraries | Best: fuzzing, harnesses, sanitizer oracles, patch checks |
-| Web applications and APIs | Good for a local copy, narrower for a deployed one |
-| Go and Rust | Fuzzing. Crashes are leads: no oracle covers a panic, and a Rust memory fault needs its own proof |
-| Linux kernel | Verifies a witness in an offline VM. You bring the witness and the image |
-| Chrome, V8, workerd | Verifies on builds you register. Fuzzilli runs through a helper, and the check in a real browser is manual |
-| Services, proxies, control planes | `compose`, chains and the command and file oracles |
-| Java, Python, JavaScript and others | Source leads, blind mutation, and the oracles for commands, files and web effects |
-| C++ library APIs, CI systems, mobile and desktop apps, AI assistants | Leads only, unless the effect is one an oracle can see |
+| C and C++ libraries & daemons (`nghttp2`, `OpenSSL`, `upb`, `workerd`, `MongoDB`) | Full: `--scope-dir`, `build-context`, `#include "krineon_fuzz.h"` (OOM/I/O/sched/socketpair), `--exec-bin` `llvm-cov` probes, `CustomMutator` `hunt`, sanitizer & boundary ProofKernel oracles, `repair` |
+| Web frameworks & APIs (`Next.js`, `React`, `Node.js`) | Full: `NODE_V8_COVERAGE` + v3 source-map remapping (`probe`/`run-experiment`), `--compose-file` multi-tier labs, `http-server` & `web-contract` ProofKernel with 13 web/race/XSS/smuggling oracles |
+| Desktop applications (`Electron`) | Strong: safe `.asar` `ingest-artifact`, untrusted `rea ingest --operation javascript-application`, `NODE_V8_COVERAGE` probes, disposable headless `ElectronDriver` (CDP + mode-0600 file-only secret) with `electron-ipc-rce` & `electron-preload-escape` |
+| V8 / JS engine sandbox bypasses | Strong: `--scope-dir src/maglev`, `<2s` `--exec-bin out/cov/d8` `llvm-cov` probes, strict `non-default-config` flag tiering, fatal-signal `v8-sandbox-violation` oracle separating cage escapes from in-sandbox crashes |
+| Linux kernel & container escapes (`runc`, `containerd`, namespaces) | Strong: `--scope-dir io_uring` / `libcontainer`, auto-wrapped `kcov` + `addr2line` & `go test -race -coverprofile` probes, offline QEMU/KVM `MicroVMDriver` with `kasan-splat`, `kcsan-race`, and virtio-disk-only `kernel-lpe` & `container-escape` oracles |
+| Rust & Go libraries / services | Strong: `rustc -C instrument-coverage` / `cargo test` `llvm-cov` probes, `go test -race -coverprofile`, Go SSA `callgraph` CPG indexing, Miri/Loom verification, and native/HTTP/TCP ProofKernel oracles |
+| Binary TCP protocols & multi-service stacks | Strong: `--tcp-addr` / `--server-cmd` (`sendHex`/`sendBase64` turns) and `--compose-file` auto-mounted coverage probes plus `tcp-server`, `interactive`, and `chain verify` ProofKernel execution |
 
 The files in `profiles/` and many templates in `assets/` are checklists for agents. No command reads them.
 
@@ -748,5 +780,11 @@ Prefer disposable local virtual machines or containers for unsafe targets.
 - [Explicit and implicit state-machine analysis](references/state-machine-analysis.md)
 - [Held-out multi-stage evaluation](references/multistage-evaluation.md)
 - [Chrome and V8 campaigns](references/chrome-v8.md)
+- [Profile: Native C/C++](references/profile-native.md)
+- [Profile: V8 / JS Runtime](references/profile-v8.md)
+- [Profile: Linux Kernel MicroVM](references/profile-kernel.md)
+- [Profile: Desktop / Electron](references/profile-electron.md)
+- [Profile: Container Escapes](references/profile-container.md)
+- [Profile: Authorized Web Applications](references/profile-web.md)
 - [workerd native lifetime research](references/workerd-native.md)
 - [Safety rules](references/safety.md)

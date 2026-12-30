@@ -499,16 +499,15 @@ class MicroscopesV25Tests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_p1_1_outside_in_reading_compass_and_zero_credit(self) -> None:
         src = self._make_sample_c_repo()
+        # Add an explicit framework route export (Next.js App Router) -> prioritized ahead of neutral files without filename guessing
+        (src / "app" / "api" / "items").mkdir(parents=True)
+        (src / "app" / "api" / "items" / "route.ts").write_text("export async function GET() { return new Response('ok'); }\n", encoding="utf-8")
         st = territory_status(self.store, src, include_entrypoints=True)
-        # Outside-in order: api/server.c (ingress) -> parser/frame.c (parser) -> state/sched.c (state) -> util/math.c (leaf)
-        self.assertEqual(
-            st["unmappedFiles"],
-            ["api/server.c", "parser/frame.c", "state/sched.c", "util/math.c"],
-        )
+        self.assertEqual(st["unmappedFiles"][0], "app/api/items/route.ts")
         self.assertEqual(st["mappedLines"], 0)
         self.assertEqual(st["mapCreditLines"], 0)
         self.assertEqual(st["autoLeadsCreated"], 0)
-        self.assertIn("api/server.c", st["unseededEntrypoints"])
+        self.assertIn("app/api/items/route.ts", st["unseededEntrypoints"])
 
     # ------------------------------------------------------------------
     # P1-2: Bespoke `krineon sweep` (Stock Packs Banned) & Epoch 3 Challenger-Only `challenge infer`

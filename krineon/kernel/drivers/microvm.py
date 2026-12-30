@@ -15,6 +15,8 @@ Enforces:
 from __future__ import annotations
 
 import os
+import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -223,7 +225,8 @@ class MicroVMDriver(Driver):
                 "-kernel",
                 str(kernel_path),
                 "-append",
-                f"{console_arg} oops=panic panic_on_oops=1 panic=-1 nokaslr krineon.nonce={request.nonce_hex}",
+                f"{console_arg} oops=panic panic_on_oops=1 panic=-1 nokaslr"
+                + (" krineon.kcov=1" if spec.metadata.get("kcov") else ""),
             ]
             if kvm_ok:
                 cmd.append("-enable-kvm")
@@ -260,10 +263,14 @@ class MicroVMDriver(Driver):
                 ]
             )
 
-            # Attach optional host-only verifier canary disk for container-escape / kernel-lpe oracles
-            if spec.metadata.get("hostCanary") or spec.metadata.get("containerLab"):
+            # Attach verifier-private host-only canary disk for container-escape / kernel-lpe oracles.
+            # Security invariant (v2.6.1 P0-1): the secret lives ONLY inside host-canary.raw (0400 root:root
+            # or unmounted host-VM virtio drive) and is NEVER placed on kernel `-append` (/proc/cmdline).
+            host_canary_secret = ""
+            if spec.metadata.get("hostCanary") or spec.metadata.get("containerLab") or spec.metadata.get("lpeLab"):
+                host_canary_secret = secrets.token_hex(16)
                 host_canary_disk = self._build_witness_disk(
-                    f"KRINEON_HOST_CANARY:{request.nonce_hex}\n".encode("utf-8"),
+                    f"KRINEON_HOST_CANARY:{host_canary_secret}\n".encode("utf-8"),
                     tmp_root / "host-canary.raw",
                 )
                 cmd.extend(
@@ -280,18 +287,24 @@ class MicroVMDriver(Driver):
 
             serial_txt = serial_stdout.decode("utf-8", "replace")
             boundary_obs: dict[str, object] = {}
-            nonce = request.nonce_hex
-            if nonce and f"KRINEON_HOST_CANARY_ESCAPED:{nonce}" in serial_txt:
-                boundary_obs["containerEscapeCanaryMatched"] = True
-                boundary_obs["containerEscapeMarker"] = f"KRINEON_HOST_CANARY_ESCAPED:{nonce[:12]}..."
-            uid_m = __import__("re").search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
+            if host_canary_secret:
+                boundary_obs["hostCanarySecretSource"] = "virtio-disk-only"
+                if f"KRINEON_HOST_CANARY_ESCAPED:{host_canary_secret}" in serial_txt:
+                    boundary_obs["containerEscapeCanaryMatched"] = True
+                if (
+                    f"KRINEON_LPE_ROOT:{host_canary_secret}:uid=0" in serial_txt
+                    or f"KRINEON_HOST_CANARY_READ:{host_canary_secret}" in serial_txt
+                ):
+                    boundary_obs["kernelLpeConfirmed"] = True
+            uid_m = re.search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
             if uid_m:
                 boundary_obs["kernelLpeUidBefore"] = int(uid_m.group(1))
-            if nonce and (
-                f"KRINEON_LPE_ROOT:{nonce}:uid=0" in serial_txt
-                or f"KRINEON_HOST_CANARY_READ:{nonce}" in serial_txt
-            ):
-                boundary_obs["kernelLpeConfirmed"] = True
+
+            clean_serial = (
+                serial_stdout.replace(host_canary_secret.encode("utf-8"), b"[REDACTED-HOST-CANARY]")
+                if host_canary_secret
+                else serial_stdout
+            )
 
             return RawTelemetry(
                 exit_code=rc,
@@ -300,7 +313,7 @@ class MicroVMDriver(Driver):
                 timed_out=timed_out,
                 stdout=b"",
                 stderr=qemu_stderr,
-                vm_serial_log=serial_stdout,
+                vm_serial_log=clean_serial,
                 boundary_observations=boundary_obs,
                 sandbox_kind="microvm-kvm" if kvm_ok else "microvm-tcg",
                 nonce_hex=request.nonce_hex,
