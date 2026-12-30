@@ -223,7 +223,7 @@ class MicroVMDriver(Driver):
                 "-kernel",
                 str(kernel_path),
                 "-append",
-                f"{console_arg} oops=panic panic_on_oops=1 panic=-1 nokaslr",
+                f"{console_arg} oops=panic panic_on_oops=1 panic=-1 nokaslr krineon.nonce={request.nonce_hex}",
             ]
             if kvm_ok:
                 cmd.append("-enable-kvm")
@@ -260,10 +260,38 @@ class MicroVMDriver(Driver):
                 ]
             )
 
+            # Attach optional host-only verifier canary disk for container-escape / kernel-lpe oracles
+            if spec.metadata.get("hostCanary") or spec.metadata.get("containerLab"):
+                host_canary_disk = self._build_witness_disk(
+                    f"KRINEON_HOST_CANARY:{request.nonce_hex}\n".encode("utf-8"),
+                    tmp_root / "host-canary.raw",
+                )
+                cmd.extend(
+                    [
+                        "-drive",
+                        f"file={host_canary_disk},format=raw,if=virtio,readonly=on",
+                    ]
+                )
+
             rc, serial_stdout, qemu_stderr, timed_out = self._runner(
                 cmd,
                 timeout=request.timeout_seconds,
             )
+
+            serial_txt = serial_stdout.decode("utf-8", "replace")
+            boundary_obs: dict[str, object] = {}
+            nonce = request.nonce_hex
+            if nonce and f"KRINEON_HOST_CANARY_ESCAPED:{nonce}" in serial_txt:
+                boundary_obs["containerEscapeCanaryMatched"] = True
+                boundary_obs["containerEscapeMarker"] = f"KRINEON_HOST_CANARY_ESCAPED:{nonce[:12]}..."
+            uid_m = __import__("re").search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
+            if uid_m:
+                boundary_obs["kernelLpeUidBefore"] = int(uid_m.group(1))
+            if nonce and (
+                f"KRINEON_LPE_ROOT:{nonce}:uid=0" in serial_txt
+                or f"KRINEON_HOST_CANARY_READ:{nonce}" in serial_txt
+            ):
+                boundary_obs["kernelLpeConfirmed"] = True
 
             return RawTelemetry(
                 exit_code=rc,
@@ -273,6 +301,7 @@ class MicroVMDriver(Driver):
                 stdout=b"",
                 stderr=qemu_stderr,
                 vm_serial_log=serial_stdout,
+                boundary_observations=boundary_obs,
                 sandbox_kind="microvm-kvm" if kvm_ok else "microvm-tcg",
                 nonce_hex=request.nonce_hex,
             )

@@ -19,7 +19,9 @@ Pin the unmodified runtime checkout commit SHA and exact stock flags (no debug-o
 
 ## Supported Oracles & Rules
 
-- **Oracles:** `asan-fault`, `ubsan-fault`, `controlled-pc`.
+- **Oracles:** `asan-fault`, `ubsan-fault`, `controlled-pc`, `v8-sandbox-violation`.
+- **V8 Sandbox escapes:** Run `v8-sandbox-violation` with `--sandbox-testing` to distinguish true cage escapes (`V8 sandbox violation detected` / `SBXCHECK failed`) from harmless in-sandbox crashes.
+- **Scoped mapping & fast probes:** Pin large V8 trees via `init --scope-dir src/maglev` and verify exact C++ line reach in `<2s` via `probe --exec-bin out/cov/d8 --exec-arg {input} --input poc.js --source "$RO_SRC"`.
 - **Flags rule:** Adding `--allow-natives-syntax` or `--expose-gc` sets `nonDefaultConfig: true`, which mechanically downgrades `ProofTier` to `non-default-config`.
 - **Differential check:** Benign JavaScript baseline must exit cleanly before the witness script runs across `N` isolated processes with fresh nonces.
 - **Mandatory rejections:** Reject any finding that requires a user to clone or download untrusted code/repositories or that impacts only a dev server.

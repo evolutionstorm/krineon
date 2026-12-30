@@ -33,6 +33,11 @@ _KASAN_RE = re.compile(
     r"(BUG:\s*(?:KASAN|KMSAN|UBSAN):[^\n]+|BUG:\s*kernel NULL pointer dereference[^\n]*|Kernel panic - not syncing:[^\n]+)"
 )
 _KCSAN_RE = re.compile(r"(BUG:\s*KCSAN:\s*data-race[^\n]*)")
+_V8_SANDBOX_VIOLATION_RE = re.compile(
+    r"(V8 sandbox violation detected[^\n]*|Sandbox violation[^\n]*|Check failed:\s*!InSandbox[^\n]*|SBXCHECK failed:[^\n]*)",
+    re.IGNORECASE,
+)
+_V8_IN_SANDBOX_ONLY_RE = re.compile(r"(?:in-sandbox crash|harmless crash inside the V8 sandbox|sandbox violation NOT detected)", re.IGNORECASE)
 _FAULT_SIGNALS = frozenset({"SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGTRAP"})
 
 
@@ -700,6 +705,136 @@ def _eval_web_cost_amplification(telemetry: RawTelemetry) -> OracleEvaluation:
     return OracleEvaluation(True, "web-cost-amplification", {"source": "http-server-latency", **obs})
 
 
+def _eval_electron_ipc_rce(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.boundary_observations
+    if obs.get("electronSession") is not True:
+        return OracleEvaluation(False, "electron-ipc-rce requires an ElectronDriver session")
+    if obs.get("execCanaryTriggered") is not True or obs.get("execCanaryNonceMatched") is not True:
+        return OracleEvaluation(False, "verifier-private {krineonCanaryBin} did not execute with matching nonce")
+    return OracleEvaluation(
+        True,
+        "electron-ipc-rce",
+        {
+            "source": "electron-exec-canary",
+            "headlessMode": obs.get("headlessMode"),
+            "execCanaryNonceMatched": True,
+        },
+    )
+
+
+def _eval_electron_preload_escape(telemetry: RawTelemetry) -> OracleEvaluation:
+    obs = telemetry.boundary_observations
+    if obs.get("electronSession") is not True:
+        return OracleEvaluation(False, "electron-preload-escape requires an ElectronDriver session")
+    if obs.get("preloadCanaryLeaked") is not True:
+        return OracleEvaluation(False, "verifier-private preload/main secret did not leak across renderer boundary")
+    if obs.get("controlLeaked") is True:
+        return OracleEvaluation(False, "benign control also observed the preload secret")
+    return OracleEvaluation(
+        True,
+        "electron-preload-escape",
+        {
+            "source": "electron-preload-secret-canary",
+            "headlessMode": obs.get("headlessMode"),
+            "preloadCanaryLeaked": True,
+        },
+    )
+
+
+def _eval_v8_sandbox_violation(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not _abnormal_termination(telemetry):
+        return OracleEvaluation(False, "v8-sandbox-violation requires abnormal termination (crash/trap)")
+    obs = telemetry.boundary_observations
+    if obs.get("inSandboxOnly") is True:
+        return OracleEvaluation(False, "crash occurred strictly inside the V8 sandbox cage (not a sandbox escape)")
+    # Prefer out-of-band ASan/sandbox private log; fall back to process crash stderr from V8 --sandbox-testing
+    haystack = "\n".join(
+        part
+        for part in (
+            str(obs.get("v8SandboxLog") or ""),
+            telemetry.asan_private_log.decode("utf-8", "replace") if telemetry.asan_private_log else "",
+            telemetry.stderr.decode("utf-8", "replace") if telemetry.stderr else "",
+        )
+        if part
+    )
+    if _V8_IN_SANDBOX_ONLY_RE.search(haystack) and not _V8_SANDBOX_VIOLATION_RE.search(haystack):
+        return OracleEvaluation(False, "V8 reported an in-sandbox crash, not a V8 sandbox violation")
+    m = _V8_SANDBOX_VIOLATION_RE.search(haystack)
+    if m is None:
+        return OracleEvaluation(
+            False,
+            "no V8 sandbox violation marker (`V8 sandbox violation detected` / `SBXCHECK failed`) observed under --sandbox-testing",
+        )
+    return OracleEvaluation(
+        True,
+        "v8-sandbox-violation",
+        {
+            "source": "v8-sandbox-testing",
+            "diagnostic": m.group(1).strip()[:240],
+            "exitCode": telemetry.exit_code,
+            "signal": telemetry.signal_name,
+        },
+    )
+
+
+def _eval_container_escape(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not telemetry.sandbox_kind.startswith("microvm-"):
+        return OracleEvaluation(False, "container-escape must be verified inside a disposable MicroVMDriver KVM host")
+    obs = telemetry.boundary_observations
+    serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
+    nonce = telemetry.nonce_hex
+    matched = bool(obs.get("containerEscapeCanaryMatched")) or (
+        bool(nonce) and f"KRINEON_HOST_CANARY_ESCAPED:{nonce}" in serial_txt
+    )
+    if not matched:
+        return OracleEvaluation(
+            False,
+            "no nonce-bound host-VM canary breakout (`KRINEON_HOST_CANARY_ESCAPED:<nonce>`) observed from unprivileged container",
+        )
+    return OracleEvaluation(
+        True,
+        "container-escape",
+        {
+            "source": "microvm-host-canary",
+            "sandboxKind": telemetry.sandbox_kind,
+            "containerEscapeCanaryMatched": True,
+        },
+    )
+
+
+def _eval_kernel_lpe(telemetry: RawTelemetry) -> OracleEvaluation:
+    if not telemetry.sandbox_kind.startswith("microvm-"):
+        return OracleEvaluation(False, "kernel-lpe must be verified inside a disposable MicroVMDriver KVM guest")
+    obs = telemetry.boundary_observations
+    serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
+    nonce = telemetry.nonce_hex
+    uid_before = obs.get("kernelLpeUidBefore")
+    if uid_before is None:
+        m = re.search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
+        uid_before = int(m.group(1)) if m else None
+    if uid_before is None or int(uid_before) == 0:
+        return OracleEvaluation(False, f"kernel-lpe requires unprivileged starting uid != 0 (got {uid_before!r})")
+    confirmed = bool(obs.get("kernelLpeConfirmed")) or (
+        bool(nonce)
+        and (
+            f"KRINEON_LPE_ROOT:{nonce}:uid=0" in serial_txt
+            or f"KRINEON_HOST_CANARY_READ:{nonce}" in serial_txt
+        )
+    )
+    if not confirmed:
+        return OracleEvaluation(False, "unprivileged guest process did not achieve nonce-bound uid=0 / root-canary read")
+    return OracleEvaluation(
+        True,
+        "kernel-lpe",
+        {
+            "source": "microvm-kernel-lpe-serial",
+            "sandboxKind": telemetry.sandbox_kind,
+            "uidBefore": int(uid_before),
+            "uidAfter": 0,
+        },
+    )
+
+
 _DISPATCH = {
     OracleId.ASAN_FAULT: _eval_asan_fault,
     OracleId.UBSAN_FAULT: _eval_ubsan_fault,
@@ -722,6 +857,11 @@ _DISPATCH = {
     OracleId.WEB_STATE_LEAK: _eval_web_state_leak,
     OracleId.WEB_INTERFERENCE: _eval_web_interference,
     OracleId.WEB_COST_AMPLIFICATION: _eval_web_cost_amplification,
+    OracleId.ELECTRON_IPC_RCE: _eval_electron_ipc_rce,
+    OracleId.ELECTRON_PRELOAD_ESCAPE: _eval_electron_preload_escape,
+    OracleId.V8_SANDBOX_VIOLATION: _eval_v8_sandbox_violation,
+    OracleId.CONTAINER_ESCAPE: _eval_container_escape,
+    OracleId.KERNEL_LPE: _eval_kernel_lpe,
 }
 
 

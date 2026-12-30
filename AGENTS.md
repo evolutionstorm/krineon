@@ -14,7 +14,7 @@ Krineon ships **zero** programmatic bug scanners and **zero** auto-harness gener
 # Stage 0: Campaign intake & clean-room isolation
 scripts/krineon setup-clients --client all --apply
 scripts/krineon install-tools --tier core --tier python --tier static --apply
-scripts/krineon --compact --campaign "$C" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab
+scripts/krineon --compact --campaign "$C" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab [--scope-dir src/maglev]
 scripts/krineon --compact --campaign "$C" isolate-checkout --source "$TARGET" --revision "$REV"
 scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"
 scripts/krineon --compact --campaign "$C" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
@@ -37,8 +37,15 @@ scripts/krineon --compact --campaign "$C" queue claim --worker worker-b --source
 scripts/krineon --compact --campaign "$C" z3-solve --from-map "$MAP_ID" --spec guard.json --source "$RO_SRC" --emit-dir seeds/
 scripts/krineon --compact --campaign "$C" rea ingest --artifact build/app.so --evidence-json rea.json --operation native-inspect --source "$RO_SRC" --from-map "$MAP_ID"
 scripts/krineon --compact --campaign "$C" sweep --from-map "$MAP_ID" --query custom.ql --source "$RO_SRC"
-# Write bespoke micro-drivers using `#include "krineon_fuzz.h"` (cursor, OOM/sched/I/O hooks, kr_crc32, memfd/socketpair, kr_assert_invariant):
+# Write bespoke micro-drivers (C/C++/Rust/Go/JS/TS/Python/prebuilt binary/kcov/TCP/compose):
 scripts/krineon --compact --campaign "$C" probe --driver micro.c --source "$RO_SRC" --input seed.bin --watch-line "src/b.c:88" [--with-oom-inject] [--with-sched-fuzz] [--with-io-faults] [--arch-32] [--fast-forward] [--soak-ops 10000] [--export-wire wire.bin]
+# Polyglot & multi-tier reach probes (all emit real `executedLines` for `run-experiment` `reached: true`):
+scripts/krineon --compact --campaign "$C" probe --driver repro.js --source "$RO_SRC" --input seed.json
+scripts/krineon --compact --campaign "$C" probe --exec-bin out/cov/d8 --exec-arg "{input}" --input poc.js --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" probe --driver repro_test.go --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" probe --microvm-spec linux-vm --vmlinux vmlinux --driver repro.bin --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" probe --tcp-addr 127.0.0.1:27017 --input turns.json --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" probe --compose-file docker-compose.yml --target-url http://127.0.0.1:3000/api --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" run-experiment --tension "$TENSION_ID" --harness micro.c --source "$RO_SRC" --input seed.bin
 # If status == INCONCLUSIVE_UNREACHED (reached == false), inspect `blockedAt` and iterate!
 # Promote a promising AI-authored micro-driver (or LLVMFuzzerTestOneInput + LLVMFuzzerCustomMutator) to `hunt`:

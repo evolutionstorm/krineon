@@ -39,6 +39,8 @@ from krineon.discovery.cleanroom import is_cleanroom_excluded, list_cleanroom_fi
 from krineon.discovery.research_loop import (
     _subsystem_originators,
     epoch_status,
+    file_in_scope,
+    get_campaign_scope,
     is_site_mapped,
     production_files,
 )
@@ -237,12 +239,45 @@ def _record_inert_tool_obs(
 # ---------------------------------------------------------------------------
 # P0-3: Unified `krineon cpg index` & `krineon cpg query`
 # ---------------------------------------------------------------------------
-def _scan_constructs_and_languages(root: Path) -> tuple[dict[str, int], dict[str, int], list[str]]:
-    listing = list_cleanroom_files(root)
+def _scan_constructs_and_languages(
+    root: Path,
+    *,
+    scope_dirs: tuple[str, ...] = (),
+    scope_subsystems: tuple[str, ...] = (),
+) -> tuple[dict[str, int], dict[str, int], list[str], bool]:
+    """Enumerate cleanroom source files (respecting optional scope, no 600-file truncation)."""
+    truncated_listing = False
+    if scope_dirs:
+        rel_candidates: list[str] = []
+        for sdir in scope_dirs:
+            sn = sdir.strip().replace("\\", "/").strip("/")
+            sub_root = (root / sn).resolve()
+            try:
+                sub_root.relative_to(root)
+            except ValueError:
+                continue
+            if sub_root.is_file():
+                rel_candidates.append(sub_root.relative_to(root).as_posix())
+            elif sub_root.is_dir():
+                sub_listing = list_cleanroom_files(sub_root, max_files=200_000)
+                if sub_listing.get("truncated"):
+                    truncated_listing = True
+                for r in sub_listing.get("files") or ():
+                    rel_candidates.append(f"{sn}/{r}")
+        rel_iter = sorted(set(rel_candidates))
+    else:
+        listing = list_cleanroom_files(root, max_files=200_000)
+        truncated_listing = bool(listing.get("truncated"))
+        rel_iter = sorted(listing.get("files") or ())
+
     constructs: dict[str, int] = {k: 0 for k in _CONSTRUCT_PATTERNS}
     lang_counts: dict[str, int] = {"joern": 0, "aisec": 0, "go": 0}
     indexed_files: list[str] = []
-    for rel in sorted(listing.get("files") or ()):
+    for rel in rel_iter:
+        if (scope_dirs or scope_subsystems) and not file_in_scope(
+            rel, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems
+        ):
+            continue
         p = root / rel
         if not p.is_file() or p.is_symlink():
             continue
@@ -270,7 +305,154 @@ def _scan_constructs_and_languages(root: Path) -> tuple[dict[str, int], dict[str
                 constructs[ck] += 1
             elif pat.search(text):
                 constructs[ck] += 1
-    return constructs, lang_counts, indexed_files
+    return constructs, lang_counts, indexed_files, truncated_listing
+
+
+def _run_external_cpg_backends(
+    root: Path,
+    cpg_dir: Path,
+    *,
+    lang_counts: dict[str, int],
+    scope_dirs: tuple[str, ...],
+    timeout: float,
+) -> tuple[list[str], list[list[str]], list[str]]:
+    """Invoke installed external CPG binaries (`joern-parse`, `cpg-neo4j`, Go `callgraph`) cleanly."""
+    executed_backends: list[str] = []
+    extra_edges: list[list[str]] = []
+    notes: list[str] = []
+    scan_target = (root / scope_dirs[0]).resolve() if (len(scope_dirs) == 1 and (root / scope_dirs[0]).is_dir()) else root
+
+    # 1. Joern (`joern-parse`)
+    joern_parse = shutil.which("joern-parse")
+    if lang_counts["joern"] > 0 and joern_parse:
+        cpg_bin = cpg_dir / "joern-cpg.bin"
+        try:
+            proc = subprocess.run(
+                [joern_parse, str(scan_target), "--output", str(cpg_bin)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max(3.0, timeout),
+            )
+            if proc.returncode == 0 and cpg_bin.is_file():
+                executed_backends.append("joern")
+            else:
+                notes.append(f"joern-parse exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:160]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            notes.append(f"joern-parse timed out/failed: {exc}")
+
+    # 2. Fraunhofer AISEC CPG (`cpg-neo4j`)
+    cpg_neo4j = shutil.which("cpg-neo4j")
+    if lang_counts["aisec"] > 0 and cpg_neo4j:
+        aisec_out = cpg_dir / "aisec-export.json"
+        try:
+            proc = subprocess.run(
+                [cpg_neo4j, "--export-json", str(aisec_out), str(scan_target)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max(3.0, timeout),
+            )
+            if proc.returncode == 0 and aisec_out.is_file():
+                executed_backends.append("aisec-cpg")
+                try:
+                    adoc = json.loads(aisec_out.read_text(encoding="utf-8"))
+                    for e in (adoc.get("edges") if isinstance(adoc, dict) else ()) or ():
+                        if isinstance(e, list) and len(e) == 2:
+                            extra_edges.append([str(e[0]), str(e[1])])
+                        elif isinstance(e, dict) and e.get("caller") and e.get("callee"):
+                            extra_edges.append([str(e["caller"]), str(e["callee"])])
+                except ValueError:
+                    pass
+            else:
+                notes.append(f"cpg-neo4j exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:160]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            notes.append(f"cpg-neo4j timed out/failed: {exc}")
+
+    # 3. Go SSA callgraph (`callgraph`)
+    go_cg = shutil.which("callgraph")
+    if lang_counts["go"] > 0 and go_cg:
+        try:
+            pkg_pat = f"./{scope_dirs[0].strip('/')}/..." if len(scope_dirs) == 1 else "./..."
+            proc = subprocess.run(
+                [go_cg, "-algo=rta", "-format={{.Caller}}\t{{.Callee}}", pkg_pat],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max(3.0, timeout),
+            )
+            if proc.returncode == 0:
+                executed_backends.append("go-callgraph")
+                for ln in proc.stdout.splitlines():
+                    if "\t" not in ln:
+                        continue
+                    c1, c2 = (part.strip().split(".")[-1].strip("()") for part in ln.split("\t", 1))
+                    if c1 and c2:
+                        extra_edges.append([c1, c2])
+            else:
+                notes.append(f"go callgraph exited {proc.returncode}: {proc.stderr.strip()[:160]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            notes.append(f"go callgraph timed out/failed: {exc}")
+
+    return executed_backends, extra_edges, notes
+
+
+def _live_joern_query(endpoint: str, root: Path, kind: str, target: str, depth: int, *, timeout: float = 15.0) -> tuple[list[dict[str, Any]] | None, str]:
+    """Execute a live workspace-verified query against a warm ``joern --server`` HTTP endpoint."""
+    lit = json.dumps(target)
+    field_rx = json.dumps(".*" + re.escape(target) + ".*")
+    qmap = {
+        "callers": f'cpg.call.nameExact({lit}).caller.dedup.map(m => "{{\\"name\\":\\"" + m.name + "\\",\\"filePath\\":\\"" + m.filename + "\\",\\"startLine\\":" + m.lineNumber.getOrElse(0) + "}}").l',
+        "callees": f'cpg.call.nameExact({lit}).callee.dedup.map(m => "{{\\"name\\":\\"" + m.name + "\\",\\"filePath\\":\\"" + m.filename + "\\",\\"startLine\\":" + m.lineNumber.getOrElse(0) + "}}").l',
+        "guards": f'cpg.call.nameExact({lit}).controlledBy.dedup.map(n => "{{\\"code\\":\\"" + n.code.replace("\\"","\\\\\\"") + "\\",\\"line\\":" + n.lineNumber.getOrElse(0) + "}}").l',
+        "paired-consumers": f'cpg.fieldAccess.code({field_rx}).method.dedup.map(m => "{{\\"function\\":\\"" + m.name + "\\",\\"filePath\\":\\"" + m.filename + "\\",\\"line\\":" + m.lineNumber.getOrElse(0) + "}}").l',
+        "slice": f'cpg.call.nameExact({lit}).caller.repeat(_.caller)(_.maxDepth({max(1, min(depth, 8))})).dedup.map(m => "{{\\"caller\\":\\"" + m.name + "\\",\\"filePath\\":\\"" + m.filename + "\\",\\"startLine\\":" + m.lineNumber.getOrElse(0) + "}}").l',
+    }
+    inner = qmap.get(kind)
+    if not inner:
+        return None, f"unsupported live Joern query kind {kind!r}"
+    expr = (
+        'val rt = cpg.metaData.root.headOption.getOrElse(""); '
+        f'val items = {inner}; '
+        'println("{\\"root\\":\\"" + rt.replace("\\\\","\\\\\\\\").replace("\\"","\\\\\\"") + "\\",\\"results\\":[" + items.mkString(",") + "]}")'
+    )
+    req = urllib.request.Request(
+        endpoint.rstrip("/") + "/query-sync",
+        data=json.dumps({"query": expr}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except (OSError, urllib.error.URLError, ValueError) as exc:
+        return None, f"warm joern endpoint unreachable: {exc}"
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None, "warm joern endpoint returned non-JSON"
+    parsed: dict[str, Any] | None = None
+    if isinstance(payload, dict) and "results" in payload:
+        parsed = payload
+    elif isinstance(payload, dict):
+        stdout_text = str(payload.get("stdout") or payload.get("result") or "")
+        for ln in reversed(stdout_text.splitlines()):
+            s = ln.strip()
+            if s.startswith("{") and '"results"' in s:
+                try:
+                    cand = json.loads(s)
+                    if isinstance(cand, dict) and isinstance(cand.get("results"), list):
+                        parsed = cand
+                        break
+                except ValueError:
+                    continue
+    if parsed is None:
+        return None, "warm joern endpoint returned no structured results"
+    loaded_root = str(parsed.get("root") or "").strip()
+    if loaded_root and Path(loaded_root).expanduser().resolve() != root.expanduser().resolve():
+        return None, f"warm joern server loaded foreign workspace {loaded_root!r} (expected {str(root)!r})"
+    return [r for r in (parsed.get("results") or ()) if isinstance(r, dict)], ""
 
 
 def cpg_index(
@@ -278,34 +460,44 @@ def cpg_index(
     *,
     source_root: Path,
     joern_endpoint: str = "",
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+    max_files: int | None = None,
     actor: str = "ai",
     timeout: float = 20.0,
 ) -> dict[str, Any]:
-    """Build/cache the unified CPG index (`cpg/unified-cpg.json`) with ZERO heuristic leads emitted."""
+    """Build/cache the unified CPG index (`cpg/unified-cpg.json`) with real external backend execution and ZERO leads."""
     root = source_root.expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"source directory not found: {root}")
 
-    constructs, lang_counts, indexed_files = _scan_constructs_and_languages(root)
-    selected_backends: list[str] = []
-    backend_notes: list[str] = []
+    sc = get_campaign_scope(store, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
+    s_dirs = tuple(sc["scopeDirs"])
+    s_subs = tuple(sc["scopeSubsystems"])
+    constructs, lang_counts, indexed_files, listing_truncated = _scan_constructs_and_languages(
+        root, scope_dirs=s_dirs, scope_subsystems=s_subs
+    )
+    truncated = listing_truncated
+    skipped_file_count = 0
+    files_to_parse = indexed_files
+    if max_files is not None and max_files > 0 and len(indexed_files) > max_files:
+        truncated = True
+        skipped_file_count = len(indexed_files) - max_files
+        files_to_parse = indexed_files[:max_files]
 
-    if lang_counts["joern"] > 0:
-        if joern_endpoint or shutil.which("joern-parse") or shutil.which("joern"):
-            selected_backends.append("joern")
-        else:
-            backend_notes.append("joern not on PATH; using local source_graph call/field/guard index")
-    if lang_counts["aisec"] > 0:
-        if shutil.which("cpg-neo4j"):
-            selected_backends.append("aisec-cpg")
-        else:
-            backend_notes.append("cpg-neo4j not on PATH; using local source_graph index for Rust/Go/Python")
-    if lang_counts["go"] > 0 and shutil.which("callgraph"):
-        selected_backends.append("go-callgraph")
+    cpg_dir = store.root / "cpg"
+    cpg_dir.mkdir(parents=True, exist_ok=True)
+    executed_backends, ext_edges, backend_notes = _run_external_cpg_backends(
+        root, cpg_dir, lang_counts=lang_counts, scope_dirs=s_dirs, timeout=timeout
+    )
+    if lang_counts["joern"] > 0 and "joern" not in executed_backends and not joern_endpoint:
+        backend_notes.append("joern-parse not active; using local source_graph call/field/guard index")
+    if lang_counts["aisec"] > 0 and "aisec-cpg" not in executed_backends:
+        backend_notes.append("cpg-neo4j not active; using local source_graph index for Rust/Go/Python")
 
-    # Build clean local structural graph (zero heuristic leads!)
+    # Build complete local structural graph across ALL files in scope (no 600-file silent cap!)
     all_fns = []
-    for rel in indexed_files[:600]:
+    for rel in files_to_parse:
         fpath = root / rel
         if not fpath.is_file():
             continue
@@ -316,6 +508,12 @@ def cpg_index(
         all_fns.extend(source_functions(rel, text))
 
     edges: list[list[str]] = []
+    seen_edges: set[tuple[str, str]] = set()
+    for e in ext_edges:
+        k = (e[0], e[1])
+        if k not in seen_edges:
+            seen_edges.add(k)
+            edges.append([e[0], e[1]])
     symbols: dict[str, list[dict[str, Any]]] = {}
     guards_by_fn: dict[str, list[dict[str, Any]]] = {}
     field_accesses: dict[str, list[dict[str, Any]]] = {}
@@ -330,12 +528,14 @@ def cpg_index(
             {"name": fn.name, "filePath": rel, "startLine": start_ln, "endLine": end_ln}
         )
         for callee_name in sorted({str(c[0]) for c in fn.calls if c and c[0]}):
-            edges.append([fn.name, callee_name])
+            k = (fn.name, callee_name)
+            if k not in seen_edges:
+                seen_edges.add(k)
+                edges.append([fn.name, callee_name])
         for var, tname in (fn.var_types or {}).items():
             points_to.setdefault(var, [])
             if tname and tname not in points_to[var]:
                 points_to[var].append(tname)
-        # Extract lightweight guard lines & field accesses from source lines for read-after-map queries
         fpath = root / rel
         if fpath.is_file():
             try:
@@ -364,8 +564,11 @@ def cpg_index(
         from krineon.discovery.prepass import _query_warm_joern
         parsed, err = _query_warm_joern(joern_endpoint, root, timeout=min(5.0, timeout))
         if parsed:
+            if "joern" not in executed_backends:
+                executed_backends.append("joern")
             for e in parsed.get("edges") or ():
-                if isinstance(e, list) and len(e) == 2 and e not in edges:
+                if isinstance(e, list) and len(e) == 2 and (str(e[0]), str(e[1])) not in seen_edges:
+                    seen_edges.add((str(e[0]), str(e[1])))
                     edges.append([str(e[0]), str(e[1])])
             for k, vs in (parsed.get("pointsTo") or {}).items():
                 points_to.setdefault(str(k), [])
@@ -378,16 +581,20 @@ def cpg_index(
         elif err:
             backend_notes.append(err)
 
-    cpg_dir = store.root / "cpg"
-    cpg_dir.mkdir(parents=True, exist_ok=True)
     out_path = cpg_dir / "unified-cpg.json"
     cpg_doc = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "sourceRoot": str(root),
         "indexedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "selectedBackends": selected_backends or ["local-source-graph"],
+        "selectedBackends": executed_backends or ["local-source-graph"],
+        "executedExternalBackends": executed_backends,
         "backendNotes": backend_notes,
-        "indexedFileCount": len(indexed_files),
+        "scope": sc,
+        "scoped": bool(sc["scoped"]),
+        "truncated": truncated,
+        "skippedFileCount": skipped_file_count,
+        "indexedFileCount": len(files_to_parse),
+        "totalCandidateFiles": len(indexed_files),
         "functionCount": len(all_fns),
         "edgeCount": len(edges),
         "constructs": constructs,
@@ -410,8 +617,12 @@ def cpg_index(
             "sourceRoot": str(root),
             "cpgPath": str(out_path),
             "selectedBackends": cpg_doc["selectedBackends"],
+            "executedExternalBackends": executed_backends,
             "backendNotes": backend_notes,
-            "indexedFileCount": len(indexed_files),
+            "scope": sc,
+            "truncated": truncated,
+            "skippedFileCount": skipped_file_count,
+            "indexedFileCount": len(files_to_parse),
             "functionCount": len(all_fns),
             "edgeCount": len(edges),
             "constructs": constructs,
@@ -516,68 +727,82 @@ def cpg_query(
                 notes.append(f"phasar-cli exited with code {proc.returncode}")
 
     else:
-        cpg = _load_unified_cpg(store, source_root)
-        edges = cpg.get("edges") or []
-        symbols = cpg.get("symbols") or {}
-        guards_by_fn = cpg.get("guardsByFunction") or {}
-        field_accesses = cpg.get("fieldAccesses") or {}
-        slices = cpg.get("dataflowSlices") or []
+        live_ok = False
+        if joern_endpoint and source_root is not None and source_root.is_dir():
+            live_res, live_err = _live_joern_query(
+                joern_endpoint, source_root, qkind, exact_target, depth, timeout=min(15.0, timeout)
+            )
+            if live_res is not None:
+                live_ok = True
+                provider = "joern-server"
+                results = live_res
+                if qkind == "callers":
+                    zero_callers = len(results) == 0
+            elif live_err:
+                notes.append(f"{live_err}; falling back to local unified CPG")
 
-        if qkind == "callers":
-            caller_names = sorted({str(e[0]) for e in edges if isinstance(e, list) and len(e) == 2 and str(e[1]) == exact_target})
-            for cname in caller_names:
-                locs = symbols.get(cname) or [{"name": cname, "filePath": "", "startLine": 0, "endLine": 0}]
-                results.extend(locs)
-            zero_callers = (len(results) == 0) and (exact_target in symbols)
-        elif qkind == "callees":
-            callee_names = sorted({str(e[1]) for e in edges if isinstance(e, list) and len(e) == 2 and str(e[0]) == exact_target})
-            for cname in callee_names:
-                locs = symbols.get(cname) or [{"name": cname, "filePath": "", "startLine": 0, "endLine": 0}]
-                results.extend(locs)
-        elif qkind == "guards":
-            results = list(guards_by_fn.get(exact_target) or [])
-            if not results:
-                # Also check callers' guards up to 1 hop
-                callers = {str(e[0]) for e in edges if isinstance(e, list) and len(e) == 2 and str(e[1]) == exact_target}
-                for c in sorted(callers):
-                    results.extend(guards_by_fn.get(c) or [])
-        elif qkind == "paired-consumers":
-            results = list(field_accesses.get(exact_target) or [])
-            if not results and ("->" in exact_target or "." in exact_target):
-                tail = exact_target.split("->")[-1].split(".")[-1]
-                results = list(field_accesses.get(tail) or [])
-        elif qkind == "slice":
-            # Backward BFS over call edges up to `depth` + matching dataflowSlices
-            frontier = {exact_target}
-            seen = {exact_target}
-            paths: list[dict[str, Any]] = []
-            for hop in range(1, max(1, min(int(depth), 10)) + 1):
-                nxt: set[str] = set()
-                for e in edges:
-                    if isinstance(e, list) and len(e) == 2 and str(e[1]) in frontier and str(e[0]) not in seen:
-                        caller, callee = str(e[0]), str(e[1])
-                        seen.add(caller)
-                        nxt.add(caller)
-                        locs = symbols.get(caller) or [{}]
-                        paths.append(
-                            {
-                                "hop": hop,
-                                "caller": caller,
-                                "callee": callee,
-                                "filePath": locs[0].get("filePath", ""),
-                                "startLine": locs[0].get("startLine", 0),
-                            }
-                        )
-                frontier = nxt
-                if not frontier:
-                    break
-            for sl in slices:
-                if sl.get("callee") == exact_target or sl.get("caller") == exact_target:
-                    paths.append({"hop": 0, **sl})
-            results = paths
+        if not live_ok:
+            cpg = _load_unified_cpg(store, source_root)
+            edges = cpg.get("edges") or []
+            symbols = cpg.get("symbols") or {}
+            guards_by_fn = cpg.get("guardsByFunction") or {}
+            field_accesses = cpg.get("fieldAccesses") or {}
+            slices = cpg.get("dataflowSlices") or []
+            is_partial_index = bool(cpg.get("truncated")) or bool(cpg.get("scoped"))
 
-        if joern_endpoint:
-            notes.append(f"warm joern endpoint noted ({joern_endpoint}); local unified CPG queried")
+            if qkind == "callers":
+                caller_names = sorted({str(e[0]) for e in edges if isinstance(e, list) and len(e) == 2 and str(e[1]) == exact_target})
+                for cname in caller_names:
+                    locs = symbols.get(cname) or [{"name": cname, "filePath": "", "startLine": 0, "endLine": 0}]
+                    results.extend(locs)
+                # Soundness rule: NEVER claim zeroCallers=True on a truncated or partial-scope index!
+                zero_callers = (not is_partial_index) and (len(results) == 0) and (exact_target in symbols)
+                if is_partial_index and len(results) == 0:
+                    notes.append("index is truncated or scoped; zeroCallers kept false (callers may exist outside indexed files)")
+            elif qkind == "callees":
+                callee_names = sorted({str(e[1]) for e in edges if isinstance(e, list) and len(e) == 2 and str(e[0]) == exact_target})
+                for cname in callee_names:
+                    locs = symbols.get(cname) or [{"name": cname, "filePath": "", "startLine": 0, "endLine": 0}]
+                    results.extend(locs)
+            elif qkind == "guards":
+                results = list(guards_by_fn.get(exact_target) or [])
+                if not results:
+                    callers = {str(e[0]) for e in edges if isinstance(e, list) and len(e) == 2 and str(e[1]) == exact_target}
+                    for c in sorted(callers):
+                        results.extend(guards_by_fn.get(c) or [])
+            elif qkind == "paired-consumers":
+                results = list(field_accesses.get(exact_target) or [])
+                if not results and ("->" in exact_target or "." in exact_target):
+                    tail = exact_target.split("->")[-1].split(".")[-1]
+                    results = list(field_accesses.get(tail) or [])
+            elif qkind == "slice":
+                frontier = {exact_target}
+                seen = {exact_target}
+                paths: list[dict[str, Any]] = []
+                for hop in range(1, max(1, min(int(depth), 10)) + 1):
+                    nxt: set[str] = set()
+                    for e in edges:
+                        if isinstance(e, list) and len(e) == 2 and str(e[1]) in frontier and str(e[0]) not in seen:
+                            caller, callee = str(e[0]), str(e[1])
+                            seen.add(caller)
+                            nxt.add(caller)
+                            locs = symbols.get(caller) or [{}]
+                            paths.append(
+                                {
+                                    "hop": hop,
+                                    "caller": caller,
+                                    "callee": callee,
+                                    "filePath": locs[0].get("filePath", ""),
+                                    "startLine": locs[0].get("startLine", 0),
+                                }
+                            )
+                    frontier = nxt
+                    if not frontier:
+                        break
+                for sl in slices:
+                    if sl.get("callee") == exact_target or sl.get("caller") == exact_target:
+                        paths.append({"hop": 0, **sl})
+                results = paths
 
     obs = _record_inert_tool_obs(
         store,

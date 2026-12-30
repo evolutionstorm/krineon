@@ -42,5 +42,5 @@ Chain = ordered links + one terminal OracleId (references/chains.md)
 
 ## Profiles & Adapters
 
-- Profiles: [native](references/profile-native.md) · [discovery](references/profile-discovery.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [control-plane](references/profile-control-plane.md) · [protocol](references/profile-protocol-audit.md) · [safety](references/safety.md)
+- Profiles: [native](references/profile-native.md) · [V8](references/profile-v8.md) · [kernel](references/profile-kernel.md) · [web](references/profile-web.md) · [Electron](references/profile-electron.md) · [container](references/profile-container.md) · [protocol](references/profile-protocol-audit.md) · [safety](references/safety.md)
 - Adapters: [Codex](references/codex.md) (`fork_turns="none"`) · [OpenCode](references/opencode.md) · [OMP](references/omp.md) · [Antigravity](references/antigravity.md)

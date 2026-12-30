@@ -71,10 +71,15 @@ class OracleId(str, Enum):
     WEB_STATE_LEAK = "web-state-leak"
     WEB_INTERFERENCE = "web-interference"
     WEB_COST_AMPLIFICATION = "web-cost-amplification"
+    ELECTRON_IPC_RCE = "electron-ipc-rce"
+    ELECTRON_PRELOAD_ESCAPE = "electron-preload-escape"
+    V8_SANDBOX_VIOLATION = "v8-sandbox-violation"
+    CONTAINER_ESCAPE = "container-escape"
+    KERNEL_LPE = "kernel-lpe"
 
 
 VALID_INGRESS_KINDS = frozenset(
-    {"stdin", "file", "protocol", "syz-prog", "http-steps", "http-server", "tcp-server", "interactive"}
+    {"stdin", "file", "protocol", "syz-prog", "http-steps", "http-server", "tcp-server", "interactive", "electron-app"}
 )
 
 # Strict allowlist for TargetSpec.metadata.buildEnv (offline caches & pinned toolchains).

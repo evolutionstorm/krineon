@@ -27,7 +27,8 @@ Pin exact SHA-256 digests of the kernel image (`bzImage` / `Image`) and base roo
 - **Ephemeral overlay:** Each run boots a fresh CoW `qcow2` overlay; base rootfs is never modified.
 - **Read-only witness disk:** Pure-data witness bytes attach via read-only virtio block device.
 - **Fail-closed:** Missing QEMU, `qemu-img`, or `/dev/kvm` raises `SandboxUnavailableError` (`not-verified`).
-- **Oracles:** `kasan-splat` and `kcsan-race` parsed strictly from serial console telemetry.
+- **Oracles:** `kasan-splat`, `kcsan-race`, `kernel-lpe` (unprivileged `uid!=0` -> nonce-bound `uid=0` / root canary), and `container-escape` (unprivileged container -> host-VM canary).
+- **Scoped mapping & `kcov` probes:** Pin subsystems via `init --scope-dir io_uring` and measure guest kernel line reach via `probe --microvm-spec linux-net-vm --vmlinux /images/vmlinux --driver repro.bin --source "$RO_SRC"`.
 
 ## Workflow
 

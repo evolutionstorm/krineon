@@ -174,7 +174,21 @@ BUG_CLASSES: dict[str, BugClass] = {
             "references/bug-classes/race-condition.md",
         ),
         BugClass("request-smuggling", ("web",), (O.WEB_REQUEST_SMUGGLING,), "references/http-protocol-harness.md"),
-        BugClass("sandbox-escape", ("codebase",), (O.WEB_SERVER_RCE, O.NATIVE_COMMAND_EXEC, O.NATIVE_PATH_ESCAPE), _PATTERNS),
+        BugClass(
+            "sandbox-escape",
+            ("codebase",),
+            (
+                O.WEB_SERVER_RCE,
+                O.NATIVE_COMMAND_EXEC,
+                O.NATIVE_PATH_ESCAPE,
+                O.ELECTRON_IPC_RCE,
+                O.ELECTRON_PRELOAD_ESCAPE,
+                O.V8_SANDBOX_VIOLATION,
+                O.CONTAINER_ESCAPE,
+                O.KERNEL_LPE,
+            ),
+            _PATTERNS,
+        ),
         BugClass("sql-injection", ("web",), (O.WEB_SQL_INJECTION,), "references/profile-web.md"),
         BugClass("ssrf", ("web",), (O.WEB_SSRF_OOB,), "references/profile-web.md"),
         BugClass(

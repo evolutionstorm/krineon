@@ -24,6 +24,16 @@ from typing import Any
 
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.fuzz_build import _target_build, _write_shim_dir, run_group
+from krineon.discovery.probe_polyglot import (
+    parse_kcov_serial_and_symbolize,
+    parse_v8_coverage_dir,
+    run_compose_probe,
+    run_go_cov_probe,
+    run_js_v8_probe,
+    run_prebuilt_llvm_cov_probe,
+    run_rust_cov_probe,
+    run_tcp_server_probe,
+)
 from krineon.kernel import ExecutionRequest, IngressSpec, KernelError, ProofKernel, TargetKind, TargetSpec
 from krineon.kernel.drivers.http_lab import build_request, exchange, lab_sender, wait_ready
 from krineon.kernel.drivers.server import running_server
@@ -640,6 +650,16 @@ def run_probe(
     fast_forward: bool = False,
     soak_ops: int = 0,
     export_wire: Path | None = None,
+    exec_bin: Path | None = None,
+    exec_args: tuple[str, ...] = (),
+    cargo_test: str = "",
+    go_test: str = "",
+    microvm_spec: str = "",
+    vmlinux: Path | None = None,
+    tcp_addr: str = "",
+    server_cmd: tuple[str, ...] = (),
+    compose_file: Path | None = None,
+    target_url: str = "",
     question_id: str = "",
     actor: str = "ai",
     timeout: float = 10.0,
@@ -668,75 +688,151 @@ def run_probe(
         "fileCoveragePct": {},
     }
     mode = "llvm-cov"
+    drv_suf = driver_file.suffix.lower() if driver_file is not None else ""
 
-    # Mode A: HTTP server TargetSpec single-shot probe
-    if spec is not None and kernel is not None and spec.kind == TargetKind.GIT_BUILD and spec.ingress.kind == "http-server":
+    # Mode H: Multi-service docker-compose probe with server-side coverage capture (v2.6 Pillar 5)
+    if compose_file is not None:
+        mode = "compose-probe"
+        trace_data = run_compose_probe(
+            compose_file=compose_file,
+            source_root=src_root,
+            raw_in=raw_in,
+            target_url=target_url,
+            tcp_addr=tcp_addr,
+            timeout=timeout,
+        )
+
+    # Mode F: Linux Kernel kcov MicroVM probe (v2.6 Pillar 2)
+    elif microvm_spec and kernel is not None:
+        mode = "kernel-kcov-probe"
+        vm_spec = kernel.registry.get(microvm_spec)
+        vm_driver = kernel.drivers.get(TargetKind.KERNEL_IMAGE)
+        if vm_driver is None:
+            raise ValueError("MicroVMDriver is unavailable on ProofKernel")
+        witness_payload = raw_in
+        if driver_file is not None and driver_file.is_file():
+            witness_payload = driver_file.read_bytes()
+        req = ExecutionRequest(vm_spec, None, None, witness_payload, f"kcov-{int(time.time())}", timeout_seconds=max(5.0, timeout))
+        t0 = time.monotonic()
+        tel = vm_driver.execute(req)
+        serial_txt = tel.vm_serial_log.decode("utf-8", "replace")
+        kcov_data = parse_kcov_serial_and_symbolize(serial_txt, vmlinux=vmlinux, source_root=src_root)
+        trace_data.update(
+            exitCode=tel.exit_code,
+            elapsedMs=round((time.monotonic() - t0) * 1000.0, 2),
+            stdoutTail=serial_txt[-1000:],
+            stderrTail=tel.stderr.decode("utf-8", "replace")[-1000:],
+            **kcov_data,
+        )
+
+    # Mode E: Prebuilt instrumented binary (`d8`, `workerd`, `mongod`, Bazel/SCons) with llvm-cov (v2.6 Pillar 2)
+    elif exec_bin is not None:
+        mode = "prebuilt-llvm-cov"
+        trace_data = run_prebuilt_llvm_cov_probe(
+            exec_bin,
+            exec_args,
+            src_root,
+            raw_in,
+            parse_llvm_cov_fn=_parse_llvm_cov_export,
+            timeout=timeout,
+        )
+
+    # Mode G: Binary-protocol TCP server probe (MongoDB/Redis/gRPC/H2) with server-side coverage (v2.6 Pillar 5)
+    elif tcp_addr or server_cmd or (spec is not None and spec.ingress.kind == "tcp-server"):
+        mode = "tcp-probe"
+        cmd_to_run = server_cmd
+        if not cmd_to_run and spec is not None and kernel is not None and spec.kind == TargetKind.GIT_BUILD:
+            with tempfile.TemporaryDirectory(prefix="krineon-tcp-build-") as btmp:
+                s_dir, o_dir = Path(btmp) / "src", Path(btmp) / "out"
+                kernel._materialize_source(spec, s_dir)
+                binary = kernel._run_build(spec, s_dir, o_dir)
+                argv_list = [str(binary), *spec.ingress.argv] if binary else list(spec.ingress.argv)
+                trace_data = run_tcp_server_probe(
+                    tcp_addr=tcp_addr,
+                    server_cmd=tuple(argv_list),
+                    source_root=s_dir,
+                    raw_in=raw_in,
+                    parse_llvm_cov_fn=_parse_llvm_cov_export,
+                    timeout=timeout,
+                )
+        else:
+            trace_data = run_tcp_server_probe(
+                tcp_addr=tcp_addr,
+                server_cmd=cmd_to_run,
+                source_root=src_root,
+                raw_in=raw_in,
+                parse_llvm_cov_fn=_parse_llvm_cov_export,
+                timeout=timeout,
+            )
+
+    # Mode A: HTTP server TargetSpec single-shot probe (+ NODE_V8_COVERAGE harvesting for Node/Next.js!)
+    elif spec is not None and kernel is not None and spec.kind == TargetKind.GIT_BUILD and spec.ingress.kind == "http-server":
         mode = "http-probe"
         with tempfile.TemporaryDirectory(prefix="krineon-http-probe-") as tmp:
             tpath = Path(tmp)
             s_dir, o_dir = tpath / "src", tpath / "out"
+            v8_cov_dir = tpath / "v8cov"
+            v8_cov_dir.mkdir(parents=True, exist_ok=True)
             kernel._materialize_source(spec, s_dir)
             binary = kernel._run_build(spec, s_dir, o_dir)
             req = ExecutionRequest(spec, s_dir, binary, b"{}", "probe")
-            with running_server(req) as srv:
-                wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
-                try:
-                    step = json.loads(raw_in.decode("utf-8")) if raw_in.strip() else {"method": "GET", "path": "/"}
-                except (UnicodeDecodeError, ValueError):
-                    step = {"method": "POST", "path": "/", "body": raw_in.decode("utf-8", "replace")}
-                if not isinstance(step, dict):
-                    step = {"method": "GET", "path": "/"}
-                method, _, wire = build_request(step, {}, host="127.0.0.1")
-                t0 = time.monotonic()
-                rep = exchange(srv.connect, wire, method=method, timeout=min(timeout, 5.0))
-                trace_data["elapsedMs"] = round((time.monotonic() - t0) * 1000.0, 2)
-                trace_data["exitCode"] = 0 if srv.alive() else (srv.process.poll() or 1)
-                trace_data["httpStatus"] = rep.status
-                trace_data["stdoutTail"] = rep.body[:2000]
-                trace_data["stderrTail"] = srv.log().decode("utf-8", "replace")[-1000:]
-                trace_data["sanitizerDetected"] = not srv.alive()
+            prev_v8 = os.environ.get("NODE_V8_COVERAGE")
+            os.environ["NODE_V8_COVERAGE"] = str(v8_cov_dir)
+            try:
+                with running_server(req) as srv:
+                    wait_ready(lab_sender(srv.connect, {}, 2.0), srv.alive, spec.metadata, lambda: srv.log().decode("utf-8", "replace"))
+                    try:
+                        step = json.loads(raw_in.decode("utf-8")) if raw_in.strip() else {"method": "GET", "path": "/"}
+                    except (UnicodeDecodeError, ValueError):
+                        step = {"method": "POST", "path": "/", "body": raw_in.decode("utf-8", "replace")}
+                    if not isinstance(step, dict):
+                        step = {"method": "GET", "path": "/"}
+                    method, _, wire = build_request(step, {}, host="127.0.0.1")
+                    t0 = time.monotonic()
+                    rep = exchange(srv.connect, wire, method=method, timeout=min(timeout, 5.0))
+                    trace_data["elapsedMs"] = round((time.monotonic() - t0) * 1000.0, 2)
+                    trace_data["exitCode"] = 0 if srv.alive() else (srv.process.poll() or 1)
+                    trace_data["httpStatus"] = rep.status
+                    trace_data["stdoutTail"] = rep.body[:2000]
+                    trace_data["stderrTail"] = srv.log().decode("utf-8", "replace")[-1000:]
+                    trace_data["sanitizerDetected"] = not srv.alive()
+            finally:
+                if prev_v8 is None:
+                    os.environ.pop("NODE_V8_COVERAGE", None)
+                else:
+                    os.environ["NODE_V8_COVERAGE"] = prev_v8
+            v8_cov = parse_v8_coverage_dir(v8_cov_dir, s_dir)
+            if v8_cov["executedLines"]:
+                trace_data.update(v8_cov)
+
+    # Mode D: JS / TS / Node / Next.js micro-driver via NODE_V8_COVERAGE (v2.6 Pillar 2)
+    elif driver_file is not None and drv_suf in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"}:
+        mode = "js-v8-cov"
+        trace_data = run_js_v8_probe(driver_file, src_root, raw_in, timeout=timeout)
 
     # Mode B: Python script driver
-    elif driver_file is not None and driver_file.suffix.lower() == ".py" and src_root is not None:
+    elif driver_file is not None and drv_suf == ".py" and src_root is not None:
         mode = "python-trace"
         trace_data = _run_python_probe(driver_file.expanduser().resolve(), src_root, raw_in, timeout=timeout)
 
-    # Mode B2: Rust micro-driver (.rs)
-    elif driver_file is not None and driver_file.suffix.lower() == ".rs":
-        mode = "rust-probe"
-        rustc = shutil.which("rustc")
-        if not rustc:
-            raise ValueError("rustc is required to probe .rs micro-drivers")
-        with tempfile.TemporaryDirectory(prefix="krineon-rs-probe-") as tmp:
-            tpath = Path(tmp)
-            rs_bin = tpath / "probe_rs"
-            cproc = subprocess.run(
-                [rustc, "-g", str(driver_file.expanduser().resolve()), "-o", str(rs_bin)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if cproc.returncode != 0 or not rs_bin.is_file():
-                raise ValueError(f"rust probe compile failed: {cproc.stderr[-300:]}")
-            t0 = time.monotonic()
-            rproc = subprocess.run(
-                [str(rs_bin)],
-                input=raw_in,
-                capture_output=True,
-                timeout=max(1.0, timeout),
-                check=False,
-            )
-            out_txt = rproc.stdout.decode("utf-8", "replace")
-            err_txt = rproc.stderr.decode("utf-8", "replace")
-            trace_data.update(
-                exitCode=rproc.returncode,
-                elapsedMs=round((time.monotonic() - t0) * 1000.0, 2),
-                stdoutTail=out_txt[-1000:],
-                stderrTail=err_txt[-2000:],
-                sanitizerDetected=("panicked at" in err_txt or rproc.returncode < 0),
-                sanitizerReport=(err_txt[-600:] if ("panicked at" in err_txt or rproc.returncode < 0) else ""),
-            )
+    # Mode B3: Go test/driver with `go test -race -covermode=atomic -coverprofile` (v2.6 Pillar 2)
+    elif (driver_file is not None and drv_suf == ".go") or (go_test.strip() and src_root is not None):
+        mode = "go-cov-probe"
+        if src_root is None:
+            src_root = driver_file.expanduser().resolve().parent if driver_file is not None else Path.cwd()
+        trace_data = run_go_cov_probe(driver_file, src_root, raw_in, go_test=go_test, timeout=timeout)
+
+    # Mode B2: Rust standalone (`rustc -C instrument-coverage`) or Cargo crate (`cargo test`) with llvm-cov (v2.6 Pillar 2)
+    elif (driver_file is not None and drv_suf == ".rs") or (cargo_test.strip() and src_root is not None):
+        mode = "rust-cov-probe"
+        trace_data = run_rust_cov_probe(
+            driver_file,
+            src_root,
+            raw_in,
+            cargo_test=cargo_test,
+            parse_llvm_cov_fn=_parse_llvm_cov_export,
+            timeout=timeout,
+        )
 
     # Mode C: Native C/C++ micro-driver or C/C++ git-build TargetSpec with cached llvm-cov build
     else:

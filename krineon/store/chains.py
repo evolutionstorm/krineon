@@ -60,6 +60,11 @@ ORACLE_PRODUCES: dict[str, str] = {
     "web-state-leak": "data-read",
     "web-interference": "state-write",
     "web-cost-amplification": "denial-of-service",
+    "electron-ipc-rce": "code-exec",
+    "electron-preload-escape": "secret",
+    "v8-sandbox-violation": "code-exec",
+    "container-escape": "code-exec",
+    "kernel-lpe": "code-exec",
 }
 _CAPABILITY_RE = re.compile(r"([a-z-]+)(?:@([\w.-]{1,64}))?(?::(\S.{0,199}))?")
 # compose hypotheses end in privileged execution, so only these oracles can settle one

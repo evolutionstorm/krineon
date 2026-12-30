@@ -296,7 +296,7 @@ class GuideTests(unittest.TestCase):
         for class_id, item in BUG_CLASSES.items():
             with self.subTest(class_id):
                 self.assertTrue((PROJECT / item.guide).is_file(), item.guide)
-                listed = re.findall(r"`([a-z-]+)`", rows[class_id])
+                listed = re.findall(r"`([a-z0-9-]+)`", rows[class_id])
                 self.assertEqual(listed, [o.value for o in item.oracles])
                 self.assertIn(f"({item.guide.removeprefix('references/')})", rows[class_id])
                 if "bug-classes/" in item.guide:

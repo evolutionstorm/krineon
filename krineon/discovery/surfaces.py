@@ -13,7 +13,12 @@ from krineon.discovery.cleanroom import list_cleanroom_files
 from krineon.discovery.compose import _ROUTE_PATTERNS
 from krineon.discovery.mental_model import list_assumptions
 from krineon.discovery.prepass import list_questions
-from krineon.discovery.research_loop import epoch_status, territory_status
+from krineon.discovery.research_loop import (
+    epoch_status,
+    file_in_scope,
+    get_campaign_scope,
+    territory_status,
+)
 from krineon.discovery.risk_spec import list_spec_rules
 from krineon.store import CampaignStore, list_edges, list_nodes
 from krineon.store.chains import undecided_chains
@@ -123,20 +128,46 @@ def _classify_module_kind(rel: str, text: str) -> str:
     return "native"
 
 
-def discover_surfaces(store: CampaignStore, source_root: Path | None) -> dict[str, Any]:
+def discover_surfaces(
+    store: CampaignStore,
+    source_root: Path | None,
+    *,
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """List the entry points and polyglot subsystem modules the ledger must account for."""
     found: list[dict[str, str]] = []
     skipped: list[str] = []
     seen_web_files: set[str] = set()
     module_candidates: list[tuple[str, str]] = []  # (rel, kind)
+    sc = get_campaign_scope(store, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
+    s_dirs = tuple(sc["scopeDirs"])
+    s_subs = tuple(sc["scopeSubsystems"])
 
     if source_root is not None:
         found.append({"kind": "codebase", "name": "whole codebase", "filePath": "", "specId": ""})
         cpg_modules = _load_cpg_modules(store)
-        listing = list_cleanroom_files(source_root)
-        if listing.get("truncated"):
-            skipped.append("the file listing was truncated")
-        for rel in listing.get("files") or []:
+        if s_dirs:
+            rel_list: list[str] = []
+            for sd in s_dirs:
+                sub_root = (source_root / sd).resolve()
+                if sub_root.is_file():
+                    rel_list.append(sub_root.relative_to(source_root.resolve()).as_posix())
+                elif sub_root.is_dir():
+                    sub_listing = list_cleanroom_files(sub_root)
+                    if sub_listing.get("truncated"):
+                        skipped.append(f"file listing truncated in {sd}")
+                    for r in sub_listing.get("files") or []:
+                        rel_list.append(f"{sd.strip('/')}/{r}")
+            files_to_scan = sorted(set(rel_list))
+        else:
+            listing = list_cleanroom_files(source_root)
+            if listing.get("truncated"):
+                skipped.append("the file listing was truncated")
+            files_to_scan = list(listing.get("files") or [])
+        for rel in files_to_scan:
+            if (s_dirs or s_subs) and not file_in_scope(rel, scope_dirs=s_dirs, scope_subsystems=s_subs):
+                continue
             path = source_root / rel
             generated = any(part.startswith(".") for part in path.relative_to(source_root).parts)
             suf = path.suffix.lower()
@@ -377,6 +408,8 @@ def finish_campaign(
     *,
     max_items: int = 40,
     depth: str = "standard",
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Close the campaign, or list every reason it cannot be closed. Anything missing is a refusal."""
     if depth not in _DEPTH_THRESHOLDS:
@@ -387,9 +420,12 @@ def finish_campaign(
             root = resolve_source_root(store, None)
         except ValueError:
             root = None
+    sc = get_campaign_scope(store, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
+    s_dirs = tuple(sc["scopeDirs"])
+    s_subs = tuple(sc["scopeSubsystems"])
     specs = list_nodes(store.conn, kind="target_spec")
     black_box = bool(specs) and all((node.get("payload") or {}).get("kind") == "web-contract" for node in specs)
-    discovered = discover_surfaces(store, root)
+    discovered = discover_surfaces(store, root, scope_dirs=s_dirs, scope_subsystems=s_subs)
     missing = _missing_surfaces(store, discovered["surfaces"])
     report = ledger_report(store, root, max_items=max_items)
     dreport = depth_report(store, root, depth=depth)
@@ -411,17 +447,24 @@ def finish_campaign(
     if root is not None and root.is_dir():
         bs = run_blindspot_audit(store, root)
         cov = bs["coverage"]
+        zero_pkgs = cov["zeroCoveragePackages"]
+        if sc["scoped"]:
+            zero_pkgs = [
+                p
+                for p in zero_pkgs
+                if file_in_scope(str(p.get("package") or ""), scope_dirs=s_dirs, scope_subsystems=s_subs)
+            ]
         blindspot_summary = {
             "coverageRatio": cov["coverageRatio"],
             "examinedProductionFiles": cov["examinedProductionFiles"],
             "totalProductionFiles": cov["totalProductionFiles"],
-            "zeroCoveragePackages": cov["zeroCoveragePackages"][:10],
+            "zeroCoveragePackages": zero_pkgs[:10],
         }
-        if cov["zeroCoveragePackages"]:
-            pkgs = ", ".join(f"{p['package']} ({p['productionFiles']})" for p in cov["zeroCoveragePackages"][:5])
-            blockers.append(f"blindspots: {len(cov['zeroCoveragePackages'])} production package(s) have 0% examination: {pkgs}")
+        if zero_pkgs:
+            pkgs = ", ".join(f"{p['package']} ({p['productionFiles']})" for p in zero_pkgs[:5])
+            blockers.append(f"blindspots: {len(zero_pkgs)} production package(s) have 0% examination: {pkgs}")
         min_cov = float(_DEPTH_THRESHOLDS[depth]["minCoverageRatio"])
-        if cov["totalProductionFiles"] > 0 and min_cov > 0 and cov["coverageRatio"] < min_cov:
+        if not sc["scoped"] and cov["totalProductionFiles"] > 0 and min_cov > 0 and cov["coverageRatio"] < min_cov:
             blockers.append(
                 f"blindspots: production file examination ratio is {cov['coverageRatio']:.0%} (depth={depth} requires >= {min_cov:.0%})"
             )
@@ -461,8 +504,8 @@ def finish_campaign(
         blockers.append(f"{len(spec_untested)} normative SPEC-* rule(s) remain untested ({sample})")
 
     # v2.4 P0-2 / P0-3 / P1-1 / P1-3: Territory Odometer, Tension Queue, Disjoint Challenger & 3 Mandatory Epochs
-    ep_state = epoch_status(store, root) if (root is not None and root.is_dir()) else None
-    terr_state = territory_status(store, root) if (root is not None and root.is_dir()) else None
+    ep_state = epoch_status(store, root, scope_dirs=s_dirs, scope_subsystems=s_subs) if (root is not None and root.is_dir()) else None
+    terr_state = territory_status(store, root, scope_dirs=s_dirs, scope_subsystems=s_subs) if (root is not None and root.is_dir()) else None
     if ep_state is not None and not ep_state["finishUnlocked"]:
         blockers.extend(ep_state["finishBlockers"])
 
@@ -492,6 +535,7 @@ def finish_campaign(
         "specMatrix": {"total": len(spec_rules), "violated": len(spec_violated), "untested": len(spec_untested)},
         "territory": terr_state,
         "epoch": ep_state,
+        "scope": sc,
         "depthReport": dreport,
         "source": str(root) if root else None,
         **report,

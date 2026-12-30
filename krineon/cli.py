@@ -76,6 +76,7 @@ from krineon.discovery import (
     run_repair_bundle,
     run_variant_sweep,
     seed_ledger,
+    set_campaign_scope,
     submit_subsystem_challenge,
     submit_tension,
     territory_status,
@@ -166,6 +167,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
             "source": str(Path(args.source).expanduser().resolve()) if args.source else "",
             "revision": args.revision or "",
             "commit": args.revision or "",
+            "scopeDirs": list(getattr(args, "scope_dir", None) or ()),
+            "scopeSubsystems": list(getattr(args, "scope_subsystem", None) or ()),
             "authorization": {
                 "confirmed": bool(args.confirm_local_lab),
                 "allowedEnvironment": "local-lab" if args.confirm_local_lab else "",
@@ -173,8 +176,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
             },
         }
         meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        scope_info = set_campaign_scope(
+            store,
+            scope_dirs=tuple(getattr(args, "scope_dir", None) or ()),
+            scope_subsystems=tuple(getattr(args, "scope_subsystem", None) or ()),
+        )
         out = store.summary()
         out["target"] = meta["target"]
+        out["scope"] = scope_info
         out["availableMicroscopes"] = probe_available_microscopes()
     _emit(out, compact=args.compact)
     return 0
@@ -479,8 +488,17 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
 
 def _cmd_finish(args: argparse.Namespace) -> int:
     source = Path(args.source).expanduser().resolve() if args.source else None
+    s_dirs = tuple(getattr(args, "scope_dir", None) or ()) or None
+    s_subs = tuple(getattr(args, "scope_subsystem", None) or ()) or None
     with CampaignStore(_campaign_dir(args)) as store:
-        result = finish_campaign(store, source, max_items=args.max_items, depth=args.depth)
+        result = finish_campaign(
+            store,
+            source,
+            max_items=args.max_items,
+            depth=args.depth,
+            scope_dirs=s_dirs,
+            scope_subsystems=s_subs,
+        )
     _emit(result, compact=args.compact)
     return 0 if result["finished"] else 1
 
@@ -515,7 +533,7 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     source = Path(args.source).expanduser().resolve() if args.source else None
     raw_in = bytes.fromhex(args.input_hex) if args.input_hex else (args.stdin_text.encode("utf-8") if args.stdin_text else b"")
-    kernel = _kernel(campaign) if args.spec_id else None
+    kernel = _kernel(campaign) if (args.spec_id or getattr(args, "microvm_spec", "")) else None
     with CampaignStore(campaign) as store:
         result = run_experiment(
             store,
@@ -533,6 +551,16 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
             link_args=tuple(args.link or ()),
             source_files=tuple(getattr(args, "source_file", None) or ()),
             sanitizer=args.sanitizer,
+            exec_bin=getattr(args, "exec_bin", None),
+            exec_args=tuple(getattr(args, "exec_arg", None) or ()),
+            cargo_test=getattr(args, "cargo_test", "") or "",
+            go_test=getattr(args, "go_test", "") or "",
+            microvm_spec=getattr(args, "microvm_spec", "") or "",
+            vmlinux=getattr(args, "vmlinux", None),
+            tcp_addr=getattr(args, "tcp_addr", "") or "",
+            server_cmd=tuple(getattr(args, "server_cmd", None) or ()),
+            compose_file=getattr(args, "compose_file", None),
+            target_url=getattr(args, "target_url", "") or "",
             question_id=args.question or "",
             actor=args.actor,
             timeout=float(args.timeout),
@@ -545,7 +573,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     source = Path(args.source).expanduser().resolve() if args.source else None
     raw_in = bytes.fromhex(args.input_hex) if args.input_hex else (args.stdin_text.encode("utf-8") if args.stdin_text else b"")
-    kernel = _kernel(campaign) if (args.spec_id or getattr(args, "promote", "")) else None
+    kernel = _kernel(campaign) if (args.spec_id or getattr(args, "promote", "") or getattr(args, "microvm_spec", "")) else None
     with CampaignStore(campaign) as store:
         use_io = bool(args.io_fault or getattr(args, "with_io_faults", False))
         use_oom = bool(getattr(args, "with_oom_inject", False))
@@ -594,6 +622,16 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                 fast_forward=bool(args.fast_forward),
                 soak_ops=int(args.soak_ops),
                 export_wire=getattr(args, "export_wire", None),
+                exec_bin=getattr(args, "exec_bin", None),
+                exec_args=tuple(getattr(args, "exec_arg", None) or ()),
+                cargo_test=getattr(args, "cargo_test", "") or "",
+                go_test=getattr(args, "go_test", "") or "",
+                microvm_spec=getattr(args, "microvm_spec", "") or "",
+                vmlinux=getattr(args, "vmlinux", None),
+                tcp_addr=getattr(args, "tcp_addr", "") or "",
+                server_cmd=tuple(getattr(args, "server_cmd", None) or ()),
+                compose_file=getattr(args, "compose_file", None),
+                target_url=getattr(args, "target_url", "") or "",
                 question_id=args.question or "",
                 actor=args.actor,
                 timeout=float(args.timeout),
@@ -636,7 +674,15 @@ def _cmd_map(args: argparse.Namespace) -> int:
                 reason=args.reason,
             )
         else:
-            result = territory_status(store, source, include_entrypoints=bool(getattr(args, "entrypoints", False)))
+            s_dirs = tuple(getattr(args, "scope_dir", None) or ()) or None
+            s_subs = tuple(getattr(args, "scope_subsystem", None) or ()) or None
+            result = territory_status(
+                store,
+                source,
+                include_entrypoints=bool(getattr(args, "entrypoints", False)),
+                scope_dirs=s_dirs,
+                scope_subsystems=s_subs,
+            )
     _emit(result, compact=args.compact)
     return 0
 
@@ -741,10 +787,14 @@ def _cmd_cpg(args: argparse.Namespace) -> int:
         if args.action == "index":
             if source is None:
                 raise ValueError("cpg index requires --source")
+            s_dirs = tuple(getattr(args, "scope_dir", None) or ()) or None
+            s_subs = tuple(getattr(args, "scope_subsystem", None) or ()) or None
             result = cpg_index(
                 store,
                 source_root=source,
                 joern_endpoint=args.joern_endpoint or "",
+                scope_dirs=s_dirs,
+                scope_subsystems=s_subs,
                 actor=args.actor,
                 timeout=float(args.timeout),
             )
@@ -818,12 +868,14 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
 
 def _cmd_epoch(args: argparse.Namespace) -> int:
     source = Path(args.source).expanduser().resolve() if args.source else None
+    s_dirs = tuple(getattr(args, "scope_dir", None) or ()) or None
+    s_subs = tuple(getattr(args, "scope_subsystem", None) or ()) or None
     with CampaignStore(_campaign_dir(args)) as store:
         if args.advance:
-            result = advance_epoch(store, source)
+            result = advance_epoch(store, source, scope_dirs=s_dirs, scope_subsystems=s_subs)
             _emit(result, compact=args.compact)
             return 0 if result.get("advanced") else 1
-        result = epoch_status(store, source)
+        result = epoch_status(store, source, scope_dirs=s_dirs, scope_subsystems=s_subs)
     _emit(result, compact=args.compact)
     return 0
 
@@ -1566,6 +1618,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--source", default="")
     p_init.add_argument("--revision", default="")
     p_init.add_argument("--confirm-local-lab", action="store_true")
+    p_init.add_argument("--scope-dir", action="append", default=[], help="pin campaign scope to relative dir(s) (e.g. src/maglev, io_uring)")
+    p_init.add_argument("--scope-subsystem", action="append", default=[], help="pin campaign scope to subsystem name(s)")
     p_init.set_defaults(func=_cmd_init)
 
     p_reg = sub.add_parser("register-target", help="register an immutable TargetSpec in Verifier state")
@@ -1817,6 +1871,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--link", action="append", default=[])
     p_exp.add_argument("--source-file", action="append", default=[], help="explicit C/C++ translation unit(s) to compile instead of repo-wide glob")
     p_exp.add_argument("--sanitizer", default="address", choices=("address", "undefined", "thread", "none"))
+    p_exp.add_argument("--exec-bin", type=Path, help="prebuilt instrumented binary (d8/workerd/mongod) for llvm-cov reach")
+    p_exp.add_argument("--exec-arg", action="append", default=[], help="argv entry for --exec-bin (use {input} placeholder for input file)")
+    p_exp.add_argument("--cargo-test", default="", help="Cargo test name/filter for Rust -C instrument-coverage reach")
+    p_exp.add_argument("--go-test", default="", help="Go test regex for `go test -race -coverprofile` reach")
+    p_exp.add_argument("--microvm-spec", default="", help="KERNEL_IMAGE TargetSpec ID for kcov MicroVM probe")
+    p_exp.add_argument("--vmlinux", type=Path, help="vmlinux ELF with DWARF debug info for kcov addr2line symbolization")
+    p_exp.add_argument("--tcp-addr", default="", help="HOST:PORT for binary-protocol TCP probe")
+    p_exp.add_argument("--server-cmd", action="append", default=[], help="argv for managed TCP server probe (use {port} placeholder)")
+    p_exp.add_argument("--compose-file", type=Path, help="docker-compose.yml for multi-service probe with server-side coverage")
+    p_exp.add_argument("--target-url", default="", help="HTTP URL for --compose-file probe")
     p_exp.add_argument("--question", default="", help="optional linked node ID")
     p_exp.add_argument("--actor", default="ai")
     p_exp.add_argument("--timeout", type=float, default=30.0)
@@ -1844,6 +1908,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb.add_argument("--fast-forward", action="store_true", help="white-box seed uint16/uint32/int32 counters at MAX-16 in cached shadow build")
     p_prb.add_argument("--soak-ops", type=int, default=0, help="pass KRINEON_SOAK_OPS=N and monitor drain leaks/degradation")
     p_prb.add_argument("--export-wire", type=Path, help="dump wire-replay bytes written via kr_export_wire_replay() for stock-ingress verify")
+    p_prb.add_argument("--exec-bin", type=Path, help="prebuilt instrumented binary (d8/workerd/mongod) for llvm-cov reach")
+    p_prb.add_argument("--exec-arg", action="append", default=[], help="argv entry for --exec-bin (use {input} placeholder for input file)")
+    p_prb.add_argument("--cargo-test", default="", help="Cargo test name/filter for Rust -C instrument-coverage reach")
+    p_prb.add_argument("--go-test", default="", help="Go test regex for `go test -race -coverprofile` reach")
+    p_prb.add_argument("--microvm-spec", default="", help="KERNEL_IMAGE TargetSpec ID for kcov MicroVM probe")
+    p_prb.add_argument("--vmlinux", type=Path, help="vmlinux ELF with DWARF debug info for kcov addr2line symbolization")
+    p_prb.add_argument("--tcp-addr", default="", help="HOST:PORT for binary-protocol TCP probe")
+    p_prb.add_argument("--server-cmd", action="append", default=[], help="argv for managed TCP server probe (use {port} placeholder)")
+    p_prb.add_argument("--compose-file", type=Path, help="docker-compose.yml for multi-service probe with server-side coverage")
+    p_prb.add_argument("--target-url", default="", help="HTTP URL for --compose-file probe")
     p_prb.add_argument("--promote", default="", metavar="SPEC_ID", help="promote this AI-authored micro-driver (or LLVMFuzzerTestOneInput/CustomMutator) to TargetSpec for hunt")
     p_prb.add_argument("--revision", default="HEAD", help="git revision for --promote")
     p_prb.add_argument("--question", default="", help="optional linked node ID")
@@ -1861,6 +1935,8 @@ def build_parser() -> argparse.ArgumentParser:
     m_sub = p_map.add_subparsers(dest="action", required=True)
     m_st = m_sub.add_parser("status", help="list unmapped production files and exact unmapped line ranges")
     m_st.add_argument("--entrypoints", action="store_true", help="sort unmapped files outside-in (Trailmark single-revision compass; 0 map credit)")
+    m_st.add_argument("--scope-dir", action="append", default=[], help="scope odometer to relative dir(s)")
+    m_st.add_argument("--scope-subsystem", action="append", default=[], help="scope odometer to subsystem name(s)")
     m_rec = m_sub.add_parser("record", help="record a <=300-line AI decomposition chunk (invariants, state flow, creepy notes)")
     m_rec.add_argument("--file-path", required=True)
     m_rec.add_argument("--start-line", required=True, type=int)
@@ -1953,6 +2029,8 @@ def build_parser() -> argparse.ArgumentParser:
     cpg_idx = cpg_sub.add_parser("index", help="build/cache unified CPG index (Joern/AISEC/Go-callgraph; zero heuristic leads)")
     cpg_idx.add_argument("--source", required=True, type=Path)
     cpg_idx.add_argument("--joern-endpoint", default="")
+    cpg_idx.add_argument("--scope-dir", action="append", default=[], help="scope CPG indexing to relative dir(s)")
+    cpg_idx.add_argument("--scope-subsystem", action="append", default=[], help="scope CPG indexing to subsystem name(s)")
     cpg_idx.add_argument("--actor", default="ai")
     cpg_idx.add_argument("--timeout", type=float, default=20.0)
     cpg_q = cpg_sub.add_parser("query", help="exact-symbol query gated by --from-map MAP-* and 3-query throttle")
@@ -2002,6 +2080,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ep = sub.add_parser("epoch", help="inspect or advance the 3 mandatory exploration epochs (Epoch 1 -> 2 -> 3)")
     p_ep.add_argument("--source", type=Path)
+    p_ep.add_argument("--scope-dir", action="append", default=[], help="scope epoch check to relative dir(s)")
+    p_ep.add_argument("--scope-subsystem", action="append", default=[], help="scope epoch check to subsystem name(s)")
     p_ep.add_argument("--advance", action="store_true", help="advance to the next epoch when exit gates are satisfied")
     p_ep.set_defaults(func=_cmd_epoch)
 
@@ -2145,6 +2225,8 @@ def build_parser() -> argparse.ArgumentParser:
     cov_show = cov.add_parser("show", help="list open cells with their guides and oracles")
     p_fin = sub.add_parser("finish", help="close the campaign; exits 1 while ledger, blindspots, frontiers, or depth budgets are unmet")
     p_fin.add_argument("--depth", default="standard", choices=("standard", "deep", "exhaustive"), help="campaign depth budget enforcement tier")
+    p_fin.add_argument("--scope-dir", action="append", default=[], help="scope closure check to relative dir(s)")
+    p_fin.add_argument("--scope-subsystem", action="append", default=[], help="scope closure check to subsystem name(s)")
     for parser in (cov_show, p_fin):
         parser.add_argument("--max-items", type=int, default=40)
     for parser in (cov_seed, cov_add, cov_mark, cov_show, p_fin):

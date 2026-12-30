@@ -30,6 +30,7 @@ from krineon.kernel.crypto import KeyVault
 from krineon.kernel.drivers import (
     ContainerDriver,
     Driver,
+    ElectronDriver,
     ExecutionRequest,
     LocalNativeDriver,
     MicroVMDriver,
@@ -177,6 +178,10 @@ class ProofKernel:
             self.drivers.update(drivers)
 
     def _select_driver(self, spec: TargetSpec, *, sandbox_required: bool) -> Driver | None:
+        if spec.ingress.kind == "electron-app":
+            if TargetKind.GIT_BUILD in self._custom_driver_kinds and spec.kind == TargetKind.GIT_BUILD:
+                return self.drivers.get(spec.kind)
+            return ElectronDriver()
         if (
             spec.kind == TargetKind.GIT_BUILD
             and TargetKind.GIT_BUILD not in self._custom_driver_kinds

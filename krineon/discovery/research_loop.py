@@ -46,6 +46,93 @@ TENSION_RESOLUTIONS = ("confirmed-bug", "falsified-safe", "unreachable")
 CHALLENGE_VERDICTS = ("REJECT_SHALLOW", "ATTEST_DEEP")
 _SITE_RE = re.compile(r"^(.+):(\d+)$")
 _EPOCH_NODE_ID = "EPOCH-STATE"
+_SCOPE_NODE_ID = "CAMPAIGN-SCOPE"
+
+
+def _normalize_scope_dir(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/").strip("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:].lstrip("/")
+    p = Path(cleaned)
+    if not cleaned or p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"--scope-dir must be a safe relative directory path inside source root (got {raw!r})")
+    return cleaned
+
+
+def set_campaign_scope(
+    store: CampaignStore,
+    *,
+    scope_dirs: tuple[str, ...] = (),
+    scope_subsystems: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Persist optional campaign attack-surface scope (`--scope-dir` / `--scope-subsystem`) in `store/krineon.db`."""
+    dirs = sorted({_normalize_scope_dir(d) for d in scope_dirs if str(d).strip()})
+    subs = sorted({str(s).strip().strip("/") for s in scope_subsystems if str(s).strip()})
+    payload = {
+        "stage": "scope",
+        "scopeDirs": dirs,
+        "scopeSubsystems": subs,
+        "scoped": bool(dirs or subs),
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    store.upsert_node(_SCOPE_NODE_ID, "campaign_scope", fingerprint=_SCOPE_NODE_ID, payload=payload)
+    return payload
+
+
+def get_campaign_scope(
+    store: CampaignStore | None,
+    *,
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective campaign scope from explicit overrides, DAG store, or `campaign.json`."""
+    dirs: list[str] = []
+    subs: list[str] = []
+    if store is not None:
+        snode = get_node(store.conn, _SCOPE_NODE_ID)
+        if snode is not None:
+            sp = snode.get("payload") or {}
+            dirs = [str(d) for d in (sp.get("scopeDirs") or ()) if str(d).strip()]
+            subs = [str(s) for s in (sp.get("scopeSubsystems") or ()) if str(s).strip()]
+        else:
+            meta_p = store.root / "campaign.json"
+            if meta_p.is_file():
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    dirs = [str(d) for d in (meta.get("scopeDirs") or ()) if str(d).strip()]
+                    subs = [str(s) for s in (meta.get("scopeSubsystems") or ()) if str(s).strip()]
+                except (OSError, ValueError):
+                    pass
+    if scope_dirs:
+        dirs = sorted({_normalize_scope_dir(d) for d in scope_dirs if str(d).strip()})
+    if scope_subsystems:
+        subs = sorted({str(s).strip().strip("/") for s in scope_subsystems if str(s).strip()})
+    return {"scopeDirs": dirs, "scopeSubsystems": subs, "scoped": bool(dirs or subs)}
+
+
+def file_in_scope(
+    rel: str,
+    *,
+    subsystem: str = "",
+    scope_dirs: tuple[str, ...] = (),
+    scope_subsystems: tuple[str, ...] = (),
+) -> bool:
+    """Return True if ``rel`` falls within pinned ``scope_dirs`` / ``scope_subsystems`` (or unscoped)."""
+    if not scope_dirs and not scope_subsystems:
+        return True
+    norm = rel.strip().replace("\\", "/").lstrip("./")
+    if scope_dirs:
+        for d in scope_dirs:
+            dn = d.strip().replace("\\", "/").strip("/")
+            if norm == dn or norm.startswith(dn + "/"):
+                return True
+    if scope_subsystems:
+        sub = subsystem or _subsystem_for_file(norm)
+        for wanted in scope_subsystems:
+            wn = wanted.strip().strip("/")
+            if sub == wn or sub.startswith(wn + "/") or sub.startswith(wn + "#") or norm == wn or norm.startswith(wn + "/"):
+                return True
+    return False
 
 
 def _subsystem_for_file(rel: str) -> str:
@@ -157,12 +244,37 @@ def _parse_site(raw: str, source_root: Path | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # P0-2: Territory Read-and-Decomposition Odometer (`krineon map`)
 # ---------------------------------------------------------------------------
-def production_files(source_root: Path) -> list[dict[str, Any]]:
+def production_files(
+    source_root: Path,
+    *,
+    scope_dirs: tuple[str, ...] = (),
+    scope_subsystems: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
     """Pure bookkeeping list of all production source files and exact line counts (zero heuristics)."""
     root = source_root.expanduser().resolve()
     out: list[dict[str, Any]] = []
-    listing = list_cleanroom_files(root)
-    for rel in sorted(listing.get("files") or ()):
+    # When scoped to specific subdirectories inside huge repos (V8, MongoDB, Linux kernel),
+    # walk ONLY those subdirectories directly so we never choke on 30M unrelated lines!
+    if scope_dirs:
+        rel_candidates: list[str] = []
+        for sdir in scope_dirs:
+            sn = _normalize_scope_dir(sdir)
+            sub_root = (root / sn).resolve()
+            try:
+                sub_root.relative_to(root)
+            except ValueError:
+                continue
+            if sub_root.is_file():
+                rel_candidates.append(sub_root.relative_to(root).as_posix())
+            elif sub_root.is_dir():
+                sub_listing = list_cleanroom_files(sub_root)
+                for r in sub_listing.get("files") or ():
+                    rel_candidates.append(f"{sn}/{r}")
+        rel_iter = sorted(set(rel_candidates))
+    else:
+        listing = list_cleanroom_files(root)
+        rel_iter = sorted(listing.get("files") or ())
+    for rel in rel_iter:
         p = root / rel
         if not p.is_file() or p.is_symlink():
             continue
@@ -179,11 +291,31 @@ def production_files(source_root: Path) -> list[dict[str, Any]]:
         if line_count <= 0:
             continue
         out.append({"filePath": rel, "lines": line_count, "subsystem": _subsystem_for_file(rel)})
-    return _partition_subsystems(out)
+    partitioned = _partition_subsystems(out)
+    if scope_dirs or scope_subsystems:
+        partitioned = [
+            item
+            for item in partitioned
+            if file_in_scope(
+                item["filePath"],
+                subsystem=item["subsystem"],
+                scope_dirs=scope_dirs,
+                scope_subsystems=scope_subsystems,
+            )
+        ]
+    return partitioned
 
 
-def _file_subsystem_map(source_root: Path) -> dict[str, str]:
-    return {f["filePath"]: f["subsystem"] for f in production_files(source_root)}
+def _file_subsystem_map(
+    source_root: Path,
+    *,
+    scope_dirs: tuple[str, ...] = (),
+    scope_subsystems: tuple[str, ...] = (),
+) -> dict[str, str]:
+    return {
+        f["filePath"]: f["subsystem"]
+        for f in production_files(source_root, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
+    }
 
 
 def _is_inert_tool_ref(store: CampaignStore, ref: str) -> bool:
@@ -292,7 +424,8 @@ def record_territory_map(
             "read bounded slices instead of whole-file skimming"
         )
     digest = hash_source_snippet(root, rel, start_line=start_line, end_line=end_line)
-    sub_map = _file_subsystem_map(root)
+    sc = get_campaign_scope(store)
+    sub_map = _file_subsystem_map(root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
     sub = sub_map.get(rel, _subsystem_for_file(rel))
     fp = hashlib.sha256(f"map|{rel}|{start_line}|{end_line}|{actor.strip()}".encode("utf-8")).hexdigest()
     map_id = f"MAP-{fp[:14]}"
@@ -334,7 +467,8 @@ def justify_skip_file(
     if not target.is_file():
         raise ValueError(f"file not found in source root: {rel!r}")
     digest = hash_source_snippet(root, rel)
-    sub = _file_subsystem_map(root).get(rel, _subsystem_for_file(rel))
+    sc = get_campaign_scope(store)
+    sub = _file_subsystem_map(root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"])).get(rel, _subsystem_for_file(rel))
     fp = hashlib.sha256(f"skip|{rel}".encode("utf-8")).hexdigest()
     map_id = f"MAP-SKIP-{fp[:12]}"
     payload = {
@@ -447,10 +581,18 @@ def _probe_trailmark_entrypoints(root: Path, *, timeout: float = 10.0) -> dict[s
     }
 
 
-def territory_status(store: CampaignStore, source_root: Path, *, include_entrypoints: bool = False) -> dict[str, Any]:
+def territory_status(
+    store: CampaignStore,
+    source_root: Path,
+    *,
+    include_entrypoints: bool = False,
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Pure bookkeeping odometer of mapped vs. unmapped production files and line ranges."""
     root = source_root.expanduser().resolve()
-    files = production_files(root)
+    sc = get_campaign_scope(store, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
+    files = production_files(root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
     chunks_by_file: dict[str, list[tuple[int, int]]] = {}
     skips_by_file: dict[str, dict[str, Any]] = {}
     stale_maps: list[str] = []
@@ -546,6 +688,7 @@ def territory_status(store: CampaignStore, source_root: Path, *, include_entrypo
         "unmappedRanges": unmapped_ranges[:40],
         "staleMaps": stale_maps,
         "subsystems": sorted(subsystems),
+        "scope": sc,
         **extra,
     }
 
@@ -877,7 +1020,12 @@ def build_subsystem_challenge_packet(
 ) -> dict[str, Any]:
     """Build a strictly adversarial Challenger packet for an originator-disjoint `fork_turns="none"` agent."""
     root = source_root.expanduser().resolve()
-    files = [f for f in production_files(root) if f["subsystem"] == subsystem or f["filePath"] == subsystem]
+    sc = get_campaign_scope(store)
+    files = [
+        f
+        for f in production_files(root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
+        if f["subsystem"] == subsystem or f["filePath"] == subsystem
+    ]
     if not files:
         raise ValueError(f"unknown subsystem {subsystem!r} in {root}")
     file_set = {f["filePath"] for f in files}
@@ -978,9 +1126,10 @@ def submit_subsystem_challenge(
             )
         sub_files: set[str] = set()
         if source_root is not None and source_root.is_dir():
+            sc = get_campaign_scope(store)
             sub_files = {
                 f["filePath"]
-                for f in production_files(source_root)
+                for f in production_files(source_root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
                 if f["subsystem"] == subsystem or f["filePath"] == subsystem
             }
         else:
@@ -1034,9 +1183,10 @@ def submit_subsystem_challenge(
             pushed_tensions.append(t["tensionId"])
         rej_sub_files: set[str] = set()
         if source_root is not None and source_root.is_dir():
+            sc = get_campaign_scope(store)
             rej_sub_files = {
                 f["filePath"]
-                for f in production_files(source_root)
+                for f in production_files(source_root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
                 if f["subsystem"] == subsystem or f["filePath"] == subsystem
             }
         surfs = {n["id"]: (n.get("payload") or {}) for n in list_nodes(store.conn, kind="coverage_surface")}
@@ -1084,9 +1234,15 @@ def submit_subsystem_challenge(
     return {"challengeId": chal_id, **payload}
 
 
-def unchallenged_subsystems(store: CampaignStore, source_root: Path) -> list[str]:
+def unchallenged_subsystems(
+    store: CampaignStore,
+    source_root: Path,
+    *,
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+) -> list[str]:
     """Return every production subsystem lacking a standing originator-disjoint ``ATTEST_DEEP``."""
-    tstat = territory_status(store, source_root)
+    tstat = territory_status(store, source_root, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
     subs = list(tstat["subsystems"])
     latest_by_sub: dict[str, tuple[int, str, str]] = {}  # sub -> (ns, recordedAt, verdict)
     for node in list_nodes(store.conn, kind="subsystem_challenge"):
@@ -1103,18 +1259,33 @@ def unchallenged_subsystems(store: CampaignStore, source_root: Path) -> list[str
 # ---------------------------------------------------------------------------
 # P1-3: 3 Mandatory Exploration Epochs (`krineon epoch`)
 # ---------------------------------------------------------------------------
-def epoch_status(store: CampaignStore, source_root: Path | None) -> dict[str, Any]:
+def epoch_status(
+    store: CampaignStore,
+    source_root: Path | None,
+    *,
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Compute live 3-epoch state and exact blockers for unlocking Epoch 2, Epoch 3, and `finish`."""
     enode = get_node(store.conn, _EPOCH_NODE_ID)
     current = int(((enode.get("payload") or {}).get("currentEpoch") if enode else 1) or 1)
+    sc = get_campaign_scope(store, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
 
-    tstat = territory_status(store, source_root) if (source_root is not None and source_root.is_dir()) else None
+    tstat = (
+        territory_status(store, source_root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
+        if (source_root is not None and source_root.is_dir())
+        else None
+    )
     notes = list_notebook_entries(store)
     tensions = list_tensions(store)
     open_tensions = [t for t in tensions if t.get("status") != "resolved"]
     exps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="experiment")]
     reached_exps = [e for e in exps if e.get("targetReached") is True]
-    unchallenged = unchallenged_subsystems(store, source_root) if (source_root is not None and source_root.is_dir()) else []
+    unchallenged = (
+        unchallenged_subsystems(store, source_root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"]))
+        if (source_root is not None and source_root.is_dir())
+        else []
+    )
 
     e1_blockers: list[str] = []
     if tstat is None:
@@ -1126,7 +1297,7 @@ def epoch_status(store: CampaignStore, source_root: Path | None) -> dict[str, An
             )
         # P1-A: Require >= 1 notebook invariant and >= 1 tension (or skip justification) per subsystem unit!
         sub_to_files: dict[str, set[str]] = {}
-        for f in production_files(source_root):  # type: ignore[arg-type]
+        for f in production_files(source_root, scope_dirs=tuple(sc["scopeDirs"]), scope_subsystems=tuple(sc["scopeSubsystems"])):  # type: ignore[arg-type]
             sub_to_files.setdefault(f["subsystem"], set()).add(f["filePath"])
         skipped_files = {
             str((n.get("payload") or {}).get("filePath") or "")
@@ -1205,12 +1376,19 @@ def epoch_status(store: CampaignStore, source_root: Path | None) -> dict[str, An
         "epoch1Blockers": e1_blockers,
         "epoch2Blockers": e2_blockers,
         "finishBlockers": e3_blockers,
+        "scope": sc,
     }
 
 
-def advance_epoch(store: CampaignStore, source_root: Path | None) -> dict[str, Any]:
+def advance_epoch(
+    store: CampaignStore,
+    source_root: Path | None,
+    *,
+    scope_dirs: tuple[str, ...] | None = None,
+    scope_subsystems: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Advance campaign epoch (`1 -> 2 -> 3`) fail-closed when the current epoch's exit gates are met."""
-    st = epoch_status(store, source_root)
+    st = epoch_status(store, source_root, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
     cur = int(st["currentEpoch"])
     if cur >= 3:
         return {"advanced": False, "reason": "already in Epoch 3", **st}
@@ -1231,5 +1409,5 @@ def advance_epoch(store: CampaignStore, source_root: Path | None) -> dict[str, A
             "advancedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },
     )
-    updated = epoch_status(store, source_root)
+    updated = epoch_status(store, source_root, scope_dirs=scope_dirs, scope_subsystems=scope_subsystems)
     return {"advanced": True, "previousEpoch": cur, **updated}
