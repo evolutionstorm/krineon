@@ -74,7 +74,7 @@ By default `install-tools` performs a non-mutating dry-run; passing `--apply` ex
 | ripgrep (`rg`) | Fast source and artifact search | Every source campaign |
 | Tree-sitter CLI and Python modules | Syntax-aware source structure and candidate extraction | Multi-language source analysis |
 | Trailmark | Single-revision structure, entrypoint, and data-flow assistance | Supported source languages |
-| Joern (`joern`, `joern-parse`, `joern-scan`) | Code property graphs and cross-function reachability | C, C++, Java, JavaScript, and other supported languages |
+| Joern (`joern`, `joern-parse`) | Code property graphs and cross-function reachability | C, C++, Java, JavaScript, and other supported languages |
 | Fraunhofer AISEC CPG (`cpg-neo4j`) | Language-independent AST, DFG, EOG, CFG, CDG, and call-graph evidence | Java, C/C++, Go, Python, Rust, LLVM IR, and hypothesis-only TypeScript/JavaScript analysis |
 | SVF (`wpa`) | LLVM points-to, alias, memory-object, and value-flow evidence | One pinned C/C++/Rust LLVM module at a time |
 | PhASAR (`phasar-cli`) | LLVM IFDS/IDE data-flow, taint, and typestate analyses | One pinned LLVM module with a reviewed analysis configuration |
@@ -82,18 +82,13 @@ By default `install-tools` performs a non-mutating dry-run; passing `--apply` ex
 | Infer Pulse (`infer`) | Native and JVM ownership, lifetime, and memory-safety diagnostics | C, C++, Objective-C, and Java builds captured from reviewed argv recipes |
 | Go callgraph (`callgraph`) | SSA-backed static, CHA, RTA, or VTA call graphs | Go modules and services |
 | Z3 CLI and Python module | Concrete inputs for source-bound arithmetic and constraint models | Parsers, integer boundaries, state machines, and protocol checks |
-| cppcheck | Additional C and C++ diagnostics | Native targets |
-| Semgrep or OpenGrep | Fast structural rules and target-specific pattern checks | Source reconnaissance |
-| CodeQL CLI | Deeper cross-file data-flow queries | Languages and builds supported by CodeQL |
+| CodeQL CLI | AI-authored custom `.ql` cross-file variant sweeps (stock packs banned) | Languages and builds supported by CodeQL |
 | REA | Evidence from shipped binaries, generated bundles, Electron packages, and other artifacts | Source-versus-artifact differentials |
 
 When Trailmark, Joern, Fraunhofer AISEC CPG, SVF, PhASAR, Pysa, Infer, the Go
-call-graph tool, Z3, or cppcheck is available and applicable, Krineon's static
-pipeline runs it and retains its provenance. AISEC CPG exports are normalized
-into semantic evidence without creating a finding
-or queue lead. Inferred unresolved-call edges and experimental TypeScript
-results remain explicitly non-authoritative. Any tool match remains a
-hypothesis until a controlled runtime experiment validates it. See
+call-graph tool, or Z3 is available and applicable, Krineon exposes them as
+read-before-query microscopes (`cpg`, `z3-solve`, `rea`, `sweep`, `challenge infer`)
+that store inert `OBS-TOOL-*` observations without creating leads or granting map/safety credit. See
 [AISEC CPG integration](references/aisec-cpg.md),
 [language-specific analysis](references/language-analysis.md), and
 [helper-tool installation](references/install-tools.md).

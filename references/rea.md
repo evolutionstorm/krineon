@@ -34,8 +34,9 @@ cleanup.
 
 `assets/rea-analysis.template.json` lists what to write down. Record the SHA-256
 of the artifact and of the REA executable before the run and compare them after
-it. `scripts/krineon ingest-artifact --artifact FILE` stores the artifact in the
-campaign and extracts packages safely.
+it. `scripts/krineon rea ingest --artifact FILE --evidence-json REA.json --operation native-inspect`
+pins the artifact SHA-256 via `ingest-artifact`, validates the Evidence contract below,
+rejects partial-coverage absence claims, and sandboxes decompiled text as an untrusted `OBS-TOOL-REA-*` observation.
 
 A build manifest beside the artifact does not prove that the artifact came from
 the pinned source. Treat that as open until you built it yourself or compared

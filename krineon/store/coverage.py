@@ -309,14 +309,15 @@ def parse_guard_citation(raw: str, source_root: Path | None = None) -> dict[str,
 
 
 def _load_cpg_doc(store: CampaignStore) -> dict[str, Any]:
-    cpg_path = store.root / "cpg" / "prepass-cpg.json"
-    if cpg_path.is_file():
-        try:
-            doc = json.loads(cpg_path.read_text(encoding="utf-8"))
-            if isinstance(doc, dict):
-                return doc
-        except (OSError, ValueError):
-            pass
+    for name in ("unified-cpg.json", "prepass-cpg.json"):
+        cpg_path = store.root / "cpg" / name
+        if cpg_path.is_file():
+            try:
+                doc = json.loads(cpg_path.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    return doc
+            except (OSError, ValueError):
+                pass
     for node in reversed(list_nodes(store.conn, kind="observation")):
         p = node.get("payload") or {}
         if p.get("category") == "cpg_evidence":
@@ -384,11 +385,20 @@ def _check_waiver_constructs(store: CampaignStore, class_id: str, source_root: P
 def _resolve_evidence(store: CampaignStore, item: str) -> str:
     """Accept a stored blob, a verdict, or a machine-recorded dynamic/review node."""
     ref = item.strip()
+    if ref.upper().startswith(("OBS-TOOL-", "CPG-", "Z3-", "REA-")):
+        raise ValueError(
+            f"{ref} is an inert static microscope observation (OBS-TOOL-*/CPG-*/Z3-*/REA-*), "
+            "which grants zero safety or odometer credit and cannot be cited as coverage evidence"
+        )
     if any(ref == verdict["id"] for verdict in list_verdicts(store.conn)):
         return ref
     node = get_node(store.conn, ref)
     if node is not None:
         payload = node.get("payload") or {}
+        if payload.get("category") == "tool_microscope" or payload.get("inert") is True:
+            raise ValueError(
+                f"{ref} is an inert static microscope observation, which grants zero safety credit and cannot be cited as coverage evidence"
+            )
         analyst_lead = node["kind"] == "lead" and payload.get("stage") == "worker-lead"
         dynamic_obs = node["kind"] == "observation" and payload.get("category") in _DYNAMIC_OBS_CATEGORIES
         if node["kind"] in _REVIEWED_KINDS or analyst_lead or dynamic_obs:

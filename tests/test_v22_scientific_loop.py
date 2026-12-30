@@ -392,6 +392,11 @@ class ScientificLoopV22Tests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # Map producer & consumer before hypothesize (v2.5 P0-1 Mapped-Both-Ends gate)
+        from krineon.discovery.research_loop import record_territory_map as _rmap
+        _rmap(self.store, source_root=src, file_path="producer.c", start_line=1, end_line=len((src / "producer.c").read_text().splitlines()), actor="ai", invariants="header magic checked before assigning body_len", state_flow="raw input bytes -> parsed body_len integer")
+        _rmap(self.store, source_root=src, file_path="consumer.c", start_line=1, end_line=len((src / "consumer.c").read_text().splitlines()), actor="ai", invariants="body_len compared against stack buffer size", state_flow="body_len -> stack memcpy copy count")
+
         # Single-site hypothesis must be rejected
         with self.assertRaisesRegex(ValueError, "distinct interacting code sites"):
             record_hypothesis(
@@ -810,7 +815,27 @@ class ScientificLoopV22Tests(unittest.TestCase):
         fin_deep = finish_campaign(self.store, src, depth="deep")
         self.assertFalse(fin_deep["finished"])
 
-        # Now satisfy all depth=deep budgets: 2 cross-layer HYP-* + 2 reached EXP-* + challenge-clean on clean cells
+        # Now satisfy all depth=deep budgets: map mod1/mod2 first (v2.5 P0-1), then 2 cross-layer HYP-* + 2 reached EXP-* + challenge-clean on clean cells
+        from krineon.discovery.research_loop import (
+            add_notebook_entry,
+            advance_epoch,
+            push_tension,
+            record_territory_map,
+            submit_subsystem_challenge,
+            submit_tension,
+        )
+        for frel in ("mod1.c", "mod2.c"):
+            record_territory_map(
+                self.store,
+                source_root=src,
+                file_path=frel,
+                start_line=1,
+                end_line=4,
+                actor="orig",
+                invariants="bounded integer value checked before use",
+                state_flow="caller integer input -> validated return value",
+            )
+            add_notebook_entry(self.store, module=frel, category="invariant", subject="x", note="<=10", site=f"{frel}:2", source_root=src, actor="orig")
         for idx, (p, c_site) in enumerate((("mod1.c:2", "mod2.c:2"), ("mod2.c:2", "mod1.c:3")), 1):
             h = record_hypothesis(
                 self.store,
@@ -862,27 +887,7 @@ class ScientificLoopV22Tests(unittest.TestCase):
         self.assertEqual(drep2["statefulBespokeCoveragePct"], 100.0)
         self.assertEqual(drep2["crossLayerHypothesesTested"], 2)
 
-        # Satisfy v2.4 3-epoch gates (territory map + notebook + tension + disjoint challenge)
-        from krineon.discovery.research_loop import (
-            add_notebook_entry,
-            advance_epoch,
-            push_tension,
-            record_territory_map,
-            submit_subsystem_challenge,
-            submit_tension,
-        )
-        for frel in ("mod1.c", "mod2.c"):
-            record_territory_map(
-                self.store,
-                source_root=src,
-                file_path=frel,
-                start_line=1,
-                end_line=4,
-                actor="orig",
-                invariants="bounded integer value checked before use",
-                state_flow="caller integer input -> validated return value",
-            )
-            add_notebook_entry(self.store, module=frel, category="invariant", subject="x", note="<=10", site=f"{frel}:2", source_root=src, actor="orig")
+        # Satisfy v2.4 3-epoch gates (territory map + notebook already recorded above; close tension + disjoint challenge)
         t = push_tension(self.store, title="Bounds", site="mod1.c:2", second_site="mod2.c:2", question="Checked?", source_root=src, actor="orig")
         advance_epoch(self.store, src)
         submit_tension(self.store, tension_id=t["tensionId"], worker="orig", resolution="falsified-safe", evidence="EXP-deep0001", guards=("mod1.c:2-2",), notes="ok", source_root=src)

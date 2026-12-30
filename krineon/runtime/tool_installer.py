@@ -43,7 +43,6 @@ DEFAULT_VERSIONS = {
     "joern": os.environ.get("KRINEON_JOERN_VERSION", "v4.0.180"),
     "codeql": os.environ.get("KRINEON_CODEQL_VERSION", "v2.19.4"),
     "infer": os.environ.get("KRINEON_INFER_VERSION", "v1.2.0"),
-    "opengrep": os.environ.get("KRINEON_OPENGREP_VERSION", "v1.0.0-alpha.12"),
 }
 
 
@@ -70,7 +69,7 @@ class ToolSpec:
 
 
 TOOL_CATALOG: tuple[ToolSpec, ...] = (
-    # ---- CORE TIER (base build, sanitizers, fuzzing, debuggers, SMT, Cppcheck, ripgrep) ----
+    # ---- CORE TIER (base build, sanitizers, fuzzing, debuggers, SMT, ripgrep) ----
     ToolSpec(
         id="base-build",
         tier="core",
@@ -114,17 +113,6 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
         dnf=("gdb", "lldb"),
         pacman=("gdb", "lldb"),
         brew=("lldb",),
-    ),
-    ToolSpec(
-        id="cppcheck",
-        tier="core",
-        description="Static C/C++ memory, lifetime, and bounds analyzer",
-        probe_commands=("cppcheck",),
-        method="system",
-        apt=("cppcheck",),
-        dnf=("cppcheck",),
-        pacman=("cppcheck",),
-        brew=("cppcheck",),
     ),
     ToolSpec(
         id="z3",
@@ -186,14 +174,6 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
         pipx_package="trailmark",
     ),
     ToolSpec(
-        id="semgrep",
-        tier="static",
-        description="Structural pattern matching and taint rules engine",
-        probe_commands=("semgrep",),
-        method="pipx",
-        pipx_package="semgrep",
-    ),
-    ToolSpec(
         id="go-callgraph",
         tier="static",
         description="Go SSA-backed call graph analyzer (golang.org/x/tools/cmd/callgraph)",
@@ -212,31 +192,24 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
     ToolSpec(
         id="joern",
         tier="static",
-        description="Code Property Graph platform (joern, joern-parse, joern-scan)",
+        description="Code Property Graph platform (joern, joern-parse)",
         probe_commands=("joern", "joern-parse"),
         method="release-bundle",
     ),
     ToolSpec(
         id="codeql",
         tier="static",
-        description="CodeQL CLI for cross-file SARIF dataflow queries",
+        description="CodeQL CLI for AI-authored custom .ql cross-file variant sweeps (stock packs banned)",
         probe_commands=("codeql",),
         method="release-bundle",
     ),
     ToolSpec(
         id="infer",
         tier="static",
-        description="Meta Infer Pulse ownership, lifetime, and memory-safety analyzer",
+        description="Meta Infer Pulse ownership, lifetime, and memory-safety analyzer (Epoch 3 Challenger-only)",
         probe_commands=("infer",),
         method="release-bundle",
         brew=("infer",),
-    ),
-    ToolSpec(
-        id="opengrep",
-        tier="static",
-        description="OpenGrep standalone structural scanner",
-        probe_commands=("opengrep",),
-        method="release-bundle",
     ),
     # ---- WEB TIER ----
     ToolSpec(
@@ -403,16 +376,6 @@ def _release_bundle_url(tool_id: str, sys_name: str, machine: str) -> tuple[str,
         return (
             f"https://github.com/facebook/infer/releases/download/{ver}/infer-linux-{arch_tag}-{ver}.tar.xz",
             "tar.xz",
-        )
-    if tool_id == "opengrep":
-        ver = DEFAULT_VERSIONS["opengrep"]
-        if sys_name == "Darwin":
-            asset = "opengrep_osx_arm64" if is_arm else "opengrep_osx_x86"
-        else:
-            asset = "opengrep_manylinux_aarch64" if is_arm else "opengrep_manylinux_x86"
-        return (
-            f"https://github.com/opengrep/opengrep/releases/download/{ver}/{asset}",
-            "binary",
         )
     return None
 
@@ -768,7 +731,7 @@ def _install_release_bundle(step: dict[str, Any], timeout: int) -> dict[str, Any
                 zf.extractall(install_dir)
             # Ensure extracted binaries under bin/ or joern-cli/ are executable
             for cand in install_dir.rglob("*"):
-                if cand.is_file() and cand.name in {"joern", "joern-parse", "joern-scan", "codeql"}:
+                if cand.is_file() and cand.name in {"joern", "joern-parse", "codeql"}:
                     cand.chmod(cand.stat().st_mode | 0o755)
         elif arc == "tar.xz":
             with tarfile.open(dl_path, "r:xz") as tf:
@@ -785,7 +748,7 @@ def _install_release_bundle(step: dict[str, Any], timeout: int) -> dict[str, Any
             return {"linked": [str(dest)]}
 
     bin_map = {
-        "joern": ("joern", "joern-parse", "joern-scan"),
+        "joern": ("joern", "joern-parse"),
         "codeql": ("codeql",),
         "infer": ("infer",),
     }

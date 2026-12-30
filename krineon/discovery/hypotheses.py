@@ -23,6 +23,7 @@ from typing import Any
 
 from krineon.discovery.flows import explore_flow
 from krineon.discovery.probe import run_probe
+from krineon.discovery.research_loop import require_sites_mapped
 from krineon.kernel import ProofKernel
 from krineon.runtime.trace import record_trace
 from krineon.store import CampaignStore, get_node, hash_source_snippet, list_nodes
@@ -72,6 +73,7 @@ def record_hypothesis(
     surface_id: str = "",
     bug_class: str = "",
     question_id: str = "",
+    rea_observation: str = "",
     actor: str = "ai",
 ) -> dict[str, Any]:
     """Record a target-specific cross-layer hypothesis (``HYP-*``) citing >= 2 interacting code sites."""
@@ -81,6 +83,14 @@ def record_hypothesis(
     cons = _parse_site(consumer, "consumer", source_root)
     if prod["filePath"] == cons["filePath"] and prod["line"] == cons["line"]:
         raise ValueError("hypothesis must cite >= 2 distinct interacting code sites (producer != consumer)")
+    # P0-1: Mapped-Both-Ends gate — both producer AND consumer must already be covered by AI MAP-* chunks
+    mapped_ids = require_sites_mapped(store, [prod, cons], source_root, label="hypothesize")
+    rea_ref = rea_observation.strip()
+    if rea_ref:
+        rnode = get_node(store.conn, rea_ref)
+        rp = (rnode.get("payload") or {}) if rnode is not None else {}
+        if rnode is None or rp.get("tool") != "rea":
+            raise ValueError(f"unknown REA observation {rea_ref!r}: ingest via `krineon rea ingest` first")
 
     cross_module = (
         prod["filePath"] != cons["filePath"]
@@ -97,6 +107,8 @@ def record_hypothesis(
         "title": title.strip(),
         "producer": prod,
         "consumer": cons,
+        "mappedBy": mapped_ids,
+        "reaObservation": rea_ref or None,
         "filePath": prod["filePath"],
         "touchedFiles": sorted({prod["filePath"], cons["filePath"]}),
         "crossModule": cross_module,
@@ -113,6 +125,8 @@ def record_hypothesis(
         store.link_if_exists(hyp_id, surface_id, "targets")
     if question_id:
         store.link_if_exists(hyp_id, question_id, "investigates")
+    if rea_ref:
+        store.link_if_exists(hyp_id, rea_ref, "compares_artifact")
     return {"hypothesisId": hyp_id, **payload}
 
 
@@ -289,6 +303,13 @@ def run_experiment(
             "If you claim the surface is clean, cite this EXP-* ID plus `--guard FILE:START-END` and run `review --kind challenge-clean`."
         )
 
+    microscope_hints: list[str] = []
+    if not target_reached:
+        microscope_hints = [
+            "Friction detected (reached: false): use `krineon cpg query --from-map MAP-... --kind guards --target <EXACT_SYMBOL>` or `--kind slice` to inspect blocking preconditions.",
+            "If an arithmetic/bit-vector guard blocks entry, solve concrete seeds via `krineon z3-solve --from-map MAP-... --spec guard.json --source $SRC --emit-dir seeds/` and re-run `probe --input`.",
+        ]
+
     fp = hashlib.sha256(f"{hypothesis_id}|{tension_id}|{spec_id}|{harness_file}|{probe_id}|{time.time_ns()}".encode("utf-8")).hexdigest()
     exp_id = f"EXP-{fp[:14]}"
     touched = sorted({*(hyp.get("touchedFiles") or []), *(ten.get("touchedFiles") or []), *(s["filePath"] for s in sites if s.get("filePath")), *executed_lines.keys()})
@@ -306,6 +327,7 @@ def run_experiment(
         "triggered": triggered,
         "blockedAt": blocked_at,
         "nextStep": next_step,
+        **({"microscopeHints": microscope_hints} if microscope_hints else {}),
         "probeId": probe_id or None,
         "specId": spec_id,
         "harness": str(harness_file) if harness_file else "",

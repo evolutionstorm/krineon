@@ -56,6 +56,18 @@ from krineon.discovery.dag_solver import solve_and_promote_dag
 from krineon.discovery.dto_schema import extract_dto_schemas, sample_from_dto
 from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.hypotheses import list_hypotheses, record_hypothesis, run_experiment
+from krineon.discovery.microscopes import (
+    CPG_QUERY_KINDS,
+    MAX_STATIC_QUERIES_BEFORE_READ_OR_PROBE,
+    REA_OPERATIONS,
+    cpg_index,
+    cpg_query,
+    probe_available_microscopes,
+    rea_ingest,
+    run_challenger_infer,
+    run_variant_sweep,
+    z3_solve_bound,
+)
 from krineon.discovery.mental_model import (
     build_vertical_slices,
     check_model_contradictions,
@@ -94,6 +106,7 @@ from krineon.discovery.research_loop import (
     build_subsystem_challenge_packet,
     claim_tension,
     epoch_status,
+    is_site_mapped,
     justify_skip_file,
     list_notebook_entries,
     list_tensions,
@@ -101,6 +114,7 @@ from krineon.discovery.research_loop import (
     push_tension,
     record_territory_map,
     render_notebook_card,
+    require_sites_mapped,
     submit_subsystem_challenge,
     submit_tension,
     territory_status,

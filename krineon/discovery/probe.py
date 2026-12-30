@@ -854,6 +854,7 @@ def run_probe(
         "origin": "ai-bespoke",
         "mode": mode,
         "actor": actor,
+        "recordedAtNs": time.time_ns(),
         "specId": spec_id,
         "driver": str(driver_file) if driver_file else "",
         "inputSha256": in_sha,

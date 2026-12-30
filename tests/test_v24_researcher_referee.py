@@ -221,6 +221,28 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
             actor="worker-a",
         )
 
+        # Map both endpoints before pushing cross-file tension (v2.5 P0-1 Mapped-Both-Ends gate)
+        record_territory_map(
+            self.store,
+            source_root=src,
+            file_path="parser/frame.c",
+            start_line=1,
+            end_line=7,
+            actor="worker-a",
+            invariants="validates length >= 4 and magic bytes before writing out_sz",
+            state_flow="raw wire buffer -> parsed frame size output pointer",
+        )
+        record_territory_map(
+            self.store,
+            source_root=src,
+            file_path="store/ring.c",
+            start_line=1,
+            end_line=6,
+            actor="worker-a",
+            invariants="rejects ring commit sizes above thirty two bytes",
+            state_flow="parsed frame size -> doubled ring commit length",
+        )
+
         # Push cross-file tension onto durable queue
         ten = push_tension(
             self.store,

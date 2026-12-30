@@ -21,7 +21,9 @@ from typing import Any
 from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     CHALLENGE_VERDICTS,
+    CPG_QUERY_KINDS,
     NOTEBOOK_CATEGORIES,
+    REA_OPERATIONS,
     SUPPORTED_ECOSYSTEMS,
     TENSION_PRIORITIES,
     TENSION_RESOLUTIONS,
@@ -32,6 +34,8 @@ from krineon.discovery import (
     check_model_contradictions,
     claim_tension,
     cleanroom_search,
+    cpg_index,
+    cpg_query,
     depth_report,
     epoch_status,
     evaluate_spec_rule,
@@ -51,9 +55,11 @@ from krineon.discovery import (
     list_spec_rules,
     list_tensions,
     load_hydrated_build_env,
+    probe_available_microscopes,
     promote_probe_to_target,
     prune_campaign,
     push_tension,
+    rea_ingest,
     record_assumption,
     record_hypothesis,
     record_model_rule,
@@ -64,14 +70,17 @@ from krineon.discovery import (
     resolve_assumption,
     run_blindspot_audit,
     run_budgeted_hunt,
+    run_challenger_infer,
     run_experiment,
     run_probe,
     run_repair_bundle,
+    run_variant_sweep,
     seed_ledger,
     submit_subsystem_challenge,
     submit_tension,
     territory_status,
     verify_isolated_checkout,
+    z3_solve_bound,
 )
 from krineon.export import export_markdown, export_sarif, retract_export
 from krineon.kernel import (
@@ -166,6 +175,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         out = store.summary()
         out["target"] = meta["target"]
+        out["availableMicroscopes"] = probe_available_microscopes()
     _emit(out, compact=args.compact)
     return 0
 
@@ -494,6 +504,7 @@ def _cmd_hypothesize(args: argparse.Namespace) -> int:
                 surface_id=args.surface or "",
                 bug_class=args.bug_class or "",
                 question_id=args.question or "",
+                rea_observation=getattr(args, "rea", "") or "",
                 actor=args.actor,
             )
     _emit(result, compact=args.compact)
@@ -625,7 +636,7 @@ def _cmd_map(args: argparse.Namespace) -> int:
                 reason=args.reason,
             )
         else:
-            result = territory_status(store, source)
+            result = territory_status(store, source, include_entrypoints=bool(getattr(args, "entrypoints", False)))
     _emit(result, compact=args.compact)
     return 0
 
@@ -667,6 +678,7 @@ def _cmd_queue(args: argparse.Namespace) -> int:
                 module=args.module or "",
                 priority=args.priority,
                 source_root=source,
+                rea_observation=getattr(args, "rea", "") or "",
                 actor=args.actor,
             )
         elif args.action == "claim":
@@ -696,6 +708,17 @@ def _cmd_challenge(args: argparse.Namespace) -> int:
             if source is None:
                 raise ValueError("challenge packet requires --source")
             result = build_subsystem_challenge_packet(store, subsystem=args.subsystem, source_root=source)
+        elif args.action == "infer":
+            if source is None:
+                raise ValueError("challenge infer requires --source")
+            result = run_challenger_infer(
+                store,
+                subsystem=args.subsystem,
+                challenger=args.challenger,
+                build_spec=Path(args.build_spec),
+                source_root=source,
+                timeout=float(args.timeout),
+            )
         else:
             result = submit_subsystem_challenge(
                 store,
@@ -708,6 +731,87 @@ def _cmd_challenge(args: argparse.Namespace) -> int:
                 notes=args.notes,
                 source_root=source,
             )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_cpg(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.action == "index":
+            if source is None:
+                raise ValueError("cpg index requires --source")
+            result = cpg_index(
+                store,
+                source_root=source,
+                joern_endpoint=args.joern_endpoint or "",
+                actor=args.actor,
+                timeout=float(args.timeout),
+            )
+        else:
+            result = cpg_query(
+                store,
+                from_map=args.from_map,
+                kind=args.kind,
+                target=args.target,
+                source_root=source,
+                actor=args.actor,
+                depth=int(args.depth),
+                llvm_module=args.llvm_module,
+                phasar_config=args.phasar_config,
+                joern_endpoint=args.joern_endpoint or "",
+                timeout=float(args.timeout),
+            )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_z3_solve(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve()
+    with CampaignStore(_campaign_dir(args)) as store:
+        result = z3_solve_bound(
+            store,
+            from_map=args.from_map,
+            spec_path=Path(args.spec),
+            source_root=source,
+            emit_dir=args.emit_dir,
+            actor=args.actor,
+            timeout=int(args.timeout),
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_rea(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        result = rea_ingest(
+            store,
+            artifact_path=Path(args.artifact),
+            evidence_json=Path(args.evidence_json),
+            operation=args.operation,
+            source_root=source,
+            from_map=args.from_map or "",
+            actor=args.actor,
+        )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve()
+    with CampaignStore(_campaign_dir(args)) as store:
+        result = run_variant_sweep(
+            store,
+            source_root=source,
+            from_verdict=args.from_verdict or "",
+            from_map=args.from_map or "",
+            query_file=args.query,
+            pysa_models=args.pysa_models,
+            codeql_db=args.codeql_db,
+            actor=args.actor,
+            timeout=float(args.timeout),
+        )
     _emit(result, compact=args.compact)
     return 0
 
@@ -1167,6 +1271,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 "open": sum(1 for t in tensions if t.get("status") != "resolved"),
                 "resolved": sum(1 for t in tensions if t.get("status") == "resolved"),
             },
+            "availableMicroscopes": probe_available_microscopes(),
         }
     _emit(summary, compact=args.compact)
     return 0
@@ -1213,7 +1318,18 @@ def _cmd_ingest_artifact(args: argparse.Namespace) -> int:
                 blob_sha256=blob,
             )
             store.link(coverage["id"], node["id"], "restores")
-    _emit({"node": node, "manifest": result}, compact=args.compact)
+    art_kind = str((result.get("artifact") or {}).get("kind") or "")
+    microscope_hints: list[str] = []
+    if art_kind in {"elf", "macho", "pe", "binary", "raw", "zip", "asar", "tar", "js", "bundle"} or source.suffix.lower() in {".so", ".dylib", ".dll", ".exe", ".bin", ".js", ".mjs", ".cjs", ".asar", ".wasm"}:
+        op_hint = "javascript-application" if source.suffix.lower() in {".js", ".mjs", ".cjs", ".asar"} else "native-inspect"
+        microscope_hints.append(
+            f"Artifact ingested ({source.name}): to compare shipped artifact behavior against source, run REA externally and ingest via "
+            f"`krineon rea ingest --artifact {source} --evidence-json rea.json --operation {op_hint}`."
+        )
+    out_art: dict[str, Any] = {"node": node, "manifest": result}
+    if microscope_hints:
+        out_art["microscopeHints"] = microscope_hints
+    _emit(out_art, compact=args.compact)
     return 0
 
 
@@ -1677,6 +1793,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hyp.add_argument("--surface", default="")
     p_hyp.add_argument("--bug-class", default="")
     p_hyp.add_argument("--question", default="", help="QUESTION-* ID this hypothesis investigates")
+    p_hyp.add_argument("--rea", default="", help="optional OBS-TOOL-REA-* observation for source-vs-artifact differentials")
     p_hyp.add_argument("--actor", default="ai")
     p_hyp.add_argument("--list", action="store_true")
     p_hyp.set_defaults(func=_cmd_hypothesize)
@@ -1743,6 +1860,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_map = sub.add_parser("map", help="Territory Read-and-Decomposition Odometer (pure bookkeeping, <=300-line bounded chunks)")
     m_sub = p_map.add_subparsers(dest="action", required=True)
     m_st = m_sub.add_parser("status", help="list unmapped production files and exact unmapped line ranges")
+    m_st.add_argument("--entrypoints", action="store_true", help="sort unmapped files outside-in (Trailmark single-revision compass; 0 map credit)")
     m_rec = m_sub.add_parser("record", help="record a <=300-line AI decomposition chunk (invariants, state flow, creepy notes)")
     m_rec.add_argument("--file-path", required=True)
     m_rec.add_argument("--start-line", required=True, type=int)
@@ -1787,6 +1905,7 @@ def build_parser() -> argparse.ArgumentParser:
     q_push.add_argument("--module", default="")
     q_push.add_argument("--question", required=True)
     q_push.add_argument("--priority", default="high", choices=TENSION_PRIORITIES)
+    q_push.add_argument("--rea", default="", help="optional OBS-TOOL-REA-* observation for source-vs-artifact differentials")
     q_push.add_argument("--source", type=Path)
     q_push.add_argument("--actor", default="ai")
     q_list = q_sub.add_parser("list", help="list tensions on the queue")
@@ -1820,8 +1939,66 @@ def build_parser() -> argparse.ArgumentParser:
     ch_subm.add_argument("--new-tension", action="append", default=[], help="FILE:LINE|title|question (repeatable on REJECT_SHALLOW)")
     ch_subm.add_argument("--notes", required=True)
     ch_subm.add_argument("--source", type=Path)
-    for chp in (ch_pkt, ch_subm):
+    ch_inf = ch_sub.add_parser("infer", help="Epoch 3 Challenger-only Infer Pulse run (locked in Epochs 1 & 2)")
+    ch_inf.add_argument("--subsystem", required=True)
+    ch_inf.add_argument("--challenger", required=True)
+    ch_inf.add_argument("--build-spec", required=True, type=Path, help="JSON argv build recipe ({command: [...], workingDirectory: '.'})")
+    ch_inf.add_argument("--source", required=True, type=Path)
+    ch_inf.add_argument("--timeout", type=float, default=120.0)
+    for chp in (ch_pkt, ch_subm, ch_inf):
         chp.set_defaults(func=_cmd_challenge)
+
+    p_cpg = sub.add_parser("cpg", help="read-before-query CPG/SVF/PhASAR microscope (inert OBS-TOOL-CPG-*, zero leads)")
+    cpg_sub = p_cpg.add_subparsers(dest="action", required=True)
+    cpg_idx = cpg_sub.add_parser("index", help="build/cache unified CPG index (Joern/AISEC/Go-callgraph; zero heuristic leads)")
+    cpg_idx.add_argument("--source", required=True, type=Path)
+    cpg_idx.add_argument("--joern-endpoint", default="")
+    cpg_idx.add_argument("--actor", default="ai")
+    cpg_idx.add_argument("--timeout", type=float, default=20.0)
+    cpg_q = cpg_sub.add_parser("query", help="exact-symbol query gated by --from-map MAP-* and 3-query throttle")
+    cpg_q.add_argument("--from-map", required=True, help="valid MAP-* chunk proving code was read first")
+    cpg_q.add_argument("--kind", required=True, choices=CPG_QUERY_KINDS)
+    cpg_q.add_argument("--target", required=True, help="exact symbol or struct.field (no regex wildcards)")
+    cpg_q.add_argument("--source", type=Path)
+    cpg_q.add_argument("--depth", type=int, default=6)
+    cpg_q.add_argument("--llvm-module", type=Path, help="pinned LLVM bitcode/IR (.bc/.ll) for may-alias / typestate")
+    cpg_q.add_argument("--phasar-config", type=Path, help="AI-authored PhASAR JSON config for --kind typestate")
+    cpg_q.add_argument("--joern-endpoint", default="")
+    cpg_q.add_argument("--actor", default="ai")
+    cpg_q.add_argument("--timeout", type=float, default=30.0)
+    for cp_p in (cpg_idx, cpg_q):
+        cp_p.set_defaults(func=_cmd_cpg)
+
+    p_z3 = sub.add_parser("z3-solve", help="source-bound Z3 seed solver (mandatory --from-map & implementationBinding; runtimeValidated=false)")
+    p_z3.add_argument("--from-map", required=True, help="valid MAP-* chunk proving code was read first")
+    p_z3.add_argument("--spec", required=True, type=Path, help="JSON constraint spec with implementationBinding")
+    p_z3.add_argument("--source", required=True, type=Path)
+    p_z3.add_argument("--emit-dir", type=Path, help="directory to write concrete endian/UTF-8 seed files")
+    p_z3.add_argument("--actor", default="ai")
+    p_z3.add_argument("--timeout", type=int, default=30)
+    p_z3.set_defaults(func=_cmd_z3_solve)
+
+    p_rea = sub.add_parser("rea", help="REA reverse-engineering artifact differential gate (CAS-pinned, untrusted OBS-TOOL-REA-*)")
+    rea_sub = p_rea.add_subparsers(dest="action", required=True)
+    rea_ing = rea_sub.add_parser("ingest", help="validate and pin an REA static Evidence bundle against an artifact SHA-256")
+    rea_ing.add_argument("--artifact", required=True, type=Path)
+    rea_ing.add_argument("--evidence-json", required=True, type=Path)
+    rea_ing.add_argument("--operation", required=True, choices=REA_OPERATIONS)
+    rea_ing.add_argument("--source", type=Path)
+    rea_ing.add_argument("--from-map", default="", help="optional MAP-* chunk for source-vs-artifact differential")
+    rea_ing.add_argument("--actor", default="ai")
+    rea_ing.set_defaults(func=_cmd_rea)
+
+    p_swp = sub.add_parser("sweep", help="AI-authored custom .ql / .pysa sibling variant sweep (stock packs banned; 3-query throttle)")
+    p_swp.add_argument("--source", required=True, type=Path)
+    p_swp.add_argument("--from-verdict", default="", help="confirmed/recorded VRD-* ID motivating this sibling sweep")
+    p_swp.add_argument("--from-map", default="", help="valid MAP-* chunk motivating this sibling sweep")
+    p_swp.add_argument("--query", type=Path, help="AI-authored local .ql query file (stock packs banned)")
+    p_swp.add_argument("--pysa-models", type=Path, help="directory of AI-authored .pysa boundary models")
+    p_swp.add_argument("--codeql-db", type=Path, help="optional pinned CodeQL database directory")
+    p_swp.add_argument("--actor", default="ai")
+    p_swp.add_argument("--timeout", type=float, default=60.0)
+    p_swp.set_defaults(func=_cmd_sweep)
 
     p_ep = sub.add_parser("epoch", help="inspect or advance the 3 mandatory exploration epochs (Epoch 1 -> 2 -> 3)")
     p_ep.add_argument("--source", type=Path)

@@ -150,46 +150,6 @@ def _run_optional_osv(source_root: Path, timeout: float = 3.0) -> list[dict[str,
     return findings
 
 
-def _run_optional_semgrep(source_root: Path, timeout: float = 3.0) -> list[dict[str, Any]]:
-    binary = shutil.which("semgrep")
-    if not binary:
-        return []
-    try:
-        proc = subprocess.run(
-            [binary, "--config", "auto", "--json", "--quiet", "--metrics=off", str(source_root)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if not proc.stdout.strip():
-        return []
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return []
-    leads: list[dict[str, Any]] = []
-    for item in data.get("results", []) if isinstance(data, dict) else []:
-        raw_path = Path(str(item.get("path") or ""))
-        try:
-            rel = raw_path.resolve().relative_to(source_root.resolve()).as_posix()
-        except ValueError:
-            rel = str(raw_path)
-        leads.append(
-            {
-                "ruleId": str(item.get("check_id") or "semgrep-rule"),
-                "oracleId": "static-lead",
-                "filePath": rel,
-                "line": int((item.get("start") or {}).get("line") or 1),
-                "summary": str((item.get("extra") or {}).get("message") or "semgrep structural hit"),
-                "priority": 80,
-            }
-        )
-    return leads
-
-
 def _query_warm_joern(endpoint: str, root: Path, *, timeout: float = 2.0) -> tuple[dict[str, Any] | None, str]:
     """Query a warm ``joern --server`` HTTP endpoint (``POST /query-sync``) with workspace root verification.
 
@@ -884,7 +844,6 @@ def run_prepass(
         name: bool(shutil.which(cmd))
         for name, cmd in (
             ("osv-scanner", "osv-scanner"),
-            ("semgrep", "semgrep"),
             ("joern", "joern-parse"),
             ("codeql", "codeql"),
             ("svf", "wpa"),
@@ -895,8 +854,6 @@ def run_prepass(
     if enable_external_scanners:
         remaining = max(0.5, 4.0 - (time.monotonic() - started))
         structural_hits.extend(_run_optional_osv(root, timeout=min(2.0, remaining)))
-        remaining = max(0.5, 4.5 - (time.monotonic() - started))
-        structural_hits.extend(_run_optional_semgrep(root, timeout=min(2.0, remaining)))
 
     structural_hits.sort(key=lambda item: (-int(item.get("priority", 0)), item["filePath"], int(item.get("line", 1))))
 

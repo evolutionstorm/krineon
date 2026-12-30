@@ -43,7 +43,7 @@ sudo apt install -y \
   git openssl python3 python3-venv python3-pip pipx \
   curl unzip zip jq ripgrep \
   build-essential cmake ninja-build clang llvm lldb gdb \
-  cppcheck z3 afl++ nodejs npm golang-go
+  z3 afl++ nodejs npm golang-go
 ```
 
 On macOS with Homebrew:
@@ -51,7 +51,7 @@ On macOS with Homebrew:
 ```bash
 brew install \
   git openssl python ripgrep jq \
-  cmake ninja llvm lldb cppcheck z3 afl++ node go
+  cmake ninja llvm lldb z3 afl++ node go
 ```
 
 Create a Krineon Python environment:
@@ -100,7 +100,6 @@ research tools directory, and add its `joern-cli` directory to `PATH`. Verify:
 ```bash
 joern --version
 joern-parse --help
-joern-scan --help
 ```
 
 Do not use Joern's Git-diff facilities for first-principles campaigns.
@@ -123,19 +122,6 @@ python -m pip install z3-solver
 z3 -version
 ```
 
-### Semgrep and OpenGrep
-
-Install Semgrep in an isolated environment:
-
-```bash
-pipx install semgrep
-semgrep --version
-```
-
-Install a pinned OpenGrep release from the
-[official repository](https://github.com/opengrep/opengrep), place `opengrep`
-on `PATH`, and run `opengrep --version`.
-
 ### CodeQL
 
 Download and extract a pinned CodeQL CLI bundle from the
@@ -146,8 +132,8 @@ Add the extracted directory to `PATH` and verify:
 codeql version
 ```
 
-Install the language query packs required by the target and retain their lock
-files with the campaign.
+Only AI-authored custom `.ql` queries are permitted via `krineon sweep`; stock
+`security-and-quality` rule packs are banned.
 
 ### REA
 
@@ -257,7 +243,7 @@ For a campaign, rebuild from an explicitly pinned `x/tools` version instead of
 
 ## Install native build and fuzzing tools
 
-The base packages provide Clang, LLVM, CMake, Ninja, GDB or LLDB, cppcheck,
+The base packages provide Clang, LLVM, CMake, Ninja, GDB or LLDB, Z3,
 and AFL++. Install these additional tools only when the selected lane needs
 them:
 

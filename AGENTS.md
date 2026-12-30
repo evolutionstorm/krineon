@@ -13,17 +13,19 @@ Krineon ships **zero** programmatic bug scanners and **zero** auto-harness gener
 ```bash
 # Stage 0: Campaign intake & clean-room isolation
 scripts/krineon setup-clients --client all --apply
-scripts/krineon install-tools --tier core --tier python --apply
+scripts/krineon install-tools --tier core --tier python --tier static --apply
 scripts/krineon --compact --campaign "$C" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab
 scripts/krineon --compact --campaign "$C" isolate-checkout --source "$TARGET" --revision "$REV"
 scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"
 scripts/krineon --compact --campaign "$C" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Epoch 1: Architecture & Invariant Mapping (`finish` locked)
-scripts/krineon --compact --campaign "$C" map status --source "$RO_SRC"
+# Epoch 1: Architecture & Invariant Mapping (`finish` locked; map BOTH endpoints before `queue push`/`hypothesize`)
+scripts/krineon --compact --campaign "$C" map status --source "$RO_SRC" --entrypoints
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
 scripts/krineon --compact --campaign "$C" map record --source "$RO_SRC" --file-path src/a.c --start-line 1 --end-line 250 --actor worker-a --invariants "..." --state-flow "..." --creepy "..."
 scripts/krineon --compact --campaign "$C" notebook add --module src --category ownership --subject rcbuf --note "+1 on submit; caller frees on <0" --site src/a.c:42 --source "$RO_SRC" --actor worker-a
+scripts/krineon --compact --campaign "$C" cpg index --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" cpg query --from-map "$MAP_ID" --kind callers --target parse_frame --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" queue push --title "Callback re-entrancy on state table" --site src/a.c:120 --second-site src/b.c:88 --question "What if cb mutates table while iterating?" --source "$RO_SRC" --actor worker-a
 scripts/krineon --compact --campaign "$C" spec --source-ref "RFC 9113 §8.3.1" --modality "MUST NOT" --rule-text "Reject mismatched :authority and Host" --must-reject "..."
 scripts/krineon --compact --campaign "$C" epoch --source "$RO_SRC" --advance
@@ -31,6 +33,10 @@ scripts/krineon --compact --campaign "$C" epoch --source "$RO_SRC" --advance
 # Epoch 2: Cross-Layer Synthesis & Bespoke Experimentation (`finish` locked)
 scripts/krineon --compact build-context --source "$TARGET" --file src/a.c
 scripts/krineon --compact --campaign "$C" queue claim --worker worker-b --source "$RO_SRC"
+# Optional friction-only microscopes (inert OBS-TOOL-*, 0 leads, 0 map/safety credit, 3-query throttle):
+scripts/krineon --compact --campaign "$C" z3-solve --from-map "$MAP_ID" --spec guard.json --source "$RO_SRC" --emit-dir seeds/
+scripts/krineon --compact --campaign "$C" rea ingest --artifact build/app.so --evidence-json rea.json --operation native-inspect --source "$RO_SRC" --from-map "$MAP_ID"
+scripts/krineon --compact --campaign "$C" sweep --from-map "$MAP_ID" --query custom.ql --source "$RO_SRC"
 # Write bespoke micro-drivers using `#include "krineon_fuzz.h"` (cursor, OOM/sched/I/O hooks, kr_crc32, memfd/socketpair, kr_assert_invariant):
 scripts/krineon --compact --campaign "$C" probe --driver micro.c --source "$RO_SRC" --input seed.bin --watch-line "src/b.c:88" [--with-oom-inject] [--with-sched-fuzz] [--with-io-faults] [--arch-32] [--fast-forward] [--soak-ops 10000] [--export-wire wire.bin]
 scripts/krineon --compact --campaign "$C" run-experiment --tension "$TENSION_ID" --harness micro.c --source "$RO_SRC" --input seed.bin
@@ -43,7 +49,8 @@ scripts/krineon --compact --campaign "$C" epoch --source "$RO_SRC" --advance
 
 # Epoch 3: Originator-Disjoint Adversarial Critique, ProofKernel Verification & Finish
 scripts/krineon --compact --campaign "$C" challenge packet --subsystem src --source "$RO_SRC"
-# Fresh fork_turns="none" Challenger blind-reads raw files first, then submits REJECT_SHALLOW or ATTEST_DEEP:
+# Fresh fork_turns="none" Challenger blind-reads raw files first (optional Epoch 3 `challenge infer`), then submits REJECT_SHALLOW or ATTEST_DEEP:
+scripts/krineon --compact --campaign "$C" challenge infer --subsystem src --challenger challenger-1 --build-spec infer.json --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" challenge submit --subsystem src --challenger challenger-1 --verdict ATTEST_DEEP --counter-experiment "$EXP_CHAL" --notes "..." --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" assume --symbol "stream->dep_prev" --precondition "non-NULL while queued==1" --site "src/a.c:42" --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch] [--repetitions 20 --min-violations 3]

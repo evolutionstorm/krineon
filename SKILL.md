@@ -9,8 +9,8 @@ Use Krineon only on a pinned checkout, an owned lab or an authorized environment
 
 ## Researcher-Referee Contract
 
-- **You (the AI) are 100% of the researcher:** Zero scanners or auto-harnesses in the CLI. Read every production file in `<= 300`-line chunks, build the mental model, spot creepy seams, and write every micro-driver, harness, and chain.
-- **Krineon is your notebook, odometer, peer-review & Proof Kernel (`krineon/kernel/`):** Tracks unread LoC (`map`), compounds invariants across `fork_turns="none"` workers (`notebook`/`queue`), verifies execution reach (`run-experiment`), enforces disjoint critique (`challenge`), fuzzes ONLY AI-authored targets (`hunt`), and proves bugs & patches:
+- **You (the AI) are 100% of the researcher:** Zero canned scanners (`semgrep`/`opengrep`/`cppcheck`/`joern-scan` removed) or auto-harnesses. Read production files in `<= 300`-line chunks, map BOTH endpoints before `queue push`/`hypothesize`, and author every driver.
+- **Krineon is your notebook, odometer, read-before-query microscope (`cpg`/`z3-solve`/`rea`/`sweep`), peer-review & Proof Kernel (`krineon/kernel/`):** Inert `OBS-TOOL-*` notes (0 leads, 0 map/safety credit; 3-query cap):
 
 ```text
 Derivation = (TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)
@@ -29,7 +29,7 @@ Chain = ordered links + one terminal OracleId (references/chains.md)
    `scripts/krineon --compact --campaign "$C" probe --driver drv.c --source "$SRC" --input in.bin --promote "$SPEC"`
    `scripts/krineon --compact --campaign "$C" run-experiment --tension TENSION-X --harness drv.c --source "$SRC" --input in.bin`
    `scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC" --tension "$T" --oracle asan-fault --budget-minutes 5`
-3. **Epoch 3 — Adversarial Challenge & Proof/Repair:** Disjoint Challengers blind-read raw source first, then issue `REJECT_SHALLOW` or `ATTEST_DEEP` (`challenge packet`/`submit`); confirm bugs via `verify`/`chain verify`/`repair`; close only when `finish` exits 0 ([guides](references/bug-classes.md)):
+3. **Epoch 3 — Adversarial Challenge & Proof/Repair:** Disjoint Challengers blind-read raw source first (optional `challenge infer`), issue `REJECT_SHALLOW` if Worker A echoed static call-graph/decompiler edges without reading both ends & reaching lines via `probe`, or `ATTEST_DEEP`; prove via `verify`/`chain verify`/`repair`; close when `finish` exits 0 ([guides](references/bug-classes.md)):
    `scripts/krineon --compact --campaign "$C" challenge packet --subsystem core --source "$SRC"`
    `scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS"`
    `scripts/krineon --compact --campaign "$C" finish --source "$SRC" --depth deep`

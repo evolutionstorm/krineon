@@ -381,6 +381,16 @@ class V241FixesTests(unittest.TestCase):
         src = self.root / "hunt-gate"
         src.mkdir()
         (src / "a.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        record_territory_map(
+            self.store,
+            source_root=src,
+            file_path="a.c",
+            start_line=1,
+            end_line=1,
+            actor="w1",
+            invariants="trivial zero-return entrypoint with no inputs",
+            state_flow="void arguments -> zero exit status code",
+        )
         ten = push_tension(self.store, title="Test thesis", site="a.c:1", question="Does main crash?", source_root=src, actor="w1")
         rc_cap, _, err_cap = self._cli("hunt", "--spec-id", "ai-drv", "--tension", ten["tensionId"], "--budget-minutes", str(MAX_HUNT_BURST_MINUTES + 1))
         self.assertEqual(rc_cap, 2)

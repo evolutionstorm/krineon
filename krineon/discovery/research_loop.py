@@ -15,7 +15,10 @@ Zero imports from legacy ``scripts/``.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -183,6 +186,76 @@ def _file_subsystem_map(source_root: Path) -> dict[str, str]:
     return {f["filePath"]: f["subsystem"] for f in production_files(source_root)}
 
 
+def _is_inert_tool_ref(store: CampaignStore, ref: str) -> bool:
+    """Return True if ``ref`` is a static-microscope observation (OBS-TOOL-*/CPG-*/Z3-*/REA-*)."""
+    upper = ref.strip().upper()
+    if upper.startswith(("OBS-TOOL-", "CPG-", "Z3-", "REA-")):
+        return True
+    node = get_node(store.conn, ref.strip())
+    if node is not None:
+        p = node.get("payload") or {}
+        if p.get("category") == "tool_microscope" or p.get("inert") is True:
+            return True
+    return False
+
+
+def is_site_mapped(
+    store: CampaignStore,
+    file_path: str,
+    line: int,
+    source_root: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(True, map_id)`` iff ``file_path:line`` falls inside an active (non-stale) AI ``MAP-*`` chunk."""
+    rel = file_path.strip().lstrip("./")
+    if not rel or line < 1:
+        return False, None
+    root = source_root.expanduser().resolve() if (source_root is not None and source_root.is_dir()) else None
+    for node in list_nodes(store.conn, kind="territory_map"):
+        p = node.get("payload") or {}
+        if p.get("kind") != "chunk":
+            continue
+        if str(p.get("filePath") or "") != rel:
+            continue
+        lo, hi = int(p.get("startLine") or 0), int(p.get("endLine") or 0)
+        if lo <= line <= hi:
+            if root is not None and p.get("snippetSha256"):
+                cur = hash_source_snippet(root, rel, start_line=lo, end_line=hi)
+                if cur != p.get("snippetSha256"):
+                    continue
+            return True, str(node["id"])
+    return False, None
+
+
+def require_sites_mapped(
+    store: CampaignStore,
+    sites: list[dict[str, Any]],
+    source_root: Path | None = None,
+    *,
+    label: str = "queue push",
+) -> list[str]:
+    """Enforce P0-1 Mapped-Both-Ends gate: every cited FILE:LINE must already be covered by an AI MAP-* chunk."""
+    map_ids: list[str] = []
+    unmapped: list[str] = []
+    for s in sites:
+        rel = str(s.get("filePath") or "")
+        ln = int(s.get("line") or 0)
+        if not rel or ln < 1:
+            continue
+        ok, mid = is_site_mapped(store, rel, ln, source_root)
+        if ok and mid:
+            if mid not in map_ids:
+                map_ids.append(mid)
+        else:
+            unmapped.append(f"{rel}:{ln}")
+    if unmapped:
+        raise ValueError(
+            f"{label} refused (Mapped-Both-Ends gate): unmapped site(s) {', '.join(unmapped)} do not fall inside any "
+            "AI-recorded MAP-* chunk; open each file, read a <= 300-line slice yourself, and run `krineon map record` "
+            "with substantive --invariants and --state-flow before pushing a hypothesis or tension"
+        )
+    return map_ids
+
+
 def record_territory_map(
     store: CampaignStore,
     *,
@@ -237,6 +310,7 @@ def record_territory_map(
         "stateFlow": flow_clean,
         "creepyNotes": creepy_notes.strip(),
         "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "recordedAtNs": time.time_ns(),
     }
     store.upsert_node(map_id, "territory_map", fingerprint=fp, payload=payload)
     return {"mapId": map_id, **payload}
@@ -274,6 +348,7 @@ def justify_skip_file(
         "challengeApproved": False,
         "approvedBy": None,
         "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "recordedAtNs": time.time_ns(),
     }
     store.upsert_node(map_id, "territory_map", fingerprint=fp, payload=payload)
     return {"mapId": map_id, **payload}
@@ -306,7 +381,73 @@ def _uncovered_ranges(total_lines: int, covered: list[tuple[int, int]]) -> list[
     return gaps
 
 
-def territory_status(store: CampaignStore, source_root: Path) -> dict[str, Any]:
+_INGRESS_PATH_RE = re.compile(r"(?:^|/)(?:route|routes|router|handler|handlers|api|server|http|rpc|grpc|cli|main|cmd|ingress|endpoint|controller|middleware|proxy|app)\b", re.IGNORECASE)
+_PARSER_PATH_RE = re.compile(r"(?:^|/)(?:parse|parser|decode|decoder|frame|codec|wire|hpack|lexer|token|json|xml|proto|asn1|mime|multipart|compress|deflate|gzip|unpack)\b", re.IGNORECASE)
+_STATE_PATH_RE = re.compile(r"(?:^|/)(?:session|state|auth|authz|sched|scheduler|pool|engine|store|cache|queue|tx|transaction|stream|conn|connection|lock|sync|worker|vm)\b", re.IGNORECASE)
+
+
+def _reading_layer(rel: str, entrypoint_files: set[str]) -> tuple[int, str]:
+    if rel in entrypoint_files or _INGRESS_PATH_RE.search(rel):
+        return (0, "external-ingress")
+    if _PARSER_PATH_RE.search(rel):
+        return (1, "parser")
+    if _STATE_PATH_RE.search(rel):
+        return (2, "state-machine")
+    return (3, "leaf-helper")
+
+
+def _probe_trailmark_entrypoints(root: Path, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Optional single-revision Trailmark outside-in compass (diff modes banned; 0 map credit, 0 leads)."""
+    exe = shutil.which("trailmark")
+    if not exe:
+        return {"trailmarkAvailable": False, "entrypointFiles": [], "entrypoints": [], "summary": ""}
+    entrypoints: list[dict[str, Any]] = []
+    ep_files: set[str] = set()
+    summary_text = ""
+    try:
+        ep_proc = subprocess.run(
+            [exe, "entrypoints", str(root), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(2.0, timeout),
+        )
+        if ep_proc.returncode == 0 and ep_proc.stdout.strip():
+            data = json.loads(ep_proc.stdout)
+            items = data if isinstance(data, list) else (data.get("entrypoints") if isinstance(data, dict) else [])
+            for item in items or ():
+                if isinstance(item, dict):
+                    raw_f = str(item.get("file") or item.get("filePath") or item.get("path") or "").strip()
+                    if raw_f:
+                        try:
+                            rel = Path(raw_f).resolve().relative_to(root).as_posix()
+                        except ValueError:
+                            rel = raw_f.lstrip("./")
+                        ep_files.add(rel)
+                        entrypoints.append({"filePath": rel, "name": str(item.get("name") or item.get("symbol") or rel), "kind": str(item.get("kind") or "entrypoint")})
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    try:
+        sum_proc = subprocess.run(
+            [exe, "analyze", str(root), "--summary"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(2.0, timeout),
+        )
+        if sum_proc.returncode == 0:
+            summary_text = sum_proc.stdout.strip()[:1200]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return {
+        "trailmarkAvailable": True,
+        "entrypointFiles": sorted(ep_files),
+        "entrypoints": entrypoints[:100],
+        "summary": summary_text,
+    }
+
+
+def territory_status(store: CampaignStore, source_root: Path, *, include_entrypoints: bool = False) -> dict[str, Any]:
     """Pure bookkeeping odometer of mapped vs. unmapped production files and line ranges."""
     root = source_root.expanduser().resolve()
     files = production_files(root)
@@ -361,6 +502,36 @@ def territory_status(store: CampaignStore, source_root: Path) -> dict[str, Any]:
 
     unmapped_code = total_lines - mapped_lines
     mapped_pct = round(100.0 * mapped_lines / total_lines, 1) if total_lines else 100.0
+    extra: dict[str, Any] = {}
+    if include_entrypoints:
+        tm = _probe_trailmark_entrypoints(root)
+        ep_files = set(tm["entrypointFiles"])
+        # Sort unmapped files & ranges strictly outside-in (external ingress -> parsers -> state machines -> leaf helpers)
+        unmapped_files.sort(key=lambda r: (_reading_layer(r, ep_files)[0], r))
+        for item in unmapped_ranges:
+            rank, layer_name = _reading_layer(item["filePath"], ep_files)
+            item["readingLayer"] = layer_name
+            item["readingRank"] = rank
+        unmapped_ranges.sort(key=lambda it: (int(it.get("readingRank", 3)), it["filePath"]))
+        seeded_files = {
+            str((n.get("payload") or {}).get("filePath") or "")
+            for n in list_nodes(store.conn, kind="coverage_surface")
+            if (n.get("payload") or {}).get("filePath")
+        }
+        detected_ingress = sorted(
+            ep_files | {f["filePath"] for f in files if _reading_layer(f["filePath"], ep_files)[0] == 0}
+        )
+        unseeded = [fp for fp in detected_ingress if fp not in seeded_files]
+        extra = {
+            "readingOrder": "outside-in (external-ingress -> parser -> state-machine -> leaf-helper)",
+            "trailmarkAvailable": tm["trailmarkAvailable"],
+            "trailmarkEntrypoints": tm["entrypoints"],
+            "trailmarkSummary": tm["summary"],
+            "unseededEntrypoints": unseeded,
+            "mapCreditLines": 0,
+            "autoLeadsCreated": 0,
+        }
+
     return {
         "stage": "map",
         "source": str(root),
@@ -375,6 +546,7 @@ def territory_status(store: CampaignStore, source_root: Path) -> dict[str, Any]:
         "unmappedRanges": unmapped_ranges[:40],
         "staleMaps": stale_maps,
         "subsystems": sorted(subsystems),
+        **extra,
     }
 
 
@@ -474,6 +646,7 @@ def push_tension(
     module: str = "",
     priority: str = "high",
     source_root: Path | None = None,
+    rea_observation: str = "",
     actor: str = "ai",
 ) -> dict[str, Any]:
     """Push an AI-spotted cross-file creepy interaction (``TENSION-*``) onto the durable work queue."""
@@ -485,6 +658,14 @@ def push_tension(
     s1 = _parse_site(site, source_root)
     s2 = _parse_site(second_site, source_root) if second_site.strip() else None
     sites = [s1, *([s2] if s2 else [])]
+    # P0-1: Mapped-Both-Ends gate — every cited FILE:LINE must already be in an AI MAP-* chunk
+    mapped_ids = require_sites_mapped(store, sites, source_root, label="queue push")
+    rea_ref = rea_observation.strip()
+    if rea_ref:
+        rnode = get_node(store.conn, rea_ref)
+        rp = (rnode.get("payload") or {}) if rnode is not None else {}
+        if rnode is None or rp.get("tool") != "rea":
+            raise ValueError(f"unknown REA observation {rea_ref!r}: ingest via `krineon rea ingest` first")
     mod = module.strip() or _subsystem_for_file(s1["filePath"])
     fp = hashlib.sha256(f"{title.strip()}|{s1['filePath']}:{s1['line']}|{question.strip()}".encode("utf-8")).hexdigest()
     tid = f"TENSION-{fp[:14]}"
@@ -496,6 +677,8 @@ def push_tension(
         "priority": prio,
         "status": "open",
         "sites": sites,
+        "mappedBy": mapped_ids,
+        "reaObservation": rea_ref or None,
         "filePath": s1["filePath"],
         "touchedFiles": sorted({s["filePath"] for s in sites if s.get("filePath")}),
         "author": actor.strip() or "ai",
@@ -507,6 +690,8 @@ def push_tension(
         "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     store.upsert_node(tid, "tension", fingerprint=fp, payload=payload)
+    if rea_ref:
+        store.link_if_exists(tid, rea_ref, "compares_artifact")
     return {"tensionId": tid, **payload}
 
 
@@ -598,6 +783,10 @@ def submit_tension(
     ev_ref = evidence.strip()
 
     if res == "confirmed-bug":
+        if ev_ref and _is_inert_tool_ref(store, ev_ref):
+            raise ValueError(
+                f"static microscope output {ev_ref!r} cannot prove confirmed-bug; provide a ProofKernel VRD-* verdict"
+            )
         valid = standing_verdicts(store)
         if not ev_ref or ev_ref not in valid:
             raise ValueError(
@@ -606,6 +795,11 @@ def submit_tension(
     elif res == "falsified-safe":
         if not ev_ref:
             raise ValueError("falsified-safe resolution requires an EXP-* experiment ID with reached == true")
+        if _is_inert_tool_ref(store, ev_ref):
+            raise ValueError(
+                f"static microscope output {ev_ref!r} (OBS-TOOL-*/CPG-*/Z3-*/REA-*) grants zero safety credit; "
+                "falsified-safe requires a reached:true dynamic EXP-* experiment + --guard"
+            )
         enode = get_node(store.conn, ev_ref)
         if enode is None or enode.get("kind") != "experiment":
             raise ValueError(f"falsified-safe evidence {ev_ref!r} must be an EXP-* experiment node (prose/scans rejected)")
@@ -618,6 +812,22 @@ def submit_tension(
         if not parsed_guards:
             raise ValueError("falsified-safe resolution requires at least one --guard FILE:START-END invariant citation")
     elif res == "unreachable":
+        if ev_ref:
+            if _is_inert_tool_ref(store, ev_ref):
+                cnode = get_node(store.conn, ev_ref)
+                cp = (cnode.get("payload") or {}) if cnode is not None else {}
+                is_zero_caller_cpg = (
+                    cnode is not None
+                    and cp.get("tool") == "cpg"
+                    and cp.get("queryKind") == "callers"
+                    and cp.get("zeroCallers") is True
+                )
+                if not is_zero_caller_cpg:
+                    raise ValueError(
+                        f"evidence {ev_ref!r} rejected on unreachable: only a CPG 0-caller proof "
+                        "(OBS-TOOL-CPG-* with queryKind=callers and zeroCallers=true) is accepted alongside --guard, "
+                        "subject to Challenger sign-off"
+                    )
         if not parsed_guards:
             raise ValueError("unreachable resolution requires at least one --guard FILE:START-END proving unreachable dead code")
 
@@ -702,7 +912,9 @@ def build_subsystem_challenge_packet(
             "1) Read every file in `phase1BlindReadFiles` independently BEFORE reading Worker A's maps/conclusions. "
             "2) Attack Worker A's decomposition: what subtle state transition, cross-layer assumption, lifetime edge, "
             "race, or spec mismatch did Worker A fail to notice or test too gently? "
-            "3) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
+            "3) Issue REJECT_SHALLOW if Worker A merely echoed static call-graph/decompiler edges without reading both endpoints, "
+            "modeling state-machine invariants, and dynamically reaching the target lines via probe. "
+            "4) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
             "or `ATTEST_DEEP` ONLY after your own counter-experiment (`--counter-experiment EXP-...`) reaches the target lines and fails to break it."
         ),
     }
