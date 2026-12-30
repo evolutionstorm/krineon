@@ -872,14 +872,34 @@ class ScientificLoopV22Tests(unittest.TestCase):
             submit_tension,
         )
         for frel in ("mod1.c", "mod2.c"):
-            record_territory_map(self.store, source_root=src, file_path=frel, start_line=1, end_line=4, actor="orig", invariants="bounded", state_flow="int -> int")
-        add_notebook_entry(self.store, module="mod1.c", category="invariant", subject="x", note="<=10", site="mod1.c:2", source_root=src, actor="orig")
+            record_territory_map(
+                self.store,
+                source_root=src,
+                file_path=frel,
+                start_line=1,
+                end_line=4,
+                actor="orig",
+                invariants="bounded integer value checked before use",
+                state_flow="caller integer input -> validated return value",
+            )
+            add_notebook_entry(self.store, module=frel, category="invariant", subject="x", note="<=10", site=f"{frel}:2", source_root=src, actor="orig")
         t = push_tension(self.store, title="Bounds", site="mod1.c:2", second_site="mod2.c:2", question="Checked?", source_root=src, actor="orig")
         advance_epoch(self.store, src)
         submit_tension(self.store, tension_id=t["tensionId"], worker="orig", resolution="falsified-safe", evidence="EXP-deep0001", guards=("mod1.c:2-2",), notes="ok", source_root=src)
         advance_epoch(self.store, src)
+        self.store.upsert_node(
+            "PRB-chal-deep",
+            "probe",
+            fingerprint="chal-deep",
+            payload={
+                "stage": "probe",
+                "origin": "ai-bespoke",
+                "actor": "challenger-x",
+                "executedLines": {"mod1.c": [1, 2, 3], "mod2.c": [1, 2, 3]},
+            },
+        )
         for sub in ("mod1.c", "mod2.c"):
-            submit_subsystem_challenge(self.store, subsystem=sub, challenger="challenger-x", verdict="ATTEST_DEEP", counter_experiment="EXP-deep0001", notes="attested", source_root=src)
+            submit_subsystem_challenge(self.store, subsystem=sub, challenger="challenger-x", verdict="ATTEST_DEEP", counter_experiment="PRB-chal-deep", notes="attested", source_root=src)
 
         fin_deep2 = finish_campaign(self.store, src, depth="deep")
         self.assertTrue(fin_deep2["finished"], f"unexpected blockers: {fin_deep2['blockers']}")

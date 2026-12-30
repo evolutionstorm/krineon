@@ -20,5 +20,5 @@ no hub, dashboard or email settings. Bring the smallest program back as a witnes
 - `verify --oracle kasan-splat` or `kcsan-race` confirms a fault in the guest. A fault is not an escape.
 - State who can reach it: which capabilities, namespaces and devices an ordinary container or user has.
 - Races need a rate: `--repetitions 20 --min-violations 3`.
-- `scripts/krineon tool binary_layout_analysis --help` reads offsets from one hashed build. They are not runtime addresses.
+- `python3 scripts/binary_layout_analysis.py --help` reads offsets from one hashed build. They are not runtime addresses.
 - Give the patch with `--patch` when `metadata.kernelSourceDir` and `buildCommand` are set.

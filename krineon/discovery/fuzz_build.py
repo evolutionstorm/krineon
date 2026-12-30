@@ -820,6 +820,11 @@ def build_fuzzer(spec: TargetSpec, kernel: ProofKernel, oracle_id: OracleId, wor
 
     # First-class native LLVMFuzzerTestOneInput / LLVMFuzzerCustomMutator build (no main() wrap needed!)
     if spec.metadata.get("nativeFuzzerEntry"):
+        declared_cmd = " ".join(spec.build_command)
+        has_sdk_faults = any(
+            tok in declared_cmd for tok in ("KRINEON_OOM_INJECT", "KRINEON_IO_FAULT_INJECT", "KRINEON_SCHED_FUZZ")
+        )
+        wrap_entry = ["-Wl,--wrap=LLVMFuzzerTestOneInput"] if has_sdk_faults else []
         native_shim = _write_shim_dir(
             work_dir / "native-fuzzer",
             {
@@ -835,7 +840,7 @@ def build_fuzzer(spec: TargetSpec, kernel: ProofKernel, oracle_id: OracleId, wor
                     "-Wno-error",
                     "-Wno-unused-command-line-argument",
                 ],
-                "link": ["-fsanitize=fuzzer", *sanitize, "-lstdc++", "-lm", "-lpthread", "-ldl"],
+                "link": ["-fsanitize=fuzzer", *wrap_entry, *sanitize, "-lstdc++", "-lm", "-lpthread", "-ldl"],
             },
         )
         out_native = work_dir / "out-native"

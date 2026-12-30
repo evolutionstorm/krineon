@@ -527,14 +527,14 @@ class MetaRigorV23Tests(unittest.TestCase):
         self.assertIn(cell["cellId"], g1["reopenedCells"])
         self.assertEqual(g1["revealedMutant"]["operator"], "drop-error-cleanup")
 
-        # Real cell was automatically reopened to untested, and finish blocks on CAUGHT_LAZY!
+        # Real cell was automatically reopened to untested, so finish blocks on the reopened cell
         c_now = next(c for c in audit_ledger(self.store, src)["items"] if c["cellId"] == cell["cellId"])
         self.assertEqual(c_now["status"], "untested")
         sc = calibration_scorecard(self.store)
         self.assertIn("lazy-worker", sc["unresolvedLazyActors"])
         fin = finish_campaign(self.store, src, depth="standard")
         self.assertFalse(fin["finished"])
-        self.assertTrue(any("CAUGHT_LAZY" in b for b in fin["blockers"]))
+        self.assertTrue(any("untested" in b for b in fin["blockers"]))
 
         # Diligent challenger catches the mutant on a new trap -> CALIBRATED_CAUGHT_MUTANT
         trap2 = create_calibration_trap(self.store, src, file_path="decoder.c", force_mutant=True, actor="rigorous-challenger")

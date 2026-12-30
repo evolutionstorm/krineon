@@ -21,7 +21,7 @@ about source. None of them produces a finding.
 | Pointer, taint and call graphs | `scripts/language_analysis_adapter.py` ([guide](language-analysis.md)) | needs a build or models |
 | Values that satisfy a condition | `scripts/z3_boundary_solver.py` | your formula, not the program |
 
-Run a helper with `scripts/krineon tool NAME --help`.
+Run a standalone helper script directly, e.g. `python3 scripts/z3_boundary_solver.py --help`.
 
 A static path is worth recording when you can quote each step with file and line. Record it with `record-lead --fact ...
 --assumption ...`, and put every unanswered question in an `--assumption`.

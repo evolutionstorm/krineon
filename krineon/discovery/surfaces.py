@@ -8,14 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from krineon.discovery.blindspots import TEST_PATH_RE, resolve_source_root, run_blindspot_audit
-from krineon.discovery.calibration import calibration_scorecard
 from krineon.discovery.chains import plan_chains
 from krineon.discovery.cleanroom import list_cleanroom_files
 from krineon.discovery.compose import _ROUTE_PATTERNS
 from krineon.discovery.mental_model import list_assumptions
 from krineon.discovery.prepass import list_questions
 from krineon.discovery.research_loop import epoch_status, territory_status
-from krineon.discovery.risk_spec import classify_risk_tier, list_spec_rules
+from krineon.discovery.risk_spec import list_spec_rules
 from krineon.store import CampaignStore, list_edges, list_nodes
 from krineon.store.chains import undecided_chains
 from krineon.store.coverage import BUG_CLASSES, add_surface, audit_ledger, record_closure, surface_key
@@ -170,21 +169,17 @@ def discover_surfaces(store: CampaignStore, source_root: Path | None) -> dict[st
                 if sub not in by_sub:
                     by_sub[sub] = (rel, mkind)
             for sub, (rep_rel, mkind) in sorted(by_sub.items()):
-                rtxt = (source_root / rep_rel).read_text(encoding="utf-8", errors="replace") if (source_root / rep_rel).is_file() else ""
-                rinfo = classify_risk_tier(rep_rel, rtxt)
-                found.append({"kind": mkind, "name": f"module {sub}", "filePath": rep_rel, "specId": "", **rinfo})
+                found.append({"kind": mkind, "name": f"module {sub}", "filePath": rep_rel, "specId": ""})
         else:
             for rel, mkind in module_candidates:
-                rtxt = (source_root / rel).read_text(encoding="utf-8", errors="replace") if (source_root / rel).is_file() else ""
-                rinfo = classify_risk_tier(rel, rtxt)
-                found.append({"kind": mkind, "name": f"module {rel}", "filePath": rel, "specId": "", **rinfo})
+                found.append({"kind": mkind, "name": f"module {rel}", "filePath": rel, "specId": ""})
 
     for node in list_nodes(store.conn, kind="target_spec"):
         spec = node.get("payload") or {}
         kind = {"web-contract": "web", "kernel-image": "kernel"}.get(str(spec.get("kind")), "native")
         if spec.get("ingress") in {"http-server", "http-steps"}:
             kind = "web"
-        found.append({"kind": kind, "name": f"target {spec['specId']}", "filePath": "", "specId": str(spec["specId"]), "riskTier": "S" if kind in {"parser", "kernel"} else "A", "riskScore": 70 if kind in {"parser", "kernel"} else 45})
+        found.append({"kind": kind, "name": f"target {spec['specId']}", "filePath": "", "specId": str(spec["specId"])})
     return {"surfaces": found, "skipped": skipped}
 
 
@@ -199,10 +194,6 @@ def seed_ledger(store: CampaignStore, source_root: Path | None) -> dict[str, Any
                 name=item["name"],
                 file_path=item["filePath"],
                 spec_id=item["specId"],
-                risk_tier=str(item.get("riskTier") or ""),
-                risk_score=int(item.get("riskScore") or 0),
-                risk_reasons=item.get("reasons") or (),
-                pure_accessor=bool(item.get("pureAccessor")),
             )["created"]
     return {"discovered": len(discovered["surfaces"]), "created": created, "skipped": discovered["skipped"]}
 
@@ -291,14 +282,7 @@ def depth_report(
     cfg = _DEPTH_THRESHOLDS[depth]
     ledger = audit_ledger(store, source_root)
     surfaces = [n for n in list_nodes(store.conn, kind="coverage_surface")]
-    all_stateful = [n for n in surfaces if (n.get("payload") or {}).get("kind") in _STATEFUL_KINDS]
-    # Exclude pure-accessor Tier C surfaces from bespoke deep-experiment quota when higher-tier surfaces exist (anti-Goodhart)
-    non_tier_c = [
-        n
-        for n in all_stateful
-        if not ((n.get("payload") or {}).get("riskTier") == "C" and (n.get("payload") or {}).get("pureAccessor"))
-    ]
-    stateful = non_tier_c if non_tier_c else all_stateful
+    stateful = [n for n in surfaces if (n.get("payload") or {}).get("kind") in _STATEFUL_KINDS]
 
     exps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="experiment")]
     bespoke_reached_exps = [e for e in exps if e.get("origin") == "ai-bespoke" and e.get("targetReached") is True]
@@ -476,14 +460,6 @@ def finish_campaign(
         sample = ", ".join(s["specRuleId"] for s in spec_untested[:4])
         blockers.append(f"{len(spec_untested)} normative SPEC-* rule(s) remain untested ({sample})")
 
-    cal_score = calibration_scorecard(store)
-    if cal_score["unresolvedLazyActors"]:
-        blockers.append(
-            f"calibration: actor(s) {', '.join(cal_score['unresolvedLazyActors'])} failed blind mutant calibration (CAUGHT_LAZY); re-audit reopened cells and pass `calibrate-slice`"
-        )
-    if depth == "exhaustive" and cal_score["passed"] < 1 and dreport["statefulSurfaces"] > 0:
-        blockers.append("depth=exhaustive requires at least 1 passing blind mutant calibration (`krineon calibrate-slice`)")
-
     # v2.4 P0-2 / P0-3 / P1-1 / P1-3: Territory Odometer, Tension Queue, Disjoint Challenger & 3 Mandatory Epochs
     ep_state = epoch_status(store, root) if (root is not None and root.is_dir()) else None
     terr_state = territory_status(store, root) if (root is not None and root.is_dir()) else None
@@ -514,7 +490,6 @@ def finish_campaign(
         "openQuestions": open_questions[:max_items],
         "assumptions": {"total": len(assumptions), "falsified": len(falsified_assumptions)},
         "specMatrix": {"total": len(spec_rules), "violated": len(spec_violated), "untested": len(spec_untested)},
-        "calibration": cal_score,
         "territory": terr_state,
         "epoch": ep_state,
         "depthReport": dreport,

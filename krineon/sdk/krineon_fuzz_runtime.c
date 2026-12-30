@@ -29,7 +29,6 @@ void kr_oom_set(int fail_at, unsigned char mask) {
 }
 void kr_oom_arm(void) { kr_oom_seq = 0; kr_oom_armed_flag = 1; }
 void kr_oom_disarm(void) { kr_oom_armed_flag = 0; kr_oom_seq = 0; }
-void krineon_disarm_faults(void) { kr_oom_disarm(); }
 
 static int kr_oom_hit(void) {
     if (!kr_oom_armed_flag || kr_oom_fail_at <= 0) return 0;
@@ -188,4 +187,26 @@ int __wrap_pthread_rwlock_unlock(pthread_rwlock_t *l) { int r = __real_pthread_r
 int __wrap_pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { kr_sched_yield_point(); return __real_pthread_cond_wait(c, m); }
 int __wrap_pthread_cond_signal(pthread_cond_t *c) { kr_sched_yield_point(); return __real_pthread_cond_signal(c); }
 int __wrap_pthread_cond_broadcast(pthread_cond_t *c) { kr_sched_yield_point(); return __real_pthread_cond_broadcast(c); }
+#endif
+
+/* Unified fault disarm: always clears OOM + I/O + Sched flags so persistent fuzz iterations never leak arming. */
+void krineon_disarm_faults(void) {
+#ifdef KRINEON_OOM_INJECT
+    kr_oom_disarm();
+#endif
+#ifdef KRINEON_IO_FAULT_INJECT
+    kr_io_disarm();
+#endif
+#ifdef KRINEON_SCHED_FUZZ
+    kr_sched_disarm();
+#endif
+}
+
+#ifdef KRINEON_LIBFUZZER_NATIVE
+extern int __real_LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+int __wrap_LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    int rc = __real_LLVMFuzzerTestOneInput(data, size);
+    krineon_disarm_faults();
+    return rc;
+}
 #endif

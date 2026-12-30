@@ -26,6 +26,9 @@ from krineon.store.coverage import parse_guard_citation, standing_verdicts
 from krineon.store.dag import CampaignStore, get_node, hash_source_snippet, list_nodes
 
 MAX_CHUNK_LINES = 300
+MAX_SUBSYSTEM_LOC = 2500
+MIN_DECOMP_CHARS = 16
+MIN_DECOMP_WORDS = 3
 _PRODUCTION_EXTS = frozenset(
     {
         ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
@@ -47,6 +50,72 @@ def _subsystem_for_file(rel: str) -> str:
     if len(parts) >= 2:
         return parts[0]
     return Path(rel).name
+
+
+def _stem_prefix(rel: str) -> str:
+    p = Path(rel)
+    dir_prefix = p.parts[0] if len(p.parts) >= 2 else ""
+    segs = [s for s in re.split(r"[_-]", p.stem) if s]
+    pref = "_".join(segs[:2]) if len(segs) >= 2 else p.stem
+    return f"{dir_prefix}/{pref}" if dir_prefix else pref
+
+
+def _partition_subsystems(entries: list[dict[str, Any]], *, max_loc: int = MAX_SUBSYSTEM_LOC) -> list[dict[str, Any]]:
+    """Deterministically cap every challengeable subsystem unit at <= 2,500 LoC (prefix-grouped, then sharded)."""
+    by_top: dict[str, list[dict[str, Any]]] = {}
+    for item in entries:
+        by_top.setdefault(_subsystem_for_file(item["filePath"]), []).append(item)
+
+    result: list[dict[str, Any]] = []
+    for top, group in sorted(by_top.items()):
+        total = sum(int(x["lines"]) for x in group)
+        if total <= max_loc or len(group) == 1:
+            for x in group:
+                result.append({**x, "subsystem": top})
+            continue
+        # Directory exceeds 2,500 LoC (e.g. nghttp2 lib/ or src/): group by filename prefix
+        by_pref: dict[str, list[dict[str, Any]]] = {}
+        for x in group:
+            by_pref.setdefault(_stem_prefix(x["filePath"]), []).append(x)
+        for pref, pgroup in sorted(by_pref.items()):
+            ptot = sum(int(x["lines"]) for x in pgroup)
+            if ptot <= max_loc or len(pgroup) == 1:
+                for x in pgroup:
+                    result.append({**x, "subsystem": pref})
+                continue
+            # Prefix bucket still exceeds 2,500 LoC: deterministically shard into <= 2,500 LoC slices
+            shard_idx = 1
+            acc: list[dict[str, Any]] = []
+            acc_loc = 0
+            for x in sorted(pgroup, key=lambda it: it["filePath"]):
+                ln = int(x["lines"])
+                if acc and acc_loc + ln > max_loc:
+                    sname = f"{pref}#{shard_idx}"
+                    for a in acc:
+                        result.append({**a, "subsystem": sname})
+                    shard_idx += 1
+                    acc = [x]
+                    acc_loc = ln
+                else:
+                    acc.append(x)
+                    acc_loc += ln
+            if acc:
+                sname = f"{pref}#{shard_idx}" if shard_idx > 1 else pref
+                for a in acc:
+                    result.append({**a, "subsystem": sname})
+    result.sort(key=lambda it: it["filePath"])
+    return result
+
+
+def _validate_substantive_text(label: str, text: str) -> str:
+    cleaned = text.strip()
+    words = [w for w in re.split(r"\s+", cleaned) if w]
+    if len(cleaned) < MIN_DECOMP_CHARS or len(words) < MIN_DECOMP_WORDS:
+        raise ValueError(
+            f"{label} must be a substantive architectural description "
+            f"(>= {MIN_DECOMP_CHARS} chars and >= {MIN_DECOMP_WORDS} words, got {cleaned!r})"
+        )
+    return cleaned
 
 
 def _parse_site(raw: str, source_root: Path | None) -> dict[str, Any]:
@@ -107,7 +176,11 @@ def production_files(source_root: Path) -> list[dict[str, Any]]:
         if line_count <= 0:
             continue
         out.append({"filePath": rel, "lines": line_count, "subsystem": _subsystem_for_file(rel)})
-    return out
+    return _partition_subsystems(out)
+
+
+def _file_subsystem_map(source_root: Path) -> dict[str, str]:
+    return {f["filePath"]: f["subsystem"] for f in production_files(source_root)}
 
 
 def record_territory_map(
@@ -125,8 +198,8 @@ def record_territory_map(
     """Record a bounded (<=300 lines) AI read-and-decomposition chunk for a production file."""
     if not actor.strip():
         raise ValueError("map record requires --actor")
-    if not invariants.strip() or not state_flow.strip():
-        raise ValueError("map record requires non-empty --invariants and --state-flow architectural decomposition")
+    inv_clean = _validate_substantive_text("--invariants", invariants)
+    flow_clean = _validate_substantive_text("--state-flow", state_flow)
     root = source_root.expanduser().resolve()
     rel = file_path.strip().lstrip("./")
     p = Path(rel)
@@ -146,20 +219,22 @@ def record_territory_map(
             "read bounded slices instead of whole-file skimming"
         )
     digest = hash_source_snippet(root, rel, start_line=start_line, end_line=end_line)
+    sub_map = _file_subsystem_map(root)
+    sub = sub_map.get(rel, _subsystem_for_file(rel))
     fp = hashlib.sha256(f"map|{rel}|{start_line}|{end_line}|{actor.strip()}".encode("utf-8")).hexdigest()
     map_id = f"MAP-{fp[:14]}"
     payload = {
         "stage": "map",
         "kind": "chunk",
         "filePath": rel,
-        "subsystem": _subsystem_for_file(rel),
+        "subsystem": sub,
         "startLine": int(start_line),
         "endLine": int(end_line),
         "lineSpan": span,
         "snippetSha256": digest,
         "actor": actor.strip(),
-        "invariants": invariants.strip(),
-        "stateFlow": state_flow.strip(),
+        "invariants": inv_clean,
+        "stateFlow": flow_clean,
         "creepyNotes": creepy_notes.strip(),
         "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -185,13 +260,14 @@ def justify_skip_file(
     if not target.is_file():
         raise ValueError(f"file not found in source root: {rel!r}")
     digest = hash_source_snippet(root, rel)
+    sub = _file_subsystem_map(root).get(rel, _subsystem_for_file(rel))
     fp = hashlib.sha256(f"skip|{rel}".encode("utf-8")).hexdigest()
     map_id = f"MAP-SKIP-{fp[:12]}"
     payload = {
         "stage": "map",
         "kind": "skip-justification",
         "filePath": rel,
-        "subsystem": _subsystem_for_file(rel),
+        "subsystem": sub,
         "snippetSha256": digest,
         "actor": actor.strip(),
         "reason": reason.strip(),
@@ -671,8 +747,49 @@ def submit_subsystem_challenge(
         if cnode is None or cnode.get("kind") not in {"experiment", "probe"}:
             raise ValueError(f"counter-experiment {ce!r} must be an EXP-* or PRB-* node")
         cp = cnode.get("payload") or {}
+        # P0-C(1): Challenger MUST have authored the counter-experiment themselves (cannot reuse Worker A's EXP-*)
+        exp_actor = str(cp.get("actor") or "").strip()
+        if not exp_actor or exp_actor != chal:
+            raise ValueError(
+                f"counter-experiment {ce!r} was authored by {exp_actor or 'unknown'!r}, not challenger {chal!r}; "
+                "Challenger must run their own independent counter-experiment"
+            )
+        if exp_actor in orig_set:
+            raise ValueError(f"counter-experiment {ce!r} actor {exp_actor!r} is not originator-disjoint")
+        # P0-C(2) & (3): Verify targetReached (for EXP-*) AND non-empty executedLines overlapping a file in `subsystem`!
         if cnode.get("kind") == "experiment" and cp.get("targetReached") is not True:
             raise ValueError(f"counter-experiment {ce!r} did not reach target lines (reached={cp.get('targetReached')})")
+        exec_map = cp.get("executedLinesByFile") if cnode.get("kind") == "experiment" else cp.get("executedLines")
+        if not isinstance(exec_map, dict) or not any(bool(v) for v in exec_map.values()):
+            raise ValueError(
+                f"counter-experiment {ce!r} recorded 0 executed lines; ATTEST_DEEP requires non-empty dynamic execution inside {subsystem!r}"
+            )
+        sub_files: set[str] = set()
+        if source_root is not None and source_root.is_dir():
+            sub_files = {
+                f["filePath"]
+                for f in production_files(source_root)
+                if f["subsystem"] == subsystem or f["filePath"] == subsystem
+            }
+        else:
+            for mnode in list_nodes(store.conn, kind="territory_map"):
+                mp = mnode.get("payload") or {}
+                if mp.get("subsystem") == subsystem or mp.get("filePath") == subsystem:
+                    if mp.get("filePath"):
+                        sub_files.add(str(mp["filePath"]))
+        if sub_files:
+            hit_sub = False
+            for k, lines_hit in exec_map.items():
+                if not lines_hit:
+                    continue
+                if k in sub_files or any(k.endswith(f"/{sf}") or sf.endswith(f"/{k}") for sf in sub_files):
+                    hit_sub = True
+                    break
+            if not hit_sub:
+                raise ValueError(
+                    f"counter-experiment {ce!r} executed lines in {sorted(exec_map.keys())}, "
+                    f"none of which belong to subsystem {subsystem!r} ({sorted(sub_files)[:5]})"
+                )
         # Approve skip justifications in this subsystem
         for mnode in list_nodes(store.conn, kind="territory_map"):
             mp = dict(mnode.get("payload") or {})
@@ -703,11 +820,18 @@ def submit_subsystem_challenge(
                 tp["pushedByChallenger"] = True
                 store.upsert_node(t["tensionId"], "tension", fingerprint=str(tnode.get("fingerprint") or t["tensionId"]), payload=tp)
             pushed_tensions.append(t["tensionId"])
+        rej_sub_files: set[str] = set()
+        if source_root is not None and source_root.is_dir():
+            rej_sub_files = {
+                f["filePath"]
+                for f in production_files(source_root)
+                if f["subsystem"] == subsystem or f["filePath"] == subsystem
+            }
         surfs = {n["id"]: (n.get("payload") or {}) for n in list_nodes(store.conn, kind="coverage_surface")}
         for cnode in list_nodes(store.conn, kind="coverage_cell"):
             cp = dict(cnode.get("payload") or {})
             sf = str((surfs.get(cp.get("surfaceId")) or {}).get("filePath") or "")
-            if cp.get("status") == "clean" and sf and (_subsystem_for_file(sf) == subsystem or sf == subsystem):
+            if cp.get("status") == "clean" and sf and (sf in rej_sub_files or _subsystem_for_file(sf) == subsystem or sf == subsystem):
                 past = {k: cp[k] for k in ("status", "actor", "notes", "evidence", "guards") if k in cp}
                 cp.update(
                     {
@@ -788,9 +912,43 @@ def epoch_status(store: CampaignStore, source_root: Path | None) -> dict[str, An
             e1_blockers.append(
                 f"Epoch 1 incomplete: {tstat['unmappedCode']} unmapped production line(s) across {len(tstat['unmappedRanges'])} file(s) (`krineon map record`)"
             )
-    if not notes:
+        # P1-A: Require >= 1 notebook invariant and >= 1 tension (or skip justification) per subsystem unit!
+        sub_to_files: dict[str, set[str]] = {}
+        for f in production_files(source_root):  # type: ignore[arg-type]
+            sub_to_files.setdefault(f["subsystem"], set()).add(f["filePath"])
+        skipped_files = {
+            str((n.get("payload") or {}).get("filePath") or "")
+            for n in list_nodes(store.conn, kind="territory_map")
+            if (n.get("payload") or {}).get("kind") == "skip-justification"
+        }
+        missing_nb_subs: list[str] = []
+        missing_ten_subs: list[str] = []
+        for sub, sfiles in sorted(sub_to_files.items()):
+            if sfiles.issubset(skipped_files):
+                continue
+            has_nb = any(
+                n.get("module") == sub or n.get("filePath") in sfiles or _subsystem_for_file(str(n.get("filePath") or "")) == sub
+                for n in notes
+            )
+            has_ten = any(
+                t.get("module") == sub or bool(sfiles & set(t.get("touchedFiles") or ()))
+                for t in tensions
+            )
+            if not has_nb:
+                missing_nb_subs.append(sub)
+            if not has_ten:
+                missing_ten_subs.append(sub)
+        if missing_nb_subs:
+            e1_blockers.append(
+                f"Epoch 1 incomplete: {len(missing_nb_subs)} subsystem(s) lack a `krineon notebook add` invariant ({', '.join(missing_nb_subs[:5])})"
+            )
+        if missing_ten_subs:
+            e1_blockers.append(
+                f"Epoch 1 incomplete: {len(missing_ten_subs)} subsystem(s) lack a `krineon queue push` tension ({', '.join(missing_ten_subs[:5])})"
+            )
+    if not notes and not any("notebook add" in b for b in e1_blockers):
         e1_blockers.append("Epoch 1 incomplete: record at least 1 architectural/ownership invariant in `krineon notebook add`")
-    if not tensions:
+    if not tensions and not any("queue push" in b for b in e1_blockers):
         e1_blockers.append("Epoch 1 incomplete: push at least 1 cross-file creepy-area thesis via `krineon queue push`")
 
     e2_blockers: list[str] = list(e1_blockers)

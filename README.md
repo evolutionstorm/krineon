@@ -153,8 +153,7 @@ scripts/krineon --campaign "$C" record-lead --title 'length is narrowed before a
   --fact 'cast at line 41' --assumption 'the caller does not limit the length'
 scripts/krineon --campaign "$C" map status --source "$SRC"                     # unmapped files & line ranges
 scripts/krineon --campaign "$C" notebook show                                  # compounded AI invariants & ownership
-scripts/krineon tool                                                           # list the helper scripts
-scripts/krineon tool cpg_query_service --help                                  # run one of them
+python3 scripts/cpg_query_service.py --help                                    # optional standalone helper script
 ```
 
 `cpg_query_service` indexes a Joern or AISEC export and answers questions about
@@ -327,7 +326,7 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    `store/krineon.db` while skipping active snippet-hashed suppressions.
 4. Stateless compiler-native discovery: run budgeted multi-round fuzzing via
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (persists corpus and
+   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (persists corpus and
    candidate WitnessBlobs in `store/blobs/sha256/...`, rotates on coverage
    plateaus, and submits witnesses directly to the Proof Kernel).
 5. Multi-agent isolation: stay root coordinator owning authorization, TargetSpec
@@ -390,7 +389,7 @@ Execute the complete Krineon lifecycle:
    skipping active snippet-hashed suppressions.
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (libFuzzer
+   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (libFuzzer
    `-fsanitize-coverage=trace-cmp`, single-CAS corpus persistence, plateau
    rotation, direct Proof Kernel submission).
 5. Multi-agent isolation: remain root coordinator, inspect capacity with
@@ -444,7 +443,7 @@ Execute the complete Krineon lifecycle:
    control-plane attack chains).
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
+   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (single-CAS corpus
    persistence, plateau rotation, direct Proof Kernel submission). Record any
    conditional/non-Critical leads via `record-lead`.
 5. Multi-agent isolation: remain primary coordinator and dispatch bounded
@@ -497,7 +496,7 @@ Execute the complete Krineon lifecycle:
    control-plane attack chains).
 4. Stateless compiler-native discovery: run
    `scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID"
-   --oracle asan-fault --budget-minutes 10 --max-rounds 5` (single-CAS corpus
+   --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5` (single-CAS corpus
    persistence, plateau rotation, direct Proof Kernel submission). Record any
    conditional/non-Critical leads via `record-lead`.
 5. Multi-agent isolation: remain top-level coordinator and dispatch parallel
@@ -675,7 +674,6 @@ is needed ([guide](references/chains.md)).
   and so does everything that depends on it. The outcome `not-reproduced` alone does not remove it.
 - `export` writes SARIF or Markdown. `repair` checks a patch and looks for similar code.
 - `benchmark` runs ten cases with known answers, including deeply nested inter-procedural, parent-child UAF, and nested-encoding cases ([guide](references/rediscovery-benchmark.md)).
-- `scripts/krineon tool` lists helpers for static analysis, long fuzzing campaigns and crash triage.
 
 ## Research coverage
 

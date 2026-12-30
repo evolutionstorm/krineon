@@ -182,16 +182,17 @@ class LedgerTests(LedgerCase):
             start_line=1,
             end_line=1,
             actor="alice",
-            invariants="single GET route",
-            state_flow="http -> handler",
+            invariants="single GET route without auth state",
+            state_flow="http request -> route handler",
         )
         add_notebook_entry(self.store, module="server.js", category="invariant", subject="route", note="static handler", site="server.js:1", source_root=self.src, actor="alice")
         t = push_tension(self.store, title="Check route /a", site="server.js:1", question="Can /a inject SQL?", source_root=self.src, actor="alice")
         advance_epoch(self.store, self.src)
-        self.store.upsert_node("EXP-srv-1", "experiment", fingerprint="srv-1", payload={"stage": "experiment", "origin": "ai-bespoke", "targetReached": True, "reached": True, "executedLinesByFile": {"server.js": [1]}, "touchedFiles": ["server.js"]})
+        self.store.upsert_node("EXP-srv-1", "experiment", fingerprint="srv-1", payload={"stage": "experiment", "origin": "ai-bespoke", "actor": "alice", "targetReached": True, "reached": True, "executedLinesByFile": {"server.js": [1]}, "touchedFiles": ["server.js"]})
+        self.store.upsert_node("EXP-chal-1", "experiment", fingerprint="chal-1", payload={"stage": "experiment", "origin": "ai-bespoke", "actor": "challenger-b", "targetReached": True, "reached": True, "executedLinesByFile": {"server.js": [1]}, "touchedFiles": ["server.js"]})
         submit_tension(self.store, tension_id=t["tensionId"], worker="alice", resolution="falsified-safe", evidence="EXP-srv-1", guards=("server.js:1-1",), notes="tested", source_root=self.src)
         advance_epoch(self.store, self.src)
-        submit_subsystem_challenge(self.store, subsystem="server.js", challenger="challenger-b", verdict="ATTEST_DEEP", counter_experiment="EXP-srv-1", notes="attested", source_root=self.src)
+        submit_subsystem_challenge(self.store, subsystem="server.js", challenger="challenger-b", verdict="ATTEST_DEEP", counter_experiment="EXP-chal-1", notes="attested", source_root=self.src)
 
     def test_finish_fails_closed(self) -> None:
         self.write({"server.js": "app.get('/a', h)\n"})

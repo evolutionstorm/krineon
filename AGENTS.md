@@ -37,7 +37,7 @@ scripts/krineon --compact --campaign "$C" run-experiment --tension "$TENSION_ID"
 # If status == INCONCLUSIVE_UNREACHED (reached == false), inspect `blockedAt` and iterate!
 # Promote a promising AI-authored micro-driver (or LLVMFuzzerTestOneInput + LLVMFuzzerCustomMutator) to `hunt`:
 scripts/krineon --compact --campaign "$C" probe --promote ai-state-driver --driver micro.c --source "$TARGET" --revision "$REV" --sanitizer address [--with-oom-inject] [--with-io-faults] [--with-sched-fuzz]
-scripts/krineon --compact --campaign "$C" hunt --spec-id ai-state-driver --oracle asan-fault --budget-minutes 10 --max-rounds 5
+scripts/krineon --compact --campaign "$C" hunt --spec-id ai-state-driver --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5 --max-rounds 5
 scripts/krineon --compact --campaign "$C" queue submit --tension "$TENSION_ID" --worker worker-b --resolution falsified-safe --evidence "$EXP_ID" --guard "src/b.c:85-90" --notes "..." --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" epoch --source "$RO_SRC" --advance
 

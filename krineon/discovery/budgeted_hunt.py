@@ -954,6 +954,7 @@ def _prepare_target(
     oracle_id: OracleId,
     work_dir: Path,
     engine: str = "auto",
+    allow_native_auto_targets: bool = False,
 ) -> _TargetState:
     state = _TargetState(spec=spec, work_dir=work_dir)
     state.corpus_dir.mkdir(parents=True)
@@ -962,13 +963,13 @@ def _prepare_target(
     if spec.kind == TargetKind.GIT_BUILD and source_root.is_dir():
         state.lead_files = _lead_files(store, source_root)
         state.tokens = extract_seed_tokens(source_root, max_tokens=256, priority_files=state.lead_files)
-    if oracle_id in _MEMORY_ORACLES and is_go_target(spec):
+    if allow_native_auto_targets and oracle_id in _MEMORY_ORACLES and is_go_target(spec):
         state.native = GoHunt(store, kernel, spec, work_dir)
         if state.native.targets:
             return state
         state.fuzz.reasons.append("the Go module has no fuzz function, and no exported function to generate one for")
         state.native = None
-    elif oracle_id in _MEMORY_ORACLES and is_rust_target(spec):
+    elif allow_native_auto_targets and oracle_id in _MEMORY_ORACLES and is_rust_target(spec):
         rust, missing = rust_tools()
         if rust is None:
             state.fuzz.reasons.append(missing)
@@ -1338,7 +1339,10 @@ def run_budgeted_hunt(
     max_len: int | None = None,
     workers: int = 1,
     engine: str = "auto",
-    auto_solve: bool = True,
+    auto_solve: bool = False,
+    allow_native_auto_targets: bool = False,
+    tension_id: str = "",
+    hypothesis_id: str = "",
 ) -> dict[str, Any]:
     """Run continuous budgeted compiler-native fuzzing across targets with plateau rotation."""
     if engine not in {"auto", "libfuzzer", "afl"}:
@@ -1376,7 +1380,13 @@ def run_budgeted_hunt(
             spec_id = spec_ids[spec_cursor % len(spec_ids)]
             if spec_id not in states:
                 states[spec_id] = _prepare_target(
-                    store, kernel, kernel.registry.get(spec_id), oracle_id, Path(tmp) / f"target-{len(states)}", engine
+                    store,
+                    kernel,
+                    kernel.registry.get(spec_id),
+                    oracle_id,
+                    Path(tmp) / f"target-{len(states)}",
+                    engine,
+                    allow_native_auto_targets=allow_native_auto_targets,
                 )
                 built = states[spec_id]
                 if engine == "afl" and built.afl.reason:
@@ -1588,8 +1598,14 @@ def run_budgeted_hunt(
                 "coveredFiles": dict(st.covered_files),
                 "confirmedCount": sum(1 for v in confirmed_verdicts if v.get("specId") == sid),
                 "frontierBlockerCount": len(frontier_blockers),
+                "tensionId": tension_id or None,
+                "hypothesisId": hypothesis_id or None,
             },
         )
+        if tension_id:
+            store.link_if_exists(obs_id, tension_id, "tests")
+        if hypothesis_id:
+            store.link_if_exists(obs_id, hypothesis_id, "tests")
         hunt_obs_ids.append(obs_id)
 
     all_hot_spots.sort(key=lambda h: (-int(h.get("hits") or 0), str(h.get("filePath") or "")))

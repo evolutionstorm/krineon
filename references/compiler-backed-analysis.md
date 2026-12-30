@@ -18,7 +18,7 @@ that pass the guards and break the condition. For a single operation, here a 32-
 product that wraps to 16:
 
 ```bash
-scripts/krineon tool z3_boundary_solver --kind mul-wrap --bits 32 --target 16 \
+python3 scripts/z3_boundary_solver.py --kind mul-wrap --bits 32 --target 16 \
   --min-x 65536 --max-x 4294967295 --min-y 2 --max-y 65535 --output boundary.json
 ```
 

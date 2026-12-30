@@ -90,13 +90,13 @@ from krineon.store import (
     CampaignStore,
     LIFECYCLE_STATES,
     find_active_suppression,
+    get_node,
     hash_source_snippet,
     list_nodes,
     record_review,
     transition_lifecycle,
 )
 from krineon.discovery.chains import load_chain_file, plan_chains
-from krineon.discovery.variants import PATTERNS, run_variants
 from krineon.store.chains import dismiss_chain, record_chain_receipt, record_primitive, standing_chains, undecided_chains
 from krineon.store.coverage import (
     BUG_CLASSES,
@@ -520,6 +520,7 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
             flow_file=args.flow,
             cflags=tuple(args.cflag or ()),
             link_args=tuple(args.link or ()),
+            source_files=tuple(getattr(args, "source_file", None) or ()),
             sanitizer=args.sanitizer,
             question_id=args.question or "",
             actor=args.actor,
@@ -555,6 +556,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                 sched_fuzz=use_sched,
                 cflags=tuple(args.cflag or ()),
                 link_args=tuple(args.link or ()),
+                source_files=tuple(getattr(args, "source_file", None) or ()),
                 baseline_bytes=args.input.read_bytes() if (args.input and args.input.is_file()) else raw_in,
                 actor=args.actor,
             )
@@ -569,6 +571,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
                 input_file=args.input,
                 cflags=tuple(args.cflag or ()),
                 link_args=tuple(args.link or ()),
+                source_files=tuple(getattr(args, "source_file", None) or ()),
                 watch_lines=tuple(args.watch_line or ()),
                 sanitizer=args.sanitizer,
                 oom_inject=use_oom,
@@ -784,19 +787,6 @@ def _cmd_model(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_schedule(args: argparse.Namespace) -> int:
-    source = Path(args.source).expanduser().resolve() if args.source else None
-    with CampaignStore(_campaign_dir(args)) as store:
-        if args.fold_tier_c:
-            if source is None:
-                raise ValueError("--fold-tier-c requires --source")
-            result: dict[str, Any] = fold_tier_c_surfaces(store, source, actor=args.actor)
-        else:
-            result = schedule_risk_queue(store, source, limit=int(args.limit))
-    _emit(result, compact=args.compact)
-    return 0
-
-
 def _cmd_spec(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     source = Path(args.source).expanduser().resolve() if args.source else None
@@ -839,37 +829,6 @@ def _cmd_spec(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_calibrate_slice(args: argparse.Namespace) -> int:
-    source = Path(args.source).expanduser().resolve() if args.source else None
-    with CampaignStore(_campaign_dir(args)) as store:
-        if args.scorecard:
-            result: dict[str, Any] = {"stage": "calibrate-slice", **calibration_scorecard(store)}
-        elif args.grade:
-            if not args.verdict:
-                raise ValueError("--grade requires --verdict clean|bug-found")
-            result = grade_calibration(
-                store,
-                args.grade,
-                verdict=args.verdict,
-                cited_line=int(args.cited_line or 0),
-                actor=args.actor,
-                notes=args.notes or "",
-            )
-        else:
-            if source is None:
-                raise ValueError("calibrate-slice requires --source (or --grade / --scorecard)")
-            force_mut = False if args.control else (True if args.mutant else None)
-            result = create_calibration_trap(
-                store,
-                source,
-                file_path=args.file_path or "",
-                force_mutant=force_mut,
-                actor=args.actor,
-            )
-    _emit(result, compact=args.compact)
-    return 0
-
-
 def _cmd_prune(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     result = prune_campaign(
@@ -879,21 +838,6 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     )
     _emit(result, compact=args.compact)
     return 0 if not result.get("failed") else 1
-
-
-def _cmd_prepass(args: argparse.Namespace) -> int:
-    campaign = _campaign_dir(args)
-    source_root = Path(args.source).expanduser().resolve()
-    with CampaignStore(campaign) as store:
-        summary = run_prepass(
-            store,
-            source_root,
-            enable_external_scanners=not bool(args.offline_only),
-            joern_endpoint=args.joern_endpoint,
-            external_cpg_timeout=args.external_cpg_timeout,
-        )
-    _emit(summary, compact=args.compact)
-    return 0
 
 
 def _specs_for_source(store: CampaignStore, kernel: ProofKernel, source_root: Path) -> list[str]:
@@ -911,31 +855,7 @@ def _specs_for_source(store: CampaignStore, kernel: ProofKernel, source_root: Pa
     ]
 
 
-_TOOL_DIR = Path(__file__).resolve().parents[1] / "scripts"
-
-
-def _tools() -> dict[str, str]:
-    """Standalone programs in ``scripts/`` and the first line of their documentation."""
-    found: dict[str, str] = {}
-    for path in sorted(_TOOL_DIR.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        runs = any(isinstance(n, ast.If) and "__main__" in ast.unparse(n.test) for n in tree.body)
-        if runs and path.stem != "antigravity_hook":  # a hook that its client calls, not a tool
-            found[path.stem] = (ast.get_docstring(tree) or "").split("\n", 1)[0]
-    return found
-
-
-def _cmd_tool(args: argparse.Namespace) -> int:
-    tools = _tools()
-    if args.name in (None, "list"):
-        _emit({"tools": tools, "usage": "krineon tool NAME --help"}, compact=args.compact)
-        return 0
-    name = args.name.removesuffix(".py").replace("-", "_")
-    if name not in tools:
-        raise ValueError(f"unknown tool {args.name!r}: choose from {', '.join(tools)}")
-    sys.stdout.flush()
-    # The tool replaces this process, so it keeps the terminal, the signals and its own exit code.
-    os.execv(sys.executable, (sys.executable, str(_TOOL_DIR / f"{name}.py"), *args.arguments))
+MAX_HUNT_BURST_MINUTES = 5.0
 
 
 def _cmd_hunt(args: argparse.Namespace) -> int:
@@ -943,11 +863,32 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
     state_dir = _kernel_state_dir(args, campaign)
     kernel = ProofKernel(state_dir)
 
+    budget_min = float(args.budget_minutes)
+    if budget_min <= 0 or budget_min > MAX_HUNT_BURST_MINUTES:
+        raise ValueError(
+            f"hunt --budget-minutes must be in (0, {MAX_HUNT_BURST_MINUTES}] per burst; "
+            "inspect requiredFollowUps (coverage frontier & mutation-rejection odometer) between short bursts"
+        )
+    ten_id = str(getattr(args, "tension", "") or "").strip()
+    hyp_id = str(getattr(args, "hypothesis", "") or "").strip()
+    if not ten_id and not hyp_id:
+        raise ValueError(
+            "hunt must be tied to an active AI research thesis: pass --tension TENSION-... or --hypothesis HYP-..."
+        )
+
     spec_ids = list(args.spec_id or [])
     if not spec_ids and not args.source:
         raise ValueError("hunt requires --spec-id (strictly AI-authored targets) and/or --source")
 
     with CampaignStore(campaign) as store:
+        if ten_id:
+            tnode = get_node(store.conn, ten_id)
+            if tnode is None or tnode.get("kind") != "tension":
+                raise ValueError(f"unknown tension for hunt: {ten_id!r}")
+        if hyp_id:
+            hnode = get_node(store.conn, hyp_id)
+            if hnode is None or hnode.get("kind") != "hypothesis":
+                raise ValueError(f"unknown hypothesis for hunt: {hyp_id!r}")
         if args.source and not spec_ids:
             source_root = Path(args.source).expanduser().resolve()
             spec_ids = _specs_for_source(store, kernel, source_root)
@@ -961,187 +902,17 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
             kernel,
             spec_ids,
             oracle_id=OracleId(args.oracle),
-            budget_minutes=float(args.budget_minutes),
+            budget_minutes=budget_min,
             max_rounds=int(args.max_rounds),
             require_sandbox=None,
             max_len=args.max_len,
             workers=int(args.workers),
             engine=args.engine,
+            auto_solve=False,
+            allow_native_auto_targets=False,
+            tension_id=ten_id,
+            hypothesis_id=hyp_id,
         )
-    _emit(result, compact=args.compact)
-    return 0
-
-
-def _cmd_harness(args: argparse.Namespace) -> int:
-    campaign = _campaign_dir(args)
-    kernel = ProofKernel(_kernel_state_dir(args, campaign))
-    result = generate_library_targets(
-        kernel,
-        args.source,
-        revision=args.revision,
-        header=args.header,
-        functions=args.function,
-        prepare=args.prepare,
-        link_args=args.link_arg,
-        cflags=args.cflag,
-        sanitizer=args.sanitizer,
-        fault_inject=bool(args.fault_inject),
-        io_fault=bool(getattr(args, "io_fault", False)),
-        soak_ops=int(getattr(args, "soak_ops", 0)),
-        fast_forward=bool(getattr(args, "fast_forward", False)),
-        arch_32=bool(getattr(args, "arch_32", False)),
-        threaded=bool(getattr(args, "threaded", False)),
-        sched_fuzz=bool(getattr(args, "sched_fuzz", False)),
-    )
-    with CampaignStore(campaign) as store:
-        for item in result["registered"]:
-            spec = item.pop("spec")
-            _record_spec(store, spec, spec.canonical_sha256())
-    _emit(result, compact=args.compact)
-    return 0 if result["registered"] else 1
-
-
-def _cmd_mine_invariants(args: argparse.Namespace) -> int:
-    with CampaignStore(_campaign_dir(args)) as store:
-        result = mine_invariants(
-            store, args.source, min_support=args.min_support, min_confidence=args.min_confidence, max_leads=args.max_leads
-        )
-    _emit(result, compact=args.compact)
-    return 0
-
-
-def _cmd_variants(args: argparse.Namespace) -> int:
-    with CampaignStore(_campaign_dir(args)) as store:
-        result = run_variants(
-            store,
-            args.source,
-            patterns=args.pattern,
-            sink=args.sink,
-            like=args.like,
-            max_per_pattern=args.max_per_pattern,
-            max_leads=args.max_leads,
-        )
-    _emit(result, compact=args.compact)
-    return 0
-
-
-def _cmd_differential(args: argparse.Namespace) -> int:
-    campaign = _campaign_dir(args)
-    kernel = ProofKernel(_kernel_state_dir(args, campaign))
-    seeds = [path.read_bytes() for path in args.seed_file]
-    with CampaignStore(campaign) as store:
-        if getattr(args, "pipeline", False):
-            if len(args.spec_id) != 2:
-                raise ValueError("--pipeline takes exactly two --spec-id values (proxy then upstream)")
-            result = run_pipeline_differential(
-                store,
-                kernel,
-                args.spec_id[0],
-                args.spec_id[1],
-                seconds=args.seconds,
-                seeds=seeds,
-            )
-        elif getattr(args, "protocol", ""):
-            result = probe_protocol_differentials(
-                store,
-                kernel,
-                args.spec_id,
-                protocol=args.protocol,
-                evolve_seconds=float(getattr(args, "evolve_seconds", 1.5)),
-            )
-        elif getattr(args, "opt_diff", False):
-            if len(args.spec_id) != 1:
-                raise ValueError("--opt-diff takes exactly one --spec-id")
-            result = run_opt_differential(
-                store,
-                kernel,
-                args.spec_id[0],
-                seconds=args.seconds,
-                compare=args.compare,
-                seeds=seeds,
-            )
-        else:
-            result = run_differential(
-                store,
-                kernel,
-                args.spec_id,
-                seconds=args.seconds,
-                compare=args.compare,
-                seeds=seeds,
-            )
-    _emit(result, compact=args.compact)
-    return 0
-
-
-def _cmd_explore_flow(args: argparse.Namespace) -> int:
-    campaign = _campaign_dir(args)
-    kernel = ProofKernel(_kernel_state_dir(args, campaign))
-    with CampaignStore(campaign) as store:
-        if getattr(args, "auto", False) or getattr(args, "harvest_tests", False):
-            if not args.source:
-                raise ValueError("explore-flow --auto/--harvest-tests requires --source")
-            harvested_flows: list[dict[str, Any]] = []
-            harvest_info: dict[str, Any] | None = None
-            if getattr(args, "harvest_tests", False):
-                spec = kernel.registry.get(args.spec_id)
-                if spec.test_command:
-                    harvest_info = harvest_flows_from_tests(
-                        args.source, spec.test_command, server_spec=spec, kernel=kernel
-                    )
-                    harvested_flows = list(harvest_info.get("flows") or [])
-            candidates = synthesize_flows(
-                args.source,
-                max_flows=int(args.max_flows),
-                harvested_flows=harvested_flows or None,
-            )
-            runs: list[dict[str, Any]] = []
-            findings: list[dict[str, Any]] = []
-            for flow_doc in candidates:
-                try:
-                    res = explore_flow(store, kernel, args.spec_id, flow_doc, max_variants=args.max_variants)
-                    runs.append({"flow": flow_doc.get("name"), "ok": True, "findings": len(res.get("findings", []))})
-                    findings.extend(res.get("findings", []))
-                except KernelError as exc:
-                    runs.append({"flow": flow_doc.get("name"), "ok": False, "error": str(exc)})
-            result: dict[str, Any] = {
-                "stage": "explore-flow",
-                "specId": args.spec_id,
-                "autoSynthesized": len(candidates),
-                **({"harvest": harvest_info} if harvest_info is not None else {}),
-                "runs": runs,
-                "findings": findings,
-            }
-        else:
-            if not args.flow:
-                raise ValueError("explore-flow requires --flow (or --auto --source)")
-            flow = json.loads(args.flow.read_text(encoding="utf-8"))
-            result = explore_flow(store, kernel, args.spec_id, flow, max_variants=args.max_variants)
-    _emit(result, compact=args.compact)
-    return 0
-
-
-def _cmd_solve(args: argparse.Namespace) -> int:
-    campaign = _campaign_dir(args)
-    kernel = ProofKernel(_kernel_state_dir(args, campaign))
-    with CampaignStore(campaign) as store:
-        result = solve_and_promote_dag(
-            store,
-            kernel,
-            source_root=Path(args.source).expanduser().resolve() if args.source else None,
-            max_promotions=int(args.max_promotions),
-            max_chains=int(args.max_chains),
-            repetitions=int(args.repetitions),
-        )
-    _emit(result, compact=args.compact)
-    return 0
-
-
-def _cmd_topology(args: argparse.Namespace) -> int:
-    campaign = _campaign_dir(args)
-    kernel = ProofKernel(_kernel_state_dir(args, campaign))
-    topo_doc = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    with CampaignStore(campaign) as store:
-        result = probe_topology_consistency(store, kernel, topo_doc)
     _emit(result, compact=args.compact)
     return 0
 
@@ -1744,23 +1515,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--include-markdown", action="store_true")
     p_srch.set_defaults(func=_cmd_search)
 
-    p_hunt = sub.add_parser("hunt", help="fuzz AI-authored targets only (rejects auto-generated targets)")
+    p_hunt = sub.add_parser("hunt", help="short bounded fuzzing burst (<=5m) on AI-authored targets tied to a TENSION-* or HYP-*")
     p_hunt.add_argument("--spec-id", action="append", default=[])
+    p_hunt.add_argument("--tension", default="", help="TENSION-* ID driving this fuzzing burst")
+    p_hunt.add_argument("--hypothesis", default="", help="HYP-* ID driving this fuzzing burst")
     p_hunt.add_argument("--oracle", default="asan-fault", choices=[o.value for o in OracleId])
-    p_hunt.add_argument("--budget-minutes", type=float, default=0.25)
+    p_hunt.add_argument("--budget-minutes", type=float, default=1.0, help="burst budget in minutes (max 5.0)")
     p_hunt.add_argument("--max-rounds", type=int, default=3)
     p_hunt.add_argument("--max-len", type=int, help="largest generated input in bytes (default: 4096 or the largest seed)")
-    p_hunt.add_argument("--workers", type=int, default=1, help="parallel libFuzzer or Go processes (AFL++ adds one)")
+    p_hunt.add_argument("--workers", type=int, default=1, help="parallel libFuzzer workers (AFL++ adds one)")
     p_hunt.add_argument("--engine", default="auto", choices=["auto", "libfuzzer", "afl"], help="auto: every engine that builds")
     p_hunt.add_argument("--state-dir", type=Path)
     p_hunt.add_argument("--source", type=Path)
     p_hunt.add_argument("--timeout", type=int, default=60)
     p_hunt.set_defaults(func=_cmd_hunt)
-
-    p_tool = sub.add_parser("tool", help="run a standalone helper from scripts/ (no name: list them)")
-    p_tool.add_argument("name", nargs="?")
-    p_tool.add_argument("arguments", nargs=argparse.REMAINDER)
-    p_tool.set_defaults(func=_cmd_tool)
 
     p_rep = sub.add_parser("repair", help="verify patch via ProofKernel, sweep sibling sites, and export SARIF/Markdown")
     p_rep.add_argument("--spec-id", required=True)
@@ -1930,6 +1698,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--flow", type=Path)
     p_exp.add_argument("--cflag", action="append", default=[])
     p_exp.add_argument("--link", action="append", default=[])
+    p_exp.add_argument("--source-file", action="append", default=[], help="explicit C/C++ translation unit(s) to compile instead of repo-wide glob")
     p_exp.add_argument("--sanitizer", default="address", choices=("address", "undefined", "thread", "none"))
     p_exp.add_argument("--question", default="", help="optional linked node ID")
     p_exp.add_argument("--actor", default="ai")
@@ -1946,6 +1715,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb.add_argument("--watch-line", action="append", default=[], help="FILE:LINE to report exact hit counts for")
     p_prb.add_argument("--cflag", action="append", default=[])
     p_prb.add_argument("--link", action="append", default=[])
+    p_prb.add_argument("--source-file", action="append", default=[], help="explicit C/C++ translation unit(s) to compile instead of repo-wide glob")
     p_prb.add_argument("--sanitizer", default="none", choices=("address", "undefined", "thread", "none"))
     p_prb.add_argument("--with-oom-inject", action="store_true", help="link krineon_fuzz.h 16-bit OOM fault wrappers (kr_oom_arm/disarm)")
     p_prb.add_argument("--with-sched-fuzz", action="store_true", help="link krineon_fuzz.h KRINEON_SCHED_FUZZ pthread preemption wrappers")

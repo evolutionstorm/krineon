@@ -331,6 +331,50 @@ def _parse_llvm_cov_export(
     }
 
 
+def _has_binary_link_artifact(link_args: tuple[str, ...]) -> bool:
+    """Return True when ``link_args`` already supplies prebuilt .a/.o/.so/.dylib archives or objects."""
+    for arg in link_args:
+        tok = arg.strip()
+        if not tok or tok.startswith("-"):
+            continue
+        low = tok.lower()
+        if low.endswith((".a", ".o", ".so", ".dylib")) or ".so." in low:
+            return True
+    return False
+
+
+def _resolve_link_args(link_args: tuple[str, ...], source_root: Path | None) -> list[str]:
+    """Resolve relative .a/.o/.so paths against ``source_root`` so cached builds link cleanly."""
+    out: list[str] = []
+    for arg in link_args:
+        tok = arg.strip()
+        if not tok:
+            continue
+        if not tok.startswith("-") and source_root is not None:
+            p = Path(tok)
+            if not p.is_absolute():
+                cand = (source_root / p).resolve()
+                if cand.exists():
+                    out.append(str(cand))
+                    continue
+        out.append(tok)
+    return out
+
+
+def _resolve_explicit_sources(source_files: tuple[str, ...], base_dir: Path) -> list[Path]:
+    out: list[Path] = []
+    for raw in source_files:
+        tok = raw.strip()
+        if not tok:
+            continue
+        p = Path(tok)
+        cand = p.expanduser().resolve() if p.is_absolute() else (base_dir / p).resolve()
+        if not cand.is_file():
+            raise ValueError(f"--source-file not found: {raw!r} (looked at {cand})")
+        out.append(cand)
+    return out
+
+
 def _build_cached_probe_binary(
     cache_root: Path,
     *,
@@ -340,6 +384,7 @@ def _build_cached_probe_binary(
     kernel: ProofKernel | None,
     cflags: tuple[str, ...],
     link_args: tuple[str, ...],
+    source_files: tuple[str, ...] = (),
     sanitizer: str,
     oom_inject: bool = False,
     io_fault: bool = False,
@@ -359,9 +404,10 @@ def _build_cached_probe_binary(
         use_m32 = _host_supports_m32(clang)
         meta["arch32Mode"] = "native-m32" if use_m32 else "simulated-cap"
 
+    resolved_links = _resolve_link_args(link_args, source_root)
     hasher = hashlib.sha256()
     hasher.update(
-        f"san={sanitizer}|cflags={cflags}|link={link_args}|oom={oom_inject}|io={io_fault}|sched={sched_fuzz}|m32={use_m32}|a32={arch_32}|ff={fast_forward}".encode("utf-8")
+        f"san={sanitizer}|cflags={cflags}|link={resolved_links}|srcs={source_files}|oom={oom_inject}|io={io_fault}|sched={sched_fuzz}|m32={use_m32}|a32={arch_32}|ff={fast_forward}".encode("utf-8")
     )
     if spec is not None:
         hasher.update(spec.canonical_sha256().encode("utf-8"))
@@ -414,7 +460,14 @@ def _build_cached_probe_binary(
         meta["nativeFuzzerEntry"] = has_fuzz_entry
         meta["hasCustomMutator"] = bool(_CUSTOM_MUTATOR_RE.search(drv_text))
         drv_dst.write_text(drv_text + (_STANDALONE_FUZZ_MAIN if has_fuzz_entry else ""), encoding="utf-8")
-        lib_srcs = _library_c_sources(cov_src, exclude=drv_dst)
+        # P0-B: When --link provides prebuilt .a/.o/.so archives or explicit --source-file units are given,
+        # NEVER dump every unrelated translation unit from the repo onto clang's command line!
+        if source_files:
+            lib_srcs = _resolve_explicit_sources(source_files, cov_src)
+        elif _has_binary_link_artifact(link_args):
+            lib_srcs = []
+        else:
+            lib_srcs = _library_c_sources(cov_src, exclude=drv_dst)
         all_srcs = [drv_dst, *lib_srcs]
         sdk_flags, needs_rt = sdk_compile_flags(oom_inject=oom_inject, io_faults=io_fault, sched_fuzz=sched_fuzz)
         if needs_rt:
@@ -424,7 +477,7 @@ def _build_cached_probe_binary(
         has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in all_srcs)
         cc = (clangxx or clang) if has_cpp else clang
         includes = [f"-I{cov_src / d}" for d in (".", "include", "src") if (cov_src / d).is_dir()]
-        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + arch_flags + ff_flags + sdk_flags + list(cflags) + list(link_args)
+        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + arch_flags + ff_flags + sdk_flags + list(cflags) + resolved_links
         cmd = [
             cc,
             "-O0",
@@ -575,6 +628,7 @@ def run_probe(
     input_file: Path | None = None,
     cflags: tuple[str, ...] = (),
     link_args: tuple[str, ...] = (),
+    source_files: tuple[str, ...] = (),
     watch_lines: tuple[str, ...] = (),
     sanitizer: str = "none",
     oom_inject: bool = False,
@@ -695,6 +749,7 @@ def run_probe(
             kernel=kernel,
             cflags=cflags,
             link_args=link_args,
+            source_files=source_files,
             sanitizer=sanitizer,
             oom_inject=oom_inject,
             io_fault=io_fault,
@@ -857,6 +912,7 @@ def promote_probe_to_target(
     sched_fuzz: bool = False,
     cflags: tuple[str, ...] = (),
     link_args: tuple[str, ...] = (),
+    source_files: tuple[str, ...] = (),
     baseline_bytes: bytes = b"",
     actor: str = "ai",
 ) -> dict[str, Any]:
@@ -873,7 +929,13 @@ def promote_probe_to_target(
     full_drv = drv_text + (_STANDALONE_FUZZ_MAIN if has_fuzz_entry else "")
 
     is_cpp = drv.suffix.lower() in {".cc", ".cpp", ".cxx"}
-    lib_srcs = [p.relative_to(root).as_posix() for p in _library_c_sources(root, exclude=drv)]
+    # P0-B: Honor prebuilt .a/.o/.so --link artifacts or explicit --source-file units instead of globbing the whole repo
+    if source_files:
+        lib_srcs = [Path(s).as_posix() for s in source_files if s.strip()]
+    elif _has_binary_link_artifact(link_args):
+        lib_srcs = []
+    else:
+        lib_srcs = [p.relative_to(root).as_posix() for p in _library_c_sources(root, exclude=drv)]
     if any(Path(s).suffix.lower() in {".cc", ".cpp", ".cxx"} for s in lib_srcs):
         is_cpp = True
     includes = [f"-I{d}" for d in (".", "include", "src") if (root / d).is_dir()]
@@ -894,7 +956,7 @@ def promote_probe_to_target(
         f'rt_src=""; if [ -n "$rt" ]; then printf %s "$rt" | base64 -d > "$out/krineon_fuzz_runtime.c"; rt_src="$out/krineon_fuzz_runtime.c"; fi; '
         f'{compiler} -g -O1 "$out/ai_probe_driver{ext}" $rt_src "$@" -o "$out/target"'
     )
-    extra_link = list(link_args)
+    extra_link = _resolve_link_args(link_args, root)
     if is_cpp and "-lstdc++" not in extra_link:
         extra_link.append("-lstdc++")
     spec = TargetSpec(

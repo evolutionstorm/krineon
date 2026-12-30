@@ -26,9 +26,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
-#ifdef KRINEON_SCHED_FUZZ
 #include <pthread.h>
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -141,6 +139,28 @@ static inline char *kr_str(kr_cursor_t *c) {
 void kr_oom_set(int fail_at, unsigned char mask) __attribute__((weak));
 void kr_oom_arm(void) __attribute__((weak));
 void kr_oom_disarm(void) __attribute__((weak));
+void krineon_disarm_faults(void) __attribute__((weak));
+
+static inline void kr_disarm_all_faults(void) {
+    if (krineon_disarm_faults) krineon_disarm_faults();
+    else {
+        if (kr_oom_disarm) kr_oom_disarm();
+    }
+}
+
+#ifdef __cplusplus
+struct kr_scoped_faults_guard {
+    ~kr_scoped_faults_guard() { kr_disarm_all_faults(); }
+};
+#define KR_SCOPED_FAULTS() kr_scoped_faults_guard _kr_scoped_guard_inst
+#else
+static inline void kr_scoped_faults_cleanup(int *unused) {
+    (void)unused;
+    kr_disarm_all_faults();
+}
+#define KR_SCOPED_FAULTS() int _kr_scoped_guard_inst __attribute__((cleanup(kr_scoped_faults_cleanup))) = 0; (void)_kr_scoped_guard_inst
+#endif
+
 static inline void kr_oom_plan_from_cursor(kr_cursor_t *c) {
     if (!kr_oom_set) return;
     int seq = (int)kr_u16(c);
@@ -220,27 +240,84 @@ static inline int kr_memfd_from_bytes(const uint8_t *data, size_t len) {
 #endif
 }
 
-static inline int kr_socketpair_feed(const uint8_t *data, size_t len, int *read_fd, int *write_fd) {
+struct kr_sp_feeder_arg {
+    int fd;
+    uint8_t *buf;
+    size_t len;
+};
+
+static void *kr_sp_feeder_thread(void *arg) {
+    struct kr_sp_feeder_arg *a = (struct kr_sp_feeder_arg *)arg;
+    int fl = fcntl(a->fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(a->fd, F_SETFL, fl & ~O_NONBLOCK);
+    size_t off = 0;
+    while (off < a->len) {
+        ssize_t w = send(a->fd, a->buf + off, a->len - off, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        off += (size_t)w;
+    }
+    shutdown(a->fd, SHUT_WR);
+    close(a->fd);
+    free(a->buf);
+    free(a);
+    return NULL;
+}
+
+/* Feed `data[0..len)` into an in-process UNIX socketpair without silent SO_SNDBUF truncation.
+ * Returns exact bytes queued/scheduled (`(ssize_t)len` on full delivery, or `< 0` on error).
+ * When `len` exceeds the immediate non-blocking socket buffer and `write_fd == NULL`, spawns a
+ * detached feeder thread so multi-megabyte streams deliver completely while `read_fd` is drained. */
+static inline ssize_t kr_socketpair_feed(const uint8_t *data, size_t len, int *read_fd, int *write_fd) {
     int sv[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
     int fl0 = fcntl(sv[0], F_GETFL, 0);
     int fl1 = fcntl(sv[1], F_GETFL, 0);
-    if (fl0 >= 0) fcntl(sv[0], F_SETFL, fl0 | O_NONBLOCK);
+    if (write_fd && fl0 >= 0) fcntl(sv[0], F_SETFL, fl0 | O_NONBLOCK);
     if (fl1 >= 0) fcntl(sv[1], F_SETFL, fl1 | O_NONBLOCK);
     size_t off = 0;
     while (off < len) {
-        ssize_t w = send(sv[1], data + off, len - off, MSG_DONTWAIT);
+        ssize_t w = send(sv[1], data + off, len - off, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (w <= 0) break;
         off += (size_t)w;
     }
     *read_fd = sv[0];
     if (write_fd) {
         *write_fd = sv[1];
-    } else {
-        shutdown(sv[1], SHUT_WR);
-        close(sv[1]);
+        return (ssize_t)off;
     }
-    return 0;
+    if (off < len) {
+        /* Remaining payload exceeds SO_SNDBUF: hand off to a detached feeder thread so 0 bytes are dropped. */
+        size_t rem = len - off;
+        struct kr_sp_feeder_arg *a = (struct kr_sp_feeder_arg *)malloc(sizeof(*a));
+        uint8_t *copy = a ? (uint8_t *)malloc(rem) : NULL;
+        if (a && copy) {
+            memcpy(copy, data + off, rem);
+            a->fd = sv[1];
+            a->buf = copy;
+            a->len = rem;
+            pthread_t tid;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&tid, &attr, kr_sp_feeder_thread, a) == 0) {
+                pthread_attr_destroy(&attr);
+                return (ssize_t)len;
+            }
+            pthread_attr_destroy(&attr);
+            free(copy);
+            free(a);
+        } else {
+            free(copy);
+            free(a);
+        }
+    }
+    shutdown(sv[1], SHUT_WR);
+    close(sv[1]);
+    return (ssize_t)off;
 }
 
 static inline ssize_t kr_chunked_feed(int fd, const uint8_t *data, size_t len, size_t chunk_size) {

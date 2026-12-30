@@ -129,8 +129,8 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
                 start_line=1,
                 end_line=350,
                 actor="worker-a",
-                invariants="none",
-                state_flow="none",
+                invariants="pure arithmetic functions without global state",
+                state_flow="caller integer input -> pure arithmetic return",
             )
 
         # Two bounded <=300-line chunks cover core/big.c completely
@@ -141,8 +141,8 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
             start_line=1,
             end_line=200,
             actor="worker-a",
-            invariants="pure arithmetic fn_1..fn_200",
-            state_flow="int -> int",
+            invariants="pure arithmetic fn_1..fn_200 without globals",
+            state_flow="caller integer input -> pure arithmetic return",
         )
         record_territory_map(
             self.store,
@@ -151,8 +151,8 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
             start_line=201,
             end_line=350,
             actor="worker-a",
-            invariants="pure arithmetic fn_201..fn_350",
-            state_flow="int -> int",
+            invariants="pure arithmetic fn_201..fn_350 without globals",
+            state_flow="caller integer input -> pure arithmetic return",
         )
         justify_skip_file(
             self.store,
@@ -367,8 +367,8 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
             start_line=1,
             end_line=4,
             actor="worker-a",
-            invariants="rejects negative role",
-            state_flow="int -> int",
+            invariants="rejects negative role before dispatch",
+            state_flow="caller integer role -> validated role return",
         )
         add_notebook_entry(self.store, module="core", category="invariant", subject="role", note="must be >= 0", site="core/auth.c:2", source_root=src, actor="worker-a")
         t1 = push_tension(self.store, title="Negative role check", site="core/auth.c:2", question="Can r wrap?", source_root=src, actor="worker-a")
@@ -433,7 +433,7 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
         # Resolve the challenger's new tension, re-advance to Epoch 3, and pass ATTEST_DEEP with counter-experiment
         submit_tension(self.store, tension_id=rej["pushedTensions"][0], worker="worker-b", resolution="falsified-safe", evidence="EXP-e2-001", guards=("core/auth.c:2-3",), notes="verified upper bound", source_root=src)
         self.assertTrue(advance_epoch(self.store, src)["advanced"])
-        self.store.upsert_node("PRB-chal-1", "probe", fingerprint="chal-1", payload={"origin": "ai-bespoke", "executedLines": {"core/auth.c": [1, 2, 3]}})
+        self.store.upsert_node("PRB-chal-1", "probe", fingerprint="chal-1", payload={"origin": "ai-bespoke", "actor": "challenger-1", "executedLines": {"core/auth.c": [1, 2, 3]}})
         att = submit_subsystem_challenge(
             self.store,
             subsystem="core",
@@ -503,7 +503,7 @@ class ResearcherRefereeV24Tests(unittest.TestCase):
                     kr_cursor_init(&c, raw, n);
                     kr_oom_set(1, 1);
                     int rfd = -1;
-                    if (kr_socketpair_feed((const uint8_t *)"HELLO", 5, &rfd, NULL) != 0) return 1;
+                    if (kr_socketpair_feed((const uint8_t *)"HELLO", 5, &rfd, NULL) < 0) return 1;
                     kr_export_wire_replay((const uint8_t *)"HELLO", 5);
                     kr_oom_arm();
                     int rc = parse_from_fd(rfd);

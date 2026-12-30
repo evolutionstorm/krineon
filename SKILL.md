@@ -9,8 +9,8 @@ Use Krineon only on a pinned checkout, an owned lab or an authorized environment
 
 ## Researcher-Referee Contract
 
-- **You (the AI) are 100% of the researcher:** Zero scanners or auto-harnesses exist in the CLI. Read every production file in `<= 300`-line chunks, build the mental model, spot creepy seams, and write every micro-driver, harness, and chain.
-- **Krineon is your notebook, odometer, peer-review harness & Proof Kernel (`krineon/kernel/`):** Tracks unread LoC (`map`), compounds invariants across `fork_turns="none"` workers (`notebook`/`queue`), verifies execution reach (`run-experiment`), enforces disjoint critique (`challenge`), fuzzes ONLY AI-authored targets (`hunt`), and proves bugs & patches:
+- **You (the AI) are 100% of the researcher:** Zero scanners or auto-harnesses in the CLI. Read every production file in `<= 300`-line chunks, build the mental model, spot creepy seams, and write every micro-driver, harness, and chain.
+- **Krineon is your notebook, odometer, peer-review & Proof Kernel (`krineon/kernel/`):** Tracks unread LoC (`map`), compounds invariants across `fork_turns="none"` workers (`notebook`/`queue`), verifies execution reach (`run-experiment`), enforces disjoint critique (`challenge`), fuzzes ONLY AI-authored targets (`hunt`), and proves bugs & patches:
 
 ```text
 Derivation = (TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)
@@ -28,7 +28,7 @@ Chain = ordered links + one terminal OracleId (references/chains.md)
 2. **Epoch 2 — Cross-Layer Synthesis & Experimentation:** Claim tensions in fresh `fork_turns="none"` workers (`queue claim`), run <2s micro-experiments (`probe`), iterate until `reached: true` (`run-experiment`), promote bespoke drivers to `hunt`, and close tensions (`queue submit`):
    `scripts/krineon --compact --campaign "$C" probe --driver drv.c --source "$SRC" --input in.bin --promote "$SPEC"`
    `scripts/krineon --compact --campaign "$C" run-experiment --tension TENSION-X --harness drv.c --source "$SRC" --input in.bin`
-   `scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC" --oracle asan-fault --budget-minutes 10`
+   `scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC" --tension "$T" --oracle asan-fault --budget-minutes 5`
 3. **Epoch 3 — Adversarial Challenge & Proof/Repair:** Disjoint Challengers blind-read raw source first, then issue `REJECT_SHALLOW` or `ATTEST_DEEP` (`challenge packet`/`submit`); confirm bugs via `verify`/`chain verify`/`repair`; close only when `finish` exits 0 ([guides](references/bug-classes.md)):
    `scripts/krineon --compact --campaign "$C" challenge packet --subsystem core --source "$SRC"`
    `scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS"`

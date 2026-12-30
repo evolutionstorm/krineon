@@ -143,7 +143,7 @@ scripts/krineon --compact --campaign "$CAMPAIGN" notebook add --module core --ca
 scripts/krineon --compact --campaign "$CAMPAIGN" queue push --title "..." --site "a.c:42" --second-site "b.c:88" --question "..." --source "$RO_SRC"
 scripts/krineon --compact --campaign "$CAMPAIGN" probe --driver micro.c --source "$RO_SRC" --input seed.bin
 scripts/krineon --compact --campaign "$CAMPAIGN" run-experiment --tension "$TENSION_ID" --harness micro.c --source "$RO_SRC" --input seed.bin
-scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10
+scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5
 scripts/krineon --compact --campaign "$CAMPAIGN" challenge packet --subsystem core --source "$RO_SRC"
 scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID" --oracle asan-fault --witness "$WITNESS"
 scripts/krineon --compact --campaign "$CAMPAIGN" finish --source "$RO_SRC" --depth deep

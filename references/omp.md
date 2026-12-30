@@ -89,7 +89,7 @@ scripts/krineon --compact --campaign "$CAMPAIGN" register-target --spec-json tar
 
 # Clean-room discovery, budgeted hunt, and ProofKernel verification
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
-scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10
+scripts/krineon --compact --campaign "$CAMPAIGN" hunt --spec-id "$SPEC_ID" --tension "$TENSION_ID" --oracle asan-fault --budget-minutes 5
 scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID" --oracle asan-fault --witness "$WITNESS"
 ```
 
