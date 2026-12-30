@@ -151,8 +151,8 @@ Record what you read in the source as facts, and what you did not check as assum
 scripts/krineon --campaign "$C" record-lead --title 'length is narrowed before allocation' \
   --summary 'decode_frame casts a 64-bit length to int' --file-path src/parser.cc --start-line 40 \
   --fact 'cast at line 41' --assumption 'the caller does not limit the length'
-scripts/krineon --campaign "$C" variants --source "$SRC" --sink decode_frame   # callers and their checks
-scripts/krineon --campaign "$C" compose --source "$SRC"                        # routes, sinks and links between them
+scripts/krineon --campaign "$C" map status --source "$SRC"                     # unmapped files & line ranges
+scripts/krineon --campaign "$C" notebook show                                  # compounded AI invariants & ownership
 scripts/krineon tool                                                           # list the helper scripts
 scripts/krineon tool cpg_query_service --help                                  # run one of them
 ```
@@ -319,8 +319,8 @@ Execute the complete Krineon lifecycle inside Standard Sandbox Mode
    `scripts/krineon --compact search --source "$RO_SRC"` for all code searches
    (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`,
    `deny.toml`), and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
    to index manifests/lockfiles, structural leads, and compositional control-plane
    chains (routes, systemd/proxy authority, list-based subprocess option injection,
    IPC authority switches, persistent writes, and lifecycle reload triggers) into
@@ -382,8 +382,8 @@ Execute the complete Krineon lifecycle:
    use `scripts/krineon --compact search --source "$RO_SRC"` for all repo
    searches (auto-excludes `.git/`, `docs/`, `CHANGELOG*`, `RELEASES*`,
    `README*`, `deny.toml`), and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
    to write prioritized `lead` nodes and compositional attack-graph chains
    (ingress, service/systemd authority, argv option injection, IPC switches,
    writers/consumers, and reload triggers) into `store/krineon.db` while
@@ -438,8 +438,8 @@ Execute the complete Krineon lifecycle:
 3. Clean-room search & Stage-0 Pre-Pass (<5s): search strictly via
    `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
    `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
    into `store/krineon.db` (manifests, structural leads, and compositional
    control-plane attack chains).
 4. Stateless compiler-native discovery: run
@@ -491,8 +491,8 @@ Execute the complete Krineon lifecycle:
 3. Clean-room search & Stage-0 Pre-Pass (<5s): search strictly via
    `scripts/krineon --compact search --source "$RO_SRC"` (auto-excludes `.git/`,
    `docs/`, `CHANGELOG*`, `RELEASES*`, `README*`, `deny.toml`) and run
-   `scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"`
-   and `scripts/krineon --compact --campaign "$CAMPAIGN" compose --source "$RO_SRC"`
+   `scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"`
+   and `scripts/krineon --compact --campaign "$CAMPAIGN" queue list`
    into `store/krineon.db` (manifests, structural leads, and compositional
    control-plane attack chains).
 4. Stateless compiler-native discovery: run

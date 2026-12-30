@@ -409,9 +409,7 @@ def _validate_executable_clean_evidence(
     surface_kind: str,
     surface_file: str,
 ) -> None:
-    """Enforce P0-1 & P0-3: stateful surfaces require non-auto-smoke executable dynamic evidence for ``clean``."""
-    if surface_kind not in _STATEFUL_SURFACE_KINDS:
-        return
+    """Enforce P0-5: ban prose-only blobs & auto-smoke runs for ``clean`` across all surfaces."""
     verdict_ids = {str(v["id"]) for v in list_verdicts(store.conn)}
     rejection_reasons: list[str] = []
     for ref in proof:
@@ -425,13 +423,13 @@ def _validate_executable_clean_evidence(
         payload = node.get("payload") or {}
         if payload.get("origin") == "auto-smoke":
             rejection_reasons.append(
-                f"{ref} has origin='auto-smoke'; auto-generated harnesses/flows cannot mark stateful surfaces clean"
+                f"{ref} has origin='auto-smoke'; auto-generated harnesses/flows cannot mark surfaces clean"
             )
             continue
         if kind == "experiment":
             if payload.get("targetReached") is not True:
                 rejection_reasons.append(
-                    f"{ref} status is {payload.get('status') or 'INCONCLUSIVE_UNREACHED'} (targetReached is not true)"
+                    f"{ref} status is {payload.get('status') or 'INCONCLUSIVE_UNREACHED'} (reached is not true)"
                 )
                 continue
             exec_map = payload.get("executedLinesByFile")
@@ -458,10 +456,12 @@ def _validate_executable_clean_evidence(
             return
         if kind == "review_attestation" and payload.get("reviewKind") == "challenge-clean" and payload.get("outcome") == "confirmed":
             return
+        if kind == "subsystem_challenge" and payload.get("verdict") == "ATTEST_DEEP":
+            return
         rejection_reasons.append(f"{ref} ({kind}) is not executable dynamic execution evidence")
     detail = "; ".join(rejection_reasons) if rejection_reasons else "no executable evidence provided"
     raise ValueError(
-        f"clean on {surface_kind} surface requires executable dynamic evidence (experiment, probe, hunt/explore-flow/differential run, or refuted ProofKernel receipt): {detail}"
+        f"clean on {surface_kind} surface requires executable dynamic evidence (reached:true experiment, probe, AI-authored hunt, or refuted ProofKernel receipt): {detail}"
     )
 
 
@@ -484,11 +484,13 @@ def mark_cells(
     if not actor.strip() or not notes.strip():
         raise ValueError("every coverage decision needs an actor and notes")
     wanted_surfaces, wanted_classes = list(surfaces), list(bug_classes)
-    wildcard = "all" in wanted_surfaces or "all" in wanted_classes
+    if "all" in wanted_surfaces:
+        raise ValueError(
+            "--surface all bulk waivers are banned (v2.4 P0-5); inspect and decide each surface individually"
+        )
+    wildcard = "all" in wanted_classes
     if wildcard and status != "waived":
         raise ValueError("'all' may only be waived: clean and vulnerable are decided cell by cell")
-    if "all" in wanted_surfaces and "all" in wanted_classes:
-        raise ValueError("waive one bug class or one surface at a time: a whole ledger cannot be waived at once")
     for class_id in wanted_classes:
         if class_id != "all":
             _known_class(class_id)

@@ -7,42 +7,38 @@ description: Run authorized source, native, browser, kernel microVM, and web ver
 
 Use Krineon only on a pinned checkout, an owned lab or an authorized environment. Scope never expands implicitly.
 
-## Architecture Contract
+## Researcher-Referee Contract
 
-Discovery workers stay untrusted and emit pure-data derivations for the minimal Proof Kernel (`krineon/kernel/`):
+- **You (the AI) are 100% of the researcher:** Zero scanners or auto-harnesses exist in the CLI. Read every production file in `<= 300`-line chunks, build the mental model, spot creepy seams, and write every micro-driver, harness, and chain.
+- **Krineon is your notebook, odometer, peer-review harness & Proof Kernel (`krineon/kernel/`):** Tracks unread LoC (`map`), compounds invariants across `fork_turns="none"` workers (`notebook`/`queue`), verifies execution reach (`run-experiment`), enforces disjoint critique (`challenge`), fuzzes ONLY AI-authored targets (`hunt`), and proves bugs & patches:
 
 ```text
 Derivation = (TargetSpecRef, OracleId, WitnessBlob, PatchBlob?)
 Chain = ordered links + one terminal OracleId (references/chains.md)
 ```
 
-The Proof Kernel resolves immutable `TargetSpec`, checks benign baseline, triggers `OracleId` across `N` fresh-nonce runs, validates confined patches + pinned tests, and signs verdicts inside an isolated boundary.
+## Three Mandatory Epochs
 
-## The Scientific Investigation Loop
+`finish` unlocks only when `epoch == 3`, `unmappedCode == 0`, `openTensions == 0`, and `unchallengedSubsystems == 0`:
 
-Never run a flat scan and quit on empty results. Auto-generated `harness` / `explore-flow --auto` runs are `origin="auto-smoke"` and cannot mark stateful surfaces `clean`.
-
-1. **Map Risk Tiers, Mental Model & Questions:**
-   `scripts/krineon --compact --campaign "$C" prepass --source "$SRC"` · `questions --open-only` · `coverage seed --source "$SRC"` · `schedule --source "$SRC"` · `model --slices --source "$SRC"`
-2. **Spec Rules & Hypotheses:** Record `SPEC-*` must-reject rules (`spec`), ownership/lock/trust invariants (`model`), and cross-file theses (`hypothesize` citing >=2 sites):
-   `scripts/krineon --compact --campaign "$C" hypothesize --title "..." --producer "a.c:42" --consumer "b.c:88" --invariant "..." --predicted-failure "..." --source "$SRC"`
-3. **Probe & Experiment (`targetReached=true`):** Run <2s `probe` (`--io-fault`, `--arch-32`, `--soak-ops`, `--fast-forward`) and bespoke `experiment` drivers. On `INCONCLUSIVE_UNREACHED`, inspect `blockedAt` and iterate:
-   `scripts/krineon --compact --campaign "$C" probe --driver drv.c --source "$SRC" --input in.bin`
-   `scripts/krineon --compact --campaign "$C" experiment --hypothesis HYP-X --harness drv.c --source "$SRC" --input in.bin`
-4. **Adapt on Stall Telemetry:** Act on `requiredFollowUps` from `hunt`, `explore-flow`, `differential`, and run `spec --evaluate SPEC-X`.
-5. **Assumptions, Challenge-Clean & Blind Calibration:** Stateful `clean` marks need executable evidence + `--guard FILE:START-END` (+ `--assume ASSUME-X`), disjoint `review --kind challenge-clean`, and periodic `calibrate-slice`:
-   `scripts/krineon --compact --campaign "$C" review --kind challenge-clean --cell CELL-X --packet-only --source "$SRC"`
-6. **Verify, Chain & Repair:**
+1. **Epoch 1 — Architecture & Invariant Mapping:** Isolate read-only (`isolate-checkout`), map every production file in `<= 300`-line chunks (`map record`), compound invariants (`notebook add`), push cross-file theses (`queue push`), and advance (`epoch --advance`):
+   `scripts/krineon --compact --campaign "$C" map status --source "$SRC"`
+   `scripts/krineon --compact --campaign "$C" notebook add --module core --category ownership --subject rcbuf --note "..."`
+   `scripts/krineon --compact --campaign "$C" queue push --title "..." --site "a.c:42" --second-site "b.c:88" --question "..." --source "$SRC"`
+2. **Epoch 2 — Cross-Layer Synthesis & Experimentation:** Claim tensions in fresh `fork_turns="none"` workers (`queue claim`), run <2s micro-experiments (`probe`), iterate until `reached: true` (`run-experiment`), promote bespoke drivers to `hunt`, and close tensions (`queue submit`):
+   `scripts/krineon --compact --campaign "$C" probe --driver drv.c --source "$SRC" --input in.bin --promote "$SPEC"`
+   `scripts/krineon --compact --campaign "$C" run-experiment --tension TENSION-X --harness drv.c --source "$SRC" --input in.bin`
+   `scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC" --oracle asan-fault --budget-minutes 10`
+3. **Epoch 3 — Adversarial Challenge & Proof/Repair:** Disjoint Challengers blind-read raw source first, then issue `REJECT_SHALLOW` or `ATTEST_DEEP` (`challenge packet`/`submit`); confirm bugs via `verify`/`chain verify`/`repair`; close only when `finish` exits 0 ([guides](references/bug-classes.md)):
+   `scripts/krineon --compact --campaign "$C" challenge packet --subsystem core --source "$SRC"`
    `scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS"`
-7. **Depth-Gated Finish:** Stop only when `finish` exits 0 ([guides](references/bug-classes.md)):
    `scripts/krineon --compact --campaign "$C" finish --source "$SRC" --depth deep`
 
 ## Non-Negotiable Rules
 
 1. **Single store:** Blobs in `store/blobs/sha256/<aa>/<digest>`; DAG in `store/krineon.db` (`<= 6` tables).
-2. **Fail-closed:** Use `KRINEON_SANDBOX=require` in CI; prose-only `clean`, CPG-contradicted bulk waivers, falsified `ASSUME-*`, and `CAUGHT_LAZY` calibrations block closure.
-3. **Freshness & rejections:** Verifier-private logs only; suppressions and `--guard` auto-reopen on edits; reject untrusted-clone and dev-server-only findings.
-4. **Clean-room:** Isolate via `isolate-checkout`; search only via `search`.
+2. **Fail-closed:** Prose-only `clean`, `--surface all` bulk waivers, `auto-smoke` targets in `hunt`, and `reached: false` closures are refused.
+3. **Clean-room & rejections:** Isolate via `isolate-checkout`; search only via `search`; reject untrusted-clone and dev-server-only findings.
 
 ## Profiles & Adapters
 

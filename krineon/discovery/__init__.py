@@ -43,6 +43,7 @@ from krineon.discovery.code_intel import (
 )
 from krineon.discovery.compile_ctx import (
     discover_c_functions,
+    extract_build_context,
     extract_semantic_flags,
     find_compile_entry,
     load_compile_database,
@@ -81,7 +82,30 @@ from krineon.discovery.hydrate import (
     plan_dependency_hydration,
 )
 from krineon.discovery.prepass import MANIFEST_FILENAMES, list_questions, run_prepass
-from krineon.discovery.probe import run_probe
+from krineon.discovery.probe import promote_probe_to_target, run_probe
+from krineon.discovery.research_loop import (
+    CHALLENGE_VERDICTS,
+    MAX_CHUNK_LINES,
+    NOTEBOOK_CATEGORIES,
+    TENSION_PRIORITIES,
+    TENSION_RESOLUTIONS,
+    add_notebook_entry,
+    advance_epoch,
+    build_subsystem_challenge_packet,
+    claim_tension,
+    epoch_status,
+    justify_skip_file,
+    list_notebook_entries,
+    list_tensions,
+    production_files,
+    push_tension,
+    record_territory_map,
+    render_notebook_card,
+    submit_subsystem_challenge,
+    submit_tension,
+    territory_status,
+    unchallenged_subsystems,
+)
 from krineon.discovery.prune import prune_campaign
 from krineon.discovery.repair import run_repair_bundle
 from krineon.discovery.flows import explore_flow, synthesize_flows

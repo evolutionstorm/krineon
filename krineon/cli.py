@@ -20,56 +20,57 @@ from typing import Any
 
 from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
+    CHALLENGE_VERDICTS,
+    NOTEBOOK_CATEGORIES,
     SUPPORTED_ECOSYSTEMS,
+    TENSION_PRIORITIES,
+    TENSION_RESOLUTIONS,
+    add_notebook_entry,
+    advance_epoch,
+    build_subsystem_challenge_packet,
     build_vertical_slices,
-    calibration_scorecard,
     check_model_contradictions,
+    claim_tension,
     cleanroom_search,
-    create_calibration_trap,
     depth_report,
+    epoch_status,
     evaluate_spec_rule,
-    explore_flow,
+    extract_build_context,
     finish_campaign,
-    fold_tier_c_surfaces,
-    generate_library_targets,
-    grade_calibration,
-    harvest_flows_from_tests,
     ingest_artifact,
     write_interface_inventory,
     hydrate_dependencies,
     isolate_checkout,
+    justify_skip_file,
     ledger_report,
     list_assumptions,
     list_cleanroom_files,
     list_hypotheses,
     list_model_rules,
-    list_questions,
+    list_notebook_entries,
     list_spec_rules,
+    list_tensions,
     load_hydrated_build_env,
-    mine_invariants,
-    probe_protocol_differentials,
-    probe_topology_consistency,
+    promote_probe_to_target,
     prune_campaign,
+    push_tension,
     record_assumption,
     record_hypothesis,
     record_model_rule,
     record_spec_rule,
+    record_territory_map,
     render_invariant_card,
+    render_notebook_card,
     resolve_assumption,
     run_blindspot_audit,
     run_budgeted_hunt,
-    run_composition_analysis,
-    run_differential,
     run_experiment,
-    run_opt_differential,
-    run_pipeline_differential,
-    run_prepass,
     run_probe,
     run_repair_bundle,
-    schedule_risk_queue,
     seed_ledger,
-    solve_and_promote_dag,
-    synthesize_flows,
+    submit_subsystem_challenge,
+    submit_tension,
+    territory_status,
     verify_isolated_checkout,
 )
 from krineon.export import export_markdown, export_sarif, retract_export
@@ -508,7 +509,9 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
         result = run_experiment(
             store,
             kernel,
-            hypothesis_id=args.hypothesis,
+            hypothesis_id=args.hypothesis or "",
+            tension_id=getattr(args, "tension", "") or "",
+            target_sites=tuple(getattr(args, "target_site", None) or ()),
             spec_id=args.spec_id or "",
             harness_file=args.harness,
             source_root=source,
@@ -523,47 +526,197 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
             timeout=float(args.timeout),
         )
     _emit(result, compact=args.compact)
-    return 0 if result.get("targetReached") else 1
+    return 0 if result.get("reached") else 1
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     source = Path(args.source).expanduser().resolve() if args.source else None
     raw_in = bytes.fromhex(args.input_hex) if args.input_hex else (args.stdin_text.encode("utf-8") if args.stdin_text else b"")
-    kernel = _kernel(campaign) if args.spec_id else None
+    kernel = _kernel(campaign) if (args.spec_id or getattr(args, "promote", "")) else None
     with CampaignStore(campaign) as store:
-        result = run_probe(
-            store,
-            kernel,
-            spec_id=args.spec_id or "",
-            driver_file=args.driver,
-            source_root=source,
-            input_bytes=raw_in,
-            input_file=args.input,
-            cflags=tuple(args.cflag or ()),
-            link_args=tuple(args.link or ()),
-            watch_lines=tuple(args.watch_line or ()),
-            sanitizer=args.sanitizer,
-            io_fault=bool(args.io_fault),
-            io_fault_seq=int(args.io_fault_seq),
-            io_fault_mode=int(args.io_fault_mode),
-            arch_32=bool(args.arch_32),
-            fast_forward=bool(args.fast_forward),
-            soak_ops=int(args.soak_ops),
-            question_id=args.question or "",
-            actor=args.actor,
-            timeout=float(args.timeout),
-        )
+        use_io = bool(args.io_fault or getattr(args, "with_io_faults", False))
+        use_oom = bool(getattr(args, "with_oom_inject", False))
+        use_sched = bool(getattr(args, "with_sched_fuzz", False))
+        if getattr(args, "promote", ""):
+            if not (args.driver and source):
+                raise ValueError("probe --promote requires --driver and --source")
+            assert kernel is not None
+            result = promote_probe_to_target(
+                store,
+                kernel,
+                driver_file=args.driver,
+                source_root=source,
+                spec_id=args.promote,
+                revision=getattr(args, "revision", "HEAD") or "HEAD",
+                sanitizer=args.sanitizer if args.sanitizer != "none" else "address",
+                oom_inject=use_oom,
+                io_fault=use_io,
+                sched_fuzz=use_sched,
+                cflags=tuple(args.cflag or ()),
+                link_args=tuple(args.link or ()),
+                baseline_bytes=args.input.read_bytes() if (args.input and args.input.is_file()) else raw_in,
+                actor=args.actor,
+            )
+        else:
+            result = run_probe(
+                store,
+                kernel,
+                spec_id=args.spec_id or "",
+                driver_file=args.driver,
+                source_root=source,
+                input_bytes=raw_in,
+                input_file=args.input,
+                cflags=tuple(args.cflag or ()),
+                link_args=tuple(args.link or ()),
+                watch_lines=tuple(args.watch_line or ()),
+                sanitizer=args.sanitizer,
+                oom_inject=use_oom,
+                io_fault=use_io,
+                io_fault_seq=int(args.io_fault_seq),
+                io_fault_mode=int(args.io_fault_mode),
+                sched_fuzz=use_sched,
+                arch_32=bool(args.arch_32),
+                fast_forward=bool(args.fast_forward),
+                soak_ops=int(args.soak_ops),
+                export_wire=getattr(args, "export_wire", None),
+                question_id=args.question or "",
+                actor=args.actor,
+                timeout=float(args.timeout),
+            )
     _emit(result, compact=args.compact)
     return 0
 
 
-def _cmd_questions(args: argparse.Namespace) -> int:
+def _cmd_build_context(args: argparse.Namespace) -> int:
+    result = extract_build_context(
+        Path(args.source),
+        file_path=args.file or "",
+        build_dir=args.build_dir,
+    )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_map(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve()
     with CampaignStore(_campaign_dir(args)) as store:
-        qs = list_questions(store)
-        if args.open_only:
-            qs = [q for q in qs if not q.get("answered")]
-        result = {"stage": "questions", "count": len(qs), "questions": qs}
+        if args.action == "record":
+            result = record_territory_map(
+                store,
+                source_root=source,
+                file_path=args.file_path,
+                start_line=int(args.start_line),
+                end_line=int(args.end_line),
+                actor=args.actor,
+                invariants=args.invariants,
+                state_flow=args.state_flow,
+                creepy_notes=args.creepy or "",
+            )
+        elif args.action == "justify-skip":
+            result = justify_skip_file(
+                store,
+                source_root=source,
+                file_path=args.file_path,
+                actor=args.actor,
+                reason=args.reason,
+            )
+        else:
+            result = territory_status(store, source)
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_notebook(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.action == "add":
+            result = add_notebook_entry(
+                store,
+                module=args.module,
+                category=args.category,
+                subject=args.subject,
+                note=args.note,
+                site=args.site or "",
+                source_root=source,
+                actor=args.actor,
+            )
+        elif args.action == "card":
+            card = render_notebook_card(store, modules=tuple(args.module or ()), file_path=args.file_path or "")
+            result = {"stage": "notebook", "card": card, "lines": len(card.splitlines()) if card else 0}
+        else:
+            items = list_notebook_entries(store, module=args.module or "", file_path=args.file_path or "")
+            result = {"stage": "notebook", "count": len(items), "entries": items}
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_queue(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.action == "push":
+            result = push_tension(
+                store,
+                title=args.title,
+                site=args.site,
+                question=args.question,
+                second_site=args.second_site or "",
+                module=args.module or "",
+                priority=args.priority,
+                source_root=source,
+                actor=args.actor,
+            )
+        elif args.action == "claim":
+            result = claim_tension(store, worker=args.worker, tension_id=args.tension or "", source_root=source)
+        elif args.action == "submit":
+            result = submit_tension(
+                store,
+                tension_id=args.tension,
+                worker=args.worker,
+                resolution=args.resolution,
+                evidence=args.evidence or "",
+                guards=tuple(args.guard or ()),
+                notes=args.notes,
+                source_root=source,
+            )
+        else:
+            items = list_tensions(store, status=args.status)
+            result = {"stage": "queue", "count": len(items), "tensions": items}
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_challenge(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.action == "packet":
+            if source is None:
+                raise ValueError("challenge packet requires --source")
+            result = build_subsystem_challenge_packet(store, subsystem=args.subsystem, source_root=source)
+        else:
+            result = submit_subsystem_challenge(
+                store,
+                subsystem=args.subsystem,
+                challenger=args.challenger,
+                verdict=args.verdict,
+                originator=args.originator or "",
+                counter_experiment=args.counter_experiment or "",
+                new_tensions=tuple(args.new_tension or ()),
+                notes=args.notes,
+                source_root=source,
+            )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_epoch(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.advance:
+            result = advance_epoch(store, source)
+            _emit(result, compact=args.compact)
+            return 0 if result.get("advanced") else 1
+        result = epoch_status(store, source)
     _emit(result, compact=args.compact)
     return 0
 
@@ -792,19 +945,17 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
 
     spec_ids = list(args.spec_id or [])
     if not spec_ids and not args.source:
-        raise ValueError("hunt requires --spec-id and/or --source")
+        raise ValueError("hunt requires --spec-id (strictly AI-authored targets) and/or --source")
 
     with CampaignStore(campaign) as store:
-        prepass: dict[str, Any] | None = None
-        if args.source:
+        if args.source and not spec_ids:
             source_root = Path(args.source).expanduser().resolve()
-            prepass = run_prepass(store, source_root)
-            spec_ids = spec_ids or _specs_for_source(store, kernel, source_root)
+            spec_ids = _specs_for_source(store, kernel, source_root)
         if not spec_ids:
-            assert prepass is not None
-            message = "nothing was fuzzed: no registered git-build target pins this source; run register-target first"
-            _emit({**prepass, "fuzzed": False, "degraded": True, "warnings": [message]}, compact=args.compact)
-            return 0
+            raise ValueError(
+                "no registered AI-authored target found; write a bespoke driver and promote it via "
+                "`krineon probe --promote SPEC-ID --driver drv.c --source $SRC` or `krineon register-target`"
+            )
         result = run_budgeted_hunt(
             store,
             kernel,
@@ -817,8 +968,6 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
             workers=int(args.workers),
             engine=args.engine,
         )
-    if prepass is not None:
-        result["prepass"] = prepass
     _emit(result, compact=args.compact)
     return 0
 
@@ -1235,8 +1384,19 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
     with CampaignStore(campaign) as store:
-        summary = {**store.summary(), "coverage": coverage_status(store)}
+        tensions = list_tensions(store)
+        summary = {
+            **store.summary(),
+            "coverage": coverage_status(store),
+            "epoch": epoch_status(store, source),
+            "tensions": {
+                "total": len(tensions),
+                "open": sum(1 for t in tensions if t.get("status") != "resolved"),
+                "resolved": sum(1 for t in tensions if t.get("status") == "resolved"),
+            },
+        }
     _emit(summary, compact=args.compact)
     return 0
 
@@ -1584,14 +1744,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srch.add_argument("--include-markdown", action="store_true")
     p_srch.set_defaults(func=_cmd_search)
 
-    p_pre = sub.add_parser("prepass", help="run fast Stage-0 (<5s) manifest + structural pre-pass into the DAG")
-    p_pre.add_argument("--source", required=True, type=Path)
-    p_pre.add_argument("--offline-only", action="store_true")
-    p_pre.add_argument("--joern-endpoint", default="", help="warm joern --server HTTP base URL (avoids cold JVM startup)")
-    p_pre.add_argument("--external-cpg-timeout", type=float, default=None, help="timeout in seconds for cold external CPG binaries")
-    p_pre.set_defaults(func=_cmd_prepass)
-
-    p_hunt = sub.add_parser("hunt", help="run stateless compiler-native budgeted discovery")
+    p_hunt = sub.add_parser("hunt", help="fuzz AI-authored targets only (rejects auto-generated targets)")
     p_hunt.add_argument("--spec-id", action="append", default=[])
     p_hunt.add_argument("--oracle", default="asan-fault", choices=[o.value for o in OracleId])
     p_hunt.add_argument("--budget-minutes", type=float, default=0.25)
@@ -1608,78 +1761,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_tool.add_argument("name", nargs="?")
     p_tool.add_argument("arguments", nargs=argparse.REMAINDER)
     p_tool.set_defaults(func=_cmd_tool)
-
-    p_har = sub.add_parser("harness", help="register fuzzable targets for the public C functions of a header")
-    p_har.add_argument("--source", required=True, type=Path)
-    p_har.add_argument("--revision", required=True)
-    p_har.add_argument("--header", required=True, help="public header, relative to --source")
-    p_har.add_argument("--function", action="append", help="limit to this function (repeatable)")
-    p_har.add_argument("--prepare", default="", help="shell command that builds the library inside the pinned source")
-    p_har.add_argument("--link-arg", action="append", default=[], help="link this instead of compiling every C source")
-    p_har.add_argument("--cflag", action="append", default=[], help="extra compiler flag, e.g. --cflag=-DHAVE_X=1")
-    p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined", "memory", "thread"])
-    p_har.add_argument("--fault-inject", action="store_true", help="also emit deterministic allocation-failure (-fault) targets")
-    p_har.add_argument("--io-fault", action="store_true", help="inject partial read/write, EINTR/EAGAIN, EMFILE, and NTP clock-jump syscall faults")
-    p_har.add_argument("--soak-ops", type=int, default=0, help="emit long-horizon (>256-op) soak & drain harnesses (e.g. 10000)")
-    p_har.add_argument("--fast-forward", action="store_true", help="define KRINEON_FAST_FORWARD=1 for white-box counter wrap discovery")
-    p_har.add_argument("--arch-32", action="store_true", help="compile harnesses with -m32 to expose 32-bit size_t allocation wraps")
-    p_har.add_argument("--threaded", action="store_true", help="also emit 2-thread TSan barrier concurrency harnesses")
-    p_har.add_argument("--sched-fuzz", action="store_true", help="also emit input-steered KRINEON_SCHED_FUZZ preemption TSan harnesses")
-    p_har.add_argument("--state-dir", type=Path)
-    p_har.set_defaults(func=_cmd_harness)
-
-    p_inv = sub.add_parser("mine-invariants", help="learn majority rules from source and record the code that breaks them")
-    p_inv.add_argument("--source", required=True, type=Path)
-    p_inv.add_argument("--min-support", type=int, default=4)
-    p_inv.add_argument("--min-confidence", type=float, default=0.75)
-    p_inv.add_argument("--max-leads", type=int, default=50)
-    p_inv.set_defaults(func=_cmd_mine_invariants)
-
-    p_var = sub.add_parser("variants", help="look for known root causes, unchecked call paths, or siblings of a known bug")
-    p_var.add_argument("--source", required=True, type=Path)
-    var_mode = p_var.add_mutually_exclusive_group()
-    var_mode.add_argument("--pattern", action="append", default=[], choices=list(PATTERNS), help="scan only this pattern; repeatable")
-    var_mode.add_argument("--sink", default="", help="list every call path into this function with the checks on each")
-    var_mode.add_argument("--like", default="", metavar="FILE:LINE|LEAD", help="find functions similar to a known location")
-    p_var.add_argument("--max-per-pattern", type=int, default=15)
-    p_var.add_argument("--max-leads", type=int, default=25)
-    p_var.set_defaults(func=_cmd_variants)
-
-    p_dif = sub.add_parser("differential", help="search for inputs on which targets that should agree do not")
-    p_dif.add_argument("--spec-id", action="append", required=True)
-    p_dif.add_argument("--opt-diff", action="store_true", help="compare one C/C++ target compiled at -O0 vs -O2")
-    p_dif.add_argument("--pipeline", action="store_true", help="serial Proxy -> Upstream compositional desync testing (2 --spec-id: proxy, upstream)")
-    p_dif.add_argument("--protocol", default="", choices=["", "ws", "h2"], help="probe WebSocket or HTTP/2 framing differentials")
-    p_dif.add_argument("--evolve-seconds", type=float, default=1.5, help="evolutionary mutation budget for --protocol ws|h2")
-    p_dif.add_argument("--seconds", type=float, default=30.0)
-    p_dif.add_argument("--compare", default="output", choices=["output", "status"])
-    p_dif.add_argument("--seed-file", action="append", default=[], type=Path)
-    p_dif.add_argument("--state-dir", type=Path)
-    p_dif.set_defaults(func=_cmd_differential)
-
-    p_flow = sub.add_parser("explore-flow", help="find HTTP flow steps the server does not enforce")
-    p_flow.add_argument("--spec-id", required=True)
-    p_flow.add_argument("--flow", type=Path)
-    p_flow.add_argument("--auto", action="store_true", help="synthesize candidate flows automatically from --source (OpenAPI + AST DTO schemas)")
-    p_flow.add_argument("--harvest-tests", action="store_true", help="tap loopback HTTP traffic while running pinned test_command and lift to flows")
-    p_flow.add_argument("--source", type=Path, help="source directory or OpenAPI root for --auto/--harvest-tests flow synthesis")
-    p_flow.add_argument("--max-flows", type=int, default=4)
-    p_flow.add_argument("--max-variants", type=int, default=96)
-    p_flow.add_argument("--state-dir", type=Path)
-    p_flow.set_defaults(func=_cmd_explore_flow)
-
-    p_slv = sub.add_parser("solve", help="autonomously promote verifiable leads to primitives and verify synthesized chains")
-    p_slv.add_argument("--source", type=Path, help="optional source root for CPG route bridging")
-    p_slv.add_argument("--max-promotions", type=int, default=12)
-    p_slv.add_argument("--max-chains", type=int, default=6)
-    p_slv.add_argument("--repetitions", type=int, default=2)
-    p_slv.add_argument("--state-dir", type=Path)
-    p_slv.set_defaults(func=_cmd_solve)
-
-    p_top = sub.add_parser("topology", help="boot a multi-service stateful topology (app+cache+queue+worker+db) and run cross-store consistency probes")
-    p_top.add_argument("--config", required=True, type=Path, help="JSON topology config (services + checks)")
-    p_top.add_argument("--state-dir", type=Path)
-    p_top.set_defaults(func=_cmd_topology)
 
     p_rep = sub.add_parser("repair", help="verify patch via ProofKernel, sweep sibling sites, and export SARIF/Markdown")
     p_rep.add_argument("--spec-id", required=True)
@@ -1779,7 +1860,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--no-deduplicate", action="store_true")
     p_exp.set_defaults(func=_cmd_export)
 
-    p_st = sub.add_parser("status", help="summarize campaign DAG store, tables, and verdicts")
+    p_st = sub.add_parser("status", help="summarize campaign DAG store, epoch progress, tensions, and verdicts")
+    p_st.add_argument("--source", type=Path)
     p_st.set_defaults(func=_cmd_status)
 
     p_art = sub.add_parser("ingest-artifact", help="index and safely extract a packaged/binary artifact")
@@ -1831,10 +1913,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_hyp.add_argument("--list", action="store_true")
     p_hyp.set_defaults(func=_cmd_hypothesize)
 
-    p_exp = sub.add_parser("experiment", help="execute an AI-authored bespoke harness/flow for HYP-* and mechanically verify targetReached")
-    p_exp.add_argument("--hypothesis", required=True, help="HYP-* node ID")
+    p_exp = sub.add_parser(
+        "run-experiment",
+        aliases=["experiment"],
+        help="execute an AI-authored bespoke harness/flow and mechanically verify execution reach (reached: true/false)",
+    )
+    p_exp.add_argument("--hypothesis", default="", help="HYP-* node ID")
+    p_exp.add_argument("--tension", default="", help="TENSION-* node ID from the AI queue")
+    p_exp.add_argument("--target-site", action="append", default=[], help="FILE:LINE target site(s) that must be executed")
     p_exp.add_argument("--spec-id", default="")
-    p_exp.add_argument("--harness", type=Path, help="AI-authored C/C++/Python micro-harness file")
+    p_exp.add_argument("--harness", type=Path, help="AI-authored C/C++/Rust/Python micro-harness file")
     p_exp.add_argument("--source", type=Path)
     p_exp.add_argument("--input", type=Path)
     p_exp.add_argument("--input-hex", default="")
@@ -1842,15 +1930,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--flow", type=Path)
     p_exp.add_argument("--cflag", action="append", default=[])
     p_exp.add_argument("--link", action="append", default=[])
-    p_exp.add_argument("--sanitizer", default="address", choices=("address", "undefined", "none"))
-    p_exp.add_argument("--question", default="", help="QUESTION-* ID answered by this experiment")
+    p_exp.add_argument("--sanitizer", default="address", choices=("address", "undefined", "thread", "none"))
+    p_exp.add_argument("--question", default="", help="optional linked node ID")
     p_exp.add_argument("--actor", default="ai")
     p_exp.add_argument("--timeout", type=float, default=30.0)
     p_exp.set_defaults(func=_cmd_experiment)
 
-    p_prb = sub.add_parser("probe", help="fast (<2s) target-state microscope returning line hits, branch hits, called functions & sanitizer output")
+    p_prb = sub.add_parser("probe", help="fast (<2s) interactive micro-experiment runner (C/C++/Rust/Python/HTTP) with --promote to hunt")
     p_prb.add_argument("--spec-id", default="")
-    p_prb.add_argument("--driver", type=Path, help="AI-written micro-driver (.c/.cpp/.py)")
+    p_prb.add_argument("--driver", type=Path, help="AI-written micro-driver (.c/.cpp/.rs/.py)")
     p_prb.add_argument("--source", type=Path)
     p_prb.add_argument("--input", type=Path)
     p_prb.add_argument("--input-hex", default="")
@@ -1858,23 +1946,119 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb.add_argument("--watch-line", action="append", default=[], help="FILE:LINE to report exact hit counts for")
     p_prb.add_argument("--cflag", action="append", default=[])
     p_prb.add_argument("--link", action="append", default=[])
-    p_prb.add_argument("--sanitizer", default="none", choices=("address", "undefined", "none"))
-    p_prb.add_argument("--io-fault", action="store_true", help="wrap read/write/recv/send/open/accept/clock_gettime with syscall fault injection")
-    p_prb.add_argument("--io-fault-seq", type=int, default=1, help="1-indexed syscall call to fault under --io-fault")
+    p_prb.add_argument("--sanitizer", default="none", choices=("address", "undefined", "thread", "none"))
+    p_prb.add_argument("--with-oom-inject", action="store_true", help="link krineon_fuzz.h 16-bit OOM fault wrappers (kr_oom_arm/disarm)")
+    p_prb.add_argument("--with-sched-fuzz", action="store_true", help="link krineon_fuzz.h KRINEON_SCHED_FUZZ pthread preemption wrappers")
+    p_prb.add_argument("--with-io-faults", action="store_true", help="link krineon_fuzz.h partial read/write/EINTR/EMFILE/clock-jump wrappers")
+    p_prb.add_argument("--io-fault", action="store_true", help="alias for --with-io-faults")
+    p_prb.add_argument("--io-fault-seq", type=int, default=1, help="1-indexed syscall call to fault under --with-io-faults")
     p_prb.add_argument("--io-fault-mode", type=int, default=0, help="fault mode: 0=partial-1B, 1=EINTR, 2=EAGAIN, 3=EMFILE, 4=clock-back, 5=clock-fwd")
     p_prb.add_argument("--arch-32", action="store_true", help="compile with -m32 (or simulated 32-bit cap) to expose 32-bit alloc wraps")
     p_prb.add_argument("--fast-forward", action="store_true", help="white-box seed uint16/uint32/int32 counters at MAX-16 in cached shadow build")
     p_prb.add_argument("--soak-ops", type=int, default=0, help="pass KRINEON_SOAK_OPS=N and monitor drain leaks/degradation")
-    p_prb.add_argument("--question", default="", help="QUESTION-* ID answered by this probe")
+    p_prb.add_argument("--export-wire", type=Path, help="dump wire-replay bytes written via kr_export_wire_replay() for stock-ingress verify")
+    p_prb.add_argument("--promote", default="", metavar="SPEC_ID", help="promote this AI-authored micro-driver (or LLVMFuzzerTestOneInput/CustomMutator) to TargetSpec for hunt")
+    p_prb.add_argument("--revision", default="HEAD", help="git revision for --promote")
+    p_prb.add_argument("--question", default="", help="optional linked node ID")
     p_prb.add_argument("--actor", default="ai")
     p_prb.add_argument("--timeout", type=float, default=10.0)
     p_prb.set_defaults(func=_cmd_probe)
 
-    p_q = sub.add_parser("questions", help="list ranked CPG strange-coupling questions (QUESTION-*) synthesized during prepass")
-    p_q.add_argument("--open-only", action="store_true")
-    p_q.set_defaults(func=_cmd_questions)
+    p_bctx = sub.add_parser("build-context", help="extract compile_commands.json flags, generated headers, and static .a/.o archives for white-box harnesses")
+    p_bctx.add_argument("--source", required=True, type=Path)
+    p_bctx.add_argument("--file", default="", help="target source file relative to --source")
+    p_bctx.add_argument("--build-dir", type=Path, help="optional explicit build directory containing compile_commands.json / .a / .o")
+    p_bctx.set_defaults(func=_cmd_build_context)
 
-    p_asm = sub.add_parser("assume", help="record/resolve typed Global Assumptions (ASSUME-*) and auto-spawn repo-wide Contract-Breaker tasks")
+    p_map = sub.add_parser("map", help="Territory Read-and-Decomposition Odometer (pure bookkeeping, <=300-line bounded chunks)")
+    m_sub = p_map.add_subparsers(dest="action", required=True)
+    m_st = m_sub.add_parser("status", help="list unmapped production files and exact unmapped line ranges")
+    m_rec = m_sub.add_parser("record", help="record a <=300-line AI decomposition chunk (invariants, state flow, creepy notes)")
+    m_rec.add_argument("--file-path", required=True)
+    m_rec.add_argument("--start-line", required=True, type=int)
+    m_rec.add_argument("--end-line", required=True, type=int)
+    m_rec.add_argument("--actor", required=True)
+    m_rec.add_argument("--invariants", required=True)
+    m_rec.add_argument("--state-flow", required=True)
+    m_rec.add_argument("--creepy", default="")
+    m_skip = m_sub.add_parser("justify-skip", help="justify skipping pure dead/generated data (subject to Challenger review)")
+    m_skip.add_argument("--file-path", required=True)
+    m_skip.add_argument("--actor", required=True)
+    m_skip.add_argument("--reason", required=True)
+    for mp in (m_st, m_rec, m_skip):
+        mp.add_argument("--source", required=True, type=Path)
+        mp.set_defaults(func=_cmd_map)
+
+    p_nb = sub.add_parser("notebook", help="AI-authored persistent Research Blackboard (invariants, ownership, lock order, trust state)")
+    nb_sub = p_nb.add_subparsers(dest="action", required=True)
+    nb_add = nb_sub.add_parser("add", help="record an AI-discovered invariant or ownership transfer rule")
+    nb_add.add_argument("--module", required=True)
+    nb_add.add_argument("--category", required=True, choices=NOTEBOOK_CATEGORIES)
+    nb_add.add_argument("--subject", required=True)
+    nb_add.add_argument("--note", required=True)
+    nb_add.add_argument("--site", default="")
+    nb_add.add_argument("--source", type=Path)
+    nb_add.add_argument("--actor", default="ai")
+    nb_show = nb_sub.add_parser("show", help="list recorded notebook entries")
+    nb_show.add_argument("--module", default="")
+    nb_show.add_argument("--file-path", default="")
+    nb_card = nb_sub.add_parser("card", help="render compact invariant card for fresh subagent injection")
+    nb_card.add_argument("--module", action="append", default=[])
+    nb_card.add_argument("--file-path", default="")
+    for np in (nb_add, nb_show, nb_card):
+        np.set_defaults(func=_cmd_notebook)
+
+    p_qu = sub.add_parser("queue", help="AI-authored Cross-File Tension Queue (push, list, claim for fork_turns=none workers, submit)")
+    q_sub = p_qu.add_subparsers(dest="action", required=True)
+    q_push = q_sub.add_parser("push", help="push an AI-spotted creepy cross-file tension (TENSION-*) onto the queue")
+    q_push.add_argument("--title", required=True)
+    q_push.add_argument("--site", required=True, help="primary FILE:LINE")
+    q_push.add_argument("--second-site", default="", help="optional second interacting FILE:LINE")
+    q_push.add_argument("--module", default="")
+    q_push.add_argument("--question", required=True)
+    q_push.add_argument("--priority", default="high", choices=TENSION_PRIORITIES)
+    q_push.add_argument("--source", type=Path)
+    q_push.add_argument("--actor", default="ai")
+    q_list = q_sub.add_parser("list", help="list tensions on the queue")
+    q_list.add_argument("--status", default="all", choices=("all", "open", "claimed", "resolved"))
+    q_claim = q_sub.add_parser("claim", help="claim next open TENSION-* with auto-injected Notebook card for a fresh subagent")
+    q_claim.add_argument("--worker", required=True)
+    q_claim.add_argument("--tension", default="")
+    q_claim.add_argument("--source", type=Path)
+    q_subm = q_sub.add_parser("submit", help="close a TENSION-* with VRD-* confirmed bug OR reached:true EXP-* + --guard")
+    q_subm.add_argument("--tension", required=True)
+    q_subm.add_argument("--worker", required=True)
+    q_subm.add_argument("--resolution", required=True, choices=TENSION_RESOLUTIONS)
+    q_subm.add_argument("--evidence", default="")
+    q_subm.add_argument("--guard", action="append", default=[])
+    q_subm.add_argument("--notes", required=True)
+    q_subm.add_argument("--source", type=Path)
+    for qp in (q_push, q_list, q_claim, q_subm):
+        qp.set_defaults(func=_cmd_queue)
+
+    p_ch = sub.add_parser("challenge", help="mandatory originator-disjoint adversarial critique (REJECT_SHALLOW / ATTEST_DEEP)")
+    ch_sub = p_ch.add_subparsers(dest="action", required=True)
+    ch_pkt = ch_sub.add_parser("packet", help="emit blind-read adversarial packet for a fresh fork_turns=none Challenger")
+    ch_pkt.add_argument("--subsystem", required=True)
+    ch_pkt.add_argument("--source", required=True, type=Path)
+    ch_subm = ch_sub.add_parser("submit", help="submit REJECT_SHALLOW (pushing new tensions) or ATTEST_DEEP (with counter-experiment)")
+    ch_subm.add_argument("--subsystem", required=True)
+    ch_subm.add_argument("--challenger", required=True)
+    ch_subm.add_argument("--originator", default="")
+    ch_subm.add_argument("--verdict", required=True, choices=CHALLENGE_VERDICTS)
+    ch_subm.add_argument("--counter-experiment", default="")
+    ch_subm.add_argument("--new-tension", action="append", default=[], help="FILE:LINE|title|question (repeatable on REJECT_SHALLOW)")
+    ch_subm.add_argument("--notes", required=True)
+    ch_subm.add_argument("--source", type=Path)
+    for chp in (ch_pkt, ch_subm):
+        chp.set_defaults(func=_cmd_challenge)
+
+    p_ep = sub.add_parser("epoch", help="inspect or advance the 3 mandatory exploration epochs (Epoch 1 -> 2 -> 3)")
+    p_ep.add_argument("--source", type=Path)
+    p_ep.add_argument("--advance", action="store_true", help="advance to the next epoch when exit gates are satisfied")
+    p_ep.set_defaults(func=_cmd_epoch)
+
+    p_asm = sub.add_parser("assume", help="record/resolve typed Global Assumptions (ASSUME-*) linked to clean claims")
     p_asm.add_argument("--symbol", help="symbol or struct.field assumed (e.g. stream->dep_prev)")
     p_asm.add_argument("--precondition", help="invariant assumed to hold across callers/files")
     p_asm.add_argument("--site", default="", help="FILE:LINE relying on this assumption")
@@ -1890,7 +2074,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--open-only", action="store_true")
     p_asm.set_defaults(func=_cmd_assume)
 
-    p_mod = sub.add_parser("model", help="maintain Target Mental Model & Invariant Card (ownership, lock_order, trust_state) and vertical slices")
+    p_mod = sub.add_parser("model", help="maintain Target Mental Model & Invariant Card (ownership, lock_order, trust_state)")
     p_mod.add_argument("--category", choices=("ownership", "lock_order", "trust_state"))
     p_mod.add_argument("--subject", help="type, struct, or subsystem name")
     p_mod.add_argument("--rule", help="invariant rule (e.g. 'L1 -> L2 -> L3' or '+1 on submit; caller frees on <0')")
@@ -1900,18 +2084,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mod.add_argument("--symbol", action="append", default=[])
     p_mod.add_argument("--file-path", default="")
     p_mod.add_argument("--check", action="store_true", help="flag code sites contradicting recorded Mental Model rules")
-    p_mod.add_argument("--slices", action="store_true", help="emit vertical end-to-end CPG slices paired with the Invariant Card")
+    p_mod.add_argument("--slices", action="store_true", help="emit vertical end-to-end slices paired with the Invariant Card")
     p_mod.add_argument("--max-slices", type=int, default=12)
     p_mod.add_argument("--list", action="store_true")
     p_mod.add_argument("--actor", default="ai")
     p_mod.set_defaults(func=_cmd_model)
-
-    p_sch = sub.add_parser("schedule", help="risk- and surprise-weighted bandit queue (Tier S/A focus + Tier C pure-accessor folding)")
-    p_sch.add_argument("--source", type=Path)
-    p_sch.add_argument("--limit", type=int, default=20)
-    p_sch.add_argument("--fold-tier-c", action="store_true", help="statically fold verified pure-accessor Tier C surfaces")
-    p_sch.add_argument("--actor", default="krineon-ast")
-    p_sch.set_defaults(func=_cmd_schedule)
 
     p_spc = sub.add_parser("spec", help="Normative Rule Matrix (SPEC-*) for RFC/contract MUST/MUST NOT must-reject oracles")
     p_spc.add_argument("--source-ref", help="spec citation (e.g. 'RFC 9113 §8.3.1')")
@@ -1931,19 +2108,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_spc.add_argument("--actor", default="ai")
     p_spc.add_argument("--list", action="store_true")
     p_spc.set_defaults(func=_cmd_spec)
-
-    p_cal = sub.add_parser("calibrate-slice", help="Live Blind Mutant Calibration trap to audit worker/challenger rigor on Tier S slices")
-    p_cal.add_argument("--source", type=Path)
-    p_cal.add_argument("--file-path", default="")
-    p_cal.add_argument("--mutant", action="store_true", help="force mutant injection (for harness/evaluation)")
-    p_cal.add_argument("--control", action="store_true", help="force unmodified control shadow copy")
-    p_cal.add_argument("--grade", default="", help="CAL-* ID to grade against sealed ground truth")
-    p_cal.add_argument("--verdict", choices=("clean", "bug-found"))
-    p_cal.add_argument("--cited-line", type=int, default=0)
-    p_cal.add_argument("--notes", default="")
-    p_cal.add_argument("--scorecard", action="store_true")
-    p_cal.add_argument("--actor", default="ai")
-    p_cal.set_defaults(func=_cmd_calibrate_slice)
 
     p_retract = sub.add_parser("retract", help="withdraw a finding and atomically retract prior exports")
     p_retract.add_argument("--finding-id", required=True)
@@ -2006,11 +2170,6 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--requires", action="append", default=[], help="capability the attacker needs first")
         parser.add_argument("--produces", action="append", default=[], help="capability the bug gives")
     p_lead.set_defaults(func=_cmd_record_lead)
-
-    p_cmp = sub.add_parser("compose", help="build compositional control-plane attack graph (ingress, argv options, IPC, writers, systemd/configs)")
-    p_cmp.add_argument("--source", required=True, type=Path)
-    p_cmp.add_argument("--max-files", type=int, default=3000)
-    p_cmp.set_defaults(func=_cmd_compose)
 
     p_bld = sub.add_parser("blindspots", help="audit file/package coverage diff, oracle asymmetry, and lockfile version drift")
     p_bld.add_argument("--source", type=Path)

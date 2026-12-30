@@ -62,6 +62,7 @@ from krineon.discovery.go_fuzz import GoHunt, is_go_target
 from krineon.discovery.rust_fuzz import RustHunt, is_rust_target, rust_tools
 from krineon.kernel import (
     ExecutionRequest,
+    KernelError,
     OracleId,
     ProofKernel,
     TargetKind,
@@ -1342,6 +1343,14 @@ def run_budgeted_hunt(
     """Run continuous budgeted compiler-native fuzzing across targets with plateau rotation."""
     if engine not in {"auto", "libfuzzer", "afl"}:
         raise ValueError("engine must be auto, libfuzzer or afl")
+    for sid in spec_ids:
+        sp = kernel.registry.get(sid)
+        meta = sp.metadata or {}
+        if meta.get("origin") == "auto-smoke" or (isinstance(meta.get("harness"), dict) and meta["harness"].get("origin") == "auto-smoke"):
+            raise KernelError(
+                f"hunt is strictly restricted to AI-authored targets: {sid!r} is tagged origin='auto-smoke'. "
+                "Write a bespoke driver and promote it via `krineon probe --promote` or `krineon register-target`."
+            )
     started = time.monotonic()
     budget_left = max(2.0, float(budget_minutes) * 60.0)
     total_rounds = max(1, int(max_rounds))
@@ -1597,11 +1606,48 @@ def run_budgeted_hunt(
         for b in frontier_blockers[:5]
     ]
     stalled = (not confirmed_verdicts) or (overall_cov_pct is not None and overall_cov_pct < 80.0) or bool(top_guards)
+    # Mutation-rejection odometer: detect when early framing/CRC guards reject >=90% of raw mutations
+    total_execs = sum(int(r.get("executions") or 0) for r in round_history)
+    rejection_odometer: dict[str, Any] = {"highEarlyBailout": False, "earlyBailoutRatePct": None, "advice": ""}
+    if top_guards:
+        lead_g = top_guards[0]
+        ent = int(lead_g.get("enteringHits") or 0)
+        pas = int(lead_g.get("passedHits") or 0)
+        if ent > 0 and pas == 0:
+            denom = max(ent, 1)
+            bail_pct = round(100.0 * (denom - pas) / denom, 1)
+            rejection_odometer = {
+                "highEarlyBailout": True,
+                "earlyBailoutRatePct": bail_pct,
+                "blockingGuard": f"{lead_g.get('filePath')}:{lead_g.get('line')}",
+                "predicate": lead_g.get("predicate"),
+                "advice": (
+                    f"{bail_pct}% of inputs exited before {lead_g.get('filePath')}:{lead_g.get('line')} "
+                    f"(`{lead_g.get('predicate')}`) — write a structured Action serializer or "
+                    "LLVMFuzzerCustomMutator (`#include \"krineon_fuzz.h\"` provides `kr_crc32`/`kr_adler32`)."
+                ),
+            }
+    elif all_hot_spots and total_execs > 20:
+        hs = all_hot_spots[0]
+        bail_pct = min(99.9, round(100.0 * int(hs.get("hits") or 0) / max(1, total_execs), 1))
+        if bail_pct >= 85.0:
+            rejection_odometer = {
+                "highEarlyBailout": True,
+                "earlyBailoutRatePct": bail_pct,
+                "blockingGuard": f"{hs.get('filePath')}:{hs.get('line')}",
+                "predicate": hs.get("code"),
+                "advice": (
+                    f"{bail_pct}% of mutations bailed out early at {hs.get('filePath')}:{hs.get('line')} — "
+                    "switch to a structured Action serializer or LLVMFuzzerCustomMutator."
+                ),
+            }
+
     required_follow_ups: dict[str, Any] = {
         "stalled": stalled,
         "moduleLineCoveragePct": overall_cov_pct,
         "coveredFiles": merged_covered_files,
         "topBlockingGuards": top_guards,
+        "mutationRejectionOdometer": rejection_odometer,
         "nearMissSignals": {
             "errorReturnHotSpots": all_hot_spots[:5],
             "costlyLeads": sum(1 for ld in leads.values() if "slow" in str(ld.get("summary") or "").lower() or "memory" in str(ld.get("summary") or "").lower()),

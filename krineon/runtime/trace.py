@@ -51,6 +51,11 @@ def trace_report(store: CampaignStore) -> dict[str, Any]:
     models = list_nodes(store.conn, kind="model_card")
     specs = [n.get("payload") or {} for n in list_nodes(store.conn, kind="spec_rule")]
     cals = [n.get("payload") or {} for n in list_nodes(store.conn, kind="calibration_trap")]
+    tmaps = list_nodes(store.conn, kind="territory_map")
+    nbooks = list_nodes(store.conn, kind="notebook_entry")
+    tensions = [n.get("payload") or {} for n in list_nodes(store.conn, kind="tension")]
+    chals = [n.get("payload") or {} for n in list_nodes(store.conn, kind="subsystem_challenge")]
+    enode = next((n.get("payload") or {} for n in list_nodes(store.conn, kind="epoch_state")), {})
     return {
         "schemaVersion": "expert-trace/v1",
         "events": ordered,
@@ -58,6 +63,13 @@ def trace_report(store: CampaignStore) -> dict[str, Any]:
         "slowest": slowest,
         "reworkLoops": {name: count for name, count in attempts.items() if count > 1},
         "depthMetrics": {
+            "currentEpoch": int(enode.get("currentEpoch") or 1),
+            "territoryMapsRecorded": len(tmaps),
+            "notebookEntries": len(nbooks),
+            "tensionsOpen": sum(1 for t in tensions if t.get("status") != "resolved"),
+            "tensionsResolved": sum(1 for t in tensions if t.get("status") == "resolved"),
+            "challengesAttestDeep": sum(1 for c in chals if c.get("verdict") == "ATTEST_DEEP"),
+            "challengesRejectShallow": sum(1 for c in chals if c.get("verdict") == "REJECT_SHALLOW"),
             "hypothesesRecorded": len(hyps),
             "crossLayerHypotheses": sum(1 for h in hyps if h.get("crossModule")),
             "experimentsRun": len(exps),

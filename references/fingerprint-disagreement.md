@@ -29,6 +29,6 @@ Change only that one dimension and compare something that matters for security:
 - what the cache key contains;
 - whether middleware or a policy runs at all.
 
-If you have both components locally, register each one and run `scripts/krineon differential --spec-id A --spec-id B`. For a
+If you have both components locally, write a small bespoke differential driver and run `scripts/krineon probe --driver diff.c --source "$SRC" --input pair.bin`. For a
 deployed target, use a `web-contract` witness with the two users involved ([profile-web.md](profile-web.md)).
 A version difference alone is never a vulnerability.

@@ -96,10 +96,11 @@ def _reviewed_files(store: CampaignStore, ledger: dict[str, Any]) -> set[str]:
         payload = node.get("payload") or {}
         kind = str(node.get("kind") or "")
         analyst_lead = kind == "lead" and payload.get("stage") == "worker-lead"
+        territory_chunk = kind == "territory_map" and payload.get("kind") == "chunk"
         dynamic_exp = kind == "experiment" and (payload.get("targetReached") is True or bool(payload.get("executedLinesByFile")))
         dynamic_probe = kind == "probe" and bool(payload.get("executedLines"))
         dynamic_hunt = kind == "observation" and payload.get("category") == "hunt_run" and payload.get("origin") != "auto-smoke"
-        if kind in {"run", "patch", "suppression"} or analyst_lead or dynamic_exp or dynamic_probe or dynamic_hunt:
+        if kind in {"run", "patch", "suppression"} or analyst_lead or territory_chunk or dynamic_exp or dynamic_probe or dynamic_hunt:
             reviewed.update([payload.get("filePath"), *(payload.get("touchedFiles") or [])])
             for fmap in (payload.get("executedLinesByFile"), payload.get("executedLines"), payload.get("coveredFiles")):
                 if isinstance(fmap, dict):

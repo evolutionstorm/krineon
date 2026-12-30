@@ -10,6 +10,7 @@ Zero imports from legacy ``scripts/``.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -23,11 +24,45 @@ from typing import Any
 
 from krineon.discovery.cleanroom import is_cleanroom_excluded
 from krineon.discovery.fuzz_build import _target_build, _write_shim_dir, run_group
-from krineon.kernel import ExecutionRequest, ProofKernel, TargetKind, TargetSpec
+from krineon.kernel import ExecutionRequest, IngressSpec, KernelError, ProofKernel, TargetKind, TargetSpec
 from krineon.kernel.drivers.http_lab import build_request, exchange, lab_sender, wait_ready
 from krineon.kernel.drivers.server import running_server
 from krineon.runtime.trace import record_trace
+from krineon.sdk import RUNTIME_SRC_PATH, SDK_DIR, sdk_compile_flags
 from krineon.store import CampaignStore
+
+_FUZZ_ENTRY_RE = re.compile(r"\bLLVMFuzzerTestOneInput\s*\(")
+_CUSTOM_MUTATOR_RE = re.compile(r"\bLLVMFuzzerCustom(?:Mutator|CrossOver)\s*\(")
+_STANDALONE_FUZZ_MAIN = r"""
+#ifndef KRINEON_LIBFUZZER_NATIVE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef __cplusplus
+extern "C"
+#endif
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+int main(void) {
+    size_t cap = 65536, len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return 0;
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) { free(buf); return 0; }
+            buf = nb;
+        }
+        size_t got = fread(buf + len, 1, cap - len, stdin);
+        len += got;
+        if (got == 0) break;
+    }
+    int rc = LLVMFuzzerTestOneInput(buf, len);
+    free(buf);
+    return rc;
+}
+#endif
+"""
 
 _BRANCH_PRED_RE = re.compile(r"^(?:if|else\s+if|while|for|switch)\s*\((.+)\)")
 _FIELD_REF_RE = re.compile(r"\b([A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)\b")
@@ -306,7 +341,9 @@ def _build_cached_probe_binary(
     cflags: tuple[str, ...],
     link_args: tuple[str, ...],
     sanitizer: str,
+    oom_inject: bool = False,
     io_fault: bool = False,
+    sched_fuzz: bool = False,
     arch_32: bool = False,
     fast_forward: bool = False,
 ) -> tuple[Path | None, Path | None, str, dict[str, Any]]:
@@ -316,7 +353,7 @@ def _build_cached_probe_binary(
     if not clang:
         return None, None, "clang is not installed", {}
 
-    meta: dict[str, Any] = {"fastForwardSites": [], "arch32Mode": ""}
+    meta: dict[str, Any] = {"fastForwardSites": [], "arch32Mode": "", "nativeFuzzerEntry": False, "hasCustomMutator": False}
     use_m32 = False
     if arch_32:
         use_m32 = _host_supports_m32(clang)
@@ -324,7 +361,7 @@ def _build_cached_probe_binary(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"san={sanitizer}|cflags={cflags}|link={link_args}|io={io_fault}|m32={use_m32}|a32={arch_32}|ff={fast_forward}".encode("utf-8")
+        f"san={sanitizer}|cflags={cflags}|link={link_args}|oom={oom_inject}|io={io_fault}|sched={sched_fuzz}|m32={use_m32}|a32={arch_32}|ff={fast_forward}".encode("utf-8")
     )
     if spec is not None:
         hasher.update(spec.canonical_sha256().encode("utf-8"))
@@ -358,6 +395,8 @@ def _build_cached_probe_binary(
         san_flags = ["-fsanitize=address"]
     elif sanitizer == "undefined":
         san_flags = ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+    elif sanitizer == "thread":
+        san_flags = ["-fsanitize=thread", "-pthread"]
     arch_flags = ["-m32"] if use_m32 else (["-DKRINEON_ARCH_32_SIM=1"] if arch_32 else [])
     ff_flags = ["-DKRINEON_FAST_FORWARD=1"] if fast_forward else []
 
@@ -370,19 +409,22 @@ def _build_cached_probe_binary(
         if fast_forward:
             meta["fastForwardSites"] = _apply_fast_forward_transform(cov_src)
         drv_dst = cov_src / f"krineon_probe_driver{driver_file.suffix or '.c'}"
-        shutil.copy2(driver_file, drv_dst)
+        drv_text = driver_file.read_text(encoding="utf-8", errors="replace")
+        has_fuzz_entry = bool(_FUZZ_ENTRY_RE.search(drv_text)) and not bool(_MAIN_RE.search(drv_text))
+        meta["nativeFuzzerEntry"] = has_fuzz_entry
+        meta["hasCustomMutator"] = bool(_CUSTOM_MUTATOR_RE.search(drv_text))
+        drv_dst.write_text(drv_text + (_STANDALONE_FUZZ_MAIN if has_fuzz_entry else ""), encoding="utf-8")
         lib_srcs = _library_c_sources(cov_src, exclude=drv_dst)
         all_srcs = [drv_dst, *lib_srcs]
-        io_flags: list[str] = []
-        if io_fault:
-            io_c = cov_src / "krineon_io_fault.c"
-            io_c.write_text(_IO_FAULT_WRAPPER_SRC, encoding="utf-8")
-            all_srcs.append(io_c)
-            io_flags = list(_IO_FAULT_WRAP_FLAGS)
+        sdk_flags, needs_rt = sdk_compile_flags(oom_inject=oom_inject, io_faults=io_fault, sched_fuzz=sched_fuzz)
+        if needs_rt:
+            rt_dst = cov_src / "krineon_fuzz_runtime.c"
+            shutil.copy2(RUNTIME_SRC_PATH, rt_dst)
+            all_srcs.append(rt_dst)
         has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in all_srcs)
         cc = (clangxx or clang) if has_cpp else clang
         includes = [f"-I{cov_src / d}" for d in (".", "include", "src") if (cov_src / d).is_dir()]
-        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + arch_flags + ff_flags + io_flags + list(cflags) + list(link_args)
+        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + arch_flags + ff_flags + sdk_flags + list(cflags) + list(link_args)
         cmd = [
             cc,
             "-O0",
@@ -535,12 +577,15 @@ def run_probe(
     link_args: tuple[str, ...] = (),
     watch_lines: tuple[str, ...] = (),
     sanitizer: str = "none",
+    oom_inject: bool = False,
     io_fault: bool = False,
     io_fault_seq: int = 1,
     io_fault_mode: int = 0,
+    sched_fuzz: bool = False,
     arch_32: bool = False,
     fast_forward: bool = False,
     soak_ops: int = 0,
+    export_wire: Path | None = None,
     question_id: str = "",
     actor: str = "ai",
     timeout: float = 10.0,
@@ -602,6 +647,43 @@ def run_probe(
         mode = "python-trace"
         trace_data = _run_python_probe(driver_file.expanduser().resolve(), src_root, raw_in, timeout=timeout)
 
+    # Mode B2: Rust micro-driver (.rs)
+    elif driver_file is not None and driver_file.suffix.lower() == ".rs":
+        mode = "rust-probe"
+        rustc = shutil.which("rustc")
+        if not rustc:
+            raise ValueError("rustc is required to probe .rs micro-drivers")
+        with tempfile.TemporaryDirectory(prefix="krineon-rs-probe-") as tmp:
+            tpath = Path(tmp)
+            rs_bin = tpath / "probe_rs"
+            cproc = subprocess.run(
+                [rustc, "-g", str(driver_file.expanduser().resolve()), "-o", str(rs_bin)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if cproc.returncode != 0 or not rs_bin.is_file():
+                raise ValueError(f"rust probe compile failed: {cproc.stderr[-300:]}")
+            t0 = time.monotonic()
+            rproc = subprocess.run(
+                [str(rs_bin)],
+                input=raw_in,
+                capture_output=True,
+                timeout=max(1.0, timeout),
+                check=False,
+            )
+            out_txt = rproc.stdout.decode("utf-8", "replace")
+            err_txt = rproc.stderr.decode("utf-8", "replace")
+            trace_data.update(
+                exitCode=rproc.returncode,
+                elapsedMs=round((time.monotonic() - t0) * 1000.0, 2),
+                stdoutTail=out_txt[-1000:],
+                stderrTail=err_txt[-2000:],
+                sanitizerDetected=("panicked at" in err_txt or rproc.returncode < 0),
+                sanitizerReport=(err_txt[-600:] if ("panicked at" in err_txt or rproc.returncode < 0) else ""),
+            )
+
     # Mode C: Native C/C++ micro-driver or C/C++ git-build TargetSpec with cached llvm-cov build
     else:
         cache_root = store.root / "probe-cache"
@@ -614,7 +696,9 @@ def run_probe(
             cflags=cflags,
             link_args=link_args,
             sanitizer=sanitizer,
+            oom_inject=oom_inject,
             io_fault=io_fault,
+            sched_fuzz=sched_fuzz,
             arch_32=arch_32,
             fast_forward=fast_forward,
         )
@@ -639,6 +723,8 @@ def run_probe(
                 penv["KRINEON_IO_FAULT_MODE"] = str(int(io_fault_mode))
             if soak_ops > 0:
                 penv["KRINEON_SOAK_OPS"] = str(int(soak_ops))
+            if export_wire is not None:
+                penv["KRINEON_EXPORT_WIRE_PATH"] = str(export_wire.expanduser().resolve())
             argv = [str(cov_bin)]
             use_file = spec is not None and spec.ingress.kind == "file" and driver_file is None
             if spec is not None and driver_file is None:
@@ -755,3 +841,124 @@ def run_probe(
         },
     )
     return {"probeId": probe_id, **payload}
+
+
+def promote_probe_to_target(
+    store: CampaignStore,
+    kernel: ProofKernel,
+    *,
+    driver_file: Path,
+    source_root: Path,
+    spec_id: str,
+    revision: str = "HEAD",
+    sanitizer: str = "address",
+    oom_inject: bool = False,
+    io_fault: bool = False,
+    sched_fuzz: bool = False,
+    cflags: tuple[str, ...] = (),
+    link_args: tuple[str, ...] = (),
+    baseline_bytes: bytes = b"",
+    actor: str = "ai",
+) -> dict[str, Any]:
+    """Promote an AI-written micro-driver into an immutable ``origin='ai-bespoke'`` TargetSpec for ``krineon hunt``."""
+    drv = driver_file.expanduser().resolve()
+    root = source_root.expanduser().resolve()
+    if not drv.is_file():
+        raise ValueError(f"driver file not found: {drv}")
+    if not root.is_dir():
+        raise ValueError(f"source root not found: {root}")
+    drv_text = drv.read_text(encoding="utf-8", errors="replace")
+    has_fuzz_entry = bool(_FUZZ_ENTRY_RE.search(drv_text)) and not bool(_MAIN_RE.search(drv_text))
+    has_custom_mutator = bool(_CUSTOM_MUTATOR_RE.search(drv_text))
+    full_drv = drv_text + (_STANDALONE_FUZZ_MAIN if has_fuzz_entry else "")
+
+    is_cpp = drv.suffix.lower() in {".cc", ".cpp", ".cxx"}
+    lib_srcs = [p.relative_to(root).as_posix() for p in _library_c_sources(root, exclude=drv)]
+    if any(Path(s).suffix.lower() in {".cc", ".cpp", ".cxx"} for s in lib_srcs):
+        is_cpp = True
+    includes = [f"-I{d}" for d in (".", "include", "src") if (root / d).is_dir()]
+    sdk_flags, needs_rt = sdk_compile_flags(oom_inject=oom_inject, io_faults=io_fault, sched_fuzz=sched_fuzz)
+    san_flags = {
+        "address": ["-fsanitize=address"],
+        "undefined": ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"],
+        "thread": ["-fsanitize=thread", "-pthread"],
+        "none": [],
+    }.get(sanitizer, ["-fsanitize=address"])
+    encoded = base64.b64encode(full_drv.encode("utf-8")).decode("ascii")
+    rt_encoded = base64.b64encode(RUNTIME_SRC_PATH.read_bytes()).decode("ascii") if needs_rt else ""
+    ext = ".cpp" if is_cpp else ".c"
+    compiler = "${CXX:-clang++} -std=c++17" if is_cpp else "${CC:-clang}"
+    script = (
+        f'set -e; drv=$1 rt=$2 src=$3 out=$4; shift 4; cd "$src"; '
+        f'printf %s "$drv" | base64 -d > "$out/ai_probe_driver{ext}"; '
+        f'rt_src=""; if [ -n "$rt" ]; then printf %s "$rt" | base64 -d > "$out/krineon_fuzz_runtime.c"; rt_src="$out/krineon_fuzz_runtime.c"; fi; '
+        f'{compiler} -g -O1 "$out/ai_probe_driver{ext}" $rt_src "$@" -o "$out/target"'
+    )
+    extra_link = list(link_args)
+    if is_cpp and "-lstdc++" not in extra_link:
+        extra_link.append("-lstdc++")
+    spec = TargetSpec(
+        spec_id=spec_id.strip(),
+        kind=TargetKind.GIT_BUILD,
+        source_uri=str(root),
+        revision=revision,
+        ingress=IngressSpec(kind="stdin", custom_harness=True, library_entrypoint=True),
+        build_command=(
+            "sh",
+            "-c",
+            script,
+            "krineon-ai-driver",
+            encoded,
+            rt_encoded,
+            "{src}",
+            "{out}",
+            *san_flags,
+            *sdk_flags,
+            *includes,
+            *list(cflags),
+            *lib_srcs,
+            *extra_link,
+            "-lm",
+        ),
+        benign_baseline=baseline_bytes,
+        metadata={
+            "origin": "ai-bespoke",
+            "promotedFrom": "probe",
+            "driver": drv.name,
+            "actor": actor.strip() or "ai",
+            "nativeFuzzerEntry": has_fuzz_entry,
+            "hasCustomMutator": has_custom_mutator,
+            "sdkFlags": {"oomInject": oom_inject, "ioFaults": io_fault, "schedFuzz": sched_fuzz},
+        },
+    )
+    digest = kernel.registry.register(spec)
+    preflight = kernel.verify_target_baseline(spec.spec_id, expected_spec_sha256=digest)
+    if not preflight.get("ok"):
+        (kernel.registry.targets_dir / f"{spec.spec_id}.json").unlink(missing_ok=True)
+        raise KernelError(f"promoted probe driver failed baseline preflight: {preflight.get('error')}")
+    store.upsert_node(
+        f"SPEC-TGT-{digest[:14]}",
+        "target_spec",
+        fingerprint=digest,
+        payload={
+            "specId": spec.spec_id,
+            "kind": spec.kind.value,
+            "ingress": spec.ingress.kind,
+            "sourceUri": spec.source_uri,
+            "revision": spec.revision,
+            "origin": "ai-bespoke",
+            "promotedFrom": "probe",
+            "nativeFuzzerEntry": has_fuzz_entry,
+            "hasCustomMutator": has_custom_mutator,
+            "specSha256": digest,
+        },
+    )
+    return {
+        "stage": "probe-promote",
+        "specId": spec.spec_id,
+        "specSha256": digest,
+        "origin": "ai-bespoke",
+        "nativeFuzzerEntry": has_fuzz_entry,
+        "hasCustomMutator": has_custom_mutator,
+        "preflight": preflight,
+    }

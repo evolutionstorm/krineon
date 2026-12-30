@@ -11,18 +11,17 @@ $K coverage show --source "$RO_SRC"                      # open cells, each with
 $K coverage mark --surface SURF-... --bug-class xxe --status clean --actor alice \
    --evidence EXP-... --guard parse.js:40-44 --notes "DTDs disabled at parse.js:41, OOB experiment reached safe" --source "$RO_SRC"
 $K coverage mark --surface SURF-... --bug-class ssrf --status vulnerable --actor alice --evidence VRD-... --notes "..."
-$K coverage mark --surface all --bug-class oauth --status waived --actor alice --notes "no OAuth flow in this app"
-$K finish --source "$RO_SRC"                             # exit 1 until nothing is open
+$K coverage mark --surface SURF-... --bug-class oauth --status waived --actor alice --notes "no OAuth flow on this surface"
+$K finish --source "$RO_SRC" --depth deep                # exit 1 until Epoch 3 + unmappedCode=0 + openTensions=0 + unchallenged=0
 ```
 
 Rules enforced in code:
 
-- `clean` on stateful surfaces (`web`, `parser`, `native`, `kernel`) requires executable dynamic evidence (an `EXP-*` experiment with `targetReached=true`, `PRB-*` probe, non-auto-smoke hunt/flow/differential run, or refuted ProofKernel verdict) **plus** structured `--guard FILE:START-END` citations. Plain prose/markdown blobs, `origin="auto-smoke"` runs, and scanner hits are refused.
+- `clean` requires executable dynamic evidence (a `reached: true` `EXP-*` experiment, `PRB-*` probe, AI-authored `hunt` run, or refuted ProofKernel verdict) **plus** structured `--guard FILE:START-END` citations. Plain prose/markdown blobs, `origin="auto-smoke"` runs, and scanner hits are refused on all surfaces.
 - `vulnerable` needs a confirmed verdict from one of the oracles listed for that class.
-- `waived` needs an actor and a reason. Bulk `--surface all` waivers are CPG-gated and refused whenever `prepass-cpg.json` or source files show matching constructs exist in the repo.
-- A cell reopens when its verdict is retracted, when the reviewed file changes, or when any cited `--guard` snippet changes.
-- `finish` refuses when the ledger is missing or empty, when a discovered entry point or subsystem module is not in it,
-  when any cell is untested, when `blindspots` reports `zeroCoveragePackages`, when high-priority frontiers/anomalies remain unaddressed, when `--depth deep|exhaustive` budgets are unmet, or when a possible [chain](chains.md) of confirmed bugs is undecided. A finished campaign reopens as soon as a decision changes.
+- `waived` needs an actor and a reason. Bulk `--surface all` waivers are banned; decide each surface individually.
+- A cell reopens when its verdict is retracted, when the reviewed file or any cited `--guard` snippet changes, when a linked `ASSUME-*` is falsified, or when a Challenger issues `REJECT_SHALLOW`.
+- `finish` refuses until Epoch 3 is active, `unmappedCode == 0` (every production file mapped via `<= 300`-line chunks), `openTensions == 0`, `unchallengedSubsystems == 0`, all ledger cells are decided, and no possible [chain](chains.md) is undecided. A finished campaign reopens as soon as a decision changes.
 
 Entry-point discovery reads route patterns and file conventions. It skips static pages that read no request
 input, and it misses custom routers, queue consumers and library APIs. A framework or library checkout may

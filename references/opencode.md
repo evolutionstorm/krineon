@@ -94,11 +94,11 @@ This repository also ships native OpenCode definitions:
 # Link Krineon into ~/.config/opencode/skills/krineon once
 scripts/krineon setup-clients --client opencode --apply
 
-# Initialize store, isolate checkout read-only, and run clean-room search + prepass
+# Initialize store, isolate checkout read-only, and map production territory
 scripts/krineon --compact --campaign "$CAMPAIGN" init --target "$NAME" --source "$TARGET" --revision "$REV" --confirm-local-lab
 scripts/krineon --compact --campaign "$CAMPAIGN" isolate-checkout --source "$TARGET" --revision "$REV"
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
-scripts/krineon --compact --campaign "$CAMPAIGN" prepass --source "$RO_SRC"
+scripts/krineon --compact --campaign "$CAMPAIGN" map status --source "$RO_SRC"
 
 # Verify candidate 4-tuples via ProofKernel and export SARIF/Markdown
 scripts/krineon --compact --campaign "$CAMPAIGN" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS"

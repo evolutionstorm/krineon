@@ -21,6 +21,14 @@ if str(PROJECT) not in sys.path:
 
 from krineon.cli import main
 from krineon.discovery import run_blindspot_audit, run_composition_analysis, run_prepass
+from krineon.discovery.research_loop import (
+    add_notebook_entry,
+    advance_epoch,
+    push_tension,
+    record_territory_map,
+    submit_subsystem_challenge,
+    submit_tension,
+)
 from krineon.discovery.surfaces import discover_surfaces, finish_campaign, seed_ledger
 from krineon.kernel import IngressSpec, KernelError, OracleId, ProofKernel, TargetKind, TargetSpec
 from krineon.kernel.drivers.http_lab import parse_plan
@@ -149,16 +157,41 @@ class LedgerTests(LedgerCase):
     def test_only_waivers_accept_all_and_they_keep_decided_cells(self) -> None:
         refuted_v = self.verdict("web-authz-mutation", "refuted", "e")
         one = add_surface(self.store, kind="web", name="GET /1")["surfaceId"]
-        add_surface(self.store, kind="web", name="GET /2")
+        two = add_surface(self.store, kind="web", name="GET /2")["surfaceId"]
         self.mark(one, "oauth", "clean", evidence=[refuted_v], guards=["app.js:1-1"])
-        with self.assertRaises(ValueError):
+        # --surface all bulk waivers are banned in v2.4 (P0-5)
+        with self.assertRaisesRegex(ValueError, "--surface all bulk waivers are banned"):
             self.mark("all", "oauth", "clean", evidence=[refuted_v], guards=["app.js:1-1"])
-        with self.assertRaises(ValueError):
-            self.mark("all", "oauth", "waived", notes=" ")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "--surface all bulk waivers are banned"):
+            self.mark("all", "oauth", "waived", notes="no OAuth flow")
+        with self.assertRaisesRegex(ValueError, "--surface all bulk waivers are banned"):
             self.mark("all", "all", "waived")
-        self.assertEqual(len(self.mark("all", "oauth", "waived", notes="no OAuth flow")), 1)
-        self.assertEqual({k: v for k, v in audit_ledger(self.store)["counts"].items() if k != "untested"}, {"clean": 1, "vulnerable": 0, "waived": 1})
+        # Per-surface `--bug-class all` waiver still works and preserves already-decided cells on that surface
+        waived_on_one = self.mark(one, "all", "waived", notes="no other web classes apply")
+        self.assertGreater(len(waived_on_one), 1)
+        self.assertEqual(self.mark(two, "oauth", "waived", notes="no OAuth on /2")[0]["status"], "waived")
+        counts = audit_ledger(self.store)["counts"]
+        self.assertEqual(counts["clean"], 1)
+        self.assertEqual(counts["waived"], len(waived_on_one) + 1)
+
+    def _complete_epochs_for_server_js(self) -> None:
+        record_territory_map(
+            self.store,
+            source_root=self.src,
+            file_path="server.js",
+            start_line=1,
+            end_line=1,
+            actor="alice",
+            invariants="single GET route",
+            state_flow="http -> handler",
+        )
+        add_notebook_entry(self.store, module="server.js", category="invariant", subject="route", note="static handler", site="server.js:1", source_root=self.src, actor="alice")
+        t = push_tension(self.store, title="Check route /a", site="server.js:1", question="Can /a inject SQL?", source_root=self.src, actor="alice")
+        advance_epoch(self.store, self.src)
+        self.store.upsert_node("EXP-srv-1", "experiment", fingerprint="srv-1", payload={"stage": "experiment", "origin": "ai-bespoke", "targetReached": True, "reached": True, "executedLinesByFile": {"server.js": [1]}, "touchedFiles": ["server.js"]})
+        submit_tension(self.store, tension_id=t["tensionId"], worker="alice", resolution="falsified-safe", evidence="EXP-srv-1", guards=("server.js:1-1",), notes="tested", source_root=self.src)
+        advance_epoch(self.store, self.src)
+        submit_subsystem_challenge(self.store, subsystem="server.js", challenger="challenger-b", verdict="ATTEST_DEEP", counter_experiment="EXP-srv-1", notes="attested", source_root=self.src)
 
     def test_finish_fails_closed(self) -> None:
         self.write({"server.js": "app.get('/a', h)\n"})
@@ -175,6 +208,9 @@ class LedgerTests(LedgerCase):
         self.mark(codebase, "all", "waived")
         self.assertIn("1 of 23 cells are untested", finish_campaign(self.store, self.src)["blockers"])
         self.mark(surface, "sql-injection", "clean", evidence=[refuted_v], guards=["server.js:1-1"], source_root=self.src)
+        # Still blocked until 3-epoch territory map + tension + challenger attestation complete (v2.4)
+        self.assertFalse(finish_campaign(self.store, self.src)["finished"])
+        self._complete_epochs_for_server_js()
         self.assertTrue(finish_campaign(self.store, self.src)["finished"], finish_campaign(self.store, self.src))
         self.assertTrue(coverage_status(self.store)["finished"])
 
@@ -197,7 +233,7 @@ class LedgerTests(LedgerCase):
         decide = ("--surface", shown["open"][0]["surfaceId"], "--actor", "alice", "--notes", "traced")
         code, _, err = self.cli("coverage", "mark", *decide, "--bug-class", "xss", "--status", "clean", *source)
         self.assertEqual((code, "clean requires evidence" in err), (2, True), err)
-        # Prose-only markdown note is now refused on web surfaces (P0-1)!
+        # Prose-only markdown note is refused on all surfaces!
         code_prose, _, err_prose = self.cli("coverage", "mark", *decide, "--bug-class", "xss", "--status", "clean", "--evidence-file", str(note), "--guard", "server.js:1-1", *source)
         self.assertEqual((code_prose, "executable dynamic evidence" in err_prose), (2, True), err_prose)
         # Executable dynamic evidence (refuted verdict) + structured --guard succeeds!
@@ -207,9 +243,11 @@ class LedgerTests(LedgerCase):
         waive = ("--surface", shown["open"][0]["surfaceId"], "--bug-class", "all", "--status", "waived", "--actor", "alice", "--notes", "demo")
         self.assertEqual(self.cli("coverage", "mark", *waive)[1]["changed"], 15)
         code, result, _ = self.cli("finish", *source)
-        self.assertEqual((code, result["blockers"]), (1, ["7 of 23 cells are untested"]))
+        self.assertEqual(code, 1)
+        self.assertIn("7 of 23 cells are untested", result["blockers"])
         codebase = result["open"][0]["surfaceId"]
         self.assertEqual(self.cli("coverage", "mark", "--surface", codebase, *waive[2:])[1]["changed"], 7)
+        self._complete_epochs_for_server_js()
         code, result, _ = self.cli("finish", *source)
         self.assertEqual((code, result["finished"]), (0, True), result)
         self.assertTrue(self.cli("status")[1]["coverage"]["finished"])

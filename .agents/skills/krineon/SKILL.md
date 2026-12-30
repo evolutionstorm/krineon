@@ -19,8 +19,9 @@ Use `scripts/krineon --compact` for single-line JSON output:
 ```bash
 scripts/krineon --compact client-info
 scripts/krineon --compact --campaign "$C" init --target "$NAME" --confirm-local-lab
-scripts/krineon --compact --campaign "$C" prepass --source "$SRC"
-scripts/krineon --compact --campaign "$C" hunt --source "$SRC"
+scripts/krineon --compact --campaign "$C" map status --source "$SRC"
+scripts/krineon --compact --campaign "$C" probe --driver drv.c --source "$SRC" --input in.bin
+scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC"
 scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC" --oracle asan-fault --witness "$WITNESS"
 scripts/krineon --compact --campaign "$C" export --format sarif --source "$SRC" --output report.sarif
 ```

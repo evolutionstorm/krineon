@@ -5,15 +5,15 @@ backup/restore services, container supervisors, and plugin runners where RCE
 arises by **composing** application routes, subprocess argument positions, IPC
 authority switches, persistent writes, and OS lifecycle triggers as one graph.
 
-## Compositional Attack-Graph Pass
+## Compositional Attack-Graph Mapping
 
-Run `compose` alongside `prepass` on the read-only isolated checkout:
+Read the production control-plane files in bounded chunks (`map record`) and correlate the seven layers in `notebook` + `queue`:
 
 ```sh
-scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" map status --source "$RO_SRC"
 ```
 
-`krineon compose` correlates seven layers into `store/krineon.db` (`nodes` + `edges`):
+Track these seven compositional layers in `store/krineon.db`:
 
 1. **Network / IPC ingress & auth surface:** HTTP routes, Unix sockets, D-Bus methods, and nearby auth guards.
 2. **Service & deployment authority:** systemd units (`User=`, `AmbientCapabilities=`, `EnvironmentFile=`, `ExecStart*=`, `ReadWritePaths=`, `ListenStream=`), reverse-proxy rules, D-Bus `system.d/*.conf`, polkit `.rules`, and container compose specs.

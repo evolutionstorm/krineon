@@ -188,9 +188,9 @@ class ScientificLoopV22Tests(unittest.TestCase):
         self.assertEqual(c2["status"], "untested")
         self.assertIn("changed", c2.get("reopened", ""))
 
-        # 5. CPG-gated bulk waivers MUST refuse waiving memory-safety, race-condition, and sql-injection
-        for cls in ("memory-safety", "race-condition"):
-            with self.assertRaisesRegex(ValueError, "cannot bulk-waive"):
+        # 5. Bulk --surface all waivers are strictly banned (v2.4 P0-5)
+        for cls in ("memory-safety", "race-condition", "sql-injection"):
+            with self.assertRaisesRegex(ValueError, "bulk waivers are banned"):
                 mark_cells(
                     self.store,
                     surfaces=["all"],
@@ -200,17 +200,6 @@ class ScientificLoopV22Tests(unittest.TestCase):
                     notes="not applicable",
                     source_root=src,
                 )
-        # sql-injection has cursor.execute(...) in query.py -> bulk waiver must also be refused
-        with self.assertRaisesRegex(ValueError, "cannot bulk-waive"):
-            mark_cells(
-                self.store,
-                surfaces=["all"],
-                bug_classes=["sql-injection"],
-                status="waived",
-                actor="agent-a",
-                notes="no sql here",
-                source_root=src,
-            )
 
     # ------------------------------------------------------------------
     # P0-2: Polyglot C/C++ surfaces + Fail-closed finish on blindspots/frontiers/anomalies
@@ -873,6 +862,25 @@ class ScientificLoopV22Tests(unittest.TestCase):
         self.assertEqual(drep2["statefulBespokeCoveragePct"], 100.0)
         self.assertEqual(drep2["crossLayerHypothesesTested"], 2)
 
+        # Satisfy v2.4 3-epoch gates (territory map + notebook + tension + disjoint challenge)
+        from krineon.discovery.research_loop import (
+            add_notebook_entry,
+            advance_epoch,
+            push_tension,
+            record_territory_map,
+            submit_subsystem_challenge,
+            submit_tension,
+        )
+        for frel in ("mod1.c", "mod2.c"):
+            record_territory_map(self.store, source_root=src, file_path=frel, start_line=1, end_line=4, actor="orig", invariants="bounded", state_flow="int -> int")
+        add_notebook_entry(self.store, module="mod1.c", category="invariant", subject="x", note="<=10", site="mod1.c:2", source_root=src, actor="orig")
+        t = push_tension(self.store, title="Bounds", site="mod1.c:2", second_site="mod2.c:2", question="Checked?", source_root=src, actor="orig")
+        advance_epoch(self.store, src)
+        submit_tension(self.store, tension_id=t["tensionId"], worker="orig", resolution="falsified-safe", evidence="EXP-deep0001", guards=("mod1.c:2-2",), notes="ok", source_root=src)
+        advance_epoch(self.store, src)
+        for sub in ("mod1.c", "mod2.c"):
+            submit_subsystem_challenge(self.store, subsystem=sub, challenger="challenger-x", verdict="ATTEST_DEEP", counter_experiment="EXP-deep0001", notes="attested", source_root=src)
+
         fin_deep2 = finish_campaign(self.store, src, depth="deep")
         self.assertTrue(fin_deep2["finished"], f"unexpected blockers: {fin_deep2['blockers']}")
 
@@ -953,24 +961,24 @@ class ScientificLoopV22Tests(unittest.TestCase):
         skill_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
         agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(skill_text.encode("utf-8")), 4096)
-        for token in ("hypothesize", "probe", "experiment", "challenge-clean", "--depth deep"):
+        for token in ("map", "notebook", "queue", "probe", "run-experiment", "challenge", "--depth deep"):
             self.assertIn(token, skill_text)
             self.assertIn(token, agents_text)
 
         parser = build_parser()
         for argv in (
             ["--campaign", str(self.campaign), "hypothesize", "--title", "t", "--producer", "a.c:1", "--consumer", "b.c:2", "--invariant", "i", "--predicted-failure", "f"],
-            ["--campaign", str(self.campaign), "experiment", "--hypothesis", "HYP-1", "--harness", "d.c"],
+            ["--campaign", str(self.campaign), "run-experiment", "--hypothesis", "HYP-1", "--harness", "d.c"],
             ["--campaign", str(self.campaign), "probe", "--driver", "d.c", "--watch-line", "a.c:1"],
-            ["--campaign", str(self.campaign), "questions"],
+            ["--campaign", str(self.campaign), "epoch"],
             ["--campaign", str(self.campaign), "finish", "--depth", "deep"],
             ["--campaign", str(self.campaign), "review", "--kind", "challenge-clean", "--cell", "CELL-1", "--packet-only"],
         ):
             ns = parser.parse_args(argv)
             self.assertIsNotNone(ns)
 
-        # Smoke test CLI `questions` command execution
-        rc = cli_main(["--campaign", str(self.campaign), "questions"])
+        # Smoke test CLI `epoch` command execution
+        rc = cli_main(["--campaign", str(self.campaign), "epoch"])
         self.assertEqual(rc, 0)
 
 

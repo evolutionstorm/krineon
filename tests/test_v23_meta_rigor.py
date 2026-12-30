@@ -557,9 +557,7 @@ class MetaRigorV23Tests(unittest.TestCase):
             ["--campaign", str(self.campaign), "model", "--category", "lock_order", "--subject", "core", "--rule", "L1 -> L2"],
             ["--campaign", str(self.campaign), "model", "--card"],
             ["--campaign", str(self.campaign), "model", "--slices", "--source", str(self.root)],
-            ["--campaign", str(self.campaign), "schedule", "--source", str(self.root), "--fold-tier-c"],
             ["--campaign", str(self.campaign), "spec", "--source-ref", "RFC 9113", "--modality", "MUST NOT", "--rule-text", "reject"],
-            ["--campaign", str(self.campaign), "calibrate-slice", "--source", str(self.root)],
             ["--campaign", str(self.campaign), "probe", "--driver", "d.c", "--io-fault", "--arch-32", "--fast-forward", "--soak-ops", "10000"],
         ):
             self.assertIsNotNone(parser.parse_args(argv))

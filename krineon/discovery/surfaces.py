@@ -14,6 +14,7 @@ from krineon.discovery.cleanroom import list_cleanroom_files
 from krineon.discovery.compose import _ROUTE_PATTERNS
 from krineon.discovery.mental_model import list_assumptions
 from krineon.discovery.prepass import list_questions
+from krineon.discovery.research_loop import epoch_status, territory_status
 from krineon.discovery.risk_spec import classify_risk_tier, list_spec_rules
 from krineon.store import CampaignStore, list_edges, list_nodes
 from krineon.store.chains import undecided_chains
@@ -483,6 +484,12 @@ def finish_campaign(
     if depth == "exhaustive" and cal_score["passed"] < 1 and dreport["statefulSurfaces"] > 0:
         blockers.append("depth=exhaustive requires at least 1 passing blind mutant calibration (`krineon calibrate-slice`)")
 
+    # v2.4 P0-2 / P0-3 / P1-1 / P1-3: Territory Odometer, Tension Queue, Disjoint Challenger & 3 Mandatory Epochs
+    ep_state = epoch_status(store, root) if (root is not None and root.is_dir()) else None
+    terr_state = territory_status(store, root) if (root is not None and root.is_dir()) else None
+    if ep_state is not None and not ep_state["finishUnlocked"]:
+        blockers.extend(ep_state["finishBlockers"])
+
     blockers.extend(dreport["depthBlockers"])
 
     plan_chains(store)
@@ -508,6 +515,8 @@ def finish_campaign(
         "assumptions": {"total": len(assumptions), "falsified": len(falsified_assumptions)},
         "specMatrix": {"total": len(spec_rules), "violated": len(spec_violated), "untested": len(spec_untested)},
         "calibration": cal_score,
+        "territory": terr_state,
+        "epoch": ep_state,
         "depthReport": dreport,
         "source": str(root) if root else None,
         **report,

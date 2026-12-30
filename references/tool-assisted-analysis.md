@@ -71,10 +71,10 @@ re-execute one of those frozen artifacts.
 
 ## Record an executable differential
 
-Register both consumers as `git-build` targets that read stdin or a file, then:
+Write a bespoke differential driver feeding the same input to both consumers, then run:
 
 ```bash
-scripts/krineon --compact --campaign "$C" differential --spec-id gateway --spec-id backend --seed-file sample.bin
+scripts/krineon --compact --campaign "$C" probe --driver diff.c --source "$SRC" --input sample.bin
 ```
 
 Each input runs in a fresh process per target. The search keeps inputs that produce a new

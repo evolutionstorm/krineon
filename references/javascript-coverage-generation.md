@@ -44,5 +44,5 @@ Bugs hide where two spellings of one value are treated differently. Write pairs 
 - multipart: other boundaries, quoted or repeated names, nested parts;
 - React Flight and Server Functions: other row IDs, references and encodings of the same value.
 
-Feed each pair to two consumers with `scripts/krineon differential --spec-id A --spec-id B --seed-file pair.bin`. To collect
+Feed each pair to a bespoke differential driver via `scripts/krineon probe --driver diff.py --source "$SRC" --input pair.bin`. To collect
 seeds from a project's tests, use `scripts/krineon tool fuzzer_orchestrator seed-harvest --help`.

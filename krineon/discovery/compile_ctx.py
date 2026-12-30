@@ -117,3 +117,89 @@ def discover_c_functions(
             }
         )
     return found
+
+
+def extract_build_context(
+    source_root: Path,
+    *,
+    file_path: str = "",
+    build_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extract exact compile_commands.json flags, generated headers, and static .a/.o link inputs for 500-file repos."""
+    root = source_root.expanduser().resolve()
+    search_dirs: list[Path] = []
+    if build_dir is not None:
+        search_dirs.append(build_dir.expanduser().resolve())
+    for cand in (root, root / "build", root / "out", root / "_build", *sorted(root.glob("cmake-build-*"))):
+        if cand.is_dir() and cand not in search_dirs:
+            search_dirs.append(cand)
+
+    comp_db: Path | None = None
+    for d in search_dirs:
+        p = d / "compile_commands.json"
+        if p.is_file():
+            comp_db = p
+            break
+
+    flags: list[str] = []
+    matched_entry: str = ""
+    if comp_db is not None:
+        entries = load_compile_database(comp_db)
+        if file_path.strip():
+            target = (root / file_path.strip().lstrip("./")).resolve()
+            entry = find_compile_entry(comp_db, target)
+            if entry is not None:
+                matched_entry = str(entry.get("file") or file_path)
+                flags = extract_semantic_flags(entry, target)
+        if not flags:
+            # Merge common -I / -D flags across compilation units
+            seen: set[str] = set()
+            for entry in entries[:200]:
+                for fl in extract_semantic_flags(entry):
+                    if fl.startswith(("-I", "-D", "-isystem")) and fl not in seen:
+                        seen.add(fl)
+                        flags.append(fl)
+
+    # Discover generated headers and static archives / non-test object files in build dirs
+    gen_include_dirs: list[str] = []
+    static_archives: list[str] = []
+    object_files: list[str] = []
+    for d in search_dirs:
+        if d == root:
+            for sub in ("include", "src"):
+                if (d / sub).is_dir() and str(d / sub) not in gen_include_dirs:
+                    gen_include_dirs.append(str(d / sub))
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            low_parts = {part.lower() for part in p.parts}
+            if low_parts & {"test", "tests", "cmakefiles", "examples", "bench"} and p.suffix != ".a":
+                continue
+            if p.name in {"config.h", "version.h"} or p.name.endswith((".pb.h", "_generated.h")):
+                inc = str(p.parent)
+                if inc not in gen_include_dirs:
+                    gen_include_dirs.append(inc)
+            elif p.suffix == ".a":
+                static_archives.append(str(p))
+            elif p.suffix == ".o" and "main" not in p.stem.lower() and "test" not in p.stem.lower():
+                object_files.append(str(p))
+
+    for inc in gen_include_dirs:
+        flag = f"-I{inc}"
+        if flag not in flags:
+            flags.append(flag)
+
+    return {
+        "stage": "build-context",
+        "source": str(root),
+        "file": file_path or None,
+        "compileCommands": str(comp_db) if comp_db else None,
+        "matchedEntry": matched_entry or None,
+        "semanticFlags": flags[:80],
+        "generatedIncludeDirs": gen_include_dirs[:20],
+        "staticArchives": static_archives[:30],
+        "objectFiles": object_files[:40],
+        "probeCflags": flags[:40],
+        "linkArgs": static_archives[:20] if static_archives else object_files[:20],
+    }

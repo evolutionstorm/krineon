@@ -734,7 +734,7 @@ def _write_shims(work_dir: Path, *, cc: str, cxx: str, driver: Path, runtime: Pa
 def _write_shim_dir(work_dir: Path, config: dict[str, object]) -> Path:
     """A directory of compiler names that all run ``shim.py`` with this configuration."""
     shim_dir = work_dir / "shims"
-    shim_dir.mkdir()
+    shim_dir.mkdir(parents=True, exist_ok=True)
     (shim_dir / "shim.json").write_text(json.dumps(config), encoding="utf-8")
     script = shim_dir / "shim.py"
     script.write_text(_SHIM_SOURCE.replace("@PYTHON@", sys.executable), encoding="utf-8")
@@ -817,6 +817,38 @@ def build_fuzzer(spec: TargetSpec, kernel: ProofKernel, oracle_id: OracleId, wor
         result.reasons.append(str(exc))
         return result
     sanitize = _sanitizer_flags(spec, oracle_id)
+
+    # First-class native LLVMFuzzerTestOneInput / LLVMFuzzerCustomMutator build (no main() wrap needed!)
+    if spec.metadata.get("nativeFuzzerEntry"):
+        native_shim = _write_shim_dir(
+            work_dir / "native-fuzzer",
+            {
+                "cc": clang,
+                "cxx": clangxx,
+                "driver": "",
+                "compile": [
+                    "-DKRINEON_LIBFUZZER_NATIVE=1",
+                    "-fsanitize=fuzzer-no-link",
+                    *sanitize,
+                    "-g",
+                    "-fno-omit-frame-pointer",
+                    "-Wno-error",
+                    "-Wno-unused-command-line-argument",
+                ],
+                "link": ["-fsanitize=fuzzer", *sanitize, "-lstdc++", "-lm", "-lpthread", "-ldl"],
+            },
+        )
+        out_native = work_dir / "out-native"
+        out_native.mkdir(exist_ok=True)
+        try:
+            _target_build(spec, kernel, src, out_native, native_shim)
+            problem = _check_fuzzer(out_native / "target", work_dir)
+        except KernelError as exc:
+            problem = str(exc)
+        if not problem:
+            result.binary, result.strategy = out_native / "target", "native-libfuzzer-custom-mutator" if spec.metadata.get("hasCustomMutator") else "native-libfuzzer"
+            return result
+        result.reasons.append(f"native-libfuzzer: {problem}")
 
     shim_dir: Path | None = None
     if wrap:

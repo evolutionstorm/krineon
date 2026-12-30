@@ -156,7 +156,9 @@ def run_experiment(
     store: CampaignStore,
     kernel: ProofKernel | None = None,
     *,
-    hypothesis_id: str,
+    hypothesis_id: str = "",
+    tension_id: str = "",
+    target_sites: tuple[str, ...] = (),
     spec_id: str = "",
     harness_file: Path | None = None,
     source_root: Path | None = None,
@@ -170,13 +172,33 @@ def run_experiment(
     actor: str = "ai",
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Execute an AI-authored experiment for ``HYP-*`` and mechanically verify ``targetReached``."""
-    hyp_node = get_node(store.conn, hypothesis_id)
-    if hyp_node is None or hyp_node.get("kind") != "hypothesis":
+    """Execute an AI-authored experiment for ``HYP-*``, ``TENSION-*``, or explicit ``--target-site`` lines and verify ``reached``."""
+    hyp_node = get_node(store.conn, hypothesis_id) if hypothesis_id else None
+    ten_node = get_node(store.conn, tension_id) if tension_id else None
+    if hypothesis_id and (hyp_node is None or hyp_node.get("kind") != "hypothesis"):
         raise ValueError(f"unknown hypothesis: {hypothesis_id!r}")
-    hyp = dict(hyp_node.get("payload") or {})
-    prod = hyp.get("producer") or {}
-    cons = hyp.get("consumer") or {}
+    if tension_id and (ten_node is None or ten_node.get("kind") != "tension"):
+        raise ValueError(f"unknown tension: {tension_id!r}")
+
+    hyp = dict(hyp_node.get("payload") or {}) if hyp_node else {}
+    ten = dict(ten_node.get("payload") or {}) if ten_node else {}
+    sites: list[dict[str, Any]] = []
+    if hyp:
+        if hyp.get("producer"):
+            sites.append(hyp["producer"])
+        if hyp.get("consumer"):
+            sites.append(hyp["consumer"])
+    if ten:
+        for s in ten.get("sites") or ():
+            if isinstance(s, dict) and s.get("filePath") and s.get("line"):
+                sites.append(s)
+    for raw_s in target_sites:
+        if raw_s.strip():
+            sites.append(_parse_site(raw_s, "target-site", source_root))
+    if not sites:
+        raise ValueError("run-experiment requires --hypothesis, --tension, or at least one --target-site FILE:LINE")
+    prod = sites[0]
+    cons = sites[1] if len(sites) >= 2 else sites[0]
 
     started = time.monotonic()
     executed_lines: dict[str, list[int]] = {}
@@ -199,6 +221,7 @@ def run_experiment(
         cons_reached = replayed > 0 and int(flow_result.get("uniqueStatesExplored") or 0) > 0
         detail_summary = f"replayed {replayed} flow(s), findings={len(flow_result.get('findings') or [])}"
     else:
+        watch = tuple(f"{s['filePath']}:{s['line']}" for s in sites if s.get("filePath") and s.get("line"))
         probe = run_probe(
             store,
             kernel,
@@ -209,10 +232,7 @@ def run_experiment(
             input_file=input_file,
             cflags=cflags,
             link_args=link_args,
-            watch_lines=(
-                f"{prod.get('filePath')}:{prod.get('line')}",
-                f"{cons.get('filePath')}:{cons.get('line')}",
-            ),
+            watch_lines=watch,
             sanitizer=sanitizer,
             question_id=question_id or str(hyp.get("questionId") or ""),
             actor=actor,
@@ -223,19 +243,28 @@ def run_experiment(
         branch_hits = probe.get("branchHits") or []
         module_cov_pct = float(probe.get("moduleLineCoveragePct") or 0.0)
         triggered = bool(probe.get("sanitizerDetected"))
-        prod_reached = _site_reached(executed_lines, prod)
-        cons_reached = _site_reached(executed_lines, cons)
+        site_hits = [
+            {"filePath": s["filePath"], "line": s["line"], "reached": _site_reached(executed_lines, s)}
+            for s in sites
+        ]
+        prod_reached = site_hits[0]["reached"]
+        cons_reached = site_hits[1]["reached"] if len(site_hits) >= 2 else prod_reached
+        all_sites_reached = all(sh["reached"] for sh in site_hits)
         detail_summary = (
             f"exit={probe.get('exitCode')}, cov={module_cov_pct}%, "
             f"sanitizer={probe.get('sanitizerDetected')}"
         )
 
-    target_reached = bool(prod_reached and cons_reached)
+    if flow_result is not None:
+        site_hits = [{"filePath": s["filePath"], "line": s["line"], "reached": bool(prod_reached and cons_reached)} for s in sites]
+        all_sites_reached = bool(prod_reached and cons_reached)
+
+    target_reached = bool(all_sites_reached)
     blocked_at: dict[str, Any] | None = None
     next_step = ""
     if not target_reached:
         status = "INCONCLUSIVE_UNREACHED"
-        missing_site = prod if not prod_reached else cons
+        missing_site = next((s for s, sh in zip(sites, site_hits) if not sh["reached"]), prod)
         blocked_at = _find_blocking_branch(branch_hits, missing_site)
         if blocked_at:
             next_step = (
@@ -258,17 +287,20 @@ def run_experiment(
             "If you claim the surface is clean, cite this EXP-* ID plus `--guard FILE:START-END` and run `review --kind challenge-clean`."
         )
 
-    fp = hashlib.sha256(f"{hypothesis_id}|{spec_id}|{harness_file}|{probe_id}|{time.time_ns()}".encode("utf-8")).hexdigest()
+    fp = hashlib.sha256(f"{hypothesis_id}|{tension_id}|{spec_id}|{harness_file}|{probe_id}|{time.time_ns()}".encode("utf-8")).hexdigest()
     exp_id = f"EXP-{fp[:14]}"
-    touched = sorted({*(hyp.get("touchedFiles") or []), *executed_lines.keys()})
+    touched = sorted({*(hyp.get("touchedFiles") or []), *(ten.get("touchedFiles") or []), *(s["filePath"] for s in sites if s.get("filePath")), *executed_lines.keys()})
     payload: dict[str, Any] = {
         "stage": "experiment",
         "origin": "ai-bespoke",
-        "hypothesisId": hypothesis_id,
+        "hypothesisId": hypothesis_id or None,
+        "tensionId": tension_id or None,
         "status": status,
+        "reached": target_reached,
         "producerReached": prod_reached,
         "consumerReached": cons_reached,
         "targetReached": target_reached,
+        "siteHits": site_hits,
         "triggered": triggered,
         "blockedAt": blocked_at,
         "nextStep": next_step,
@@ -284,7 +316,10 @@ def run_experiment(
         **({"flowResult": flow_result} if flow_result is not None else {}),
     }
     store.upsert_node(exp_id, "experiment", fingerprint=fp, payload=payload)
-    store.link(exp_id, hypothesis_id, "tests")
+    if hypothesis_id:
+        store.link(exp_id, hypothesis_id, "tests")
+    if tension_id:
+        store.link(exp_id, tension_id, "tests")
     if probe_id:
         store.link_if_exists(exp_id, probe_id, "uses_probe")
     q_ref = question_id or str(hyp.get("questionId") or "")
@@ -292,9 +327,10 @@ def run_experiment(
         store.link_if_exists(exp_id, q_ref, "answers")
 
     # Update parent hypothesis with latest experiment outcome
-    hyp["experiments"] = [*(hyp.get("experiments") or []), {"experimentId": exp_id, "status": status, "targetReached": target_reached}]
-    hyp["status"] = "confirmed-trigger" if triggered else ("reached-safe" if target_reached else "inconclusive-unreached")
-    store.upsert_node(hypothesis_id, "hypothesis", fingerprint=str(hyp_node.get("fingerprint") or hypothesis_id), payload=hyp)
+    if hyp_node is not None and hypothesis_id:
+        hyp["experiments"] = [*(hyp.get("experiments") or []), {"experimentId": exp_id, "status": status, "targetReached": target_reached}]
+        hyp["status"] = "confirmed-trigger" if triggered else ("reached-safe" if target_reached else "inconclusive-unreached")
+        store.upsert_node(hypothesis_id, "hypothesis", fingerprint=str(hyp_node.get("fingerprint") or hypothesis_id), payload=hyp)
 
     record_trace(
         store,
