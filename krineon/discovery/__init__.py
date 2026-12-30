@@ -1,6 +1,7 @@
 """Stateless compiler-native discovery package (zero imports from legacy scripts)."""
 
 from krineon.discovery.blindspots import run_blindspot_audit
+from krineon.discovery.calibration import calibration_scorecard, create_calibration_trap, grade_calibration
 from krineon.discovery.budgeted_hunt import (
     export_coverage_frontier,
     extract_seed_tokens,
@@ -54,6 +55,25 @@ from krineon.discovery.dag_solver import solve_and_promote_dag
 from krineon.discovery.dto_schema import extract_dto_schemas, sample_from_dto
 from krineon.discovery.harness_gen import generate_library_targets
 from krineon.discovery.hypotheses import list_hypotheses, record_hypothesis, run_experiment
+from krineon.discovery.mental_model import (
+    build_vertical_slices,
+    check_model_contradictions,
+    find_symbol_writers,
+    list_assumptions,
+    list_model_rules,
+    record_assumption,
+    record_model_rule,
+    render_invariant_card,
+    resolve_assumption,
+)
+from krineon.discovery.risk_spec import (
+    classify_risk_tier,
+    evaluate_spec_rule,
+    fold_tier_c_surfaces,
+    list_spec_rules,
+    record_spec_rule,
+    schedule_risk_queue,
+)
 from krineon.discovery.hydrate import (
     SUPPORTED_ECOSYSTEMS,
     hydrate_dependencies,

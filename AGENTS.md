@@ -19,24 +19,30 @@ scripts/krineon --compact --campaign "$C" isolate-checkout --source "$TARGET" --
 scripts/krineon --compact --campaign "$C" hydrate-deps --source "$TARGET"
 scripts/krineon --compact --campaign "$C" register-target --spec-json target-spec.json --use-hydrated-env --verify-baseline
 
-# Stage 1: Map polyglot subsystems, CPG constructs & high-entropy strange-coupling questions
+# Stage 1: Map polyglot subsystems, risk tiers, Mental Model, vertical slices & strange-coupling questions
 scripts/krineon --compact --campaign "$C" prepass --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" questions --open-only
 scripts/krineon --compact --campaign "$C" compose --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" coverage seed --source "$RO_SRC"
-scripts/krineon --compact --campaign "$C" coverage show --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" schedule --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" schedule --source "$RO_SRC" --fold-tier-c
+scripts/krineon --compact --campaign "$C" model --category lock_order --subject core --rule "L1 -> L2" --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" model --slices --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" model --check --source "$RO_SRC"
 
-# Stage 2: Read cross-layer code & record concrete hypotheses (HYP-* citing >= 2 interacting sites)
+# Stage 2: Extract normative SPEC-* rules, read cross-layer code & record hypotheses (HYP-*)
 scripts/krineon --compact search --source "$RO_SRC" --pattern "<regex>"
+scripts/krineon --compact --campaign "$C" spec --source-ref "RFC 9113 §8.3.1" --modality "MUST NOT" --rule-text "Reject mismatched :authority and Host" --must-reject "..."
 scripts/krineon --compact --campaign "$C" hypothesize --title "..." --producer "a.c:42" --consumer "b.c:88" --invariant "..." --predicted-failure "..." --source "$RO_SRC"
 
-# Stage 3: Test rapidly with the 2s microscope (probe) & bespoke experiments (must prove targetReached=true)
-scripts/krineon --compact --campaign "$C" probe --driver micro.c --source "$RO_SRC" --input seed.bin --watch-line "b.c:88"
+# Stage 3: Fast 2s microscope (probe with I/O faults, 32-bit, soak & counter fast-forward) & experiments
+scripts/krineon --compact --campaign "$C" probe --driver micro.c --source "$RO_SRC" --input seed.bin --watch-line "b.c:88" [--io-fault] [--arch-32] [--fast-forward] [--soak-ops 10000]
+scripts/krineon --compact --campaign "$C" spec --evaluate "$SPEC_RULE_ID" --driver micro.c --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" experiment --hypothesis "$HYP_ID" --harness micro.c --source "$RO_SRC" --input seed.bin
 # If status == INCONCLUSIVE_UNREACHED, inspect `blockedAt` and iterate the harness/input!
 
 # Stage 4: Run fuzzing / flow / differential / invariant passes and act on `requiredFollowUps`
-scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h [--fault-inject] [--threaded] [--sched-fuzz]
+scripts/krineon --compact --campaign "$C" harness --source "$TARGET" --revision "$REV" --header include/api.h [--fault-inject] [--io-fault] [--soak-ops 10000] [--fast-forward] [--arch-32] [--threaded] [--sched-fuzz]
 scripts/krineon --compact --campaign "$C" hunt --spec-id "$SPEC_ID" --oracle asan-fault --budget-minutes 10 --max-rounds 5
 scripts/krineon --compact --campaign "$C" mine-invariants --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" variants --source "$RO_SRC"
@@ -45,10 +51,13 @@ scripts/krineon --compact --campaign "$C" explore-flow --spec-id "$SPEC_ID" [--f
 scripts/krineon --compact --campaign "$C" topology --config topology.json
 scripts/krineon --compact --campaign "$C" solve --source "$RO_SRC"
 
-# Stage 5: Mark clean cells ONLY with executable dynamic evidence + --guard, then run Break-My-Clean challenger review
-scripts/krineon --compact --campaign "$C" coverage mark --surface "$SURF_ID" --bug-class memory-safety --status clean --actor originator --notes "..." --evidence "$EXP_ID" --guard "a.c:40-48" --source "$RO_SRC"
+# Stage 5: Record ASSUME-* preconditions, mark clean with executable evidence + --guard, run challenge-clean & blind calibration
+scripts/krineon --compact --campaign "$C" assume --symbol "stream->dep_prev" --precondition "non-NULL while queued==1" --site "sched.c:42" --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" coverage mark --surface "$SURF_ID" --bug-class memory-safety --status clean --actor originator --notes "..." --evidence "$EXP_ID" --guard "a.c:40-48" --assume "$ASSUME_ID" --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" review --kind challenge-clean --cell "$CELL_ID" --packet-only --source "$RO_SRC"
 scripts/krineon --compact --campaign "$C" review --kind challenge-clean --cell "$CELL_ID" --reviewer challenger-1 --outcome confirmed --evidence-sha256 "$SHA" --notes "..."
+scripts/krineon --compact --campaign "$C" calibrate-slice --source "$RO_SRC"
+scripts/krineon --compact --campaign "$C" calibrate-slice --grade "$CAL_ID" --verdict bug-found --cited-line 42 --actor challenger-1
 
 # Stage 6: Hermetic Proof Kernel verification, chaining, repair & export
 scripts/krineon --compact --campaign "$C" verify --spec-id "$SPEC_ID" --oracle "$ORACLE" --witness "$WITNESS" [--patch fix.patch] [--repetitions 20 --min-violations 3]

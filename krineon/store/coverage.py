@@ -212,6 +212,10 @@ def add_surface(
     file_path: str = "",
     spec_id: str = "",
     extra_classes: Iterable[str] = (),
+    risk_tier: str = "",
+    risk_score: int = 0,
+    risk_reasons: Iterable[str] = (),
+    pure_accessor: bool = False,
 ) -> dict[str, Any]:
     """Add one entry point with a cell per applicable bug class. Existing cells are kept."""
     if kind not in SURFACE_KINDS:
@@ -224,11 +228,26 @@ def add_surface(
     with store.write_transaction():
         created = get_node(store.conn, surface_id) is None
         if created:
+            payload: dict[str, Any] = {
+                "kind": kind,
+                "name": name.strip(),
+                "filePath": file_path.strip(),
+                "specId": spec_id,
+            }
+            if risk_tier:
+                payload.update(
+                    {
+                        "riskTier": risk_tier,
+                        "riskScore": int(risk_score),
+                        "riskReasons": list(risk_reasons),
+                        "pureAccessor": bool(pure_accessor),
+                    }
+                )
             store.upsert_node(
                 surface_id,
                 "coverage_surface",
                 fingerprint=surface_id,
-                payload={"kind": kind, "name": name.strip(), "filePath": file_path.strip(), "specId": spec_id},
+                payload=payload,
             )
         for class_id in classes:
             cell_id = _cell_id(surface_id, class_id)
@@ -456,6 +475,7 @@ def mark_cells(
     notes: str,
     evidence: Iterable[str] = (),
     guards: Iterable[str] = (),
+    assumptions: Iterable[str] = (),
     source_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Decide cells. ``all`` only waives, for one side at a time, and only touches untested cells."""
@@ -474,6 +494,17 @@ def mark_cells(
             _known_class(class_id)
     proof = [_resolve_evidence(store, item) for item in evidence]
     parsed_guards = [parse_guard_citation(g, source_root) for g in guards]
+    linked_assumptions: list[str] = []
+    for aid in assumptions:
+        ref = aid.strip()
+        if not ref:
+            continue
+        anode = get_node(store.conn, ref)
+        if anode is None or anode.get("kind") != "assumption":
+            raise ValueError(f"unknown assumption {ref!r}: record it first with `krineon assume`")
+        if (anode.get("payload") or {}).get("status") == "falsified":
+            raise ValueError(f"cannot cite falsified assumption {ref!r} to mark a cell clean")
+        linked_assumptions.append(ref)
     if status == "clean" and not proof:
         raise ValueError("clean requires evidence of what was tested")
 
@@ -531,7 +562,7 @@ def mark_cells(
                         f"{label}: clean on {surface.get('kind')} surface requires at least one structured guard citation "
                         "(--guard FILE:START-END) naming the code enforcing the invariant"
                     )
-            past = {k: cell[k] for k in ("status", "actor", "notes", "evidence", "guards") if k in cell}
+            past = {k: cell[k] for k in ("status", "actor", "notes", "evidence", "guards", "assumptions") if k in cell}
             file_path = str(surface.get("filePath") or "")
             digest = hash_source_snippet(source_root, file_path) if source_root and file_path else None
             payload = {
@@ -542,10 +573,13 @@ def mark_cells(
                 "notes": notes.strip(),
                 "evidence": proof,
                 "guards": parsed_guards,
+                "assumptions": linked_assumptions,
                 "sourceSha256": digest,
                 "history": [*cell["history"], past],
             }
             store.upsert_node(node["id"], "coverage_cell", fingerprint=node["id"], payload=payload)
+            for aid in linked_assumptions:
+                store.link_if_exists(node["id"], aid, "assumes")
             updated.append({"cellId": node["id"], "surface": surface["name"], "bugClass": class_id, "status": status})
     return updated
 
@@ -557,6 +591,11 @@ def _effective(
     status = str(cell["status"])
     if status == "vulnerable" and not _proving(cell.get("evidence") or [], cell["bugClass"], valid):
         return "untested", "its confirmed verdict no longer stands"
+    if status == "clean":
+        for aid in cell.get("assumptions") or ():
+            anode = get_node(store.conn, str(aid))
+            if anode is not None and (anode.get("payload") or {}).get("status") == "falsified":
+                return "untested", f"linked global assumption {aid} was falsified"
     if status == "clean" and source_root is not None:
         if cell.get("sourceSha256") and surface.get("filePath"):
             if hash_source_snippet(source_root, surface["filePath"]) != cell["sourceSha256"]:
@@ -631,6 +670,25 @@ def build_challenge_packet(
         s for s in (cpg.get("dataflowSlices") or ())
         if isinstance(s, dict) and (not module_stem or module_stem in str(s.get("caller", "")).lower() or module_stem in str(s.get("callee", "")).lower())
     ][:20]
+    # (d) Compact <=25-line Target Mental Model Invariant Card + linked ASSUME-* + applicable SPEC-* rules (v2.3)
+    model_nodes = [n for n in list_nodes(store.conn, kind="model_card")]
+    card_lines: list[str] = []
+    if model_nodes:
+        card_lines.append("# Target Mental Model & Invariant Card")
+        for mnode in model_nodes[:22]:
+            mp = mnode.get("payload") or {}
+            card_lines.append(f"- [{mp.get('category')}] {mp.get('subject')}: {mp.get('rule')}")
+    linked_assumes: list[dict[str, Any]] = []
+    for aid in cell.get("assumptions") or ():
+        anode = get_node(store.conn, str(aid))
+        if anode is not None:
+            ap = anode.get("payload") or {}
+            linked_assumes.append({"assumptionId": aid, "symbol": ap.get("symbol"), "precondition": ap.get("precondition"), "status": ap.get("status"), "writerCount": ap.get("writerCount", 0)})
+    spec_rules = [
+        {"specRuleId": n["id"], "sourceRef": (n.get("payload") or {}).get("sourceRef"), "modality": (n.get("payload") or {}).get("modality"), "ruleText": (n.get("payload") or {}).get("ruleText"), "status": (n.get("payload") or {}).get("status")}
+        for n in list_nodes(store.conn, kind="spec_rule")
+        if not (n.get("payload") or {}).get("surfaceId") or (n.get("payload") or {}).get("surfaceId") == cell.get("surfaceId")
+    ][:10]
     return {
         "cellId": cell_id,
         "surfaceId": cell.get("surfaceId"),
@@ -643,11 +701,14 @@ def build_challenge_packet(
         "originatorNotes": cell.get("notes", ""),
         "originatorEvidence": cell.get("evidence") or [],
         "guards": guards_out,
+        "assumptions": linked_assumes,
+        "specRules": spec_rules,
+        "invariantCard": "\n".join(card_lines[:25]),
         "unexecutedBranches": unreached[:20],
         "cpgCallersAndSlices": {"edges": edges, "dataflowSlices": slices},
         "challengerDirective": (
-            "Design one counter-experiment attempting to bypass the cited guard(s) via re-entrancy, "
-            "integer wrap, partial error-path rollback, or an alternate CPG caller/callback. "
+            "Design one counter-experiment attempting to bypass the cited guard(s) or falsify linked ASSUME-* preconditions "
+            "via re-entrancy, integer wrap, partial error-path rollback, spec-vs-code gap, or an alternate CPG caller/callback. "
             "Record outcome='refuted' if bypassed (reopens cell) or outcome='confirmed' if the guard held."
         ),
     }

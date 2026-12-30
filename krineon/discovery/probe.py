@@ -34,6 +34,137 @@ _FIELD_REF_RE = re.compile(r"\b([A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)\b")
 _SAN_HIT_RE = re.compile(r"(?:ERROR:\s*(?:AddressSanitizer|MemorySanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer)|runtime error:|WARNING:\s*ThreadSanitizer)")
 _MAIN_RE = re.compile(r"\bint\s+main\s*\(")
 _WATCH_RE = re.compile(r"^(.+):(\d+)$")
+_FF_COUNTER_RE = re.compile(
+    r"\b(uint16_t|uint32_t|int32_t|unsigned\s+short|unsigned\s+int)\s+"
+    r"([A-Za-z_]\w*(?:id|seq|gen|epoch|refcount|ref_count|refs|counter|cnt|idx|next_id|stream_id)\w*)\s*=\s*0\s*;"
+)
+_IO_FAULT_WRAPPER_SRC = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+extern ssize_t __real_read(int, void *, size_t);
+extern ssize_t __real_write(int, const void *, size_t);
+extern ssize_t __real_recv(int, void *, size_t, int);
+extern ssize_t __real_send(int, const void *, size_t, int);
+extern int __real_open(const char *, int, ...);
+extern int __real_openat(int, const char *, int, ...);
+extern int __real_accept(int, struct sockaddr *, socklen_t *);
+extern int __real_clock_gettime(clockid_t, struct timespec *);
+static int kr_p_seq = 0;
+static int kr_p_fail_at(void) { const char *e = getenv("KRINEON_IO_FAULT_SEQ"); return (e && e[0]) ? atoi(e) : 1; }
+static int kr_p_mode(void) { const char *e = getenv("KRINEON_IO_FAULT_MODE"); return (e && e[0]) ? atoi(e) : 0; }
+static int kr_p_hit(void) { int target = kr_p_fail_at(); return target > 0 && (++kr_p_seq == target); }
+ssize_t __wrap_read(int fd, void *buf, size_t n) {
+    if (fd > 2 && kr_p_hit()) {
+        int m = kr_p_mode();
+        if (m == 0 && n > 1) return __real_read(fd, buf, 1);
+        if (m == 1) { errno = EINTR; return -1; }
+        if (m == 2) { errno = EAGAIN; return -1; }
+    }
+    return __real_read(fd, buf, n);
+}
+ssize_t __wrap_write(int fd, const void *buf, size_t n) {
+    if (fd > 2 && kr_p_hit()) {
+        int m = kr_p_mode();
+        if (m == 0 && n > 1) return __real_write(fd, buf, 1);
+        if (m == 1) { errno = EINTR; return -1; }
+        if (m == 2) { errno = EAGAIN; return -1; }
+    }
+    return __real_write(fd, buf, n);
+}
+ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags) {
+    if (kr_p_hit()) {
+        int m = kr_p_mode();
+        if (m == 0 && n > 1) return __real_recv(fd, buf, 1, flags);
+        if (m == 1) { errno = EINTR; return -1; }
+        if (m == 2) { errno = EAGAIN; return -1; }
+    }
+    return __real_recv(fd, buf, n, flags);
+}
+ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
+    if (kr_p_hit()) {
+        int m = kr_p_mode();
+        if (m == 0 && n > 1) return __real_send(fd, buf, 1, flags);
+        if (m == 1) { errno = EINTR; return -1; }
+        if (m == 2) { errno = EAGAIN; return -1; }
+    }
+    return __real_send(fd, buf, n, flags);
+}
+int __wrap_open(const char *p, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap); }
+    if (kr_p_hit() && kr_p_mode() == 3) { errno = EMFILE; return -1; }
+    return (flags & O_CREAT) ? __real_open(p, flags, mode) : __real_open(p, flags);
+}
+int __wrap_openat(int dirfd, const char *p, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap); }
+    if (kr_p_hit() && kr_p_mode() == 3) { errno = EMFILE; return -1; }
+    return (flags & O_CREAT) ? __real_openat(dirfd, p, flags, mode) : __real_openat(dirfd, p, flags);
+}
+int __wrap_accept(int fd, struct sockaddr *addr, socklen_t *len) {
+    if (kr_p_hit()) { errno = (kr_p_mode() == 3) ? EMFILE : EINTR; return -1; }
+    return __real_accept(fd, addr, len);
+}
+int __wrap_clock_gettime(clockid_t clk, struct timespec *tp) {
+    int rc = __real_clock_gettime(clk, tp);
+    if (rc == 0 && tp && kr_p_hit()) {
+        int m = kr_p_mode();
+        if (m == 4 && clk == CLOCK_REALTIME) tp->tv_sec -= 3600;
+        else if (m == 5 && clk == CLOCK_REALTIME) tp->tv_sec += 86400;
+    }
+    return rc;
+}
+"""
+_IO_FAULT_WRAP_FLAGS = [
+    "-DKRINEON_IO_FAULT_INJECT=1",
+    "-Wl,--wrap=read",
+    "-Wl,--wrap=write",
+    "-Wl,--wrap=recv",
+    "-Wl,--wrap=send",
+    "-Wl,--wrap=open",
+    "-Wl,--wrap=openat",
+    "-Wl,--wrap=accept",
+    "-Wl,--wrap=clock_gettime",
+]
+
+
+def _apply_fast_forward_transform(cov_src: Path) -> list[str]:
+    """White-box counter fast-forwarding: seed counter/id/epoch/refcount initializers at MAX-16 in a shadow copy."""
+    patched: list[str] = []
+    for p in sorted(cov_src.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}:
+            continue
+        if p.name.startswith("krineon_"):
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        def _repl(m: re.Match[str]) -> str:
+            ty, name = m.group(1), m.group(2)
+            val = "0xfff0u" if ("16" in ty or "short" in ty) else ("0x7ffffff0" if ty == "int32_t" else "0xfffffff0u")
+            patched.append(f"{p.relative_to(cov_src).as_posix()}:{name}={val}")
+            return f"{ty} {name} = {val};"
+
+        new_text = _FF_COUNTER_RE.sub(_repl, text)
+        if new_text != text:
+            p.write_text(new_text, encoding="utf-8")
+    return patched
+
+
+def _host_supports_m32(clang: str) -> bool:
+    with tempfile.TemporaryDirectory(prefix="krineon-m32-") as tmp:
+        c = Path(tmp) / "t.c"
+        out = Path(tmp) / "t"
+        c.write_text("#include <stdint.h>\nint main(void){return (int)sizeof(void*)==4?0:1;}\n", encoding="utf-8")
+        proc = subprocess.run([clang, "-m32", str(c), "-o", str(out)], capture_output=True, check=False)
+        return proc.returncode == 0 and out.is_file()
 
 
 def _extract_state_fields(predicate: str) -> list[str]:
@@ -175,15 +306,26 @@ def _build_cached_probe_binary(
     cflags: tuple[str, ...],
     link_args: tuple[str, ...],
     sanitizer: str,
-) -> tuple[Path | None, Path | None, str]:
+    io_fault: bool = False,
+    arch_32: bool = False,
+    fast_forward: bool = False,
+) -> tuple[Path | None, Path | None, str, dict[str, Any]]:
     """Compile and cache an ``llvm-cov`` instrumented binary for sub-2-second repeat probes."""
     clang = shutil.which("clang")
     clangxx = shutil.which("clang++")
     if not clang:
-        return None, None, "clang is not installed"
+        return None, None, "clang is not installed", {}
+
+    meta: dict[str, Any] = {"fastForwardSites": [], "arch32Mode": ""}
+    use_m32 = False
+    if arch_32:
+        use_m32 = _host_supports_m32(clang)
+        meta["arch32Mode"] = "native-m32" if use_m32 else "simulated-cap"
 
     hasher = hashlib.sha256()
-    hasher.update(f"san={sanitizer}|cflags={cflags}|link={link_args}".encode("utf-8"))
+    hasher.update(
+        f"san={sanitizer}|cflags={cflags}|link={link_args}|io={io_fault}|m32={use_m32}|a32={arch_32}|ff={fast_forward}".encode("utf-8")
+    )
     if spec is not None:
         hasher.update(spec.canonical_sha256().encode("utf-8"))
     if driver_file is not None and driver_file.is_file():
@@ -200,8 +342,14 @@ def _build_cached_probe_binary(
     cov_src = bdir / "src"
     cov_out = bdir / "out"
     cov_bin = cov_out / "target"
+    meta_file = bdir / "meta.json"
     if cov_bin.is_file() and cov_src.is_dir():
-        return cov_bin, cov_src, ""
+        if meta_file.is_file():
+            try:
+                meta.update(json.loads(meta_file.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+        return cov_bin, cov_src, "", meta
 
     bdir.mkdir(parents=True, exist_ok=True)
     cov_out.mkdir(parents=True, exist_ok=True)
@@ -210,6 +358,8 @@ def _build_cached_probe_binary(
         san_flags = ["-fsanitize=address"]
     elif sanitizer == "undefined":
         san_flags = ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+    arch_flags = ["-m32"] if use_m32 else (["-DKRINEON_ARCH_32_SIM=1"] if arch_32 else [])
+    ff_flags = ["-DKRINEON_FAST_FORWARD=1"] if fast_forward else []
 
     if driver_file is not None and driver_file.is_file():
         if not cov_src.exists():
@@ -217,14 +367,22 @@ def _build_cached_probe_binary(
                 shutil.copytree(source_root, cov_src, ignore=shutil.ignore_patterns(".git", "build", "target", ".venv"))
             else:
                 cov_src.mkdir(parents=True, exist_ok=True)
+        if fast_forward:
+            meta["fastForwardSites"] = _apply_fast_forward_transform(cov_src)
         drv_dst = cov_src / f"krineon_probe_driver{driver_file.suffix or '.c'}"
         shutil.copy2(driver_file, drv_dst)
         lib_srcs = _library_c_sources(cov_src, exclude=drv_dst)
         all_srcs = [drv_dst, *lib_srcs]
+        io_flags: list[str] = []
+        if io_fault:
+            io_c = cov_src / "krineon_io_fault.c"
+            io_c.write_text(_IO_FAULT_WRAPPER_SRC, encoding="utf-8")
+            all_srcs.append(io_c)
+            io_flags = list(_IO_FAULT_WRAP_FLAGS)
         has_cpp = any(p.suffix.lower() in {".cc", ".cpp", ".cxx"} for p in all_srcs)
         cc = (clangxx or clang) if has_cpp else clang
         includes = [f"-I{cov_src / d}" for d in (".", "include", "src") if (cov_src / d).is_dir()]
-        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + list(cflags) + list(link_args)
+        extra = (["-std=c++17", "-lstdc++"] if has_cpp else []) + arch_flags + ff_flags + io_flags + list(cflags) + list(link_args)
         cmd = [
             cc,
             "-O0",
@@ -241,12 +399,15 @@ def _build_cached_probe_binary(
         ]
         rc, log = run_group(cmd, cwd=cov_src, env=os.environ.copy(), timeout=45, log_path=bdir / "compile.log")
         if rc != 0 or not cov_bin.is_file():
-            return None, cov_src, f"probe driver compile failed: {' '.join(log.split())[-300:]}"
-        return cov_bin, cov_src, ""
+            return None, cov_src, f"probe driver compile failed: {' '.join(log.split())[-300:]}", meta
+        meta_file.write_text(json.dumps(meta), encoding="utf-8")
+        return cov_bin, cov_src, "", meta
 
     if spec is not None and kernel is not None and spec.kind == TargetKind.GIT_BUILD:
         if not cov_src.exists():
             kernel._materialize_source(spec, cov_src)
+        if fast_forward:
+            meta["fastForwardSites"] = _apply_fast_forward_transform(cov_src)
         shim_root = bdir / "shim-root"
         shim_root.mkdir(exist_ok=True)
         shim_dir = _write_shim_dir(
@@ -255,20 +416,21 @@ def _build_cached_probe_binary(
                 "cc": clang,
                 "cxx": clangxx or clang,
                 "driver": "",
-                "compile": ["-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", *san_flags, "-Wno-error", "-Wno-unused-command-line-argument"],
-                "link": ["-fprofile-instr-generate", *san_flags],
+                "compile": ["-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", *san_flags, *arch_flags, *ff_flags, "-Wno-error", "-Wno-unused-command-line-argument"],
+                "link": ["-fprofile-instr-generate", *san_flags, *arch_flags],
                 "strip_sanitizers": sanitizer == "none",
             },
         )
         try:
             _target_build(spec, kernel, cov_src, cov_out, shim_dir)
         except Exception as exc:
-            return None, cov_src, f"probe build failed: {exc}"
+            return None, cov_src, f"probe build failed: {exc}", meta
         if cov_bin.is_file():
-            return cov_bin, cov_src, ""
-        return None, cov_src, "probe build did not produce {out}/target"
+            meta_file.write_text(json.dumps(meta), encoding="utf-8")
+            return cov_bin, cov_src, "", meta
+        return None, cov_src, "probe build did not produce {out}/target", meta
 
-    return None, None, "probe requires --spec-id or --driver"
+    return None, None, "probe requires --spec-id or --driver", meta
 
 
 def _run_python_probe(
@@ -373,6 +535,12 @@ def run_probe(
     link_args: tuple[str, ...] = (),
     watch_lines: tuple[str, ...] = (),
     sanitizer: str = "none",
+    io_fault: bool = False,
+    io_fault_seq: int = 1,
+    io_fault_mode: int = 0,
+    arch_32: bool = False,
+    fast_forward: bool = False,
+    soak_ops: int = 0,
     question_id: str = "",
     actor: str = "ai",
     timeout: float = 10.0,
@@ -437,7 +605,7 @@ def run_probe(
     # Mode C: Native C/C++ micro-driver or C/C++ git-build TargetSpec with cached llvm-cov build
     else:
         cache_root = store.root / "probe-cache"
-        cov_bin, cov_src, build_err = _build_cached_probe_binary(
+        cov_bin, cov_src, build_err, build_meta = _build_cached_probe_binary(
             cache_root,
             source_root=src_root,
             driver_file=driver_file.expanduser().resolve() if driver_file is not None else None,
@@ -446,9 +614,13 @@ def run_probe(
             cflags=cflags,
             link_args=link_args,
             sanitizer=sanitizer,
+            io_fault=io_fault,
+            arch_32=arch_32,
+            fast_forward=fast_forward,
         )
         if cov_bin is None or cov_src is None:
             raise ValueError(build_err or "probe could not compile target")
+        trace_data["buildMeta"] = build_meta
 
         with tempfile.TemporaryDirectory(prefix="krineon-probe-run-") as tmp:
             tpath = Path(tmp)
@@ -462,6 +634,11 @@ def run_probe(
                 "ASAN_OPTIONS": "detect_leaks=0:symbolize=1",
                 "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
             }
+            if io_fault:
+                penv["KRINEON_IO_FAULT_SEQ"] = str(max(1, int(io_fault_seq)))
+                penv["KRINEON_IO_FAULT_MODE"] = str(int(io_fault_mode))
+            if soak_ops > 0:
+                penv["KRINEON_SOAK_OPS"] = str(int(soak_ops))
             argv = [str(cov_bin)]
             use_file = spec is not None and spec.ingress.kind == "file" and driver_file is None
             if spec is not None and driver_file is None:
@@ -482,6 +659,8 @@ def run_probe(
             out_txt = proc.stdout.decode("utf-8", "replace")
             err_txt = proc.stderr.decode("utf-8", "replace")
             san_m = _SAN_HIT_RE.search(err_txt)
+            soak_leak = ("KRINEON_SOAK_LEAK" in err_txt) or ("KRINEON_SOAK_DEGRADATION" in err_txt) or proc.returncode in {77, 78}
+            soak_stats_m = re.search(r"KRINEON_SOAK_STATS\s+([^\n]+)", err_txt)
             trace_data.update(
                 exitCode=proc.returncode,
                 elapsedMs=elapsed_ms,
@@ -489,6 +668,8 @@ def run_probe(
                 stderrTail=err_txt[-2000:],
                 sanitizerDetected=bool(san_m) or proc.returncode < 0,
                 sanitizerReport=(err_txt[san_m.start() : san_m.start() + 600] if san_m else ""),
+                soakLeakDetected=soak_leak,
+                soakStats=(soak_stats_m.group(1).strip() if soak_stats_m else ""),
             )
             llvm_profdata = shutil.which("llvm-profdata")
             llvm_cov = shutil.which("llvm-cov")
@@ -548,6 +729,12 @@ def run_probe(
         "watchedLines": watched,
         "stdoutTail": trace_data["stdoutTail"],
         "stderrTail": trace_data["stderrTail"],
+        "ioFaultInjected": bool(io_fault),
+        "whiteboxFastForward": bool(fast_forward),
+        "fastForwardSites": (trace_data.get("buildMeta") or {}).get("fastForwardSites") or [],
+        "arch32Mode": (trace_data.get("buildMeta") or {}).get("arch32Mode") or "",
+        "soakLeakDetected": bool(trace_data.get("soakLeakDetected")),
+        "soakStats": str(trace_data.get("soakStats") or ""),
         **({"httpStatus": trace_data["httpStatus"]} if "httpStatus" in trace_data else {}),
     }
     store.upsert_node(probe_id, "probe", fingerprint=fp, payload=payload, blob_sha256=in_sha)

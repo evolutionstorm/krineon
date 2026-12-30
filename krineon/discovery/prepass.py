@@ -391,6 +391,13 @@ _MUTATE_CONTAINER_RE = re.compile(r"\b(?:free|realloc|erase|delete|remove|pop|cl
 _GUARD_CALL_RE = re.compile(r"\b(?:check|verify|validate|require|authorize|auth|can_|has_|is_valid|bounds|sanitize|guard)\w*", re.IGNORECASE)
 _WIDE_TYPE_RE = re.compile(r"\b(?:size_t|uint64_t|int64_t|usize|isize|u64|i64|off_t|unsigned\s+long\s+long|long\s+long)\s+([A-Za-z_]\w*)")
 _NARROW_PARAM_RE = re.compile(r"\b(int32_t|uint32_t|int16_t|uint16_t|short|int|i32|u32|i16|u16)\s+([A-Za-z_]\w*)")
+_FFI_SEAM_RE = re.compile(
+    r'(?:extern\s+"C"|#\[no_mangle\]|\bCString::|\bCStr::from_ptr|\bctypes\.|\bcffi\.|\bPyArg_ParseTuple\b|'
+    r'import\s+"C"|\bC\.CString\b|\bC\.GoString\b|\bnapi_get_value_string_utf8\b)'
+)
+_FFI_PANIC_RE = re.compile(r"\b(?:unwrap\(\)|expect\(|panic!\(|unreachable!\(|index out of bounds)")
+_ALLOC_MUL_RE = re.compile(r"\b(?:malloc|realloc|kmalloc|alloca)\s*\(\s*[^);]*(?:sizeof\s*\([^)]+\)\s*\*|\*\s*sizeof\s*\([^)]+\))")
+_WEAK_MEM_RE = re.compile(r"\b(?:memory_order_relaxed|Ordering::Relaxed|__ATOMIC_RELAXED)\b")
 
 
 def _synthesize_coupling_questions(
@@ -549,6 +556,60 @@ def _synthesize_coupling_questions(
                             {"wideVar": hit_wide[0], "narrowParam": f"{ptype} {pname}"},
                         )
                         break
+
+    # 4. Cross-language FFI seams, 32-bit alloc multiplication wraps, and weak-memory relaxed atomics (v2.3)
+    for rel, raw_txt in indexed_sources:
+        if len(questions) >= max_questions:
+            break
+        lines = raw_txt.splitlines()
+        for ln, line in enumerate(lines, 1):
+            if _FFI_SEAM_RE.search(line):
+                window = "\n".join(lines[max(0, ln - 1) : min(len(lines), ln + 25)])
+                has_panic = bool(_FFI_PANIC_RE.search(window))
+                _add_question(
+                    "coupling-ffi-seam",
+                    f"{rel}:{ln}",
+                    91 if has_panic else 87,
+                    f"Cross-language FFI boundary at {rel}:{ln}",
+                    (
+                        f"FFI seam at `{rel}:{ln}` crosses language runtime boundaries"
+                        + (" and contains a potential panic/unwrap inside extern C (UB unwind)" if has_panic else "")
+                        + ". Test interior-NUL truncation (`\"admin\\x00.attacker\"`), pointer lifetime/GIL release, and abort-on-unwind."
+                    ),
+                    [f"{rel}:{ln}"],
+                    {"ffiHasPanic": has_panic, "suggestedVector": "admin\\x00.attacker"},
+                )
+                break
+        for ln, line in enumerate(lines, 1):
+            if _ALLOC_MUL_RE.search(line):
+                _add_question(
+                    "coupling-32bit-alloc-wrap",
+                    f"{rel}:{ln}",
+                    86,
+                    f"32-bit allocation multiplication wrap at {rel}:{ln}",
+                    (
+                        f"Allocation `{line.strip()[:100]}` multiplies `sizeof(...)` without overflow check ({rel}:{ln}). "
+                        "Harmless OOM on 64-bit may wrap to a tiny allocation and heap-overflow on 32-bit/WASM32 (`probe --arch-32`)."
+                    ),
+                    [f"{rel}:{ln}"],
+                    {"code": line.strip()[:120]},
+                )
+                break
+        for ln, line in enumerate(lines, 1):
+            if _WEAK_MEM_RE.search(line):
+                _add_question(
+                    "coupling-weak-memory-order",
+                    f"{rel}:{ln}",
+                    87,
+                    f"Weak-memory relaxed atomic ordering at {rel}:{ln}",
+                    (
+                        f"Relaxed atomic ordering at `{rel}:{ln}` (`{line.strip()[:90]}`) can silently pass on x86_64 TSO "
+                        "while reordering reads/writes on ARM64/weak memory. Verify Acquire/Release pairing under Loom or ARM64."
+                    ),
+                    [f"{rel}:{ln}"],
+                    {"code": line.strip()[:120]},
+                )
+                break
 
     return questions
 

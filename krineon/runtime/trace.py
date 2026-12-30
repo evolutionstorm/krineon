@@ -47,6 +47,10 @@ def trace_report(store: CampaignStore) -> dict[str, Any]:
     probes = [n.get("payload") or {} for n in list_nodes(store.conn, kind="probe")]
     hyps = [n.get("payload") or {} for n in list_nodes(store.conn, kind="hypothesis") if (n.get("payload") or {}).get("stage") == "hypothesize"]
     questions = list_nodes(store.conn, kind="question")
+    assumes = [n.get("payload") or {} for n in list_nodes(store.conn, kind="assumption")]
+    models = list_nodes(store.conn, kind="model_card")
+    specs = [n.get("payload") or {} for n in list_nodes(store.conn, kind="spec_rule")]
+    cals = [n.get("payload") or {} for n in list_nodes(store.conn, kind="calibration_trap")]
     return {
         "schemaVersion": "expert-trace/v1",
         "events": ordered,
@@ -60,6 +64,13 @@ def trace_report(store: CampaignStore) -> dict[str, Any]:
             "experimentsReachedTarget": sum(1 for e in exps if e.get("targetReached") is True),
             "probesRun": len(probes),
             "questionsSynthesized": len(questions),
+            "assumptionsRecorded": len(assumes),
+            "assumptionsFalsified": sum(1 for a in assumes if a.get("status") == "falsified"),
+            "modelRulesRecorded": len(models),
+            "specRulesRecorded": len(specs),
+            "specViolations": sum(1 for s in specs if s.get("status") == "VIOLATED_PERMISSIVE"),
+            "calibrationsPassed": sum(1 for c in cals if (c.get("grading") or {}).get("calibrationPassed") is True),
+            "calibrationsCaughtLazy": sum(1 for c in cals if (c.get("grading") or {}).get("outcome") == "CAUGHT_LAZY"),
         },
         "metering": {
             "inputBytes": sum_known("inputBytes"),

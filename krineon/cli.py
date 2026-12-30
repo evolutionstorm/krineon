@@ -21,26 +21,41 @@ from typing import Any
 from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     SUPPORTED_ECOSYSTEMS,
+    build_vertical_slices,
+    calibration_scorecard,
+    check_model_contradictions,
     cleanroom_search,
+    create_calibration_trap,
     depth_report,
+    evaluate_spec_rule,
     explore_flow,
     finish_campaign,
+    fold_tier_c_surfaces,
     generate_library_targets,
+    grade_calibration,
     harvest_flows_from_tests,
     ingest_artifact,
     write_interface_inventory,
     hydrate_dependencies,
     isolate_checkout,
     ledger_report,
+    list_assumptions,
     list_cleanroom_files,
     list_hypotheses,
+    list_model_rules,
     list_questions,
+    list_spec_rules,
     load_hydrated_build_env,
     mine_invariants,
     probe_protocol_differentials,
     probe_topology_consistency,
     prune_campaign,
+    record_assumption,
     record_hypothesis,
+    record_model_rule,
+    record_spec_rule,
+    render_invariant_card,
+    resolve_assumption,
     run_blindspot_audit,
     run_budgeted_hunt,
     run_composition_analysis,
@@ -51,6 +66,7 @@ from krineon.discovery import (
     run_prepass,
     run_probe,
     run_repair_bundle,
+    schedule_risk_queue,
     seed_ledger,
     solve_and_promote_dag,
     synthesize_flows,
@@ -440,6 +456,7 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
                 notes=args.notes,
                 evidence=[*args.evidence, *blobs],
                 guards=list(args.guard or []),
+                assumptions=list(args.assume or []),
                 source_root=source,
             )
             result = {"changed": len(changed), "cells": changed}
@@ -527,6 +544,12 @@ def _cmd_probe(args: argparse.Namespace) -> int:
             link_args=tuple(args.link or ()),
             watch_lines=tuple(args.watch_line or ()),
             sanitizer=args.sanitizer,
+            io_fault=bool(args.io_fault),
+            io_fault_seq=int(args.io_fault_seq),
+            io_fault_mode=int(args.io_fault_mode),
+            arch_32=bool(args.arch_32),
+            fast_forward=bool(args.fast_forward),
+            soak_ops=int(args.soak_ops),
             question_id=args.question or "",
             actor=args.actor,
             timeout=float(args.timeout),
@@ -541,6 +564,155 @@ def _cmd_questions(args: argparse.Namespace) -> int:
         if args.open_only:
             qs = [q for q in qs if not q.get("answered")]
         result = {"stage": "questions", "count": len(qs), "questions": qs}
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_assume(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.list:
+            items = list_assumptions(store, open_only=bool(args.open_only))
+            result: dict[str, Any] = {"stage": "assume", "count": len(items), "assumptions": items}
+        elif args.resolve:
+            if not args.outcome:
+                raise ValueError("--resolve requires --outcome held|falsified")
+            result = resolve_assumption(
+                store,
+                args.resolve,
+                outcome=args.outcome,
+                evidence=args.evidence or "",
+                actor=args.actor,
+                notes=args.notes or "",
+            )
+        else:
+            if not (args.symbol and args.precondition):
+                raise ValueError("assume requires --symbol and --precondition (or --list / --resolve)")
+            result = record_assumption(
+                store,
+                symbol=args.symbol,
+                precondition=args.precondition,
+                site=args.site or "",
+                source_root=source,
+                cell_id=args.cell or "",
+                surface_id=args.surface or "",
+                actor=args.actor,
+            )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_model(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.card:
+            card = render_invariant_card(store, symbols=tuple(args.symbol or ()), file_path=args.file_path or "")
+            result: dict[str, Any] = {"stage": "model", "card": card, "lines": len(card.splitlines()) if card else 0}
+        elif args.check:
+            contras = check_model_contradictions(store, source)
+            result = {"stage": "model-check", "contradictions": contras, "count": len(contras)}
+        elif args.slices:
+            sl = build_vertical_slices(store, source, max_slices=int(args.max_slices))
+            result = {"stage": "vertical-slices", "slices": sl, "count": len(sl)}
+        elif args.list or not (args.category and args.subject and args.rule):
+            items = list_model_rules(store, category=args.category or "")
+            result = {"stage": "model", "count": len(items), "rules": items}
+        else:
+            result = record_model_rule(
+                store,
+                category=args.category,
+                subject=args.subject,
+                rule=args.rule,
+                site=args.site or "",
+                source_root=source,
+                actor=args.actor,
+            )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.fold_tier_c:
+            if source is None:
+                raise ValueError("--fold-tier-c requires --source")
+            result: dict[str, Any] = fold_tier_c_surfaces(store, source, actor=args.actor)
+        else:
+            result = schedule_risk_queue(store, source, limit=int(args.limit))
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_spec(args: argparse.Namespace) -> int:
+    campaign = _campaign_dir(args)
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(campaign) as store:
+        if args.list:
+            items = list_spec_rules(store)
+            result: dict[str, Any] = {"stage": "spec", "count": len(items), "rules": items}
+        elif args.evaluate:
+            kernel = _kernel(campaign) if args.spec_id else None
+            raw_in = (
+                args.input.read_bytes()
+                if args.input
+                else (bytes.fromhex(args.input_hex) if args.input_hex else (args.stdin_text.encode("utf-8") if args.stdin_text else None))
+            )
+            result = evaluate_spec_rule(
+                store,
+                kernel,
+                spec_rule_id=args.evaluate,
+                target_spec_id=args.spec_id or "",
+                driver_file=args.driver,
+                source_root=source,
+                input_bytes=raw_in,
+                actor=args.actor,
+            )
+        else:
+            if not (args.source_ref and args.modality and args.rule_text):
+                raise ValueError("spec requires --source-ref, --modality, and --rule-text (or --list / --evaluate)")
+            result = record_spec_rule(
+                store,
+                source_ref=args.source_ref,
+                modality=args.modality,
+                rule_text=args.rule_text,
+                must_reject_input=args.must_reject or "",
+                expected_reject_status=args.expected_reject_status,
+                surface_id=args.surface or "",
+                bug_class=args.bug_class or "",
+                actor=args.actor,
+            )
+    _emit(result, compact=args.compact)
+    return 0
+
+
+def _cmd_calibrate_slice(args: argparse.Namespace) -> int:
+    source = Path(args.source).expanduser().resolve() if args.source else None
+    with CampaignStore(_campaign_dir(args)) as store:
+        if args.scorecard:
+            result: dict[str, Any] = {"stage": "calibrate-slice", **calibration_scorecard(store)}
+        elif args.grade:
+            if not args.verdict:
+                raise ValueError("--grade requires --verdict clean|bug-found")
+            result = grade_calibration(
+                store,
+                args.grade,
+                verdict=args.verdict,
+                cited_line=int(args.cited_line or 0),
+                actor=args.actor,
+                notes=args.notes or "",
+            )
+        else:
+            if source is None:
+                raise ValueError("calibrate-slice requires --source (or --grade / --scorecard)")
+            force_mut = False if args.control else (True if args.mutant else None)
+            result = create_calibration_trap(
+                store,
+                source,
+                file_path=args.file_path or "",
+                force_mutant=force_mut,
+                actor=args.actor,
+            )
     _emit(result, compact=args.compact)
     return 0
 
@@ -665,6 +837,10 @@ def _cmd_harness(args: argparse.Namespace) -> int:
         cflags=args.cflag,
         sanitizer=args.sanitizer,
         fault_inject=bool(args.fault_inject),
+        io_fault=bool(getattr(args, "io_fault", False)),
+        soak_ops=int(getattr(args, "soak_ops", 0)),
+        fast_forward=bool(getattr(args, "fast_forward", False)),
+        arch_32=bool(getattr(args, "arch_32", False)),
         threaded=bool(getattr(args, "threaded", False)),
         sched_fuzz=bool(getattr(args, "sched_fuzz", False)),
     )
@@ -1443,6 +1619,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_har.add_argument("--cflag", action="append", default=[], help="extra compiler flag, e.g. --cflag=-DHAVE_X=1")
     p_har.add_argument("--sanitizer", default="address", choices=["address", "undefined", "memory", "thread"])
     p_har.add_argument("--fault-inject", action="store_true", help="also emit deterministic allocation-failure (-fault) targets")
+    p_har.add_argument("--io-fault", action="store_true", help="inject partial read/write, EINTR/EAGAIN, EMFILE, and NTP clock-jump syscall faults")
+    p_har.add_argument("--soak-ops", type=int, default=0, help="emit long-horizon (>256-op) soak & drain harnesses (e.g. 10000)")
+    p_har.add_argument("--fast-forward", action="store_true", help="define KRINEON_FAST_FORWARD=1 for white-box counter wrap discovery")
+    p_har.add_argument("--arch-32", action="store_true", help="compile harnesses with -m32 to expose 32-bit size_t allocation wraps")
     p_har.add_argument("--threaded", action="store_true", help="also emit 2-thread TSan barrier concurrency harnesses")
     p_har.add_argument("--sched-fuzz", action="store_true", help="also emit input-steered KRINEON_SCHED_FUZZ preemption TSan harnesses")
     p_har.add_argument("--state-dir", type=Path)
@@ -1679,6 +1859,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb.add_argument("--cflag", action="append", default=[])
     p_prb.add_argument("--link", action="append", default=[])
     p_prb.add_argument("--sanitizer", default="none", choices=("address", "undefined", "none"))
+    p_prb.add_argument("--io-fault", action="store_true", help="wrap read/write/recv/send/open/accept/clock_gettime with syscall fault injection")
+    p_prb.add_argument("--io-fault-seq", type=int, default=1, help="1-indexed syscall call to fault under --io-fault")
+    p_prb.add_argument("--io-fault-mode", type=int, default=0, help="fault mode: 0=partial-1B, 1=EINTR, 2=EAGAIN, 3=EMFILE, 4=clock-back, 5=clock-fwd")
+    p_prb.add_argument("--arch-32", action="store_true", help="compile with -m32 (or simulated 32-bit cap) to expose 32-bit alloc wraps")
+    p_prb.add_argument("--fast-forward", action="store_true", help="white-box seed uint16/uint32/int32 counters at MAX-16 in cached shadow build")
+    p_prb.add_argument("--soak-ops", type=int, default=0, help="pass KRINEON_SOAK_OPS=N and monitor drain leaks/degradation")
     p_prb.add_argument("--question", default="", help="QUESTION-* ID answered by this probe")
     p_prb.add_argument("--actor", default="ai")
     p_prb.add_argument("--timeout", type=float, default=10.0)
@@ -1687,6 +1873,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_q = sub.add_parser("questions", help="list ranked CPG strange-coupling questions (QUESTION-*) synthesized during prepass")
     p_q.add_argument("--open-only", action="store_true")
     p_q.set_defaults(func=_cmd_questions)
+
+    p_asm = sub.add_parser("assume", help="record/resolve typed Global Assumptions (ASSUME-*) and auto-spawn repo-wide Contract-Breaker tasks")
+    p_asm.add_argument("--symbol", help="symbol or struct.field assumed (e.g. stream->dep_prev)")
+    p_asm.add_argument("--precondition", help="invariant assumed to hold across callers/files")
+    p_asm.add_argument("--site", default="", help="FILE:LINE relying on this assumption")
+    p_asm.add_argument("--source", type=Path)
+    p_asm.add_argument("--cell", default="", help="CELL-* ID relying on this assumption")
+    p_asm.add_argument("--surface", default="", help="SURF-* ID")
+    p_asm.add_argument("--resolve", default="", help="ASSUME-* ID to resolve")
+    p_asm.add_argument("--outcome", choices=("held", "falsified"))
+    p_asm.add_argument("--evidence", default="")
+    p_asm.add_argument("--notes", default="")
+    p_asm.add_argument("--actor", default="ai")
+    p_asm.add_argument("--list", action="store_true")
+    p_asm.add_argument("--open-only", action="store_true")
+    p_asm.set_defaults(func=_cmd_assume)
+
+    p_mod = sub.add_parser("model", help="maintain Target Mental Model & Invariant Card (ownership, lock_order, trust_state) and vertical slices")
+    p_mod.add_argument("--category", choices=("ownership", "lock_order", "trust_state"))
+    p_mod.add_argument("--subject", help="type, struct, or subsystem name")
+    p_mod.add_argument("--rule", help="invariant rule (e.g. 'L1 -> L2 -> L3' or '+1 on submit; caller frees on <0')")
+    p_mod.add_argument("--site", default="")
+    p_mod.add_argument("--source", type=Path)
+    p_mod.add_argument("--card", action="store_true", help="render compact <=25-line Type Invariant Card")
+    p_mod.add_argument("--symbol", action="append", default=[])
+    p_mod.add_argument("--file-path", default="")
+    p_mod.add_argument("--check", action="store_true", help="flag code sites contradicting recorded Mental Model rules")
+    p_mod.add_argument("--slices", action="store_true", help="emit vertical end-to-end CPG slices paired with the Invariant Card")
+    p_mod.add_argument("--max-slices", type=int, default=12)
+    p_mod.add_argument("--list", action="store_true")
+    p_mod.add_argument("--actor", default="ai")
+    p_mod.set_defaults(func=_cmd_model)
+
+    p_sch = sub.add_parser("schedule", help="risk- and surprise-weighted bandit queue (Tier S/A focus + Tier C pure-accessor folding)")
+    p_sch.add_argument("--source", type=Path)
+    p_sch.add_argument("--limit", type=int, default=20)
+    p_sch.add_argument("--fold-tier-c", action="store_true", help="statically fold verified pure-accessor Tier C surfaces")
+    p_sch.add_argument("--actor", default="krineon-ast")
+    p_sch.set_defaults(func=_cmd_schedule)
+
+    p_spc = sub.add_parser("spec", help="Normative Rule Matrix (SPEC-*) for RFC/contract MUST/MUST NOT must-reject oracles")
+    p_spc.add_argument("--source-ref", help="spec citation (e.g. 'RFC 9113 §8.3.1')")
+    p_spc.add_argument("--modality", choices=("MUST", "MUST NOT"))
+    p_spc.add_argument("--rule-text", help="normative security requirement")
+    p_spc.add_argument("--must-reject", default="", help="input payload/JSON that compliant code MUST reject")
+    p_spc.add_argument("--expected-reject-status", type=int)
+    p_spc.add_argument("--surface", default="")
+    p_spc.add_argument("--bug-class", default="")
+    p_spc.add_argument("--evaluate", default="", help="SPEC-* ID to dynamically evaluate against target")
+    p_spc.add_argument("--spec-id", default="")
+    p_spc.add_argument("--driver", type=Path)
+    p_spc.add_argument("--source", type=Path)
+    p_spc.add_argument("--input", type=Path)
+    p_spc.add_argument("--input-hex", default="")
+    p_spc.add_argument("--stdin-text", default="")
+    p_spc.add_argument("--actor", default="ai")
+    p_spc.add_argument("--list", action="store_true")
+    p_spc.set_defaults(func=_cmd_spec)
+
+    p_cal = sub.add_parser("calibrate-slice", help="Live Blind Mutant Calibration trap to audit worker/challenger rigor on Tier S slices")
+    p_cal.add_argument("--source", type=Path)
+    p_cal.add_argument("--file-path", default="")
+    p_cal.add_argument("--mutant", action="store_true", help="force mutant injection (for harness/evaluation)")
+    p_cal.add_argument("--control", action="store_true", help="force unmodified control shadow copy")
+    p_cal.add_argument("--grade", default="", help="CAL-* ID to grade against sealed ground truth")
+    p_cal.add_argument("--verdict", choices=("clean", "bug-found"))
+    p_cal.add_argument("--cited-line", type=int, default=0)
+    p_cal.add_argument("--notes", default="")
+    p_cal.add_argument("--scorecard", action="store_true")
+    p_cal.add_argument("--actor", default="ai")
+    p_cal.set_defaults(func=_cmd_calibrate_slice)
 
     p_retract = sub.add_parser("retract", help="withdraw a finding and atomically retract prior exports")
     p_retract.add_argument("--finding-id", required=True)
@@ -1778,6 +2035,7 @@ def build_parser() -> argparse.ArgumentParser:
     cov_mark.add_argument("--evidence", action="append", default=[], help="verdict ID, experiment/probe/run node ID, or blob SHA-256")
     cov_mark.add_argument("--evidence-file", action="append", default=[], type=Path)
     cov_mark.add_argument("--guard", action="append", default=[], help="structured guard citation FILE:START-END enforcing the invariant (required for clean)")
+    cov_mark.add_argument("--assume", action="append", default=[], help="ASSUME-* ID(s) this clean claim relies on (auto-reopens cell if falsified)")
     cov_show = cov.add_parser("show", help="list open cells with their guides and oracles")
     p_fin = sub.add_parser("finish", help="close the campaign; exits 1 while ledger, blindspots, frontiers, or depth budgets are unmet")
     p_fin.add_argument("--depth", default="standard", choices=("standard", "deep", "exhaustive"), help="campaign depth budget enforcement tier")
