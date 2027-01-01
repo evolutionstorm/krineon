@@ -24,8 +24,12 @@ _SOURCE_AND_CFG_EXTS = frozenset({
     ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".rb",
     ".php", ".cs", ".sh", ".service", ".socket", ".timer", ".path", ".conf", ".rules",
 })
+NON_SHIPPED_TOOLING_RE = re.compile(
+    r"(?:^|/)(?:bench|benches|benchmarks?|eval|evals|example|examples|codemod|codemods)(?:/|$)",
+    re.IGNORECASE,
+)
 TEST_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|fixtures?|benches|examples|testdata|mocks?)(?:/|$)|"
+    r"(?:^|/)(?:tests?|__tests__|fixtures?|bench|benches|benchmarks?|eval|evals|example|examples|codemod|codemods|testdata|mocks?)(?:/|$)|"
     r"(?:_test|\.test|\.spec)\.[A-Za-z0-9]+$",
     re.IGNORECASE,
 )

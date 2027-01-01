@@ -204,7 +204,32 @@ class KrineonV27CoachUpgradesTests(unittest.TestCase):
                     )
                 self.assertIn("Weaponization Rubric", str(cm_rub.exception))
 
-                # Closing WITH substantive answers to all 3 rubric axes closes TENSION-ESC-*...
+                # Seed CPG consumer query + second reached experiment to satisfy v2.8 Exhaust-All-Consumers gate
+                store.upsert_node(
+                    "OBS-TOOL-CPG-test01",
+                    "observation",
+                    fingerprint="OBS-TOOL-CPG-test01",
+                    payload={
+                        "tool": "cpg",
+                        "queryKind": "callers",
+                        "target": "resolve_view",
+                        "results": [
+                            {"name": "render_phase", "filePath": "pkg/router.py", "startLine": 1},
+                            {"name": "prefetch_phase", "filePath": "pkg/auth.py", "startLine": 1},
+                        ],
+                        "zeroCallers": False,
+                    },
+                )
+                _seed_reached_experiment(
+                    store,
+                    "EXP-esc02",
+                    actor="worker-esc",
+                    file_path="pkg/auth.py",
+                    lines=[1, 2],
+                    invariant_broken=False,
+                )
+
+                # Closing WITH substantive answers to all 3 rubric axes + all CPG consumers closes TENSION-ESC-*...
                 closed_esc = submit_tension(
                     store,
                     tension_id=esc_id,
@@ -215,6 +240,8 @@ class KrineonV27CoachUpgradesTests(unittest.TestCase):
                     rubric_authority="Tested bound closures and token descriptors; none are stored inside the cache entry.",
                     rubric_two_principal="Modeled isolated Account B inviting Account A; separate session keys prevent sharing.",
                     rubric_desync="Verified visible route and execution handler both read the canonical validated path.",
+                    consumer_query="OBS-TOOL-CPG-test01",
+                    consumers_tested=("render_phase|EXP-esc01", "prefetch_phase|EXP-esc02"),
                     notes="all 3 weaponization axes tested dynamically without boundary crossing",
                     source_root=src,
                 )

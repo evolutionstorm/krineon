@@ -80,6 +80,86 @@ _FIELD_REF_RE = re.compile(r"\b([A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)\b")
 _SAN_HIT_RE = re.compile(r"(?:ERROR:\s*(?:AddressSanitizer|MemorySanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer)|runtime error:|WARNING:\s*ThreadSanitizer)")
 _MAIN_RE = re.compile(r"\bint\s+main\s*\(")
 _WATCH_RE = re.compile(r"^(.+):(\d+)$")
+_FRAMING_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "x-forwarded-host",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-original-url",
+        "x-rewrite-url",
+        "forwarded",
+    }
+)
+_HTTP_HEADER_LINE_RE = re.compile(r"^([A-Za-z0-9-]+)\s*:", re.MULTILINE)
+_HEADER_DIFF_TEXT_RE = re.compile(
+    r"(?:duplicate[\s_-]+header|framing[\s_-]+permissive|header[\s_-]+precedence|"
+    r"multiple\s+(?:content-length|transfer-encoding|host)\b|\b(?:cl\.te|te\.cl|te\.te)\b)",
+    re.IGNORECASE,
+)
+
+
+def detect_http_header_differential(
+    raw_input: bytes,
+    stdout_tail: str,
+    stderr_tail: str,
+    *,
+    mode: str,
+) -> tuple[bool, list[str]]:
+    """Detect duplicate-header / framing permissiveness on standalone probes so Krineon nudges `--compose-file`."""
+    if mode == "compose-multi-tier":
+        return False, []
+    reasons: list[str] = []
+    text = raw_input.decode("utf-8", "replace")
+    # 1. Raw HTTP request block inspection (duplicate framing/routing headers or CL + TE)
+    head = text.split("\r\n\r\n", 1)[0].split("\n\n", 1)[0]
+    counts: dict[str, int] = {}
+    for m in _HTTP_HEADER_LINE_RE.finditer(head):
+        hk = m.group(1).strip().lower()
+        if hk in _FRAMING_HEADERS:
+            counts[hk] = counts.get(hk, 0) + 1
+    for hk, cnt in sorted(counts.items()):
+        if cnt >= 2:
+            reasons.append(f"duplicate HTTP header `{hk}` ({cnt}x) in standalone probe input")
+    if counts.get("content-length", 0) >= 1 and counts.get("transfer-encoding", 0) >= 1:
+        reasons.append("simultaneous `Content-Length` and `Transfer-Encoding` headers in standalone probe input")
+    # 2. JSON plan inspection (steps/turns with duplicate header keys or CL+TE)
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            candidates: list[Any] = [doc]
+            for k in ("steps", "turns"):
+                if isinstance(doc.get(k), list):
+                    candidates.extend(doc[k])
+            for item in candidates:
+                if not isinstance(item, dict):
+                    continue
+                hdrs = item.get("headers")
+                if isinstance(hdrs, dict):
+                    low_keys = [str(k).strip().lower() for k in hdrs.keys()]
+                    if "content-length" in low_keys and "transfer-encoding" in low_keys:
+                        reasons.append("simultaneous `Content-Length` and `Transfer-Encoding` in JSON probe step")
+                    for hk in _FRAMING_HEADERS:
+                        if low_keys.count(hk) >= 2:
+                            reasons.append(f"duplicate `{hk}` header in JSON probe step")
+                elif isinstance(hdrs, list):
+                    low_keys = [str(pair[0]).strip().lower() for pair in hdrs if isinstance(pair, (list, tuple)) and pair]
+                    for hk in _FRAMING_HEADERS:
+                        if low_keys.count(hk) >= 2:
+                            reasons.append(f"duplicate `{hk}` header ({low_keys.count(hk)}x) in JSON header list")
+                    if "content-length" in low_keys and "transfer-encoding" in low_keys:
+                        reasons.append("simultaneous `Content-Length` and `Transfer-Encoding` in JSON header list")
+    # 3. Output signal inspection (driver/server logged duplicate-header / framing permissiveness)
+    out_match = _HEADER_DIFF_TEXT_RE.search(f"{stdout_tail}\n{stderr_tail}")
+    if out_match:
+        reasons.append(f"probe output indicated HTTP framing/header differential (`{out_match.group(0)}`)")
+    dedup = list(dict.fromkeys(reasons))
+    return bool(dedup), dedup
 _FF_COUNTER_RE = re.compile(
     r"\b(uint16_t|uint32_t|int32_t|unsigned\s+short|unsigned\s+int)\s+"
     r"([A-Za-z_]\w*(?:id|seq|gen|epoch|refcount|ref_count|refs|counter|cnt|idx|next_id|stream_id)\w*)\s*=\s*0\s*;"
@@ -953,6 +1033,20 @@ def run_probe(
         hits = int(fmap.get(wline, 0))
         watched.append({"filePath": wfile, "line": wline, "hits": hits, "reached": hits > 0})
 
+    hdr_diff_detected, hdr_diff_reasons = detect_http_header_differential(
+        raw_in,
+        str(trace_data.get("stdoutTail") or ""),
+        str(trace_data.get("stderrTail") or ""),
+        mode=mode,
+    )
+    compose_nudge = (
+        "HTTP duplicate-header / framing permissiveness detected on a standalone server: standalone closure is BLOCKED "
+        "until tested behind a reverse proxy via `krineon probe --compose-file <compose.yml> --target-url <proxy-url>` "
+        "where front-end vs. back-end header precedence bugs manifest."
+        if hdr_diff_detected
+        else ""
+    )
+
     in_sha = store.put_blob(raw_in)
     fp = hashlib.sha256(f"{spec_id}|{driver_file}|{in_sha}|{time.time_ns()}".encode("utf-8")).hexdigest()
     probe_id = f"PRB-{fp[:14]}"
@@ -964,6 +1058,7 @@ def run_probe(
         "recordedAtNs": time.time_ns(),
         "specId": spec_id,
         "driver": str(driver_file) if driver_file else "",
+        "questionId": question_id or None,
         "inputSha256": in_sha,
         "exitCode": trace_data["exitCode"],
         "elapsedMs": trace_data["elapsedMs"],
@@ -984,6 +1079,9 @@ def run_probe(
         "arch32Mode": (trace_data.get("buildMeta") or {}).get("arch32Mode") or "",
         "soakLeakDetected": bool(trace_data.get("soakLeakDetected")),
         "soakStats": str(trace_data.get("soakStats") or ""),
+        "headerDifferentialDetected": hdr_diff_detected,
+        "requiresComposeProbe": hdr_diff_detected,
+        **({"headerDifferentialReasons": hdr_diff_reasons, "multiTierComposeNudge": compose_nudge} if hdr_diff_detected else {}),
         **({"httpStatus": trace_data["httpStatus"]} if "httpStatus" in trace_data else {}),
     }
     store.upsert_node(probe_id, "probe", fingerprint=fp, payload=payload, blob_sha256=in_sha)

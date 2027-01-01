@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v2.7)
+## The Researcher-Referee Contract (v2.8)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -19,21 +19,28 @@ Krineon enforces a strict separation between **research** and **verification**:
   spot creepy cross-layer seams, and write every micro-driver, harness, and chain.
 - **Krineon is your odometer, blackboard, read-before-query microscope, peer-review
   harness & Proof Kernel (`krineon/kernel/`):**
-  1. **Territory Odometer, Scoped Campaigns & Target Role (`map`, `--scope-dir`, `--target-role`):**
-     Tracks unread production LoC in `<= 300`-line chunks (`<= 2,500`-LoC challengeable
-     subsystems), with `--scope-dir` / `--scope-subsystem` for massive monorepos (`V8`,
-     `MongoDB`, `Next.js`, `Node.js`, `Linux Kernel`) and `--target-role framework|library`
-     authorizing Idiomatic Reference-App Composition backed by a mandatory single-variable
-     matched control (`--control-env KEY=VAL`).
-  2. **Compounded Blackboard, Mapped-Both-Ends Queue & Primitive Weaponization (`notebook`, `queue`, `hypothesize`, `chain plan`):**
+  1. **Territory Odometer, Scoped Campaigns, Wire Quota & Target Role (`map`, `--scope-dir`, `--target-role`):**
+     Tracks unread shipped production LoC in `<= 300`-line chunks (`<= 2,500`-LoC
+     challengeable subsystems) while granting **0 map credit** to non-shipped tooling
+     directories (`bench/`, `benchmarks/`, `evals/`, `examples/`, `codemod/`). Paired
+     multi-directory `--scope-dir` runs (e.g., server `<->` client) enforce a **>=30%
+     cross-boundary wire quota** in `epoch` (`--site` on producer side, `--second-site`
+     on consumer side). `--target-role framework|library` authorizes Idiomatic
+     Reference-App Composition backed by a mandatory single-variable matched control
+     (`--control-env KEY=VAL`).
+  2. **Compounded Blackboard, Mapped-Both-Ends Queue & Exhaust-All-Consumers Primitive Gate (`notebook`, `queue`, `hypothesize`, `chain plan`):**
      Persists invariants/ownership notes across fresh stateless (`fork_turns="none"`)
      workers, refuses `queue push` / `hypothesize` until **both** cited `FILE:LINE`
      endpoints are mapped via `map record`, bans closing real invariant/differential
      breaks as `falsified-safe`, introduces `--resolution confirmed-primitive` (`PRIM-*`)
      which auto-spawns a high-priority `TENSION-ESC-*` coached by a mandatory 3-Question
-     Weaponization Rubric (Authority-Carrier Composition, Two-Principal Confused Deputy,
-     UI/Validator vs. Execution Desync), and upgrades `chain plan` into an AI Composition
-     Matrix pairing every `(PRIM-*, Notebook Invariant)` and `(PRIM-A, PRIM-B)`.
+     Weaponization Rubric plus an **Exhaust-All-Consumers gate** (`--consumer-query`
+     from `cpg query --kind callers|paired-consumers` + `--consumer-tested` for every
+     distinct consumer/lifetime before `condition-blocked`/`falsified-safe`), blocks
+     standalone-server closure on HTTP duplicate-header/framing differentials until
+     probed behind a reverse proxy (`probe --compose-file`), and upgrades `chain plan`
+     into an AI Composition Matrix pairing every `(PRIM-*, Notebook Invariant)` and
+     `(PRIM-A, PRIM-B)`.
   3. **Read-Before-Query Microscopes (`cpg`, `z3-solve`, `rea`, `sweep`, `challenge infer`):**
      Gated by `--from-map MAP-*`, exact symbol names, and a 3-query per-actor throttle
      resetting only on a new `MAP-*` read or dynamic `probe`. All tool outputs are inert
@@ -312,7 +319,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v2.7 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v2.8 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -657,7 +664,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v2.7.0 https://github.com/evolutionstorm/krineon.git
+git clone --branch v2.8.0 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```

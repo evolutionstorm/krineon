@@ -279,6 +279,8 @@ def run_experiment(
         branch_hits = probe.get("branchHits") or []
         module_cov_pct = float(probe.get("moduleLineCoveragePct") or 0.0)
         triggered = bool(probe.get("sanitizerDetected"))
+        hdr_diff = bool(probe.get("headerDifferentialDetected"))
+        hdr_nudge = str(probe.get("multiTierComposeNudge") or "")
         site_hits = [
             {"filePath": s["filePath"], "line": s["line"], "reached": _site_reached(executed_lines, s)}
             for s in sites
@@ -357,6 +359,15 @@ def run_experiment(
         "touchedFiles": touched,
         "actor": actor,
         "summary": detail_summary,
+        **(
+            {
+                "headerDifferentialDetected": True,
+                "requiresComposeProbe": True,
+                "multiTierComposeNudge": hdr_nudge,
+            }
+            if locals().get("hdr_diff")
+            else {}
+        ),
         **({"flowResult": flow_result} if flow_result is not None else {}),
     }
     store.upsert_node(exp_id, "experiment", fingerprint=fp, payload=payload)

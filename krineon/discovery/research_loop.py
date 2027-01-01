@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from krineon.discovery.blindspots import TEST_PATH_RE
+from krineon.discovery.blindspots import NON_SHIPPED_TOOLING_RE, TEST_PATH_RE
 from krineon.discovery.cleanroom import is_cleanroom_excluded, list_cleanroom_files
 from krineon.store.coverage import parse_guard_citation, standing_verdicts
 from krineon.store.dag import CampaignStore, get_node, hash_source_snippet, list_nodes
@@ -42,9 +42,10 @@ _PRODUCTION_EXTS = frozenset(
 )
 NOTEBOOK_CATEGORIES = ("invariant", "ownership", "lock_order", "trust_state", "lifecycle", "state_machine")
 TENSION_PRIORITIES = ("high", "normal", "low")
-TENSION_RESOLUTIONS = ("confirmed-bug", "confirmed-primitive", "falsified-safe", "unreachable")
+TENSION_RESOLUTIONS = ("confirmed-bug", "confirmed-primitive", "falsified-safe", "condition-blocked", "unreachable")
 CHALLENGE_VERDICTS = ("REJECT_SHALLOW", "ATTEST_DEEP")
 TARGET_ROLES = ("app", "framework", "library", "runtime", "kernel")
+CROSS_BOUNDARY_WIRE_QUOTA_PCT = 30.0
 _SITE_RE = re.compile(r"^(.+):(\d+)$")
 _EPOCH_NODE_ID = "EPOCH-STATE"
 _SCOPE_NODE_ID = "CAMPAIGN-SCOPE"
@@ -337,7 +338,7 @@ def production_files(
             continue
         if p.suffix.lower() not in _PRODUCTION_EXTS:
             continue
-        if is_cleanroom_excluded(rel, exclude_markdown=True) or TEST_PATH_RE.search(rel):
+        if is_cleanroom_excluded(rel, exclude_markdown=True) or TEST_PATH_RE.search(rel) or NON_SHIPPED_TOOLING_RE.search(rel):
             continue
         if any(part.startswith(".") for part in Path(rel).parts):
             continue
@@ -467,6 +468,11 @@ def record_territory_map(
     p = Path(rel)
     if p.is_absolute() or ".." in p.parts:
         raise ValueError(f"file_path must be relative inside source root: {rel!r}")
+    if NON_SHIPPED_TOOLING_RE.search(rel):
+        raise ValueError(
+            f"map record refused (0 map credit): {rel!r} is inside a non-shipped tooling/example/benchmark/eval/codemod directory; "
+            "map shipped production runtime code instead"
+        )
     target = (root / rel).resolve()
     target.relative_to(root)
     if not target.is_file():
@@ -965,10 +971,13 @@ def claim_tension(
         directive = (
             f"Fresh stateless escalation worker ({worker.strip()}): weaponize & compose confirmed primitive {prim_id} "
             f"(`{payload['title']}`). Apparent limit claimed by earlier worker: {payload.get('apparentLimit') or '(see primitive)'}. "
-            "Before you may close this escalation tension as `falsified-safe`, you MUST answer ALL 3 axes of "
-            "`weaponizationRubric` via `--rubric-authority`, `--rubric-two-principal`, and `--rubric-desync` alongside a "
-            "`reached == true` counter-experiment (`EXP-*`) + `--guard`. If you construct an escalation, prove it via "
-            "ProofKernel `verify` or `chain verify` and close with `--resolution confirmed-bug --evidence VRD-...`."
+            "EXHAUST-ALL-CONSUMERS GATE: before you may close this escalation tension as `falsified-safe` or `condition-blocked`, "
+            "you MUST (1) run `krineon cpg query --from-map MAP-... --kind callers|paired-consumers --target <DEFECTIVE_CARRIER>` "
+            "and pass `--consumer-query OBS-TOOL-CPG-...`, (2) test EVERY distinct consumer/lifetime via reached `EXP-*` "
+            "(`--consumer-tested 'CONSUMER|EXP-...'`, >=2 distinct consumers/lifetimes — closing after 1 guessed scenario is banned), "
+            "and (3) answer ALL 3 axes of `weaponizationRubric` (`--rubric-authority`, `--rubric-two-principal`, `--rubric-desync`) "
+            "alongside `--guard`. If you construct an escalation, prove it via ProofKernel `verify` or `chain verify` and close with "
+            "`--resolution confirmed-bug --evidence VRD-...`."
         )
     else:
         directive = (
@@ -992,6 +1001,7 @@ def claim_tension(
         out["isEscalation"] = True
         out["primitive"] = prim_payload
         out["weaponizationRubric"] = WEAPONIZATION_RUBRIC
+        out["exhaustAllConsumersRequired"] = True
     return out
 
 
@@ -1069,6 +1079,90 @@ def _experiment_or_spec_shows_real_break(
     return None
 
 
+def _extract_cpg_consumers(cpg_payload: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract distinct consumer/caller identities from an OBS-TOOL-CPG-* callers|paired-consumers query."""
+    seen: set[str] = set()
+    consumers: list[dict[str, str]] = []
+    for item in cpg_payload.get("results") or ():
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("function") or item.get("name") or "").strip()
+        fpath = str(item.get("filePath") or "").strip()
+        key = (name or fpath).lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        consumers.append({"name": name or fpath, "filePath": fpath})
+    return consumers
+
+
+def _tension_requires_compose_probe(
+    store: CampaignStore,
+    *,
+    ev_ref: str,
+    tension_id: str,
+) -> tuple[bool, list[str]]:
+    """Return (True, probe_or_exp_ids) if any linked experiment/probe recorded HTTP duplicate-header/framing permissiveness."""
+    flagged: list[str] = []
+    checked_ids: set[str] = set()
+
+    def _inspect_node(nid: str) -> None:
+        if not nid or nid in checked_ids:
+            return
+        checked_ids.add(nid)
+        n = get_node(store.conn, nid)
+        if n is None:
+            return
+        p = n.get("payload") or {}
+        if p.get("requiresComposeProbe") is True or p.get("headerDifferentialDetected") is True:
+            flagged.append(nid)
+        if p.get("probeId"):
+            _inspect_node(str(p["probeId"]))
+
+    _inspect_node(ev_ref)
+    for enode in list_nodes(store.conn, kind="experiment"):
+        ep = enode.get("payload") or {}
+        if str(ep.get("tensionId") or "") == tension_id:
+            _inspect_node(enode["id"])
+    for pnode in list_nodes(store.conn, kind="probe"):
+        pp = pnode.get("payload") or {}
+        if str(pp.get("questionId") or "") == tension_id or str(pp.get("tensionId") or "") == tension_id:
+            _inspect_node(pnode["id"])
+    return bool(flagged), sorted(set(flagged))
+
+
+def _has_compose_probe_coverage(
+    store: CampaignStore,
+    *,
+    compose_probe: str,
+    tension_id: str,
+    tension_payload: dict[str, Any],
+) -> tuple[bool, str]:
+    """Verify a completed multi-tier `probe --compose-file` run exists for an HTTP header differential tension."""
+    if compose_probe.strip():
+        pnode = get_node(store.conn, compose_probe.strip())
+        if pnode is None or pnode.get("kind") != "probe":
+            raise ValueError(f"--compose-probe {compose_probe!r} is not a recorded PRB-* probe node")
+        pp = pnode.get("payload") or {}
+        if pp.get("mode") != "compose-multi-tier":
+            raise ValueError(
+                f"--compose-probe {compose_probe!r} has mode={pp.get('mode')!r}, not 'compose-multi-tier'; "
+                "run `krineon probe --compose-file <compose.yml> --target-url <proxy-url>`"
+            )
+        return True, pnode["id"]
+    touched = set(tension_payload.get("touchedFiles") or ())
+    for pnode in list_nodes(store.conn, kind="probe"):
+        pp = pnode.get("payload") or {}
+        if pp.get("mode") != "compose-multi-tier":
+            continue
+        if str(pp.get("questionId") or "") == tension_id or str(pp.get("tensionId") or "") == tension_id:
+            return True, pnode["id"]
+        exec_files = set((pp.get("executedLines") or {}).keys())
+        if touched and exec_files and (touched & exec_files or any(ef.endswith(f"/{tf}") for ef in exec_files for tf in touched)):
+            return True, pnode["id"]
+    return False, ""
+
+
 def submit_tension(
     store: CampaignStore,
     *,
@@ -1084,9 +1178,12 @@ def submit_tension(
     rubric_authority: str = "",
     rubric_two_principal: str = "",
     rubric_desync: str = "",
+    consumer_query: str = "",
+    consumers_tested: tuple[str, ...] = (),
+    compose_probe: str = "",
     source_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Close a ``TENSION-*`` fail-closed (`confirmed-bug`, `confirmed-primitive`, `falsified-safe`, or `unreachable`)."""
+    """Close a ``TENSION-*`` fail-closed (`confirmed-bug`, `confirmed-primitive`, `falsified-safe`, `condition-blocked`, or `unreachable`)."""
     res = resolution.strip().lower()
     if res not in TENSION_RESOLUTIONS:
         raise ValueError(f"resolution must be one of {', '.join(TENSION_RESOLUTIONS)}")
@@ -1103,6 +1200,15 @@ def submit_tension(
     created_prim_id: str | None = None
     spawned_esc_id: str | None = None
     rubric_record: dict[str, str] | None = None
+    consumer_exhaustion_record: dict[str, Any] | None = None
+    compose_probe_used: str = ""
+
+    if res == "condition-blocked" and not is_escalation:
+        raise ValueError(
+            f"cannot mark non-escalation tension {tension_id} directly as condition-blocked: "
+            "record it as `--resolution confirmed-primitive --evidence EXP-... --produces <CAP> --apparent-limit '...'` "
+            "so Krineon auto-spawns a TENSION-ESC-* Exhaust-All-Consumers weaponization task"
+        )
 
     if res == "confirmed-bug":
         if ev_ref and _is_inert_tool_ref(store, ev_ref):
@@ -1118,7 +1224,7 @@ def submit_tension(
         if is_escalation:
             raise ValueError(
                 f"{tension_id} is already an escalation tension for {payload.get('primitiveId')}; "
-                "either promote it via `confirmed-bug --evidence VRD-...` or complete the 3-Question Weaponization Rubric"
+                "either promote it via `confirmed-bug --evidence VRD-...` or complete the Exhaust-All-Consumers + Weaponization Rubric gates"
             )
         if not ev_ref:
             raise ValueError("confirmed-primitive resolution requires a reached:true EXP-* experiment demonstrating the broken invariant")
@@ -1185,7 +1291,8 @@ def submit_tension(
             "title": f"Weaponize & Compose Primitive {created_prim_id}: {payload.get('title') or tension_id}",
             "question": (
                 f"Confirmed primitive {created_prim_id} produces {prod_clean} but worker {worker.strip()!r} claimed "
-                f"apparent limit: {limit_clean!r}. Weaponize it across (1) Authority-Carrier Composition, "
+                f"apparent limit: {limit_clean!r}. Run `cpg query --kind callers|paired-consumers` on the defective carrier, "
+                "exhaust EVERY distinct lifetime/consumer, and weaponize across (1) Authority-Carrier Composition, "
                 "(2) Two-Principal Confused Deputy (Account B != Account A), and (3) UI/Validator vs. Execution Desync."
             ),
             "module": str(payload.get("module") or ""),
@@ -1206,27 +1313,43 @@ def submit_tension(
         }
         store.upsert_node(spawned_esc_id, "tension", fingerprint=f"esc|{prim_fp}", payload=esc_payload)
         store.link_if_exists(spawned_esc_id, created_prim_id, "escalates")
-    elif res == "falsified-safe":
+    elif res in {"falsified-safe", "condition-blocked"}:
         if not ev_ref:
-            raise ValueError("falsified-safe resolution requires an EXP-* experiment ID with reached == true")
+            raise ValueError(f"{res} resolution requires an EXP-* experiment ID with reached == true")
         if _is_inert_tool_ref(store, ev_ref):
             raise ValueError(
                 f"static microscope output {ev_ref!r} (OBS-TOOL-*/CPG-*/Z3-*/REA-*) grants zero safety credit; "
-                "falsified-safe requires a reached:true dynamic EXP-* experiment + --guard"
+                f"{res} requires a reached:true dynamic EXP-* experiment + --guard"
             )
         enode = get_node(store.conn, ev_ref)
         if enode is None or enode.get("kind") != "experiment":
-            raise ValueError(f"falsified-safe evidence {ev_ref!r} must be an EXP-* experiment node (prose/scans rejected)")
+            raise ValueError(f"{res} evidence {ev_ref!r} must be an EXP-* experiment node (prose/scans rejected)")
         ep = enode.get("payload") or {}
         if ep.get("targetReached") is not True:
             raise ValueError(
-                f"cannot close {tension_id} as falsified-safe: experiment {ev_ref} has reached={ep.get('targetReached')} "
+                f"cannot close {tension_id} as {res}: experiment {ev_ref} has reached={ep.get('targetReached')} "
                 f"(status={ep.get('status')}); adapt your setup/input until reached == true"
             )
         if not parsed_guards:
-            raise ValueError("falsified-safe resolution requires at least one --guard FILE:START-END invariant citation")
+            raise ValueError(f"{res} resolution requires at least one --guard FILE:START-END invariant citation")
+        # v2.8 Upgrade #4: Automatic Multi-Tier compose-probe gate on HTTP duplicate-header / framing differentials
+        needs_compose, flagged_nodes = _tension_requires_compose_probe(
+            store, ev_ref=ev_ref, tension_id=tension_id
+        )
+        if needs_compose:
+            has_comp, comp_id = _has_compose_probe_coverage(
+                store, compose_probe=compose_probe, tension_id=tension_id, tension_payload=payload
+            )
+            if not has_comp:
+                raise ValueError(
+                    f"standalone-server closure blocked on {tension_id}: {flagged_nodes} recorded HTTP "
+                    "duplicate-header / framing permissiveness. Test behind a real reverse proxy via "
+                    "`krineon probe --compose-file <compose.yml> --target-url <proxy-url>` and pass "
+                    "`--compose-probe PRB-...` before closing as safe/condition-blocked"
+                )
+            compose_probe_used = comp_id
         # P0-1: Ban marking a real invariant/differential break as falsified-safe (except on escalation tensions
-        # where the worker explicitly answers all 3 weaponization rubric axes explaining why the primitive didn't escalate)
+        # where the worker explicitly completes both the Exhaust-All-Consumers gate and the 3-Question Weaponization Rubric)
         if not is_escalation:
             break_reason = _experiment_or_spec_shows_real_break(
                 store, ev_ref=ev_ref, tension_payload=payload, notes=notes
@@ -1238,16 +1361,100 @@ def submit_tension(
                     "--evidence EXP-... --produces <CAP> --apparent-limit '...'` so Krineon auto-spawns a TENSION-ESC-* escalation task"
                 )
         else:
-            # P0-2: Mandatory 3-Question Weaponization Rubric on closing TENSION-ESC-* as low-impact / falsified-safe
+            # P0-2: Mandatory 3-Question Weaponization Rubric on closing TENSION-ESC-* as low-impact / condition-blocked
             if not (rubric_authority.strip() and rubric_two_principal.strip() and rubric_desync.strip()):
                 raise ValueError(
-                    f"cannot close escalation tension {tension_id} as falsified-safe without answering all 3 "
+                    f"cannot close escalation tension {tension_id} as {res} without answering all 3 "
                     "Weaponization Rubric axes: pass substantive --rubric-authority, --rubric-two-principal, and --rubric-desync"
                 )
             rubric_record = {
                 "authorityCarrier": _validate_substantive_text("--rubric-authority", rubric_authority),
                 "twoPrincipalConfusedDeputy": _validate_substantive_text("--rubric-two-principal", rubric_two_principal),
                 "uiValidatorVsExecutionDesync": _validate_substantive_text("--rubric-desync", rubric_desync),
+            }
+            # v2.8 Upgrade #1: Exhaust-All-Consumers Gate — ban closing PRIM-* after testing 1 guessed scenario!
+            cq_ref = consumer_query.strip()
+            if not cq_ref:
+                raise ValueError(
+                    f"Exhaust-All-Consumers gate: cannot close {tension_id} as {res} without "
+                    "`--consumer-query OBS-TOOL-CPG-...` from `krineon cpg query --kind callers|paired-consumers` "
+                    "on the defective carrier"
+                )
+            cq_node = get_node(store.conn, cq_ref)
+            cq_payload = (cq_node.get("payload") or {}) if cq_node is not None else {}
+            if (
+                cq_node is None
+                or cq_payload.get("tool") != "cpg"
+                or cq_payload.get("queryKind") not in {"callers", "paired-consumers"}
+            ):
+                raise ValueError(
+                    f"--consumer-query {cq_ref!r} must be an OBS-TOOL-CPG-* node with queryKind in "
+                    "('callers', 'paired-consumers') on the defective carrier"
+                )
+            cpg_consumers = _extract_cpg_consumers(cq_payload)
+            tested_records: list[dict[str, str]] = []
+            seen_labels: set[str] = set()
+            for raw_ct in consumers_tested:
+                if "|" not in raw_ct:
+                    raise ValueError(
+                        f"--consumer-tested {raw_ct!r} must have format 'CONSUMER_OR_LIFETIME|EXP-...'"
+                    )
+                clabel, cexp = [part.strip() for part in raw_ct.split("|", 1)]
+                if not clabel or not cexp:
+                    raise ValueError(f"--consumer-tested {raw_ct!r} requires non-empty consumer label and EXP-* ID")
+                if _is_inert_tool_ref(store, cexp):
+                    raise ValueError(f"--consumer-tested experiment {cexp!r} cannot be an inert static observation")
+                cenode = get_node(store.conn, cexp)
+                if cenode is None or cenode.get("kind") != "experiment":
+                    raise ValueError(f"--consumer-tested experiment {cexp!r} must be a recorded EXP-* node")
+                cep = cenode.get("payload") or {}
+                if cep.get("targetReached") is not True:
+                    raise ValueError(
+                        f"--consumer-tested experiment {cexp!r} for {clabel!r} has reached={cep.get('targetReached')}; "
+                        "every distinct consumer/lifetime must be dynamically reached (reached == true)"
+                    )
+                if clabel.lower() not in seen_labels:
+                    seen_labels.add(clabel.lower())
+                    tested_records.append(
+                        {
+                            "consumer": clabel,
+                            "experimentId": cexp,
+                            "touchedFiles": sorted(str(f) for f in (cep.get("touchedFiles") or ())),
+                        }
+                    )
+            min_required = max(2, len(cpg_consumers)) if (len(cpg_consumers) >= 2 or not cq_payload.get("zeroCallers")) else 1
+            if len(tested_records) < min_required:
+                raise ValueError(
+                    f"Exhaust-All-Consumers gate: cannot close {tension_id} after testing only {len(tested_records)} "
+                    f"scenario(s); at least {min_required} distinct consumer/lifetime scenarios must be tested via "
+                    "`--consumer-tested 'CONSUMER|EXP-...'` (CPG query {cq_ref} found {len(cpg_consumers)} consumer(s): "
+                    f"{[c['name'] for c in cpg_consumers[:8]]})"
+                )
+            # Verify every distinct CPG-enumerated consumer is covered by a tested entry
+            uncovered: list[str] = []
+            for cons in cpg_consumers:
+                cname = cons["name"].lower()
+                cfile = cons["filePath"].lower()
+                matched = any(
+                    cname in tr["consumer"].lower()
+                    or tr["consumer"].lower() in cname
+                    or (cfile and any(cfile in tf.lower() or tf.lower() in cfile for tf in tr["touchedFiles"]))
+                    for tr in tested_records
+                )
+                if not matched:
+                    uncovered.append(cons["name"])
+            if uncovered:
+                raise ValueError(
+                    f"Exhaust-All-Consumers gate: CPG query {cq_ref} identified distinct consumer(s) not yet tested: "
+                    f"{uncovered[:8]}. Test every distinct consumer/lifetime via `--consumer-tested 'CONSUMER|EXP-...'` "
+                    "before closing this confirmed primitive"
+                )
+            consumer_exhaustion_record = {
+                "consumerQueryId": cq_ref,
+                "queryKind": cq_payload.get("queryKind"),
+                "targetSymbol": cq_payload.get("target"),
+                "cpgConsumers": cpg_consumers,
+                "testedConsumers": tested_records,
             }
     elif res == "unreachable":
         if ev_ref:
@@ -1285,10 +1492,18 @@ def submit_tension(
         payload["escalationTensionId"] = spawned_esc_id
     if rubric_record is not None:
         payload["weaponizationRubricAnswers"] = rubric_record
+    if consumer_exhaustion_record is not None:
+        payload["consumerExhaustion"] = consumer_exhaustion_record
+    if compose_probe_used:
+        payload["composeProbeId"] = compose_probe_used
 
     store.upsert_node(tension_id, "tension", fingerprint=str(node.get("fingerprint") or tension_id), payload=payload)
     if ev_ref:
         store.link_if_exists(tension_id, ev_ref, "resolved_by")
+    if consumer_exhaustion_record is not None:
+        store.link_if_exists(tension_id, consumer_exhaustion_record["consumerQueryId"], "exhausted_via")
+    if compose_probe_used:
+        store.link_if_exists(tension_id, compose_probe_used, "verified_behind_proxy")
 
     # If an escalation tension succeeded with a ProofKernel VRD-*, promote the linked PRIM-*!
     if is_escalation and res == "confirmed-bug" and payload.get("primitiveId"):
@@ -1647,6 +1862,48 @@ def unchallenged_subsystems(
 # ---------------------------------------------------------------------------
 # P1-3: 3 Mandatory Exploration Epochs (`krineon epoch`)
 # ---------------------------------------------------------------------------
+def _scope_dir_for_file(rel: str, scope_dirs: list[str]) -> str | None:
+    norm = rel.strip().replace("\\", "/").lstrip("./")
+    matches = [
+        d for d in scope_dirs
+        if norm == d or norm.startswith(d.rstrip("/") + "/")
+    ]
+    return max(matches, key=len) if matches else None
+
+
+def _evaluate_cross_boundary_wire_quota(
+    tensions: list[dict[str, Any]],
+    scope_dirs: list[str],
+) -> dict[str, Any]:
+    """v2.8 Upgrade #2: On multi-dir scopes (e.g. server <-> client), >=30% of tensions must span two scope dirs."""
+    active = len(scope_dirs) >= 2
+    base = [t for t in tensions if not t.get("isEscalation")]
+    cross_ids: list[str] = []
+    if active:
+        for t in base:
+            sides: set[str] = set()
+            for s in t.get("sites") or ():
+                if isinstance(s, dict) and s.get("filePath"):
+                    sd = _scope_dir_for_file(str(s["filePath"]), scope_dirs)
+                    if sd:
+                        sides.add(sd)
+            if len(sides) >= 2:
+                cross_ids.append(str(t.get("tensionId") or ""))
+    total = len(base)
+    actual_pct = round(100.0 * len(cross_ids) / total, 1) if total else 0.0
+    satisfied = (not active) or (total > 0 and len(cross_ids) >= 1 and actual_pct >= CROSS_BOUNDARY_WIRE_QUOTA_PCT)
+    return {
+        "active": active,
+        "scopeDirs": list(scope_dirs),
+        "requiredPct": CROSS_BOUNDARY_WIRE_QUOTA_PCT,
+        "actualPct": actual_pct,
+        "crossBoundaryTensions": len(cross_ids),
+        "crossBoundaryTensionIds": cross_ids,
+        "totalBaseTensions": total,
+        "satisfied": satisfied,
+    }
+
+
 def epoch_status(
     store: CampaignStore,
     source_root: Path | None,
@@ -1722,6 +1979,15 @@ def epoch_status(
     if not tensions and not any("queue push" in b for b in e1_blockers):
         e1_blockers.append("Epoch 1 incomplete: push at least 1 cross-file creepy-area thesis via `krineon queue push`")
 
+    # v2.8 Upgrade #2: Cross-Boundary Wire Quota (>=30% producer <-> consumer tensions on multi-dir scopes)
+    wire_quota = _evaluate_cross_boundary_wire_quota(tensions, list(sc["scopeDirs"]))
+    if wire_quota["active"] and not wire_quota["satisfied"]:
+        e1_blockers.append(
+            f"Epoch 1 incomplete (Cross-Boundary Wire Quota): multi-directory scope {wire_quota['scopeDirs']} requires "
+            f">= {wire_quota['requiredPct']:.0f}% of tensions to span producer (`--site`) and consumer (`--second-site`) "
+            f"across distinct --scope-dir boundaries (currently {wire_quota['crossBoundaryTensions']}/{wire_quota['totalBaseTensions']} = {wire_quota['actualPct']}%)"
+        )
+
     e2_blockers: list[str] = list(e1_blockers)
     if open_tensions:
         e2_blockers.append(
@@ -1775,6 +2041,7 @@ def epoch_status(
         "epoch2Blockers": e2_blockers,
         "finishBlockers": e3_blockers,
         "scope": sc,
+        "crossBoundaryQuota": wire_quota,
         "targetRole": sc["targetRole"],
         "frameworkResearchPolicy": sc["frameworkResearchPolicy"],
     }
