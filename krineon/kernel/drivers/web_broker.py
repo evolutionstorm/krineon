@@ -27,9 +27,11 @@ from krineon.kernel.captures import capture_from_replies, encode_captured, plan_
 from krineon.kernel.drivers.base import Driver, ExecutionRequest, SandboxUnavailableError
 from krineon.kernel.drivers.http_lab import (
     CHECK_KEYS,
+    BrowserExecutor,
     HttpReply,
     browser_renderer,
     build_request,
+    dual_browser_executor,
     exchange,
     expand_step,
     run_checks,
@@ -251,8 +253,14 @@ class WebBrokerDriver(Driver):
     sandbox_kind: str = "web-broker"
     is_isolated: bool = True
 
-    def __init__(self, vault: PrincipalVault | None = None) -> None:
+    def __init__(
+        self,
+        vault: PrincipalVault | None = None,
+        *,
+        browser_executor: BrowserExecutor | None = None,
+    ) -> None:
         self.vault = vault if vault is not None else PrincipalVault()
+        self._browser_executor = browser_executor
 
     def _build_session(
         self,
@@ -509,6 +517,11 @@ class WebBrokerDriver(Driver):
                     canary=verifier_canary,
                     tokens={**captured_tokens, **replacements},
                     render=browser_renderer(_send) if plan.get("xssCheck") else None,
+                    run_browser=(
+                        (self._browser_executor or dual_browser_executor(_send))
+                        if (plan.get("browserCheck") or plan.get("browserSteps"))
+                        else None
+                    ),
                 )
 
             if oob_ctx is not None:

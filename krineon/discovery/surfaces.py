@@ -18,6 +18,7 @@ from krineon.discovery.research_loop import (
     file_in_scope,
     get_campaign_scope,
     territory_status,
+    unresolved_research_primitives,
 )
 from krineon.discovery.risk_spec import list_spec_rules
 from krineon.store import CampaignStore, list_edges, list_nodes
@@ -498,8 +499,15 @@ def finish_campaign(
     # v2.4 P0-2 / P0-3 / P1-1 / P1-3: Territory Odometer, Tension Queue, Disjoint Challenger & 3 Mandatory Epochs
     ep_state = epoch_status(store, root, scope_dirs=s_dirs, scope_subsystems=s_subs) if (root is not None and root.is_dir()) else None
     terr_state = territory_status(store, root, scope_dirs=s_dirs, scope_subsystems=s_subs) if (root is not None and root.is_dir()) else None
+    unresolved_prims = unresolved_research_primitives(store)
     if ep_state is not None and not ep_state["finishUnlocked"]:
         blockers.extend(ep_state["finishBlockers"])
+    elif unresolved_prims:
+        sample = ", ".join(p["primitiveId"] for p in unresolved_prims[:5])
+        blockers.append(
+            f"{len(unresolved_prims)} confirmed primitive(s) ({sample}) lack either a standing VRD-* finding "
+            "or originator-disjoint Challenger weaponization sign-off"
+        )
 
     blockers.extend(dreport["depthBlockers"])
 
@@ -525,6 +533,7 @@ def finish_campaign(
         "openQuestions": open_questions[:max_items],
         "assumptions": {"total": len(assumptions), "falsified": len(falsified_assumptions)},
         "specMatrix": {"total": len(spec_rules), "violated": len(spec_violated), "untested": len(spec_untested)},
+        "unresolvedPrimitives": [p["primitiveId"] for p in unresolved_prims],
         "territory": terr_state,
         "epoch": ep_state,
         "scope": sc,

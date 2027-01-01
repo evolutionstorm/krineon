@@ -55,6 +55,7 @@ from krineon.kernel.spec import (
     sha256_bytes,
     sha256_file,
     validate_build_env,
+    validate_control_env,
 )
 
 
@@ -612,6 +613,7 @@ class ProofKernel:
         trust_boundary_override: TrustBoundary | None = None,
         requires_untrusted_code: bool = False,
         dev_server_only: bool = False,
+        control_env: dict[str, str] | None = None,
         notes: str = "",
     ) -> VerdictReceipt:
         """Execute a pure-data Derivation and return an authoritative VerdictReceipt.
@@ -654,6 +656,39 @@ class ProofKernel:
                     "patch": None,
                 },
                 telemetry_blobs=rejected_blobs,
+                trust_boundary_override=trust_boundary_override,
+            )
+
+        # P0-4: Single-variable matched control gate for framework/library reference-consumer fixtures
+        merged_control_env: dict[str, str] = {}
+        if spec.metadata.get("controlEnv") is not None:
+            merged_control_env.update(validate_control_env(spec.metadata.get("controlEnv")))
+        if control_env:
+            merged_control_env.update(validate_control_env(control_env))
+        requires_control_env = bool(
+            spec.metadata.get("referenceConsumer")
+            or (
+                str(spec.metadata.get("targetRole") or "").strip().lower() in {"framework", "library"}
+                and spec.ingress.custom_harness
+            )
+        )
+        if requires_control_env and not merged_control_env:
+            return self._emit_receipt(
+                derivation=derivation,
+                status=VerdictStatus.REFUTED,
+                reason=(
+                    "reference-consumer framework/library proof requires a single-variable matched control "
+                    "(--control-env KEY=VAL or metadata.controlEnv) proving that changing only the defective "
+                    "framework trigger eliminates the violation while keeping all application auth logic identical"
+                ),
+                differential_matrix={
+                    "referenceConsumer": True,
+                    "singleVariableControl": {"required": True, "provided": False, "passed": False},
+                    "baseline": None,
+                    "witnessRuns": [],
+                    "patch": None,
+                },
+                telemetry_blobs={"witnessSha256": self.blobs.put(witness_bytes)},
                 trust_boundary_override=trust_boundary_override,
             )
 
@@ -729,7 +764,13 @@ class ProofKernel:
             }
             observe_command_exec = oracle_id in {OracleId.NATIVE_COMMAND_EXEC, OracleId.WEB_SERVER_RCE}
 
-            def _run(witness: bytes, work_dir: Path, binary: Path | None) -> tuple[RawTelemetry, OracleEvaluation]:
+            def _run(
+                witness: bytes,
+                work_dir: Path,
+                binary: Path | None,
+                *,
+                env_overrides: dict[str, str] | None = None,
+            ) -> tuple[RawTelemetry, OracleEvaluation]:
                 telemetry = driver.execute(
                     ExecutionRequest(
                         target_spec=spec,
@@ -741,6 +782,7 @@ class ProofKernel:
                         observe_pc=(oracle_id == OracleId.CONTROLLED_PC),
                         observe_boundary=observe_boundary,
                         observe_command_exec=observe_command_exec,
+                        env_overrides=dict(env_overrides or {}),
                     )
                 )
                 return telemetry, evaluate_oracle(oracle_id, telemetry)
@@ -811,6 +853,33 @@ class ProofKernel:
                     return _emit(
                         VerdictStatus.REFUTED,
                         f"witness triggered oracle in {violations} of {runs} runs, {required} required",
+                    )
+
+            # 2b. Single-Variable Matched Control (P0-4): disabling ONLY the framework/library trigger
+            # via controlEnv MUST eliminate the oracle violation while keeping all app auth logic identical.
+            if merged_control_env:
+                try:
+                    ctrl_tel, ctrl_eval = _run(
+                        witness_bytes,
+                        src_dir,
+                        binary_path,
+                        env_overrides=merged_control_env,
+                    )
+                except SandboxUnavailableError as exc:
+                    return _emit(VerdictStatus.NOT_VERIFIED, f"sandbox-unavailable: {exc}")
+                matrix["singleVariableControl"] = {
+                    "controlEnv": dict(merged_control_env),
+                    "violated": ctrl_eval.violated,
+                    "passed": not ctrl_eval.violated,
+                    "reason": ctrl_eval.reason,
+                    "details": ctrl_eval.details,
+                }
+                blobs["singleVariableControl"] = self._retain_telemetry(ctrl_tel)
+                if ctrl_eval.violated:
+                    return _emit(
+                        VerdictStatus.REFUTED,
+                        f"single-variable matched control ({merged_control_env}) still violated oracle "
+                        f"({ctrl_eval.reason}): violation persists without the framework trigger",
                     )
 
             # 3. Optional PatchDiff Counterfactual (confined diff + pinned immutable test suite)

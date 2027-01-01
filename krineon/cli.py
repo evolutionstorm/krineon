@@ -25,6 +25,7 @@ from krineon.discovery import (
     NOTEBOOK_CATEGORIES,
     REA_OPERATIONS,
     SUPPORTED_ECOSYSTEMS,
+    TARGET_ROLES,
     TENSION_PRIORITIES,
     TENSION_RESOLUTIONS,
     add_notebook_entry,
@@ -41,6 +42,7 @@ from krineon.discovery import (
     evaluate_spec_rule,
     extract_build_context,
     finish_campaign,
+    get_campaign_scope,
     ingest_artifact,
     write_interface_inventory,
     hydrate_dependencies,
@@ -160,9 +162,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
     campaign = _campaign_dir(args)
     with CampaignStore(campaign) as store:
         meta_path = campaign / "campaign.json"
+        target_role = str(getattr(args, "target_role", "app") or "app").strip().lower()
         meta = {
             "schemaVersion": 2,
             "target": args.target or campaign.name,
+            "targetRole": target_role,
             "mode": "local-lab" if args.confirm_local_lab else "source",
             "source": str(Path(args.source).expanduser().resolve()) if args.source else "",
             "revision": args.revision or "",
@@ -180,9 +184,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
             store,
             scope_dirs=tuple(getattr(args, "scope_dir", None) or ()),
             scope_subsystems=tuple(getattr(args, "scope_subsystem", None) or ()),
+            target_role=target_role,
         )
         out = store.summary()
         out["target"] = meta["target"]
+        out["targetRole"] = scope_info["targetRole"]
+        out["frameworkResearchPolicy"] = scope_info["frameworkResearchPolicy"]
         out["scope"] = scope_info
         out["availableMicroscopes"] = probe_available_microscopes()
     _emit(out, compact=args.compact)
@@ -296,23 +303,35 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
     kernel = ProofKernel(state_dir)
 
     hydrated_env: dict[str, str] = {}
-    if getattr(args, "use_hydrated_env", False):
-        with CampaignStore(campaign) as store:
+    campaign_role = "app"
+    with CampaignStore(campaign) as store:
+        if getattr(args, "use_hydrated_env", False):
             hydrated_env = load_hydrated_build_env(store)
+        campaign_role = str(get_campaign_scope(store).get("targetRole") or "app")
     cli_build_env = _parse_build_env_pairs(getattr(args, "build_env", None))
+    cli_control_env = _parse_build_env_pairs(getattr(args, "control_env", None))
+    ref_consumer = bool(getattr(args, "reference_consumer", False))
 
     if args.spec_json:
         raw = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
-        if hydrated_env or cli_build_env or getattr(args, "build_timeout", None) is not None:
-            meta = dict(raw.get("metadata") or {})
-            merged_env = dict(hydrated_env)
-            if isinstance(meta.get("buildEnv"), dict):
-                merged_env.update(meta["buildEnv"])
-            merged_env.update(cli_build_env)
-            if merged_env:
-                meta["buildEnv"] = merged_env
-            if getattr(args, "build_timeout", None) is not None:
-                meta["buildTimeoutSeconds"] = int(args.build_timeout)
+        meta = dict(raw.get("metadata") or {})
+        merged_env = dict(hydrated_env)
+        if isinstance(meta.get("buildEnv"), dict):
+            merged_env.update(meta["buildEnv"])
+        merged_env.update(cli_build_env)
+        if merged_env:
+            meta["buildEnv"] = merged_env
+        if getattr(args, "build_timeout", None) is not None:
+            meta["buildTimeoutSeconds"] = int(args.build_timeout)
+        if cli_control_env:
+            ctrl = dict(meta.get("controlEnv") or {})
+            ctrl.update(cli_control_env)
+            meta["controlEnv"] = ctrl
+        if ref_consumer:
+            meta["referenceConsumer"] = True
+        if campaign_role != "app" and not meta.get("targetRole"):
+            meta["targetRole"] = campaign_role
+        if meta:
             raw["metadata"] = meta
         spec = TargetSpec.from_dict(raw)
     else:
@@ -325,6 +344,12 @@ def _cmd_register_target(args: argparse.Namespace) -> int:
             meta["buildEnv"] = merged_env
         if getattr(args, "build_timeout", None) is not None:
             meta["buildTimeoutSeconds"] = int(args.build_timeout)
+        if cli_control_env:
+            meta["controlEnv"] = cli_control_env
+        if ref_consumer:
+            meta["referenceConsumer"] = True
+        if campaign_role != "app":
+            meta["targetRole"] = campaign_role
         spec = TargetSpec(
             spec_id=args.spec_id,
             kind=TargetKind(args.kind),
@@ -738,6 +763,12 @@ def _cmd_queue(args: argparse.Namespace) -> int:
                 evidence=args.evidence or "",
                 guards=tuple(args.guard or ()),
                 notes=args.notes,
+                produces=tuple(getattr(args, "produces", None) or ()),
+                apparent_limit=str(getattr(args, "apparent_limit", "") or ""),
+                requires=tuple(getattr(args, "requires", None) or ()),
+                rubric_authority=str(getattr(args, "rubric_authority", "") or ""),
+                rubric_two_principal=str(getattr(args, "rubric_two_principal", "") or ""),
+                rubric_desync=str(getattr(args, "rubric_desync", "") or ""),
                 source_root=source,
             )
         else:
@@ -774,6 +805,7 @@ def _cmd_challenge(args: argparse.Namespace) -> int:
                 originator=args.originator or "",
                 counter_experiment=args.counter_experiment or "",
                 new_tensions=tuple(args.new_tension or ()),
+                primitive_attests=tuple(getattr(args, "primitive_attest", None) or ()),
                 notes=args.notes,
                 source_root=source,
             )
@@ -1178,6 +1210,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     oracle = OracleId(args.oracle)
     witness_bytes = Path(args.witness).read_bytes()
     patch_bytes = Path(args.patch).read_bytes() if args.patch else None
+    control_env = _parse_build_env_pairs(getattr(args, "control_env", None)) or None
     socket_path = _verifier_socket(args)
 
     if socket_path is not None:
@@ -1192,6 +1225,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             min_violations=args.min_violations,
             requires_untrusted_code=bool(args.requires_untrusted_code),
             dev_server_only=bool(args.dev_server_only),
+            control_env=control_env,
             notes=str(args.policy_notes or ""),
         )
     else:
@@ -1207,6 +1241,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             min_violations=args.min_violations,
             requires_untrusted_code=bool(args.requires_untrusted_code),
             dev_server_only=bool(args.dev_server_only),
+            control_env=control_env,
             notes=str(args.policy_notes or ""),
         ).to_dict()
 
@@ -1615,6 +1650,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="initialize single-CAS + 4-table DAG campaign store")
     p_init.add_argument("--target", default="")
+    p_init.add_argument("--target-role", default="app", choices=TARGET_ROLES, help="target role (framework|library authorizes reference-consumer composition + mandatory --control-env)")
     p_init.add_argument("--source", default="")
     p_init.add_argument("--revision", default="")
     p_init.add_argument("--confirm-local-lab", action="store_true")
@@ -1631,6 +1667,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--ingress", default="stdin")
     p_reg.add_argument("--entrypoint-argv", nargs="*")
     p_reg.add_argument("--custom-harness", action="store_true")
+    p_reg.add_argument("--reference-consumer", action="store_true", help="mark target as a framework/library idiomatic reference-consumer fixture (requires --control-env on verify)")
+    p_reg.add_argument("--control-env", action="append", default=[], help="single-variable matched control env KEY=VALUE (disables only the defective framework trigger)")
     p_reg.add_argument("--requires-untrusted-code", action="store_true")
     p_reg.add_argument("--dev-server-only", action="store_true")
     p_reg.add_argument("--build-cmd", nargs="*")
@@ -1741,6 +1779,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--allow-non-stock-tier", action="store_true")
     p_ver.add_argument("--requires-untrusted-code", action="store_true")
     p_ver.add_argument("--dev-server-only", action="store_true")
+    p_ver.add_argument("--control-env", action="append", default=[], help="single-variable matched control env KEY=VALUE proving framework trigger drives the violation")
     p_ver.add_argument("--policy-fact", action="append", default=[])
     p_ver.add_argument("--policy-assumption", action="append", default=[])
     p_ver.set_defaults(func=_cmd_verify)
@@ -1990,12 +2029,18 @@ def build_parser() -> argparse.ArgumentParser:
     q_claim.add_argument("--worker", required=True)
     q_claim.add_argument("--tension", default="")
     q_claim.add_argument("--source", type=Path)
-    q_subm = q_sub.add_parser("submit", help="close a TENSION-* with VRD-* confirmed bug OR reached:true EXP-* + --guard")
+    q_subm = q_sub.add_parser("submit", help="close a TENSION-* with VRD-* confirmed bug, confirmed-primitive (PRIM-* + TENSION-ESC-*), OR reached:true EXP-* + --guard")
     q_subm.add_argument("--tension", required=True)
     q_subm.add_argument("--worker", required=True)
     q_subm.add_argument("--resolution", required=True, choices=TENSION_RESOLUTIONS)
     q_subm.add_argument("--evidence", default="")
     q_subm.add_argument("--guard", action="append", default=[])
+    q_subm.add_argument("--produces", action="append", default=[], help="capability/effect produced by confirmed-primitive (repeatable)")
+    q_subm.add_argument("--requires", action="append", default=[], help="optional capability required by confirmed-primitive")
+    q_subm.add_argument("--apparent-limit", default="", help="why confirmed-primitive currently appears limited/non-exploitable")
+    q_subm.add_argument("--rubric-authority", default="", help="Weaponization Rubric Q1 answer (authority-carrier composition) when closing TENSION-ESC-* as falsified-safe")
+    q_subm.add_argument("--rubric-two-principal", default="", help="Weaponization Rubric Q2 answer (2-principal confused deputy) when closing TENSION-ESC-* as falsified-safe")
+    q_subm.add_argument("--rubric-desync", default="", help="Weaponization Rubric Q3 answer (UI/validator vs execution desync) when closing TENSION-ESC-* as falsified-safe")
     q_subm.add_argument("--notes", required=True)
     q_subm.add_argument("--source", type=Path)
     for qp in (q_push, q_list, q_claim, q_subm):
@@ -2013,6 +2058,7 @@ def build_parser() -> argparse.ArgumentParser:
     ch_subm.add_argument("--verdict", required=True, choices=CHALLENGE_VERDICTS)
     ch_subm.add_argument("--counter-experiment", default="")
     ch_subm.add_argument("--new-tension", action="append", default=[], help="FILE:LINE|title|question (repeatable on REJECT_SHALLOW)")
+    ch_subm.add_argument("--primitive-attest", action="append", default=[], help="PRIM-* ID attested non-escalatable after independent counter-experiment (required on ATTEST_DEEP)")
     ch_subm.add_argument("--notes", required=True)
     ch_subm.add_argument("--source", type=Path)
     ch_inf = ch_sub.add_parser("infer", help="Epoch 3 Challenger-only Infer Pulse run (locked in Epochs 1 & 2)")

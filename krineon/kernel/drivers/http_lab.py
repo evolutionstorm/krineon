@@ -32,6 +32,7 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -60,6 +61,8 @@ CHECK_KEYS = (
     "leakCheck",
     "interferenceCheck",
     "costCheck",
+    "browserCheck",
+    "browserSteps",
 )
 _BODY_LIMIT = 256 * 1024
 _HOP_HEADERS = frozenset(
@@ -892,6 +895,491 @@ def _cost_check(plan: dict[str, Any], send: Send, *, tokens: dict[str, str], lab
     }
 
 
+BrowserExecutor = Callable[[str, list[dict[str, Any]], dict[str, str]], dict[str, Any]]
+
+
+def _cdp_ws_handshake(sock: socket.socket, host: str, port: int, ws_path: str) -> None:
+    key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+    req = (
+        f"GET {ws_path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    sock.sendall(req)
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < 8192:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    if b"101 " not in buf.split(b"\r\n", 1)[0]:
+        raise SandboxUnavailableError(f"CDP websocket handshake failed: {buf[:120]!r}")
+
+
+def _cdp_ws_send_text(sock: socket.socket, text: str) -> None:
+    data = text.encode("utf-8")
+    mask = secrets.token_bytes(4)
+    n = len(data)
+    if n < 126:
+        hdr = bytes([0x81, 0x80 | n])
+    elif n < 65536:
+        hdr = bytes([0x81, 0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes([0x81, 0x80 | 127]) + n.to_bytes(8, "big")
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    sock.sendall(hdr + mask + masked)
+
+
+def _cdp_ws_recv_text(sock: socket.socket) -> str:
+    def _exact(n: int) -> bytes:
+        out = bytearray()
+        while len(out) < n:
+            chunk = sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("CDP socket closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    while True:
+        hdr = _exact(2)
+        op = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = int.from_bytes(_exact(2), "big")
+        elif length == 127:
+            length = int.from_bytes(_exact(8), "big")
+        mask = _exact(4) if masked else b""
+        payload = _exact(length)
+        if masked:
+            payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        if op == 0x8:
+            raise EOFError("CDP close frame")
+        if op == 0x9:
+            continue
+        if op in (0x1, 0x0):
+            return payload.decode("utf-8", "replace")
+
+
+def _eval_visible_assertions(visible_text: str, checks: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for chk in checks:
+        contains = chk.get("contains")
+        not_contains = chk.get("notContains")
+        must_have = [str(contains)] if isinstance(contains, str) else [str(x) for x in (contains or ())]
+        must_not = [str(not_contains)] if isinstance(not_contains, str) else [str(x) for x in (not_contains or ())]
+        missing = [s for s in must_have if s and s not in visible_text]
+        forbidden = [s for s in must_not if s and s in visible_text]
+        ok = not missing and not forbidden
+        if not ok:
+            all_ok = False
+        results.append({"ok": ok, "missing": missing, "forbiddenFound": forbidden})
+    return all_ok, results
+
+
+def _run_browser_session_cdp(
+    chromium: str,
+    base_url: str,
+    steps: list[dict[str, Any]],
+    *,
+    profile_dir: Path,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    cdp_port = free_port()
+    cmd = [
+        chromium,
+        "--headless",
+        "--disable-gpu",
+        "--no-first-run",
+        "--disable-extensions",
+        "--disable-background-networking",
+        f"--user-data-dir={profile_dir}",
+        f"--remote-debugging-port={cdp_port}",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "about:blank",
+    ]
+    if os.environ.get("KRINEON_CHROME_NO_SANDBOX") == "1":
+        cmd.insert(1, "--no-sandbox")
+    env = {"PATH": os.defpath, "HOME": str(profile_dir), "TMPDIR": str(profile_dir), "LANG": "C.UTF-8"}
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    visible_text = ""
+    assertion_specs: list[dict[str, Any]] = []
+    executed = 0
+    try:
+        ws_url = ""
+        deadline = time.monotonic() + min(10.0, timeout)
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=1.0)
+                conn.request("GET", "/json")
+                resp = conn.getresponse()
+                targets = json.loads(resp.read().decode("utf-8", "replace"))
+                conn.close()
+                for t in targets:
+                    if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        ws_url = str(t["webSocketDebuggerUrl"])
+                        break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.05)
+        if not ws_url:
+            raise SandboxUnavailableError("headless Chromium CDP did not become ready")
+        parsed = urllib.parse.urlsplit(ws_url)
+        ws_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        with socket.create_connection(("127.0.0.1", cdp_port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            _cdp_ws_handshake(sock, "127.0.0.1", cdp_port, ws_path)
+            msg_id = 1
+
+            def _cdp(method: str, params: dict[str, Any]) -> dict[str, Any]:
+                nonlocal msg_id
+                cid = msg_id
+                msg_id += 1
+                _cdp_ws_send_text(sock, json.dumps({"id": cid, "method": method, "params": params}))
+                end = time.monotonic() + min(6.0, timeout)
+                while time.monotonic() < end:
+                    obj = json.loads(_cdp_ws_recv_text(sock))
+                    if obj.get("id") == cid:
+                        return obj
+                return {}
+
+            _cdp("Page.enable", {})
+            for step in steps:
+                action = str(step.get("action") or "goto").strip().lower()
+                if action == "goto":
+                    rel = str(step.get("path") or step.get("url") or "/")
+                    target_url = rel if rel.startswith("http://127.0.0.1:") else f"{base_url.rstrip('/')}/{rel.lstrip('/')}"
+                    _cdp("Page.navigate", {"url": target_url})
+                    time.sleep(float(step.get("waitSeconds") or 0.35))
+                    executed += 1
+                elif action == "click":
+                    sel = json.dumps(str(step.get("selector") or ""))
+                    _cdp(
+                        "Runtime.evaluate",
+                        {
+                            "expression": f"(() => {{ const el = document.querySelector({sel}); if (el) el.click(); return !!el; }})()",
+                            "awaitPromise": True,
+                            "returnByValue": True,
+                        },
+                    )
+                    time.sleep(float(step.get("waitSeconds") or 0.35))
+                    executed += 1
+                elif action == "fill":
+                    sel = json.dumps(str(step.get("selector") or ""))
+                    val = json.dumps(str(step.get("value") or ""))
+                    _cdp(
+                        "Runtime.evaluate",
+                        {
+                            "expression": f"(() => {{ const el = document.querySelector({sel}); if (el) {{ el.value = {val}; el.dispatchEvent(new Event('input', {{bubbles:true}})); }} return !!el; }})()",
+                            "returnByValue": True,
+                        },
+                    )
+                    executed += 1
+                elif action == "wait":
+                    time.sleep(min(5.0, float(step.get("seconds") or 0.25)))
+                    executed += 1
+                elif action == "assertvisible":
+                    assertion_specs.append(step)
+                    executed += 1
+            rep = _cdp(
+                "Runtime.evaluate",
+                {
+                    "expression": "(document.body && (document.body.innerText || document.body.textContent)) || ''",
+                    "returnByValue": True,
+                },
+            )
+            visible_text = str(((rep.get("result") or {}).get("result") or {}).get("value") or "")
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            proc.kill()
+            proc.wait()
+    ok, chk_results = _eval_visible_assertions(visible_text, assertion_specs)
+    return {
+        "ran": True,
+        "isolatedProfile": True,
+        "stepsExecuted": executed,
+        "visibleText": visible_text[:16384],
+        "visibleAssertionsPassed": ok,
+        "visibleChecks": chk_results,
+    }
+
+
+def _run_browser_session_playwright(
+    base_url: str,
+    steps: list[dict[str, Any]],
+    *,
+    profile_dir: Path,
+    timeout: float = 25.0,
+) -> dict[str, Any] | None:
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    visible_text = ""
+    assertion_specs: list[dict[str, Any]] = []
+    executed = 0
+    args = ["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]
+    if os.environ.get("KRINEON_CHROME_NO_SANDBOX") == "1":
+        args.append("--no-sandbox")
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            str(profile_dir),
+            headless=True,
+            args=args,
+        )
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.set_default_timeout(int(timeout * 1000))
+            for step in steps:
+                action = str(step.get("action") or "goto").strip().lower()
+                if action == "goto":
+                    rel = str(step.get("path") or step.get("url") or "/")
+                    target_url = rel if rel.startswith("http://127.0.0.1:") else f"{base_url.rstrip('/')}/{rel.lstrip('/')}"
+                    page.goto(target_url, wait_until="domcontentloaded")
+                    if step.get("waitSeconds"):
+                        time.sleep(min(5.0, float(step["waitSeconds"])))
+                    executed += 1
+                elif action == "click":
+                    page.click(str(step.get("selector") or ""))
+                    time.sleep(min(5.0, float(step.get("waitSeconds") or 0.25)))
+                    executed += 1
+                elif action == "fill":
+                    page.fill(str(step.get("selector") or ""), str(step.get("value") or ""))
+                    executed += 1
+                elif action == "wait":
+                    time.sleep(min(5.0, float(step.get("seconds") or 0.25)))
+                    executed += 1
+                elif action == "assertvisible":
+                    assertion_specs.append(step)
+                    executed += 1
+            visible_text = page.inner_text("body")
+        finally:
+            ctx.close()
+    ok, chk_results = _eval_visible_assertions(visible_text, assertion_specs)
+    return {
+        "ran": True,
+        "isolatedProfile": True,
+        "stepsExecuted": executed,
+        "visibleText": visible_text[:16384],
+        "visibleAssertionsPassed": ok,
+        "visibleChecks": chk_results,
+    }
+
+
+def dual_browser_executor(send: Send) -> BrowserExecutor:
+    """Return a dual-profile isolated browser runner backed by Playwright or headless Chromium CDP."""
+
+    def _run_principal(principal: str, steps: list[dict[str, Any]], tokens: dict[str, str]) -> dict[str, Any]:
+        substituted = [substitute(dict(s), tokens) for s in steps]
+        chromium = find_chromium()
+
+        class _Proxy(http.server.BaseHTTPRequestHandler):
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(min(length, _BODY_LIMIT)) if length > 0 else b""
+                forwarded = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower() not in _HOP_HEADERS and k.lower() != "host"
+                }
+                step_doc: dict[str, Any] = {"method": self.command, "path": self.path, "headers": forwarded}
+                if raw_body:
+                    step_doc["bodyBase64"] = base64.b64encode(raw_body).decode("ascii")
+                try:
+                    reply = send(step_doc, principal)
+                except KernelError:
+                    reply = HttpReply(403)
+                body = reply.body.encode("utf-8", "surrogateescape")
+                self.send_response(reply.status or 502)
+                for name, value in reply.headers:
+                    if name.lower() not in _HOP_HEADERS:
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+            do_DELETE = _handle
+            do_HEAD = _handle
+            do_OPTIONS = _handle
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Proxy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            with tempfile.TemporaryDirectory(prefix=f"krineon-browser-{principal}-", ignore_cleanup_errors=True) as prof:
+                prof_dir = Path(prof)
+                pw_res = _run_browser_session_playwright(base_url, substituted, profile_dir=prof_dir)
+                if pw_res is not None:
+                    return pw_res
+                if chromium is None:
+                    raise SandboxUnavailableError(
+                        "dual-browser verification requires Playwright or headless Chromium (set KRINEON_CHROME)"
+                    )
+                return _run_browser_session_cdp(chromium, base_url, substituted, profile_dir=prof_dir)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    return _run_principal
+
+
+def _browser_check(
+    plan: dict[str, Any],
+    send: Send,
+    canary: str,
+    *,
+    tokens: dict[str, str],
+    run_browser: BrowserExecutor | None = None,
+) -> dict[str, Any]:
+    """Execute a 2-principal isolated-browser confused-deputy / authz / cross-tenant check."""
+    cfg = plan.get("browserCheck")
+    if cfg is None and isinstance(plan.get("browserSteps"), list):
+        raw_steps = [s for s in plan["browserSteps"] if isinstance(s, dict)]
+        cfg = {
+            "ownerPrincipal": plan.get("ownerPrincipal") or "victim",
+            "actorPrincipal": plan.get("actorPrincipal") or "attacker",
+            "attackerBeforeStep": plan.get("attackerBeforeStep"),
+            "attackerAfterStep": plan.get("attackerAfterStep"),
+            "ownerSeedStep": plan.get("ownerSeedStep"),
+            "ownerStateCheckStep": plan.get("ownerStateCheckStep"),
+            "attackerBrowserSteps": [s for s in raw_steps if str(s.get("principal") or "").lower() in {"attacker", "actor"}],
+            "victimBrowserSteps": [s for s in raw_steps if str(s.get("principal") or "").lower() in {"victim", "owner"}],
+        }
+    if not isinstance(cfg, dict):
+        raise KernelError("browserCheck must be a JSON object")
+
+    owner = str(cfg.get("ownerPrincipal") or plan.get("ownerPrincipal") or "victim").strip()
+    actor = str(cfg.get("actorPrincipal") or plan.get("actorPrincipal") or "attacker").strip()
+    if not owner or not actor or owner == actor:
+        raise KernelError("browserCheck requires distinct ownerPrincipal and actorPrincipal")
+
+    attacker_steps = [s for s in (cfg.get("attackerBrowserSteps") or ()) if isinstance(s, dict)]
+    victim_steps = [s for s in (cfg.get("victimBrowserSteps") or ()) if isinstance(s, dict)]
+    if not victim_steps:
+        raise KernelError("browserCheck requires non-empty victimBrowserSteps")
+
+    executor = run_browser if run_browser is not None else dual_browser_executor(send)
+    denied_codes = {int(c) for c in (cfg.get("attackerExpectedDeniedStatuses") or (401, 403, 404))}
+
+    # Per-principal cookie jars for http-server mode when login steps are declared
+    principal_jars: dict[str, dict[str, str]] = {owner: {}, actor: {}}
+
+    def _send_with_jar(step: dict[str, Any], principal: str) -> HttpReply:
+        jar = principal_jars[principal]
+        merged = dict(step)
+        if jar:
+            hdrs = dict(merged.get("headers") or {})
+            if not any(k.lower() == "cookie" for k in hdrs):
+                hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
+            merged["headers"] = hdrs
+        rep = send({**merged, "__tokens__": tokens}, principal)
+        for hk, hv in rep.headers:
+            if hk.lower() == "set-cookie":
+                pair = hv.split(";", 1)[0].strip()
+                if "=" in pair:
+                    ck, cv = pair.split("=", 1)
+                    jar[ck.strip()] = cv.strip()
+        return rep
+
+    if isinstance(cfg.get("victimLoginStep"), dict):
+        _send_with_jar(cfg["victimLoginStep"], owner)
+    if isinstance(cfg.get("attackerLoginStep"), dict):
+        _send_with_jar(cfg["attackerLoginStep"], actor)
+    if isinstance(cfg.get("ownerSeedStep"), dict):
+        _send_with_jar(cfg["ownerSeedStep"], owner)
+
+    owner_before = ""
+    if isinstance(cfg.get("ownerStateCheckStep"), dict):
+        owner_before = _send_with_jar(cfg["ownerStateCheckStep"], owner).body
+
+    # 1. Confirm Attacker B is denied on Alpha's canary BEFORE the run
+    before_status = 0
+    before_denied = True
+    if isinstance(cfg.get("attackerBeforeStep"), dict):
+        before_rep = _send_with_jar(cfg["attackerBeforeStep"], actor)
+        before_status = before_rep.status
+        before_denied = (before_rep.status in denied_codes) and (canary not in before_rep.body)
+
+    # 2. Attacker B performs ordinary setup in isolated Browser #1 and exits
+    attacker_browser = (
+        executor(actor, attacker_steps, tokens)
+        if attacker_steps
+        else {"ran": False, "isolatedProfile": True, "stepsExecuted": 0, "visibleAssertionsPassed": True, "visibleText": ""}
+    )
+
+    # 3. Victim A performs real SPA navigation & action in isolated Browser #2 while Verifier checks visible DOM
+    victim_browser = executor(owner, victim_steps, tokens)
+
+    # 4. Confirm Attacker B now gets 200 on Alpha's canary and/or Alpha's state mutated
+    after_status = 0
+    after_body = ""
+    after_allowed = False
+    canary_disclosed = False
+    if isinstance(cfg.get("attackerAfterStep"), dict):
+        after_rep = _send_with_jar(cfg["attackerAfterStep"], actor)
+        after_status = after_rep.status
+        after_body = after_rep.body[:16384]
+        after_allowed = 200 <= after_rep.status < 300
+        canary_disclosed = after_allowed and (canary in after_rep.body)
+
+    owner_after = ""
+    owner_mutated = False
+    if isinstance(cfg.get("ownerStateCheckStep"), dict):
+        owner_after = _send_with_jar(cfg["ownerStateCheckStep"], owner).body
+        owner_mutated = owner_after != owner_before
+
+    return {
+        "isolatedProfiles": bool(attacker_browser.get("isolatedProfile", True) and victim_browser.get("isolatedProfile", False)),
+        "distinctPrincipals": owner != actor,
+        "ownerPrincipal": owner,
+        "actorPrincipal": actor,
+        "verifierCanary": canary,
+        "attackerBeforeStatus": before_status,
+        "attackerBeforeDenied": before_denied,
+        "attackerBrowserRan": bool(attacker_browser.get("ran")),
+        "attackerStepsExecuted": int(attacker_browser.get("stepsExecuted") or 0),
+        "victimBrowserRan": bool(victim_browser.get("ran")),
+        "victimStepsExecuted": int(victim_browser.get("stepsExecuted") or 0),
+        "visibleDomAssertionsPassed": bool(victim_browser.get("visibleAssertionsPassed", True)),
+        "visibleDomChecks": victim_browser.get("visibleChecks") or [],
+        "visibleDomText": str(victim_browser.get("visibleText") or "")[:4096],
+        "attackerAfterStatus": after_status,
+        "attackerAfterAllowed": after_allowed,
+        "canaryDisclosed": canary_disclosed,
+        "ownerStateBefore": owner_before[:4096],
+        "ownerStateAfter": owner_after[:4096],
+        "ownerStateMutated": owner_mutated,
+        "actorResponseBody": after_body[:4096],
+    }
+
+
 def run_checks(
     plan: dict[str, Any],
     send: Send,
@@ -901,6 +1389,7 @@ def run_checks(
     lab_connect: Connector | None = None,
     alive: Callable[[], bool] | None = None,
     render: Callable[[str, str], str] | None = None,
+    run_browser: BrowserExecutor | None = None,
     health_path: str = "/",
 ) -> dict[str, Any]:
     """Run every check named by the plan and return its observations."""
@@ -921,6 +1410,8 @@ def run_checks(
         out["interferenceCheck"] = _interference_check(plan, send, tokens=tokens, lab=lab_connect is not None)
     if plan.get("costCheck"):
         out["costCheck"] = _cost_check(plan, send, tokens=tokens, lab=lab_connect is not None)
+    if plan.get("browserCheck") or plan.get("browserSteps"):
+        out["browserCheck"] = _browser_check(plan, send, canary, tokens=tokens, run_browser=run_browser)
     if plan.get("dosCheck"):
         out["dosCheck"] = _dos_check(plan, send, alive, health_path)
     return out
@@ -1143,6 +1634,7 @@ def run_server_session(
         lab_connect=connect,
         alive=alive,
         render=browser_renderer(send) if plan.get("xssCheck") else None,
+        run_browser=dual_browser_executor(send) if (plan.get("browserCheck") or plan.get("browserSteps")) else None,
         health_path=health_path,
     )
     if exec_receipt is not None:

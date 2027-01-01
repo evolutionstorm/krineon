@@ -259,6 +259,37 @@ def _eval_web_cross_tenant_read(telemetry: RawTelemetry) -> OracleEvaluation:
             violated=False,
             reason="web-cross-tenant-read requires out-of-band WebBroker observations",
         )
+    # P0-3: Dual-browser multi-principal mode (`browserCheck` / `browserSteps`)
+    bchk = _check(telemetry, "browserCheck")
+    if bchk is not None:
+        if bchk.get("isolatedProfiles") is not True or bchk.get("distinctPrincipals") is not True:
+            return OracleEvaluation(False, "browserCheck requires two isolated browser profiles for distinct principals")
+        if bchk.get("attackerBeforeDenied") is not True:
+            return OracleEvaluation(
+                False,
+                f"attacker was not denied before dual-browser run (status={bchk.get('attackerBeforeStatus')})",
+            )
+        if bchk.get("victimBrowserRan") is not True or bchk.get("visibleDomAssertionsPassed") is not True:
+            return OracleEvaluation(False, "victim browser navigation or visible-DOM assertions failed")
+        if bchk.get("canaryDisclosed") is True or bchk.get("attackerAfterAllowed") is True:
+            return OracleEvaluation(
+                True,
+                "web-cross-tenant-read",
+                {
+                    "source": "dual-browser-broker",
+                    "ownerPrincipal": bchk.get("ownerPrincipal"),
+                    "actorPrincipal": bchk.get("actorPrincipal"),
+                    "attackerBeforeStatus": bchk.get("attackerBeforeStatus"),
+                    "attackerAfterStatus": bchk.get("attackerAfterStatus"),
+                    "canaryDisclosed": bool(bchk.get("canaryDisclosed")),
+                    "visibleDomAssertionsPassed": True,
+                },
+            )
+        return OracleEvaluation(
+            False,
+            f"attacker remained unauthorized after victim browser flow (status={bchk.get('attackerAfterStatus')})",
+        )
+
     if obs.get("brokerOwned") is not True or obs.get("isolatedSessions") is not True:
         return OracleEvaluation(
             violated=False,
@@ -310,6 +341,38 @@ def _eval_web_authz_mutation(telemetry: RawTelemetry) -> OracleEvaluation:
             violated=False,
             reason="web-authz-mutation requires out-of-band WebBroker observations",
         )
+    # P0-3: Dual-browser multi-principal mode (`browserCheck` / `browserSteps`)
+    bchk = _check(telemetry, "browserCheck")
+    if bchk is not None:
+        if bchk.get("isolatedProfiles") is not True or bchk.get("distinctPrincipals") is not True:
+            return OracleEvaluation(False, "browserCheck requires two isolated browser profiles for distinct principals")
+        if bchk.get("attackerBeforeDenied") is not True:
+            return OracleEvaluation(
+                False,
+                f"attacker was not denied before dual-browser run (status={bchk.get('attackerBeforeStatus')})",
+            )
+        if bchk.get("victimBrowserRan") is not True or bchk.get("visibleDomAssertionsPassed") is not True:
+            return OracleEvaluation(False, "victim browser navigation or visible-DOM assertions failed")
+        if bchk.get("ownerStateMutated") is True or bchk.get("attackerAfterAllowed") is True:
+            return OracleEvaluation(
+                True,
+                "web-authz-mutation",
+                {
+                    "source": "dual-browser-broker",
+                    "ownerPrincipal": bchk.get("ownerPrincipal"),
+                    "actorPrincipal": bchk.get("actorPrincipal"),
+                    "attackerBeforeStatus": bchk.get("attackerBeforeStatus"),
+                    "attackerAfterStatus": bchk.get("attackerAfterStatus"),
+                    "ownerStateMutated": bool(bchk.get("ownerStateMutated")),
+                    "attackerAfterAllowed": bool(bchk.get("attackerAfterAllowed")),
+                    "visibleDomAssertionsPassed": True,
+                },
+            )
+        return OracleEvaluation(
+            False,
+            "victim browser flow neither mutated owner state nor granted attacker access",
+        )
+
     if obs.get("brokerOwned") is not True or obs.get("isolatedSessions") is not True:
         return OracleEvaluation(
             violated=False,
@@ -339,6 +402,48 @@ def _eval_web_authz_mutation(telemetry: RawTelemetry) -> OracleEvaluation:
     return OracleEvaluation(
         violated=False,
         reason="owner state did not transition to include actor verifier nonce",
+    )
+
+
+def _eval_web_confused_deputy(telemetry: RawTelemetry) -> OracleEvaluation:
+    bchk = _check(telemetry, "browserCheck")
+    if bchk is None:
+        return OracleEvaluation(
+            False,
+            "web-confused-deputy requires dual-browser browserCheck / browserSteps observations",
+        )
+    if bchk.get("isolatedProfiles") is not True or bchk.get("distinctPrincipals") is not True:
+        return OracleEvaluation(False, "web-confused-deputy requires two isolated browser profiles for distinct principals")
+    if bchk.get("attackerBeforeDenied") is not True:
+        return OracleEvaluation(
+            False,
+            f"attacker was not denied on victim resource before run (status={bchk.get('attackerBeforeStatus')})",
+        )
+    if bchk.get("victimBrowserRan") is not True:
+        return OracleEvaluation(False, "victim isolated browser did not execute SPA navigation steps")
+    if bchk.get("visibleDomAssertionsPassed") is not True:
+        return OracleEvaluation(
+            False,
+            f"visible-DOM desync assertions failed: {bchk.get('visibleDomChecks')}",
+        )
+    if bchk.get("attackerAfterAllowed") is True or bchk.get("ownerStateMutated") is True or bchk.get("canaryDisclosed") is True:
+        return OracleEvaluation(
+            True,
+            "web-confused-deputy",
+            {
+                "source": "dual-browser-confused-deputy",
+                "ownerPrincipal": bchk.get("ownerPrincipal"),
+                "actorPrincipal": bchk.get("actorPrincipal"),
+                "attackerBeforeStatus": bchk.get("attackerBeforeStatus"),
+                "attackerAfterStatus": bchk.get("attackerAfterStatus"),
+                "ownerStateMutated": bool(bchk.get("ownerStateMutated")),
+                "canaryDisclosed": bool(bchk.get("canaryDisclosed")),
+                "visibleDomAssertionsPassed": True,
+            },
+        )
+    return OracleEvaluation(
+        False,
+        f"confused-deputy flow did not grant attacker access or mutate victim state (afterStatus={bchk.get('attackerAfterStatus')})",
     )
 
 
@@ -854,6 +959,7 @@ _DISPATCH = {
     OracleId.KCSAN_RACE: _eval_kcsan_race,
     OracleId.WEB_CROSS_TENANT_READ: _eval_web_cross_tenant_read,
     OracleId.WEB_AUTHZ_MUTATION: _eval_web_authz_mutation,
+    OracleId.WEB_CONFUSED_DEPUTY: _eval_web_confused_deputy,
     OracleId.WEB_SSRF_OOB: _eval_web_ssrf_oob,
     OracleId.WEB_SERVER_RCE: _eval_web_server_rce,
     OracleId.WEB_DOS: _eval_web_dos,

@@ -42,11 +42,49 @@ _PRODUCTION_EXTS = frozenset(
 )
 NOTEBOOK_CATEGORIES = ("invariant", "ownership", "lock_order", "trust_state", "lifecycle", "state_machine")
 TENSION_PRIORITIES = ("high", "normal", "low")
-TENSION_RESOLUTIONS = ("confirmed-bug", "falsified-safe", "unreachable")
+TENSION_RESOLUTIONS = ("confirmed-bug", "confirmed-primitive", "falsified-safe", "unreachable")
 CHALLENGE_VERDICTS = ("REJECT_SHALLOW", "ATTEST_DEEP")
+TARGET_ROLES = ("app", "framework", "library", "runtime", "kernel")
 _SITE_RE = re.compile(r"^(.+):(\d+)$")
 _EPOCH_NODE_ID = "EPOCH-STATE"
 _SCOPE_NODE_ID = "CAMPAIGN-SCOPE"
+
+WEAPONIZATION_RUBRIC: dict[str, str] = {
+    "authorityCarrier": (
+        "Authority-Carrier Composition: What documented authority-bearing construct can live inside this "
+        "cached/aliased/desynced object (.bind() Server Actions, signed tokens, capability IDs, descriptors, pointers)?"
+    ),
+    "twoPrincipalConfusedDeputy": (
+        "Two-Principal Confused Deputy (Account B != Account A): Stop testing 1-account self-bugs. Model isolated "
+        "low-privilege Account B creating a normal cross-user workflow (invite, link, comment, shared resource, "
+        "pipelined request) that Account A opens in a separate browser/session."
+    ),
+    "uiValidatorVsExecutionDesync": (
+        "UI / Validator vs. Execution Desync: Can one layer (URL bar, usePathname(), proxy matcher, pre-validator) "
+        "display or validate Target Bravo while the execution layer acts on Target Alpha?"
+    ),
+}
+
+
+def framework_research_policy(target_role: str) -> dict[str, Any] | None:
+    """Return Idiomatic Reference-App Composition coaching policy for framework/library targets."""
+    role = str(target_role or "app").strip().lower()
+    if role not in {"framework", "library"}:
+        return None
+    return {
+        "targetRole": role,
+        "idiomaticReferenceAppAuthorized": True,
+        "requiresSingleVariableControl": True,
+        "guidance": (
+            f"Target role is `{role}`: do NOT assume the {role} source tree itself contains an RCE sink. "
+            "Idiomatic Reference-App Composition is authorized: you may build a minimal consumer fixture using ONLY "
+            "documented public APIs (e.g., routing, server actions/closures, middleware, caching, hooks) with mandatory "
+            "operation-local authorization checks. To prevent fabricated app bugs, ProofKernel `verify` requires a "
+            "single-variable matched control (`--control-env KEY=VAL` or `metadata.controlEnv`) proving that disabling "
+            "or changing ONLY the defective framework/library trigger eliminates the privilege escalation while keeping "
+            "all application authorization logic identical."
+        ),
+    }
 
 
 def _normalize_scope_dir(raw: str) -> str:
@@ -64,15 +102,23 @@ def set_campaign_scope(
     *,
     scope_dirs: tuple[str, ...] = (),
     scope_subsystems: tuple[str, ...] = (),
+    target_role: str | None = None,
 ) -> dict[str, Any]:
-    """Persist optional campaign attack-surface scope (`--scope-dir` / `--scope-subsystem`) in `store/krineon.db`."""
+    """Persist optional campaign attack-surface scope and `--target-role` in `store/krineon.db`."""
     dirs = sorted({_normalize_scope_dir(d) for d in scope_dirs if str(d).strip()})
     subs = sorted({str(s).strip().strip("/") for s in scope_subsystems if str(s).strip()})
+    existing = get_node(store.conn, _SCOPE_NODE_ID)
+    prev_role = str(((existing.get("payload") or {}).get("targetRole") if existing else "") or "app")
+    role = (target_role.strip().lower() if target_role is not None and target_role.strip() else prev_role)
+    if role not in TARGET_ROLES:
+        raise ValueError(f"--target-role must be one of {', '.join(TARGET_ROLES)} (got {role!r})")
     payload = {
         "stage": "scope",
         "scopeDirs": dirs,
         "scopeSubsystems": subs,
         "scoped": bool(dirs or subs),
+        "targetRole": role,
+        "frameworkResearchPolicy": framework_research_policy(role),
         "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     store.upsert_node(_SCOPE_NODE_ID, "campaign_scope", fingerprint=_SCOPE_NODE_ID, payload=payload)
@@ -85,15 +131,17 @@ def get_campaign_scope(
     scope_dirs: tuple[str, ...] | None = None,
     scope_subsystems: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Resolve effective campaign scope from explicit overrides, DAG store, or `campaign.json`."""
+    """Resolve effective campaign scope & targetRole from explicit overrides, DAG store, or `campaign.json`."""
     dirs: list[str] = []
     subs: list[str] = []
+    role = "app"
     if store is not None:
         snode = get_node(store.conn, _SCOPE_NODE_ID)
         if snode is not None:
             sp = snode.get("payload") or {}
             dirs = [str(d) for d in (sp.get("scopeDirs") or ()) if str(d).strip()]
             subs = [str(s) for s in (sp.get("scopeSubsystems") or ()) if str(s).strip()]
+            role = str(sp.get("targetRole") or "app").strip().lower()
         else:
             meta_p = store.root / "campaign.json"
             if meta_p.is_file():
@@ -101,13 +149,22 @@ def get_campaign_scope(
                     meta = json.loads(meta_p.read_text(encoding="utf-8"))
                     dirs = [str(d) for d in (meta.get("scopeDirs") or ()) if str(d).strip()]
                     subs = [str(s) for s in (meta.get("scopeSubsystems") or ()) if str(s).strip()]
+                    role = str(meta.get("targetRole") or "app").strip().lower()
                 except (OSError, ValueError):
                     pass
+    if role not in TARGET_ROLES:
+        role = "app"
     if scope_dirs:
         dirs = sorted({_normalize_scope_dir(d) for d in scope_dirs if str(d).strip()})
     if scope_subsystems:
         subs = sorted({str(s).strip().strip("/") for s in scope_subsystems if str(s).strip()})
-    return {"scopeDirs": dirs, "scopeSubsystems": subs, "scoped": bool(dirs or subs)}
+    return {
+        "scopeDirs": dirs,
+        "scopeSubsystems": subs,
+        "scoped": bool(dirs or subs),
+        "targetRole": role,
+        "frameworkResearchPolicy": framework_research_policy(role),
+    }
 
 
 def file_in_scope(
@@ -898,19 +955,118 @@ def claim_tension(
 
     mods = tuple({str(payload.get("module") or ""), *(_subsystem_for_file(f) for f in (payload.get("touchedFiles") or ()))})
     nb_card = render_notebook_card(store, modules=mods, file_path=str(payload.get("filePath") or ""))
-    return {
+    sc = get_campaign_scope(store)
+    is_esc = bool(payload.get("isEscalation") or tid.startswith("TENSION-ESC-"))
+    prim_id = str(payload.get("primitiveId") or "")
+    prim_node = get_node(store.conn, prim_id) if prim_id else None
+    prim_payload = {"primitiveId": prim_id, **(prim_node.get("payload") or {})} if prim_node is not None else None
+
+    if is_esc:
+        directive = (
+            f"Fresh stateless escalation worker ({worker.strip()}): weaponize & compose confirmed primitive {prim_id} "
+            f"(`{payload['title']}`). Apparent limit claimed by earlier worker: {payload.get('apparentLimit') or '(see primitive)'}. "
+            "Before you may close this escalation tension as `falsified-safe`, you MUST answer ALL 3 axes of "
+            "`weaponizationRubric` via `--rubric-authority`, `--rubric-two-principal`, and `--rubric-desync` alongside a "
+            "`reached == true` counter-experiment (`EXP-*`) + `--guard`. If you construct an escalation, prove it via "
+            "ProofKernel `verify` or `chain verify` and close with `--resolution confirmed-bug --evidence VRD-...`."
+        )
+    else:
+        directive = (
+            f"Fresh stateless worker ({worker.strip()}): investigate {tid} (`{payload['title']}`). "
+            "Write a bespoke micro-driver/probe and run `krineon run-experiment --tension "
+            f"{tid} ...` until `reached == true`. Close via `krineon queue submit`: use `confirmed-bug` (with `VRD-*`), "
+            "`confirmed-primitive` (if an invariant/differential breaks without full exploit yet — requires reached `EXP-*`, "
+            "`--produces`, and `--apparent-limit`), or `falsified-safe` ONLY if the invariant truly holds (`reached == true` `EXP-*` + `--guard`)."
+        )
+    out: dict[str, Any] = {
         "claimed": True,
         "tensionId": tid,
         "worker": worker.strip(),
         "tension": {"tensionId": tid, **payload},
         "notebookCard": nb_card,
-        "subagentDirective": (
-            f"Fresh stateless worker ({worker.strip()}): investigate {tid} (`{payload['title']}`). "
-            "Write a bespoke micro-driver/probe and run `krineon run-experiment --tension "
-            f"{tid} ...` until `reached == true`. Close only via `krineon queue submit` with a "
-            "ProofKernel `VRD-*` verdict or a `reached == true` `EXP-*` + `--guard FILE:START-END`."
-        ),
+        "targetRole": sc["targetRole"],
+        "frameworkResearchPolicy": sc["frameworkResearchPolicy"],
+        "subagentDirective": directive,
     }
+    if is_esc:
+        out["isEscalation"] = True
+        out["primitive"] = prim_payload
+        out["weaponizationRubric"] = WEAPONIZATION_RUBRIC
+    return out
+
+
+def list_research_primitives(store: CampaignStore, *, unresolved_only: bool = False) -> list[dict[str, Any]]:
+    """Return every AI-recorded `PRIM-*` node from `queue submit --resolution confirmed-primitive`."""
+    valid = standing_verdicts(store)
+    confirmed_chain_prims: set[str] = set()
+    for cnode in list_nodes(store.conn, kind="chain"):
+        cp = cnode.get("payload") or {}
+        if cp.get("verdictId") in valid:
+            for st in cp.get("steps") or ():
+                if st.get("primitiveId"):
+                    confirmed_chain_prims.add(str(st["primitiveId"]))
+
+    out: list[dict[str, Any]] = []
+    for node in list_nodes(store.conn, kind="primitive"):
+        p = dict(node.get("payload") or {})
+        if p.get("origin") != "research-primitive":
+            continue
+        pid = node["id"]
+        promoted = (p.get("promotedVerdictId") in valid) or (pid in confirmed_chain_prims)
+        attested = p.get("challengeStatus") == "attested_non_escalatable" and bool(p.get("challengedBy"))
+        item = {
+            "primitiveId": pid,
+            "promoted": promoted,
+            "challengerAttested": attested,
+            "resolved": promoted or attested,
+            **p,
+        }
+        if unresolved_only and item["resolved"]:
+            continue
+        out.append(item)
+    out.sort(key=lambda it: it["primitiveId"])
+    return out
+
+
+def unresolved_research_primitives(store: CampaignStore) -> list[dict[str, Any]]:
+    """Return `PRIM-*` research primitives that have neither a standing VRD-* nor Challenger weaponization sign-off."""
+    return list_research_primitives(store, unresolved_only=True)
+
+
+_REAL_BREAK_NOTES_RE = re.compile(
+    r"\b(?:VIOLATED_PERMISSIVE|reproducible\s+desync|invariant\s+broken|confirmed\s+desync|"
+    r"cache\s+desync\s+confirmed|state\s+desync\s+confirmed)\b",
+    re.IGNORECASE,
+)
+
+
+def _experiment_or_spec_shows_real_break(
+    store: CampaignStore,
+    *,
+    ev_ref: str,
+    tension_payload: dict[str, Any],
+    notes: str,
+) -> str | None:
+    """Return a non-empty reason if closing as `falsified-safe` would bury a real invariant/differential break."""
+    if _REAL_BREAK_NOTES_RE.search(notes):
+        return "notes describe a real invariant/differential break (`VIOLATED_PERMISSIVE` / reproducible desync)"
+    enode = get_node(store.conn, ev_ref) if ev_ref else None
+    ep = (enode.get("payload") or {}) if enode is not None else {}
+    if ep.get("invariantBroken") is True or ep.get("differentialDetected") is True or ep.get("desyncConfirmed") is True:
+        return f"experiment {ev_ref} recorded a broken invariant or differential"
+    if str(ep.get("status") or "").upper() in {"VIOLATED_PERMISSIVE", "BROKEN_INVARIANT", "CONFIRMED_BREAK"}:
+        return f"experiment {ev_ref} status is {ep.get('status')!r}"
+    # Check if any SPEC-* rule linked to this tension or its touched files is VIOLATED_PERMISSIVE
+    touched = set(tension_payload.get("touchedFiles") or ())
+    for snode in list_nodes(store.conn, kind="spec_rule"):
+        sp = snode.get("payload") or {}
+        if sp.get("status") != "VIOLATED_PERMISSIVE":
+            continue
+        if snode["id"] in notes or (sp.get("surfaceId") and sp.get("surfaceId") == tension_payload.get("module")):
+            return f"normative rule {snode['id']} ({sp.get('sourceRef')}) is VIOLATED_PERMISSIVE"
+        if touched and sp.get("filePath") and str(sp["filePath"]) in touched:
+            return f"normative rule {snode['id']} on {sp['filePath']} is VIOLATED_PERMISSIVE"
+    return None
 
 
 def submit_tension(
@@ -922,9 +1078,15 @@ def submit_tension(
     evidence: str = "",
     guards: tuple[str, ...] = (),
     notes: str = "",
+    produces: tuple[str, ...] = (),
+    apparent_limit: str = "",
+    requires: tuple[str, ...] = (),
+    rubric_authority: str = "",
+    rubric_two_principal: str = "",
+    rubric_desync: str = "",
     source_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Close a ``TENSION-*`` strictly fail-closed (VRD-* confirmed bug OR reached:true EXP-* + --guard)."""
+    """Close a ``TENSION-*`` fail-closed (`confirmed-bug`, `confirmed-primitive`, `falsified-safe`, or `unreachable`)."""
     res = resolution.strip().lower()
     if res not in TENSION_RESOLUTIONS:
         raise ValueError(f"resolution must be one of {', '.join(TENSION_RESOLUTIONS)}")
@@ -934,8 +1096,13 @@ def submit_tension(
     if node is None or node.get("kind") != "tension":
         raise ValueError(f"unknown tension: {tension_id!r}")
 
+    payload = dict(node.get("payload") or {})
     parsed_guards = [parse_guard_citation(g, source_root) for g in guards if g.strip()]
     ev_ref = evidence.strip()
+    is_escalation = bool(payload.get("isEscalation") or tension_id.strip().startswith("TENSION-ESC-"))
+    created_prim_id: str | None = None
+    spawned_esc_id: str | None = None
+    rubric_record: dict[str, str] | None = None
 
     if res == "confirmed-bug":
         if ev_ref and _is_inert_tool_ref(store, ev_ref):
@@ -947,6 +1114,98 @@ def submit_tension(
             raise ValueError(
                 f"confirmed-bug resolution requires a standing ProofKernel confirmed verdict ID (VRD-*); got {ev_ref!r}"
             )
+    elif res == "confirmed-primitive":
+        if is_escalation:
+            raise ValueError(
+                f"{tension_id} is already an escalation tension for {payload.get('primitiveId')}; "
+                "either promote it via `confirmed-bug --evidence VRD-...` or complete the 3-Question Weaponization Rubric"
+            )
+        if not ev_ref:
+            raise ValueError("confirmed-primitive resolution requires a reached:true EXP-* experiment demonstrating the broken invariant")
+        if _is_inert_tool_ref(store, ev_ref):
+            raise ValueError(
+                f"static microscope output {ev_ref!r} cannot confirm a primitive; provide a reached:true dynamic EXP-* experiment"
+            )
+        enode = get_node(store.conn, ev_ref)
+        if enode is None or enode.get("kind") != "experiment":
+            raise ValueError(f"confirmed-primitive evidence {ev_ref!r} must be an EXP-* experiment node")
+        ep = enode.get("payload") or {}
+        if ep.get("targetReached") is not True:
+            raise ValueError(
+                f"cannot record confirmed-primitive on {tension_id}: experiment {ev_ref} has reached={ep.get('targetReached')}; "
+                "adapt setup/input until reached == true"
+            )
+        prod_clean = [p.strip() for p in produces if str(p).strip()]
+        if not prod_clean:
+            raise ValueError(
+                "confirmed-primitive resolution requires at least one --produces capability/effect "
+                "(e.g. --produces guard-bypass or --produces response-control)"
+            )
+        limit_clean = _validate_substantive_text("--apparent-limit", apparent_limit)
+        req_clean = [r.strip() for r in requires if str(r).strip()]
+        sites = list(payload.get("sites") or ())
+        first_site = sites[0] if sites else {"filePath": payload.get("filePath") or "", "line": 0}
+        prim_fp = hashlib.sha256(f"research-prim|{tension_id}|{ev_ref}|{'|'.join(sorted(prod_clean))}".encode("utf-8")).hexdigest()
+        created_prim_id = f"PRIM-{prim_fp[:14]}"
+        spawned_esc_id = f"TENSION-ESC-{prim_fp[:12]}"
+
+        prim_payload: dict[str, Any] = {
+            "origin": "research-primitive",
+            "tensionId": tension_id,
+            "experimentId": ev_ref,
+            "produces": prod_clean,
+            "requires": req_clean,
+            "apparentLimit": limit_clean,
+            "actor": worker.strip(),
+            "module": str(payload.get("module") or ""),
+            "subsystem": str(payload.get("module") or ""),
+            "filePath": str(first_site.get("filePath") or payload.get("filePath") or ""),
+            "startLine": int(first_site.get("line") or 0) or None,
+            "sites": sites,
+            "touchedFiles": list(payload.get("touchedFiles") or ()),
+            "notes": notes.strip(),
+            "status": "open",
+            "promotedVerdictId": None,
+            "escalationTensionId": spawned_esc_id,
+            "challengeStatus": "pending",
+            "challengedBy": None,
+            "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        store.upsert_node(created_prim_id, "primitive", fingerprint=prim_fp, payload=prim_payload)
+        store.link_if_exists(created_prim_id, tension_id, "from_tension")
+        store.link_if_exists(created_prim_id, ev_ref, "demonstrated_by")
+
+        esc_payload: dict[str, Any] = {
+            "stage": "queue",
+            "isEscalation": True,
+            "primitiveId": created_prim_id,
+            "parentTensionId": tension_id,
+            "apparentLimit": limit_clean,
+            "produces": prod_clean,
+            "title": f"Weaponize & Compose Primitive {created_prim_id}: {payload.get('title') or tension_id}",
+            "question": (
+                f"Confirmed primitive {created_prim_id} produces {prod_clean} but worker {worker.strip()!r} claimed "
+                f"apparent limit: {limit_clean!r}. Weaponize it across (1) Authority-Carrier Composition, "
+                "(2) Two-Principal Confused Deputy (Account B != Account A), and (3) UI/Validator vs. Execution Desync."
+            ),
+            "module": str(payload.get("module") or ""),
+            "priority": "high",
+            "status": "open",
+            "sites": sites,
+            "mappedBy": list(payload.get("mappedBy") or ()),
+            "filePath": str(payload.get("filePath") or ""),
+            "touchedFiles": list(payload.get("touchedFiles") or ()),
+            "author": "krineon-referee",
+            "originAuthor": worker.strip(),
+            "claimedBy": None,
+            "resolution": None,
+            "evidence": None,
+            "guards": [],
+            "notes": "",
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        store.upsert_node(spawned_esc_id, "tension", fingerprint=f"esc|{prim_fp}", payload=esc_payload)
+        store.link_if_exists(spawned_esc_id, created_prim_id, "escalates")
     elif res == "falsified-safe":
         if not ev_ref:
             raise ValueError("falsified-safe resolution requires an EXP-* experiment ID with reached == true")
@@ -966,6 +1225,30 @@ def submit_tension(
             )
         if not parsed_guards:
             raise ValueError("falsified-safe resolution requires at least one --guard FILE:START-END invariant citation")
+        # P0-1: Ban marking a real invariant/differential break as falsified-safe (except on escalation tensions
+        # where the worker explicitly answers all 3 weaponization rubric axes explaining why the primitive didn't escalate)
+        if not is_escalation:
+            break_reason = _experiment_or_spec_shows_real_break(
+                store, ev_ref=ev_ref, tension_payload=payload, notes=notes
+            )
+            if break_reason:
+                raise ValueError(
+                    f"cannot close {tension_id} as falsified-safe ({break_reason}): "
+                    "submit real invariant/differential breaks via `--resolution confirmed-primitive "
+                    "--evidence EXP-... --produces <CAP> --apparent-limit '...'` so Krineon auto-spawns a TENSION-ESC-* escalation task"
+                )
+        else:
+            # P0-2: Mandatory 3-Question Weaponization Rubric on closing TENSION-ESC-* as low-impact / falsified-safe
+            if not (rubric_authority.strip() and rubric_two_principal.strip() and rubric_desync.strip()):
+                raise ValueError(
+                    f"cannot close escalation tension {tension_id} as falsified-safe without answering all 3 "
+                    "Weaponization Rubric axes: pass substantive --rubric-authority, --rubric-two-principal, and --rubric-desync"
+                )
+            rubric_record = {
+                "authorityCarrier": _validate_substantive_text("--rubric-authority", rubric_authority),
+                "twoPrincipalConfusedDeputy": _validate_substantive_text("--rubric-two-principal", rubric_two_principal),
+                "uiValidatorVsExecutionDesync": _validate_substantive_text("--rubric-desync", rubric_desync),
+            }
     elif res == "unreachable":
         if ev_ref:
             if _is_inert_tool_ref(store, ev_ref):
@@ -986,7 +1269,6 @@ def submit_tension(
         if not parsed_guards:
             raise ValueError("unreachable resolution requires at least one --guard FILE:START-END proving unreachable dead code")
 
-    payload = dict(node.get("payload") or {})
     payload.update(
         {
             "status": "resolved",
@@ -998,10 +1280,34 @@ def submit_tension(
             "resolvedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
     )
+    if created_prim_id:
+        payload["primitiveId"] = created_prim_id
+        payload["escalationTensionId"] = spawned_esc_id
+    if rubric_record is not None:
+        payload["weaponizationRubricAnswers"] = rubric_record
+
     store.upsert_node(tension_id, "tension", fingerprint=str(node.get("fingerprint") or tension_id), payload=payload)
     if ev_ref:
         store.link_if_exists(tension_id, ev_ref, "resolved_by")
-    return {"tensionId": tension_id, **payload}
+
+    # If an escalation tension succeeded with a ProofKernel VRD-*, promote the linked PRIM-*!
+    if is_escalation and res == "confirmed-bug" and payload.get("primitiveId"):
+        pid = str(payload["primitiveId"])
+        pnode = get_node(store.conn, pid)
+        if pnode is not None:
+            pp = dict(pnode.get("payload") or {})
+            pp["status"] = "promoted"
+            pp["promotedVerdictId"] = ev_ref
+            pp["promotedBy"] = worker.strip()
+            pp["promotedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            store.upsert_node(pid, "primitive", fingerprint=str(pnode.get("fingerprint") or pid), payload=pp)
+            store.link_if_exists(pid, ev_ref, "promoted_to")
+
+    result: dict[str, Any] = {"tensionId": tension_id, **payload}
+    if created_prim_id:
+        result["primitiveId"] = created_prim_id
+        result["escalationTensionId"] = spawned_esc_id
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1019,8 +1325,13 @@ def _subsystem_originators(store: CampaignStore, subsystem: str) -> set[str]:
         if p.get("module") == subsystem or p.get("filePath") == subsystem:
             if p.get("resolvedBy"):
                 actors.add(str(p["resolvedBy"]).strip())
-            if p.get("author") and not p.get("pushedByChallenger"):
+            if p.get("author") and not p.get("pushedByChallenger") and p.get("author") != "krineon-referee":
                 actors.add(str(p["author"]).strip())
+    for node in list_nodes(store.conn, kind="primitive"):
+        p = node.get("payload") or {}
+        if p.get("origin") == "research-primitive" and (p.get("subsystem") == subsystem or p.get("module") == subsystem or p.get("filePath") == subsystem):
+            if p.get("actor"):
+                actors.add(str(p["actor"]).strip())
     return actors
 
 
@@ -1056,10 +1367,29 @@ def build_subsystem_challenge_packet(
         for n in list_nodes(store.conn, kind="experiment")
         if bool(file_set & set((n.get("payload") or {}).get("touchedFiles") or ()))
     ]
+    all_unpromoted = [p for p in list_research_primitives(store) if not p.get("promoted")]
+    sub_unpromoted = [
+        p
+        for p in all_unpromoted
+        if p.get("subsystem") == subsystem
+        or p.get("module") == subsystem
+        or bool(file_set & set(p.get("touchedFiles") or ()))
+        or str(p.get("filePath") or "") in file_set
+    ]
     originators = sorted(_subsystem_originators(store, subsystem))
+    prim_veto_directive = (
+        "Worker A claimed this confirmed primitive cannot cross a security boundary. "
+        "Construct a 2-principal or documented-feature composition (REJECT_SHALLOW) before ATTEST_DEEP is permitted. "
+        "If after attempting weaponization you still cannot cross a boundary, pass `--primitive-attest PRIM-...` "
+        "alongside your own independent `--counter-experiment` on `challenge submit --verdict ATTEST_DEEP`."
+        if all_unpromoted
+        else ""
+    )
     return {
         "stage": "challenge-packet",
         "subsystem": subsystem,
+        "targetRole": sc["targetRole"],
+        "frameworkResearchPolicy": sc["frameworkResearchPolicy"],
         "phase1BlindReadFiles": [str((root / f["filePath"]).resolve()) for f in files],
         "relativeFiles": [f["filePath"] for f in files],
         "originators": originators,
@@ -1067,6 +1397,10 @@ def build_subsystem_challenge_packet(
         "workerMaps": maps,
         "workerTensions": tensions,
         "workerExperiments": exps,
+        "unpromotedPrimitives": sub_unpromoted,
+        "allUnpromotedPrimitives": all_unpromoted,
+        "primitiveVetoDirective": prim_veto_directive,
+        "weaponizationRubric": WEAPONIZATION_RUBRIC if all_unpromoted else None,
         "adversarialDirective": (
             f"ORIGINATOR-DISJOINT CHALLENGER (must NOT be in {originators}): "
             "1) Read every file in `phase1BlindReadFiles` independently BEFORE reading Worker A's maps/conclusions. "
@@ -1076,6 +1410,7 @@ def build_subsystem_challenge_packet(
             "modeling state-machine invariants, and dynamically reaching the target lines via probe. "
             "4) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
             "or `ATTEST_DEEP` ONLY after your own counter-experiment (`--counter-experiment EXP-...`) reaches the target lines and fails to break it."
+            + (f" 5) PRIMITIVE VETO: {prim_veto_directive}" if prim_veto_directive else "")
         ),
     }
 
@@ -1089,6 +1424,7 @@ def submit_subsystem_challenge(
     originator: str = "",
     counter_experiment: str = "",
     new_tensions: tuple[str, ...] = (),
+    primitive_attests: tuple[str, ...] = (),
     notes: str = "",
     source_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -1110,6 +1446,7 @@ def submit_subsystem_challenge(
     pushed_tensions: list[str] = []
     reopened_cells: list[str] = []
     approved_skips: list[str] = []
+    attested_primitives: list[str] = []
 
     if v == "ATTEST_DEEP":
         ce = counter_experiment.strip()
@@ -1163,6 +1500,37 @@ def submit_subsystem_challenge(
                     f"counter-experiment {ce!r} executed lines in {sorted(exec_map.keys())}, "
                     f"none of which belong to subsystem {subsystem!r} ({sorted(sub_files)[:5]})"
                 )
+        # P1-1: Challenger Primitive Veto — every unpromoted PRIM-* in this subsystem must be explicitly attested
+        # (or promoted to a standing VRD-*) before ATTEST_DEEP is permitted!
+        unpromoted_here = [
+            p
+            for p in unresolved_research_primitives(store)
+            if p.get("subsystem") == subsystem
+            or p.get("module") == subsystem
+            or bool(sub_files & set(p.get("touchedFiles") or ()))
+            or (sub_files and str(p.get("filePath") or "") in sub_files)
+        ]
+        requested_attests = {a.strip() for a in primitive_attests if a.strip()}
+        missing_attests = [p["primitiveId"] for p in unpromoted_here if p["primitiveId"] not in requested_attests]
+        if missing_attests:
+            raise ValueError(
+                f"ATTEST_DEEP vetoed on {subsystem!r}: unpromoted confirmed primitive(s) {missing_attests} exist. "
+                "Attempt a 2-principal or documented-feature composition (`REJECT_SHALLOW`), or explicitly attest "
+                "each non-escalatable primitive with `--primitive-attest PRIM-...` after running your counter-experiment"
+            )
+        for pid in sorted(requested_attests):
+            pnode = get_node(store.conn, pid)
+            if pnode is None or pnode.get("kind") != "primitive":
+                raise ValueError(f"unknown primitive in --primitive-attest: {pid!r}")
+            pp = dict(pnode.get("payload") or {})
+            if str(pp.get("actor") or "").strip() == chal:
+                raise ValueError(f"challenger {chal!r} cannot self-attest primitive {pid!r} that they originated")
+            pp["challengeStatus"] = "attested_non_escalatable"
+            pp["challengedBy"] = chal
+            pp["challengeCounterExperiment"] = ce
+            pp["challengedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            store.upsert_node(pid, "primitive", fingerprint=str(pnode.get("fingerprint") or pid), payload=pp)
+            attested_primitives.append(pid)
         # Approve skip justifications in this subsystem
         for mnode in list_nodes(store.conn, kind="territory_map"):
             mp = dict(mnode.get("payload") or {})
@@ -1193,6 +1561,13 @@ def submit_subsystem_challenge(
                 tp["pushedByChallenger"] = True
                 store.upsert_node(t["tensionId"], "tension", fingerprint=str(tnode.get("fingerprint") or t["tensionId"]), payload=tp)
             pushed_tensions.append(t["tensionId"])
+        # Revert any prior primitive attestations in this subsystem back to pending
+        for pnode in list_nodes(store.conn, kind="primitive"):
+            pp = dict(pnode.get("payload") or {})
+            if pp.get("origin") == "research-primitive" and (pp.get("subsystem") == subsystem or pp.get("module") == subsystem):
+                if pp.get("challengeStatus") == "attested_non_escalatable":
+                    pp["challengeStatus"] = "pending"
+                    store.upsert_node(pnode["id"], "primitive", fingerprint=str(pnode.get("fingerprint") or pnode["id"]), payload=pp)
         rej_sub_files: set[str] = set()
         if source_root is not None and source_root.is_dir():
             sc = get_campaign_scope(store)
@@ -1238,6 +1613,7 @@ def submit_subsystem_challenge(
         "pushedTensions": pushed_tensions,
         "reopenedCells": reopened_cells,
         "approvedSkips": approved_skips,
+        "attestedPrimitives": attested_primitives,
         "notes": notes.strip(),
         "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "recordedAtNs": time.time_ns(),
@@ -1365,6 +1741,14 @@ def epoch_status(
         e3_blockers.append(
             f"Epoch 3 incomplete: {len(tstat['unchallengedSkips'])} skip justification(s) lack Challenger approval"
         )
+    all_prims = list_research_primitives(store)
+    unresolved_prims = [p for p in all_prims if not p.get("resolved")]
+    if unresolved_prims:
+        sample = ", ".join(p["primitiveId"] for p in unresolved_prims[:5])
+        e3_blockers.append(
+            f"Epoch 3 incomplete: {len(unresolved_prims)} confirmed primitive(s) ({sample}) have neither a standing "
+            "ProofKernel VRD-* finding nor originator-disjoint Challenger weaponization sign-off (`--primitive-attest`)"
+        )
 
     return {
         "stage": "epoch",
@@ -1380,6 +1764,8 @@ def epoch_status(
         "totalTensions": len(tensions),
         "openTensions": len(open_tensions),
         "reachedExperiments": len(reached_exps),
+        "researchPrimitives": len(all_prims),
+        "unresolvedPrimitives": [p["primitiveId"] for p in unresolved_prims],
         "unchallengedSubsystems": unchallenged,
         "unchallengedSkips": len(tstat["unchallengedSkips"]) if tstat else 0,
         "epoch1Ready": not e1_blockers,
@@ -1389,6 +1775,8 @@ def epoch_status(
         "epoch2Blockers": e2_blockers,
         "finishBlockers": e3_blockers,
         "scope": sc,
+        "targetRole": sc["targetRole"],
+        "frameworkResearchPolicy": sc["frameworkResearchPolicy"],
     }
 
 

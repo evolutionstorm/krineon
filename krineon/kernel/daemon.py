@@ -111,6 +111,8 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                     require_sandbox = bool(require_sandbox)
                 requires_untrusted_code = bool(req.get("requiresUntrustedCode", False))
                 dev_server_only = bool(req.get("devServerOnly", False))
+                control_env_raw = req.get("controlEnv")
+                control_env = dict(control_env_raw) if isinstance(control_env_raw, dict) else None
                 notes = str(req.get("notes") or "")
 
                 receipt = server.kernel.verify(
@@ -125,6 +127,7 @@ class _VerifyAttestHandler(socketserver.StreamRequestHandler):
                     trust_boundary_override=self._effective_trust_boundary(peer_uid),
                     requires_untrusted_code=requires_untrusted_code,
                     dev_server_only=dev_server_only,
+                    control_env=control_env,
                     notes=notes,
                 )
                 response = {
@@ -211,6 +214,7 @@ class VerifyAttestClient:
         require_sandbox: bool | None = None,
         requires_untrusted_code: bool = False,
         dev_server_only: bool = False,
+        control_env: dict[str, str] | None = None,
         notes: str = "",
     ) -> dict[str, Any]:
         req: dict[str, Any] = {
@@ -232,6 +236,8 @@ class VerifyAttestClient:
             req["requiresUntrustedCode"] = True
         if dev_server_only:
             req["devServerOnly"] = True
+        if control_env:
+            req["controlEnv"] = dict(control_env)
         if notes:
             req["notes"] = notes
         return dict(self._request(req)["receipt"])

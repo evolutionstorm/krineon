@@ -210,6 +210,7 @@ def running_server(
             "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
             "TSAN_OPTIONS": f"halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
             "MSAN_OPTIONS": f"abort_on_error=1:symbolize=1:log_path={san_prefix}",
+            **dict(request.env_overrides or {}),
             **(extra_env or {}),
         }
         name = f"krineon-{secrets.token_hex(8)}"

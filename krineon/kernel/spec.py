@@ -60,6 +60,7 @@ class OracleId(str, Enum):
     KCSAN_RACE = "kcsan-race"
     WEB_CROSS_TENANT_READ = "web-cross-tenant-read"
     WEB_AUTHZ_MUTATION = "web-authz-mutation"
+    WEB_CONFUSED_DEPUTY = "web-confused-deputy"
     WEB_SSRF_OOB = "web-ssrf-oob"
     WEB_SERVER_RCE = "web-server-rce"
     WEB_DOS = "web-dos"
@@ -114,6 +115,54 @@ ALLOWED_BUILD_ENV_KEYS = frozenset(
         "CMAKE_PREFIX_PATH",
     }
 )
+
+
+_FORBIDDEN_CONTROL_ENV_PREFIXES = (
+    "LD_",
+    "DYLD_",
+    "KRINEON_",
+    "ASAN_",
+    "UBSAN_",
+    "TSAN_",
+    "MSAN_",
+    "LSAN_",
+)
+_FORBIDDEN_CONTROL_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+        "JAVA_TOOL_OPTIONS",
+    }
+)
+_CONTROL_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def validate_control_env(raw: Any) -> dict[str, str]:
+    """Validate single-variable control env overrides (blocks loader/sanitizer/verifier tampering)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise KernelError("controlEnv must be a JSON object mapping KEY -> VALUE")
+    validated: dict[str, str] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not _CONTROL_ENV_KEY_RE.fullmatch(key):
+            raise KernelError(f"invalid controlEnv key: {key!r}")
+        upper = key.upper()
+        if upper in _FORBIDDEN_CONTROL_ENV_KEYS or upper.startswith(_FORBIDDEN_CONTROL_ENV_PREFIXES):
+            raise KernelError(f"disallowed controlEnv key {key!r} (may not alter loader, sanitizer, or Krineon runtime)")
+        if not isinstance(val, str) or "\x00" in val or "\n" in val or "\r" in val:
+            raise KernelError(f"invalid controlEnv value for {key!r}")
+        validated[key] = val
+    return validated
 
 
 def validate_build_env(raw: Any) -> dict[str, str]:

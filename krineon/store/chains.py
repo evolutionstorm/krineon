@@ -50,6 +50,7 @@ ORACLE_PRODUCES: dict[str, str] = {
     "web-server-rce": "code-exec",
     "web-cross-tenant-read": "data-read",
     "web-authz-mutation": "state-write",
+    "web-confused-deputy": "state-write",
     "web-ssrf-oob": "internal-request",
     "web-dos": "denial-of-service",
     "web-cache-poisoning": "response-control",

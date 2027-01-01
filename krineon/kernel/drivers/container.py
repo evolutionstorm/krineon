@@ -219,6 +219,8 @@ class ContainerDriver(Driver):
             "-e",
             f"MSAN_OPTIONS=abort_on_error=1:symbolize=1:log_path={san_prefix}",
         ]
+        for ek, ev in (request.env_overrides or {}).items():
+            cmd.extend(["-e", f"{ek}={ev}"])
         # Verifier-owned run directories are mode 0700 and owned by the invoking
         # user.  With every capability dropped, image-root cannot traverse those
         # bind mounts.  Native GIT_BUILD targets therefore run as that same uid/gid;
@@ -351,8 +353,10 @@ class ContainerDriver(Driver):
             f"TSAN_OPTIONS=halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
             "--env",
             f"MSAN_OPTIONS=abort_on_error=1:symbolize=1:log_path={san_prefix}",
-            "--",
         ]
+        for ek, ev in (request.env_overrides or {}).items():
+            cmd.extend(["--env", f"{ek}={ev}"])
+        cmd.append("--")
         effective_argv = list(ingress_argv) if ingress_argv is not None else list(spec.ingress.argv)
         target_argv = [str(request.binary_path.resolve()), *effective_argv]
         if witness_file is not None:

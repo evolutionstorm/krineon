@@ -51,6 +51,7 @@ class ExecutionRequest:
     captures: tuple[Any, ...] = ()  # HTTP capture rules of a chain step
     bindings: dict[str, bytes] = field(default_factory=dict, repr=False)  # chain token -> captured value
     session: Any = None  # SharedSession: state that outlives this step
+    env_overrides: dict[str, str] = field(default_factory=dict)  # single-variable control env overrides
 
 
 class Driver(ABC):
@@ -526,6 +527,7 @@ def _running_interactive(request: ExecutionRequest) -> Iterator[_InteractiveProc
             "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
             "TSAN_OPTIONS": f"halt_on_error=1:exitcode=66:symbolize=1:log_path={san_prefix}",
             "MSAN_OPTIONS": f"abort_on_error=1:symbolize=1:log_path={san_prefix}",
+            **dict(request.env_overrides or {}),
         }
         proc = subprocess.Popen(
             argv,
@@ -839,6 +841,7 @@ class LocalNativeDriver(Driver):
                 "MSAN_OPTIONS": (
                     f"abort_on_error=1:symbolize=1:log_path={san_prefix}"
                 ),
+                **dict(request.env_overrides or {}),
             }
 
             try:

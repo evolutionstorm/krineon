@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v2.6.2)
+## The Researcher-Referee Contract (v2.7)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -19,14 +19,21 @@ Krineon enforces a strict separation between **research** and **verification**:
   spot creepy cross-layer seams, and write every micro-driver, harness, and chain.
 - **Krineon is your odometer, blackboard, read-before-query microscope, peer-review
   harness & Proof Kernel (`krineon/kernel/`):**
-  1. **Territory Odometer & Scoped Campaigns (`map`, `--scope-dir`):** Tracks unread
-     production LoC in `<= 300`-line chunks (`<= 2,500`-LoC challengeable subsystems),
-     with `--scope-dir` / `--scope-subsystem` so massive monorepos (`V8`, `MongoDB`,
-     `Next.js`, `Node.js`, `Linux Kernel`) focus on 100% of the pinned attack surface.
-  2. **Compounded Blackboard & Mapped-Both-Ends Queue (`notebook`, `queue`, `hypothesize`):**
+  1. **Territory Odometer, Scoped Campaigns & Target Role (`map`, `--scope-dir`, `--target-role`):**
+     Tracks unread production LoC in `<= 300`-line chunks (`<= 2,500`-LoC challengeable
+     subsystems), with `--scope-dir` / `--scope-subsystem` for massive monorepos (`V8`,
+     `MongoDB`, `Next.js`, `Node.js`, `Linux Kernel`) and `--target-role framework|library`
+     authorizing Idiomatic Reference-App Composition backed by a mandatory single-variable
+     matched control (`--control-env KEY=VAL`).
+  2. **Compounded Blackboard, Mapped-Both-Ends Queue & Primitive Weaponization (`notebook`, `queue`, `hypothesize`, `chain plan`):**
      Persists invariants/ownership notes across fresh stateless (`fork_turns="none"`)
-     workers and refuses `queue push` / `hypothesize` until **both** cited `FILE:LINE`
-     endpoints are mapped via `map record`.
+     workers, refuses `queue push` / `hypothesize` until **both** cited `FILE:LINE`
+     endpoints are mapped via `map record`, bans closing real invariant/differential
+     breaks as `falsified-safe`, introduces `--resolution confirmed-primitive` (`PRIM-*`)
+     which auto-spawns a high-priority `TENSION-ESC-*` coached by a mandatory 3-Question
+     Weaponization Rubric (Authority-Carrier Composition, Two-Principal Confused Deputy,
+     UI/Validator vs. Execution Desync), and upgrades `chain plan` into an AI Composition
+     Matrix pairing every `(PRIM-*, Notebook Invariant)` and `(PRIM-A, PRIM-B)`.
   3. **Read-Before-Query Microscopes (`cpg`, `z3-solve`, `rea`, `sweep`, `challenge infer`):**
      Gated by `--from-map MAP-*`, exact symbol names, and a 3-query per-actor throttle
      resetting only on a new `MAP-*` read or dynamic `probe`. All tool outputs are inert
@@ -41,13 +48,17 @@ Krineon enforces a strict separation between **research** and **verification**:
      and promoting bespoke drivers to bounded 5-minute `hunt` bursts tied to a `TENSION-*`/`HYP-*`.
   5. **3 Mandatory Epochs & Originator-Disjoint Challengers (`epoch`, `challenge`, `finish`):**
      Locks `finish` until Epoch 3 is active, `unmappedCode == 0`, `openTensions == 0`,
-     and every subsystem has an originator-disjoint `ATTEST_DEEP` backed by the
-     Challenger's own counter-experiment (issuing `REJECT_SHALLOW` if Worker A merely
-     echoed static tool edges).
-  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 26 fixed
-     out-of-band oracles across `ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`,
-     and `ElectronDriver`, with differential benign baselines, fresh nonces, confined
-     patch verification, and SARIF 2.1.0 / Markdown export.
+     every confirmed primitive (`PRIM-*`) either yields a standing `VRD-*` or survives
+     originator-disjoint Challenger weaponization (`--primitive-attest`), and every
+     subsystem has an originator-disjoint `ATTEST_DEEP` backed by the Challenger's own
+     counter-experiment (issuing `REJECT_SHALLOW` if Worker A merely echoed static tool
+     edges or failed to compose a primitive).
+  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 27 fixed
+     out-of-band oracles across `ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`
+     (including dual-browser multi-principal `web-confused-deputy` and browser mode for
+     `web-authz-mutation` / `web-cross-tenant-read`), and `ElectronDriver`, with
+     fail-closed baselines, single-variable `--control-env` checks, fresh nonces,
+     confined patch verification, and SARIF 2.1.0 / Markdown export.
 
 This methodology has supported campaigns uncovering concrete multi-layer bugs
 such as the MongoDB 9.0.2 WiredTiger backup-metadata RCE, Node.js 26.2.0
@@ -301,7 +312,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v2.6.2 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v2.7 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -646,7 +657,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v2.6.2 https://github.com/evolutionstorm/krineon.git
+git clone --branch v2.7.0 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```
@@ -665,8 +676,8 @@ originator-disjoint peer review, and hermetic Proof Kernel verification.
 
 | Command | What it does |
 | --- | --- |
-| `init`, `isolate-checkout`, `search` | Creates the single CAS + 4-table DAG store (with optional `--scope-dir` / `--scope-subsystem`), isolates the pinned checkout read-only, and searches cleanly without `.git/` or docs |
-| `map`, `notebook`, `queue`, `hypothesize`, `spec`, `assume`, `model` | Pure bookkeeping odometer (`<= 300`-line reads, `<= 2,500`-LoC subsystems, optional `--entrypoints` compass), compounded AI invariant blackboard, Mapped-Both-Ends cross-file tension queue, normative `SPEC-*` must-reject rules, and global `ASSUME-*` contract breakers |
+| `init`, `isolate-checkout`, `search` | Creates the single CAS + 4-table DAG store (with optional `--scope-dir` / `--scope-subsystem` and `--target-role framework\|library`), isolates the pinned checkout read-only, and searches cleanly without `.git/` or docs |
+| `map`, `notebook`, `queue`, `hypothesize`, `spec`, `assume`, `model` | Pure bookkeeping odometer (`<= 300`-line reads, `<= 2,500`-LoC subsystems, optional `--entrypoints` compass), compounded AI invariant blackboard, Mapped-Both-Ends cross-file tension queue (`confirmed-primitive` -> auto-spawned `TENSION-ESC-*` + 3-Question Weaponization Rubric), normative `SPEC-*` must-reject rules, and global `ASSUME-*` contract breakers |
 | `cpg`, `z3-solve`, `rea`, `sweep` | Read-before-query microscopes gated by `--from-map MAP-*`, exact symbols, and a 3-query throttle: untruncated Joern/AISEC/Go-callgraph + SVF/PhASAR (`cpg`), source-bound Z3 seed solving (`z3-solve`), CAS-pinned untrusted REA artifact differentials (`rea`), and AI-authored custom `.ql`/`.pysa` sweeps (`sweep`). All emit inert `OBS-TOOL-*` notes (0 leads, 0 map/safety credit) |
 | `probe`, `run-experiment`, `build-context` | Polyglot execution-reach odometer (`reached: true/false` + `blockedAt`) across C/C++ (`llvm-cov` + `#include "krineon_fuzz.h"` OOM/I/O/sched/socketpair SDK), JS/TS/Next.js (`NODE_V8_COVERAGE` + v3 source-map remapping), prebuilt binaries (`--exec-bin` `llvm-cov`), Cargo Rust (`-C instrument-coverage`), Go (`go test -race -coverprofile`), Linux Kernel (auto-wrapped `kcov` + `addr2line`), Python, TCP (`--tcp-addr`/`--server-cmd`), and multi-service `docker-compose` (`--compose-file`) |
 | `hunt` | Bounded (`<= 5`-minute burst, tied to `--tension` or `--hypothesis`) libFuzzer / AFL++ fuzzing strictly on AI-authored targets promoted via `probe --promote` (auto-smoke targets refused; supports `LLVMFuzzerCustomMutator` and persistent fault auto-disarm) |
@@ -689,7 +700,7 @@ There are **26 out-of-band oracles** covering native memory errors (`asan-fault`
 `controlled-pc`), native boundary/integrity/exec (`native-path-escape`, `native-integrity-bypass`,
 `native-command-exec`), kernel & container escapes (`kasan-splat`, `kcsan-race`, `kernel-lpe`,
 `container-escape`), V8 sandbox escapes (`v8-sandbox-violation`), desktop Electron escapes
-(`electron-ipc-rce`, `electron-preload-escape`), and 13 web/state/interference/cost/XSS oracles.
+(`electron-ipc-rce`, `electron-preload-escape`), and 14 web/state/interference/cost/XSS/dual-browser (`web-confused-deputy`) oracles.
 A bug that none of them can observe stays a lead.
 
 `chain verify` runs several bugs together (including `tcp-server` targets, persistent `interactive` stdio sessions, and cross-step `parallelGroup` races) and removes each one in turn, to show that every link

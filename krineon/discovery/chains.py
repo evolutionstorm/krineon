@@ -76,6 +76,16 @@ def _observed(node: dict[str, Any]) -> dict[str, Any] | None:
     return {"id": node["id"], "alternatives": [requires], "produces": produces, "evidence": "observed", "payload": data}
 
 
+def _safe_parse_capabilities(raw: Iterable[str]) -> list[Capability]:
+    parsed: list[Capability] = []
+    for item in raw or ():
+        try:
+            parsed.append(Capability.parse(str(item)))
+        except ValueError:
+            continue
+    return parsed
+
+
 def _primitive(node: dict[str, Any], evidence: str) -> dict[str, Any]:
     payload = node["payload"]
     requires = payload.get("requires") or []
@@ -83,9 +93,9 @@ def _primitive(node: dict[str, Any], evidence: str) -> dict[str, Any]:
 
 
 def load_primitives(store: CampaignStore, *, observations: bool = False) -> list[dict[str, Any]]:
-    """Everything a chain may be built from: standing verdicts, typed leads and, on request, observations."""
+    """Everything a chain may be built from: standing verdicts, research primitives, typed leads and, on request, observations."""
     states, valid = lifecycle_index(store), standing_verdicts(store)
-    described = {node["payload"].get("verdictId") for node in list_nodes(store.conn, kind="primitive")}
+    described = {node["payload"].get("verdictId") for node in list_nodes(store.conn, kind="primitive") if node["payload"].get("verdictId")}
     for verdict_id, receipt in valid.items():
         chain = (receipt.get("differentialMatrix") or {}).get("chain")
         if verdict_id not in described and not chain and receipt.get("oracleId") in ORACLE_PRODUCES:
@@ -93,8 +103,24 @@ def load_primitives(store: CampaignStore, *, observations: bool = False) -> list
     out: list[dict[str, Any]] = []
     for node in list_nodes(store.conn, kind="primitive"):
         payload = node["payload"]
-        if states.get(node["id"]) not in INVALIDATING_STATES and payload.get("verdictId") in valid:
+        if states.get(node["id"]) in INVALIDATING_STATES:
+            continue
+        if payload.get("verdictId") in valid:
             out.append(_primitive(node, "confirmed"))
+        elif payload.get("origin") == "research-primitive" and payload.get("produces"):
+            # Include only canonical capabilities in backward search; freeform labels still appear in compositionMatrix
+            canon_prod = [str(c) for c in _safe_parse_capabilities(payload.get("produces") or ())]
+            canon_req = [str(c) for c in _safe_parse_capabilities(payload.get("requires") or ())]
+            if canon_prod:
+                out.append(
+                    {
+                        "id": node["id"],
+                        "alternatives": [canon_req],
+                        "produces": canon_prod,
+                        "evidence": "primitive",
+                        "payload": payload,
+                    }
+                )
     for node in list_nodes(store.conn, kind="lead"):
         payload = node["payload"]
         if payload.get("produces") and states.get(node["id"]) not in INVALIDATING_STATES:
@@ -102,6 +128,87 @@ def load_primitives(store: CampaignStore, *, observations: bool = False) -> list
     if observations:
         out += [item for node in list_nodes(store.conn, kind="observation") if (item := _observed(node))]
     return out
+
+
+_COMPOSITION_NOTE_CATEGORIES = frozenset({"trust_state", "ownership", "invariant", "lifecycle", "state_machine"})
+
+
+def build_ai_composition_matrix(store: CampaignStore, *, max_pairs: int = 40) -> dict[str, Any]:
+    """Emit (PRIM-*, Notebook Trust/Authority Invariant) and (PRIM-A, PRIM-B) pairs as AI composition prompts."""
+    states, valid = lifecycle_index(store), standing_verdicts(store)
+    prims: list[dict[str, Any]] = []
+    for node in list_nodes(store.conn, kind="primitive"):
+        if states.get(node["id"]) in INVALIDATING_STATES:
+            continue
+        p = dict(node.get("payload") or {})
+        if p.get("origin") == "research-primitive" or p.get("verdictId") in valid:
+            prims.append({"primitiveId": node["id"], **p})
+    prims.sort(key=lambda it: it["primitiveId"])
+
+    notes: list[dict[str, Any]] = []
+    for nnode in list_nodes(store.conn, kind="notebook_entry"):
+        np = dict(nnode.get("payload") or {})
+        if str(np.get("category") or "").lower() in _COMPOSITION_NOTE_CATEGORIES:
+            notes.append({"noteId": nnode["id"], **np})
+    notes.sort(key=lambda it: (str(it.get("category") or "") != "trust_state", it["noteId"]))
+
+    prim_inv_pairs: list[dict[str, Any]] = []
+    for pr in prims:
+        pid = pr["primitiveId"]
+        prod = list(pr.get("produces") or ())
+        limit = str(pr.get("apparentLimit") or "")
+        loc = f"{pr.get('filePath')}:{pr.get('startLine')}" if pr.get("filePath") and pr.get("startLine") else str(pr.get("filePath") or "")
+        for nb in notes:
+            if len(prim_inv_pairs) >= max_pairs:
+                break
+            prim_inv_pairs.append(
+                {
+                    "primitiveId": pid,
+                    "primitiveProduces": prod,
+                    "apparentLimit": limit,
+                    "primitiveSite": loc,
+                    "noteId": nb["noteId"],
+                    "noteCategory": nb.get("category"),
+                    "noteModule": nb.get("module"),
+                    "noteSubject": nb.get("subject"),
+                    "note": nb.get("note"),
+                    "prompt": (
+                        f"Compose confirmed primitive {pid} (produces={prod}; apparentLimit={limit!r}) with "
+                        f"Notebook [{nb.get('category')}] `{nb.get('subject')}` ({nb.get('note')}): "
+                        "Can an authority-bearing object, 2-principal confused-deputy flow (Account B != Account A), "
+                        "or UI/validator-vs-execution desync turn this broken invariant into a boundary crossing?"
+                    ),
+                }
+            )
+
+    prim_pairs: list[dict[str, Any]] = []
+    for a, b in itertools.combinations(prims, 2):
+        if len(prim_pairs) >= max_pairs:
+            break
+        prim_pairs.append(
+            {
+                "primitiveA": a["primitiveId"],
+                "producesA": list(a.get("produces") or ()),
+                "apparentLimitA": str(a.get("apparentLimit") or ""),
+                "primitiveB": b["primitiveId"],
+                "producesB": list(b.get("produces") or ()),
+                "apparentLimitB": str(b.get("apparentLimit") or ""),
+                "prompt": (
+                    f"Compose {a['primitiveId']} (produces={list(a.get('produces') or ())}) with "
+                    f"{b['primitiveId']} (produces={list(b.get('produces') or ())}): "
+                    "Can primitive A set up state/cache/aliasing that primitive B exploits across two isolated principals "
+                    "or a multi-step documented workflow? Prove via ProofKernel `verify` or `chain verify`."
+                ),
+            }
+        )
+
+    return {
+        "primitivesConsidered": [p["primitiveId"] for p in prims],
+        "notebookInvariantsConsidered": len(notes),
+        "primitiveInvariantPairs": prim_inv_pairs,
+        "primitivePairs": prim_pairs,
+        "totalPrompts": len(prim_inv_pairs) + len(prim_pairs),
+    }
 
 
 Plan = tuple[tuple[str, ...], frozenset[str]]  # primitive ids in order, capabilities nobody produces
@@ -214,7 +321,7 @@ def plan_chains(
         for end in ends:
             for order, missing in search.plans(end):
                 found[order] = min(found.get(order, missing), missing, key=len)
-    rank = {"confirmed": 0, "lead": 1, "observed": 2}
+    rank = {"confirmed": 0, "primitive": 1, "lead": 2, "observed": 3}
 
     def _order(order: tuple[str, ...]) -> tuple[Any, ...]:
         steps = [primitives[i] for i in order]
@@ -238,7 +345,7 @@ def plan_chains(
             "assumptions": _assumptions(steps),
             "template": _template(steps, terminal),
         }
-        if all(s["evidence"] != "observed" for s in steps):
+        if all(s["evidence"] not in {"observed", "primitive"} for s in steps):
             links = [
                 {
                     "stepId": f"s{n + 1}",
@@ -249,15 +356,17 @@ def plan_chains(
             ]
             chain["chainId"] = chain["template"]["chainId"] = save_chain(store, terminal_oracle=terminal, steps=links)["id"]
         chains.append(chain)
+    comp_matrix = build_ai_composition_matrix(store, max_pairs=max(20, max_chains))
     return {
         "stage": "chain-plan",
         "primitives": len(primitives),
         "goals": [str(goal) for goal in wanted],
         "chains": chains,
         "gaps": sorted(gaps.values(), key=lambda gap: (len(gap["needs"]), -len(gap["unlocks"])))[:max_chains],
+        "compositionMatrix": comp_matrix,
         "searchTruncated": search.truncated,
         "postconditions": [item.value for item in CapabilityId],
-        "note": "These are ideas. Only `krineon chain verify` confirms a chain.",
+        "note": "These are ideas and AI composition prompts. Only `krineon verify` or `krineon chain verify` confirms an exploit.",
     }
 
 

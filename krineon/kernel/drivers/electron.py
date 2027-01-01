@@ -341,6 +341,9 @@ class ElectronDriver(Driver):
             # Security invariant (v2.6.1 P1-1): NEVER expose KRINEON_PRELOAD_SECRET in process.env!
             # Only pass the mode-0600 file path for main-process read-and-unlink.
             env = {k: v for k, v in os.environ.items() if k != "KRINEON_PRELOAD_SECRET"}
+            for ek, ev in (request.env_overrides or {}).items():
+                if ek != "KRINEON_PRELOAD_SECRET":
+                    env[str(ek)] = str(ev)
             env.update(
                 {
                     "KRINEON_ELECTRON_WITNESS": str(witness_file),
