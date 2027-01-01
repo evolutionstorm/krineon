@@ -360,12 +360,17 @@ def collect_boundary_observations(
                 }
             )
         elif before_snapshot[rel]["sha256"] != info["sha256"]:
+            size_before = int(before_snapshot[rel]["size"])
+            size_after = int(info["size"])
             modified_files.append(
                 {
                     "path": rel,
                     "sha256Before": before_snapshot[rel]["sha256"],
                     "sha256After": info["sha256"],
-                    "size": info["size"],
+                    "sizeBefore": size_before,
+                    "size": size_after,
+                    "truncated": size_after < size_before,
+                    "truncatedToZero": size_before > 0 and size_after == 0,
                     "containsNonce": has_nonce,
                     "isSentinel": rel == "sentinel.txt",
                 }

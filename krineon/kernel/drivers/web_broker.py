@@ -196,18 +196,33 @@ class _ScopedNoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class _LoopbackOOBListener:
-    """Ephemeral Verifier-owned loopback OOB HTTP callback recorder."""
+    """Ephemeral Verifier-owned loopback OOB HTTP + browser-fragment collector."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, nonce_hex: str = "") -> None:
         self.receipts: list[dict[str, str]] = []
+        self.fragment_receipts: list[dict[str, str]] = []
         self._lock = threading.Lock()
         receipts_ref = self.receipts
+        frags_ref = self.fragment_receipts
         lock_ref = self._lock
+        collect_path = f"/collect/{nonce_hex}" if nonce_hex else "/collect"
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def _record(self) -> None:
                 length = int(self.headers.get("Content-Length") or "0")
-                body = self.rfile.read(min(length, 4096)).decode("utf-8", "replace") if length > 0 else ""
+                body = self.rfile.read(min(length, 8192)).decode("utf-8", "replace") if length > 0 else ""
+                if self.command == "POST" and self.path.startswith("/collect"):
+                    try:
+                        parsed = json.loads(body) if body else {}
+                    except ValueError:
+                        parsed = {"raw": body}
+                    if isinstance(parsed, dict):
+                        with lock_ref:
+                            frags_ref.append({str(k): str(v) for k, v in parsed.items()})
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
                 with lock_ref:
                     receipts_ref.append(
                         {
@@ -216,6 +231,19 @@ class _LoopbackOOBListener:
                             "token": self.path + " " + body,
                         }
                     )
+                if self.command == "GET" and self.path.startswith("/oob/"):
+                    html = (
+                        "<!doctype html><html><body><script>"
+                        f"fetch({json.dumps(collect_path)},{{method:'POST',headers:{{'Content-Type':'application/json'}},"
+                        "body:JSON.stringify({hash:location.hash,search:location.search,href:location.href,referrer:document.referrer})});"
+                        "</script></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"ok")
@@ -231,6 +259,14 @@ class _LoopbackOOBListener:
 
         self._server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def get_fragments(self) -> list[dict[str, str]]:
+        with self._lock:
+            return list(self.fragment_receipts)
+
+    def reset_fragments(self) -> None:
+        with self._lock:
+            self.fragment_receipts.clear()
 
     @property
     def base_url(self) -> str:
@@ -395,8 +431,8 @@ class WebBrokerDriver(Driver):
         captured: dict[str, bytes] = {}
         oob_receipts: list[dict[str, str]] = []
 
-        needs_oob = b"{oobUrl}" in request.witness_bytes
-        oob_ctx = _LoopbackOOBListener() if needs_oob else None
+        needs_oob = (b"{oobUrl}" in request.witness_bytes) or bool(plan.get("tokenLeakCheck"))
+        oob_ctx = _LoopbackOOBListener(nonce_hex=request.nonce_hex) if needs_oob else None
 
         try:
             oob_url = ""
@@ -519,9 +555,12 @@ class WebBrokerDriver(Driver):
                     render=browser_renderer(_send) if plan.get("xssCheck") else None,
                     run_browser=(
                         (self._browser_executor or dual_browser_executor(_send))
-                        if (plan.get("browserCheck") or plan.get("browserSteps"))
+                        if (plan.get("browserCheck") or plan.get("browserSteps") or plan.get("tokenLeakCheck"))
                         else None
                     ),
+                    oob_url=oob_url,
+                    oob_fragments=(oob_ctx.get_fragments if oob_ctx is not None else None),
+                    reset_oob_fragments=(oob_ctx.reset_fragments if oob_ctx is not None else None),
                 )
 
             if oob_ctx is not None:

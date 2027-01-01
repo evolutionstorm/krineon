@@ -40,7 +40,7 @@ _PRODUCTION_EXTS = frozenset(
         ".java", ".kt", ".rb", ".php", ".cs", ".swift", ".sol",
     }
 )
-NOTEBOOK_CATEGORIES = ("invariant", "ownership", "lock_order", "trust_state", "lifecycle", "state_machine")
+NOTEBOOK_CATEGORIES = ("invariant", "ownership", "lock_order", "trust_state", "lifecycle", "state_machine", "guard_window")
 TENSION_PRIORITIES = ("high", "normal", "low")
 TENSION_RESOLUTIONS = ("confirmed-bug", "confirmed-primitive", "falsified-safe", "condition-blocked", "unreachable")
 CHALLENGE_VERDICTS = ("REJECT_SHALLOW", "ATTEST_DEEP")
@@ -49,6 +49,21 @@ CROSS_BOUNDARY_WIRE_QUOTA_PCT = 30.0
 _SITE_RE = re.compile(r"^(.+):(\d+)$")
 _EPOCH_NODE_ID = "EPOCH-STATE"
 _SCOPE_NODE_ID = "CAMPAIGN-SCOPE"
+
+SANDBOX_TEMPORAL_WINDOW_RUBRIC: dict[str, str] = {
+    "preGuardIntake": (
+        "Pre-guard intake: inspect archive unpack, manifest hydration, and path canonicalization BEFORE "
+        "the isolation/sandbox boundary starts."
+    ),
+    "postGuardCallbacks": (
+        "Post-guard callbacks: check getters, toString(), .then(), finalizers, or overridden methods planted "
+        "on host-reachable objects that the host invokes AFTER the sandbox guard turns off."
+    ),
+    "declaredVsOsEnforcement": (
+        "Declared vs. OS enforcement: verify via lab-inspect / process telemetry whether a declared low-privilege "
+        "role is enforced by real OS UID/seccomp/namespaces or merely an in-process flag."
+    ),
+}
 
 WEAPONIZATION_RUBRIC: dict[str, str] = {
     "authorityCarrier": (
@@ -1616,6 +1631,7 @@ def build_subsystem_challenge_packet(
         "allUnpromotedPrimitives": all_unpromoted,
         "primitiveVetoDirective": prim_veto_directive,
         "weaponizationRubric": WEAPONIZATION_RUBRIC if all_unpromoted else None,
+        "sandboxTemporalWindowRubric": SANDBOX_TEMPORAL_WINDOW_RUBRIC,
         "adversarialDirective": (
             f"ORIGINATOR-DISJOINT CHALLENGER (must NOT be in {originators}): "
             "1) Read every file in `phase1BlindReadFiles` independently BEFORE reading Worker A's maps/conclusions. "
@@ -1623,9 +1639,11 @@ def build_subsystem_challenge_packet(
             "race, or spec mismatch did Worker A fail to notice or test too gently? "
             "3) Issue REJECT_SHALLOW if Worker A merely echoed static call-graph/decompiler edges without reading both endpoints, "
             "modeling state-machine invariants, and dynamically reaching the target lines via probe. "
-            "4) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
+            "4) TEMPORAL-WINDOW CHECK (for any sandbox/isolation guard): verify ALL 3 phases in `sandboxTemporalWindowRubric` "
+            "(pre-guard intake/unpack, post-guard host callbacks after guard disarms, and declared vs. OS UID/namespace enforcement) before ATTEST_DEEP. "
+            "5) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
             "or `ATTEST_DEEP` ONLY after your own counter-experiment (`--counter-experiment EXP-...`) reaches the target lines and fails to break it."
-            + (f" 5) PRIMITIVE VETO: {prim_veto_directive}" if prim_veto_directive else "")
+            + (f" 6) PRIMITIVE VETO: {prim_veto_directive}" if prim_veto_directive else "")
         ),
     }
 

@@ -447,6 +447,41 @@ def _eval_web_confused_deputy(telemetry: RawTelemetry) -> OracleEvaluation:
     )
 
 
+def _eval_web_token_leak(telemetry: RawTelemetry) -> OracleEvaluation:
+    """v2.9 Upgrade #4: Browser redirect-fragment / query / referrer token-leak oracle (`web-token-leak`)."""
+    obs = _check(telemetry, "tokenLeakCheck")
+    if obs is None:
+        return OracleEvaluation(
+            False,
+            "web-token-leak requires out-of-band tokenLeakCheck browser observations",
+        )
+    if obs.get("verifierTokenBoundToNonce") is not True:
+        return OracleEvaluation(False, "verifier token is missing or not bound to the run nonce")
+    if obs.get("victimBrowserRan") is not True:
+        return OracleEvaluation(False, "victim headless browser did not execute redirect navigation")
+    if obs.get("controlLeaked") is True:
+        return OracleEvaluation(False, "benign control flow also leaked the verifier token")
+    if obs.get("tokenLeaked") is not True:
+        return OracleEvaluation(
+            False,
+            "verifier secret token was not observed in OOB browser location.hash, location.search, or document.referrer",
+        )
+    leaked_via = [str(v) for v in (obs.get("leakedVia") or ()) if str(v)]
+    if not leaked_via:
+        return OracleEvaluation(False, "tokenLeakCheck lacked leakedVia channel (hash/search/referrer)")
+    return OracleEvaluation(
+        True,
+        "web-token-leak",
+        {
+            "source": "browser-oob-fragment-collector",
+            "leakedVia": leaked_via,
+            "receiptCount": int(obs.get("receiptCount") or 0),
+            "ownerPrincipal": obs.get("ownerPrincipal"),
+            "controlChecked": bool(obs.get("controlChecked")),
+        },
+    )
+
+
 def _eval_web_ssrf_oob(telemetry: RawTelemetry) -> OracleEvaluation:
     obs = telemetry.web_observations
     if not isinstance(obs, dict) or not obs:
@@ -525,7 +560,24 @@ def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
                 "nonceMatchedFiles": [item.get("path") for item in nonce_writes],
                 "sentinelModified": bool(sentinel_tampered),
                 "sentinelDeleted": bool(sentinel_deleted),
+                "truncatedFiles": [item.get("path") for item in modified if item.get("truncated")],
                 "createdSymlinks": [item.get("path") for item in nonce_symlinks],
+                "mutatedBeforeReject": bool(telemetry.exit_code not in (None, 0)),
+                "exitCode": telemetry.exit_code,
+            },
+        )
+    # v2.9 Upgrade #3: Pre-reject truncation/modification/deletion of any pre-seeded protected file
+    pre_seeded_mutated = [item for item in modified if item.get("truncated") or item.get("sha256Before")]
+    if pre_seeded_mutated or deleted:
+        return OracleEvaluation(
+            violated=True,
+            reason="mutated-before-reject" if telemetry.exit_code not in (None, 0) else "native-path-escape",
+            details={
+                "source": "driver-boundary-fs",
+                "modifiedPreSeededFiles": [item.get("path") for item in pre_seeded_mutated],
+                "truncatedFiles": [item.get("path") for item in pre_seeded_mutated if item.get("truncated")],
+                "deletedPreSeededFiles": deleted,
+                "mutatedBeforeReject": bool(telemetry.exit_code not in (None, 0)),
                 "exitCode": telemetry.exit_code,
             },
         )
@@ -553,6 +605,31 @@ def _eval_native_integrity_bypass(telemetry: RawTelemetry) -> OracleEvaluation:
             reason="native-integrity-bypass requires a fresh verifier run nonce",
         )
 
+    commit_artifact = str(obs.get("commitArtifact") or "").strip().lstrip("./")
+    modified = [m for m in (obs.get("modifiedFiles") or []) if isinstance(m, dict)]
+    deleted = [str(d) for d in (obs.get("deletedFiles") or []) if str(d)]
+
+    # v2.9 Upgrade #3: Pre-Reject Mutation Detection — flag truncation/modification/deletion of pre-seeded
+    # existing files EVEN WHEN the target exits non-zero (e.g. header #1 truncated file before header #2 failed).
+    if telemetry.exit_code != 0:
+        pre_mod = [m for m in modified if (not commit_artifact or str(m.get("path") or "") == commit_artifact)]
+        pre_del = [d for d in deleted if (not commit_artifact or d == commit_artifact)]
+        if pre_mod or pre_del:
+            return OracleEvaluation(
+                violated=True,
+                reason="mutated-before-reject",
+                details={
+                    "source": "driver-boundary-pre-reject-mutation",
+                    "mutatedBeforeReject": True,
+                    "modifiedPreSeededFiles": [item.get("path") for item in pre_mod],
+                    "truncatedFiles": [item.get("path") for item in pre_mod if item.get("truncated")],
+                    "truncatedToZeroFiles": [item.get("path") for item in pre_mod if item.get("truncatedToZero")],
+                    "deletedPreSeededFiles": pre_del,
+                    "expectedCommitArtifact": commit_artifact or None,
+                    "exitCode": telemetry.exit_code,
+                },
+            )
+
     allow_nonzero = bool(obs.get("allowNonZeroExit", False))
     if not allow_nonzero and telemetry.exit_code != 0:
         return OracleEvaluation(
@@ -560,10 +637,9 @@ def _eval_native_integrity_bypass(telemetry: RawTelemetry) -> OracleEvaluation:
             reason=f"target did not accept payload cleanly (exit_code={telemetry.exit_code})",
         )
 
-    commit_artifact = str(obs.get("commitArtifact") or "").strip().lstrip("./")
     candidates = [
         item
-        for item in (*(obs.get("createdFiles") or []), *(obs.get("modifiedFiles") or []))
+        for item in (*(obs.get("createdFiles") or []), *modified)
         if isinstance(item, dict) and item.get("containsNonce") is True
     ]
     if commit_artifact:
@@ -960,6 +1036,7 @@ _DISPATCH = {
     OracleId.WEB_CROSS_TENANT_READ: _eval_web_cross_tenant_read,
     OracleId.WEB_AUTHZ_MUTATION: _eval_web_authz_mutation,
     OracleId.WEB_CONFUSED_DEPUTY: _eval_web_confused_deputy,
+    OracleId.WEB_TOKEN_LEAK: _eval_web_token_leak,
     OracleId.WEB_SSRF_OOB: _eval_web_ssrf_oob,
     OracleId.WEB_SERVER_RCE: _eval_web_server_rce,
     OracleId.WEB_DOS: _eval_web_dos,

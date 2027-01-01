@@ -23,7 +23,14 @@ from typing import Any
 from krineon.discovery.cleanroom import is_cleanroom_excluded, list_cleanroom_files
 from krineon.store.dag import CampaignStore, get_node, hash_source_snippet, list_edges, list_nodes
 
-MODEL_CATEGORIES = ("ownership", "lock_order", "trust_state")
+MODEL_CATEGORIES = (
+    "ownership",
+    "lock_order",
+    "trust_state",
+    "field_policy",
+    "endpoint_policy",
+    "lifecycle_transition",
+)
 _SITE_RE = re.compile(r"^(.+):(\d+)$")
 _CODE_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".go", ".py", ".js", ".ts", ".jsx", ".tsx", ".java"})
 _LOCK_ACQUIRE_RE = re.compile(
@@ -294,6 +301,19 @@ def list_assumptions(store: CampaignStore, *, open_only: bool = False) -> list[d
 # ---------------------------------------------------------------------------
 # Cumulative Target Mental Model (`krineon model`)
 # ---------------------------------------------------------------------------
+def _parse_structured_rule_kv(rule_text: str) -> dict[str, str]:
+    """Parse structured `key=value` or `key: value` metadata embedded by the AI in model/notebook rules."""
+    out: dict[str, str] = {}
+    for seg in re.split(r"[;\n]+", rule_text):
+        part = seg.strip()
+        if not part:
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=|:)\s*(.+)$", part)
+        if m:
+            out[m.group(1).strip().lower()] = m.group(2).strip()
+    return out
+
+
 def record_model_rule(
     store: CampaignStore,
     *,
@@ -302,6 +322,7 @@ def record_model_rule(
     rule: str,
     site: str = "",
     source_root: Path | None = None,
+    metadata: dict[str, Any] | None = None,
     actor: str = "ai",
 ) -> dict[str, Any]:
     """Record an evidence-backed rule in the Target Architecture & Invariant Card."""
@@ -311,6 +332,11 @@ def record_model_rule(
     if not subject.strip() or not rule.strip():
         raise ValueError("model rule requires non-empty subject and rule")
     parsed_site = _parse_optional_site(site, source_root)
+    structured = _parse_structured_rule_kv(rule)
+    if isinstance(metadata, dict):
+        for k, v in metadata.items():
+            if v is not None and str(v).strip():
+                structured[str(k).strip().lower()] = str(v).strip()
     fp = hashlib.sha256(f"{cat}|{subject.strip()}|{rule.strip()}".encode("utf-8")).hexdigest()
     model_id = f"MODEL-{fp[:14]}"
     payload = {
@@ -318,6 +344,7 @@ def record_model_rule(
         "category": cat,
         "subject": subject.strip(),
         "rule": rule.strip(),
+        "structured": structured,
         "site": parsed_site,
         "filePath": parsed_site["filePath"],
         "actor": actor.strip() or "ai",
@@ -378,10 +405,236 @@ def render_invariant_card(
     return "\n".join(lines[:max_lines])
 
 
+_WRITABLE_BY_UNTRUSTED = frozenset({"user", "client", "untrusted", "clientmodify", "public", "caller", "requester"})
+_TRUSTED_FOR_AUTHORITY = frozenset({"role", "tenant", "authz", "jwt", "token", "permission", "permissions", "admin", "principal", "org", "scope", "acl"})
+_SYNTAX_ONLY_GUARDS = frozenset({"syntax", "schema", "validation", "format", "type", "none", "input-validation"})
+_ALTERNATE_LIFECYCLE_VIAS = frozenset({"reset", "password-reset", "password_reset", "invite", "import", "restore", "oauth", "sso", "claim", "accept", "merge", "recovery"})
+_PRIMARY_APPROVAL_GATES = frozenset({"approved", "approve", "verified", "verify", "admin-approved", "admin_approved", "approval"})
+_ACTIVE_STATES = frozenset({"active", "enabled", "verified", "approved", "live"})
+
+
+def _split_csv_lower(raw: str) -> set[str]:
+    return {tok.strip().lower() for tok in re.split(r"[,|+/]+", raw or "") if tok.strip()}
+
+
+def _check_ai_model_graph_contradictions(store: CampaignStore) -> list[dict[str, Any]]:
+    """v2.9 Upgrade #5: Pure AI-model contradiction checks (100% over recorded model/notebook entries, zero source regexes).
+
+    Mechanically flags:
+      1. Write-vs-Trust Inversion: field recorded as writableBy: user/client AND trustedFor: role|tenant|authz.
+      2. Parent-Child Policy Drop: child endpoint omits a policy guard recorded on its parent entity.
+      3. Alternate Lifecycle Bypass: alternate transition (reset/invite/import) reaches active skipping primary approved/verified gate.
+    """
+    records: list[dict[str, Any]] = []
+    for r in list_model_rules(store):
+        st = dict(r.get("structured") or _parse_structured_rule_kv(str(r.get("rule") or "")))
+        records.append(
+            {
+                "id": r["modelId"],
+                "category": str(r.get("category") or "").lower(),
+                "subject": str(r.get("subject") or "").strip(),
+                "text": str(r.get("rule") or ""),
+                "filePath": str(r.get("filePath") or ""),
+                "line": int(((r.get("site") or {}).get("line")) or 0),
+                "structured": st,
+            }
+        )
+    for nnode in list_nodes(store.conn, kind="notebook_entry"):
+        np = nnode.get("payload") or {}
+        st = _parse_structured_rule_kv(str(np.get("note") or ""))
+        records.append(
+            {
+                "id": nnode["id"],
+                "category": str(np.get("category") or "").lower(),
+                "subject": str(np.get("subject") or "").strip(),
+                "text": str(np.get("note") or ""),
+                "filePath": str(np.get("filePath") or ""),
+                "line": int(((np.get("site") or {}).get("line")) or 0),
+                "structured": st,
+            }
+        )
+
+    contradictions: list[dict[str, Any]] = []
+
+    # 1. Write-vs-Trust Inversion
+    writable_by_subj: dict[str, list[dict[str, Any]]] = {}
+    trusted_by_subj: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        subj = rec["subject"].lower()
+        if not subj:
+            continue
+        st = rec["structured"]
+        w_vals = _split_csv_lower(st.get("writableby") or st.get("writable_by") or "")
+        t_vals = _split_csv_lower(st.get("trustedfor") or st.get("trusted_for") or "")
+        if "clientmodify" in rec["text"].lower():
+            w_vals.add("clientmodify")
+        if w_vals & _WRITABLE_BY_UNTRUSTED:
+            writable_by_subj.setdefault(subj, []).append({**rec, "writers": sorted(w_vals & _WRITABLE_BY_UNTRUSTED)})
+        if t_vals & _TRUSTED_FOR_AUTHORITY:
+            trusted_by_subj.setdefault(subj, []).append({**rec, "trusts": sorted(t_vals & _TRUSTED_FOR_AUTHORITY)})
+
+    for subj in sorted(set(writable_by_subj) & set(trusted_by_subj)):
+        wrec = writable_by_subj[subj][0]
+        trec = trusted_by_subj[subj][0]
+        w_id, t_id = wrec["id"], trec["id"]
+        cid = f"LEAD-MODEL-{hashlib.sha256(f'write-trust:{subj}:{w_id}:{t_id}'.encode()).hexdigest()[:14]}"
+        item = {
+            "leadId": cid,
+            "modelId": trec["id"],
+            "relatedModelId": wrec["id"],
+            "kind": "write-trust-inversion",
+            "subject": trec["subject"],
+            "filePath": trec["filePath"] or wrec["filePath"],
+            "startLine": trec["line"] or wrec["line"],
+            "writableBy": wrec["writers"],
+            "trustedFor": trec["trusts"],
+            "summary": (
+                f"Write-vs-Trust Inversion on `{trec['subject']}`: recorded writableBy={wrec['writers']} ({wrec['id']}) "
+                f"yet trustedFor={trec['trusts']} ({trec['id']})"
+            ),
+        }
+        store.upsert_node(
+            cid,
+            "lead",
+            fingerprint=cid,
+            payload={"stage": "model-check", "ruleId": "model-write-trust-inversion", "oracleId": "semantic-review", "priority": 94, **item},
+        )
+        contradictions.append(item)
+
+    # 2. Parent-Child Policy Drop
+    endpoint_policies: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        st = rec["structured"]
+        has_policy_keys = any(k in st for k in ("guards", "guard", "policy", "parent", "parententity", "parent_entity"))
+        if rec["category"] in {"endpoint_policy", "trust_state", "invariant"} and has_policy_keys:
+            key = rec["subject"].lower()
+            raw_g = st.get("guards") or st.get("guard") or st.get("policy") or ""
+            guards = _split_csv_lower(raw_g)
+            policy_guards = {g for g in guards if g not in _SYNTAX_ONLY_GUARDS}
+            parent = (st.get("parent") or st.get("parententity") or st.get("parent_entity") or "").strip().lower()
+            entry = endpoint_policies.setdefault(
+                key,
+                {
+                    "id": rec["id"],
+                    "subject": rec["subject"],
+                    "filePath": rec["filePath"],
+                    "line": rec["line"],
+                    "guards": set(),
+                    "policyGuards": set(),
+                    "parent": "",
+                },
+            )
+            entry["guards"].update(guards)
+            entry["policyGuards"].update(policy_guards)
+            if parent:
+                entry["parent"] = parent
+
+    for key, child in sorted(endpoint_policies.items()):
+        parent_key = child["parent"]
+        if not parent_key or parent_key not in endpoint_policies:
+            continue
+        parent = endpoint_policies[parent_key]
+        missing = sorted(parent["policyGuards"] - child["policyGuards"])
+        if missing:
+            cid = f"LEAD-MODEL-{hashlib.sha256(f'parent-child:{parent_key}:{key}:{missing}'.encode()).hexdigest()[:14]}"
+            item = {
+                "leadId": cid,
+                "modelId": child["id"],
+                "parentModelId": parent["id"],
+                "kind": "parent-child-policy-drop",
+                "parent": parent["subject"],
+                "child": child["subject"],
+                "missingGuards": missing,
+                "childGuards": sorted(child["guards"]),
+                "filePath": child["filePath"] or parent["filePath"],
+                "startLine": child["line"] or parent["line"],
+                "summary": (
+                    f"Parent-Child Policy Drop: child `{child['subject']}` (guards={sorted(child['guards'])}) "
+                    f"omits parent `{parent['subject']}` policy guard(s) {missing}"
+                ),
+            }
+            store.upsert_node(
+                cid,
+                "lead",
+                fingerprint=cid,
+                payload={"stage": "model-check", "ruleId": "model-parent-child-policy-drop", "oracleId": "semantic-review", "priority": 92, **item},
+            )
+            contradictions.append(item)
+
+    # 3. Alternate Lifecycle Gate Bypass
+    primary_gates_by_entity: dict[str, set[str]] = {}
+    transitions: list[dict[str, Any]] = []
+    for rec in records:
+        st = rec["structured"]
+        if rec["category"] not in {"lifecycle_transition", "lifecycle", "state_machine"} and not any(
+            k in st for k in ("via", "to", "requiresgate", "requires_gate", "gates", "gate")
+        ):
+            continue
+        entity = (st.get("entity") or rec["subject"]).strip().lower()
+        to_state = (st.get("to") or st.get("targetstate") or "").strip().lower()
+        from_state = (st.get("from") or st.get("fromstate") or "").strip().lower()
+        via = (st.get("via") or st.get("trigger") or "").strip().lower()
+        gates = _split_csv_lower(st.get("gates") or st.get("gate") or st.get("requiresgate") or st.get("requires_gate") or "")
+        gates.discard("none")
+        if to_state in _ACTIVE_STATES and gates & _PRIMARY_APPROVAL_GATES and via not in _ALTERNATE_LIFECYCLE_VIAS:
+            primary_gates_by_entity.setdefault(entity, set()).update(gates & _PRIMARY_APPROVAL_GATES)
+        transitions.append(
+            {
+                "id": rec["id"],
+                "entity": entity,
+                "subject": rec["subject"],
+                "from": from_state,
+                "to": to_state,
+                "via": via,
+                "gates": gates,
+                "filePath": rec["filePath"],
+                "line": rec["line"],
+            }
+        )
+
+    for tr in transitions:
+        if tr["to"] not in _ACTIVE_STATES or tr["via"] not in _ALTERNATE_LIFECYCLE_VIAS:
+            continue
+        expected_gates = primary_gates_by_entity.get(tr["entity"]) or set()
+        # Flag if entity has a recorded primary approval gate that this alternate transition skips (or skips approved/verified altogether)
+        missing_gates = sorted(expected_gates - tr["gates"]) if expected_gates else (
+            ["approved/verified"] if not (tr["gates"] & _PRIMARY_APPROVAL_GATES) else []
+        )
+        if missing_gates:
+            tr_ent, tr_via, tr_to, tr_id = tr["entity"], tr["via"], tr["to"], tr["id"]
+            cid = f"LEAD-MODEL-{hashlib.sha256(f'lifecycle:{tr_ent}:{tr_via}:{tr_to}:{tr_id}'.encode()).hexdigest()[:14]}"
+            item = {
+                "leadId": cid,
+                "modelId": tr["id"],
+                "kind": "lifecycle-gate-bypass",
+                "entity": tr["entity"],
+                "fromState": tr["from"],
+                "toState": tr["to"],
+                "via": tr["via"],
+                "missingGates": missing_gates,
+                "filePath": tr["filePath"],
+                "startLine": tr["line"],
+                "summary": (
+                    f"Alternate Lifecycle Gate Bypass on `{tr['subject']}`: `{tr['from'] or '?'} -> {tr['to']}` "
+                    f"via `{tr['via']}` omits required approval gate(s) {missing_gates}"
+                ),
+            }
+            store.upsert_node(
+                cid,
+                "lead",
+                fingerprint=cid,
+                payload={"stage": "model-check", "ruleId": "model-lifecycle-gate-bypass", "oracleId": "semantic-review", "priority": 92, **item},
+            )
+            contradictions.append(item)
+
+    return contradictions
+
+
 def check_model_contradictions(store: CampaignStore, source_root: Path | None) -> list[dict[str, Any]]:
-    """Flag code sites that contradict recorded lock_order or trust_state Mental Model rules."""
+    """Flag contradictions across AI-recorded model/notebook rules (write-vs-trust, parent-child authz, lifecycle bypass) plus lock_order/trust_state."""
+    contradictions: list[dict[str, Any]] = _check_ai_model_graph_contradictions(store)
     if source_root is None or not source_root.is_dir():
-        return []
+        return contradictions
     rules = list_model_rules(store)
     lock_rules: list[tuple[str, list[str]]] = []
     trust_raw_symbols: list[tuple[str, str]] = []
@@ -395,9 +648,7 @@ def check_model_contradictions(store: CampaignStore, source_root: Path | None) -
                 trust_raw_symbols.append((r["modelId"], str(r.get("subject") or "")))
 
     if not lock_rules and not trust_raw_symbols:
-        return []
-
-    contradictions: list[dict[str, Any]] = []
+        return contradictions
     listing = list_cleanroom_files(source_root)
     for rel in listing.get("files") or ():
         p = source_root / rel

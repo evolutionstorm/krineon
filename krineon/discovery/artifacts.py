@@ -8,6 +8,7 @@ import os
 import resource
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import zipfile
@@ -57,6 +58,63 @@ def _safe_member(name: str) -> PurePosixPath:
     return normalized
 
 
+_ASAR_MAX_HEADER_BYTES = 32 * 1024 * 1024
+
+
+def _parse_asar_header(path: Path) -> tuple[int, dict[str, Any]]:
+    """Parse an Electron ASAR Chromium-Pickle header safely, returning (payload_base_offset, root_json)."""
+    fsize = path.stat().st_size
+    if fsize < 16:
+        raise ArtifactError("asar archive too small for header")
+    with path.open("rb") as fh:
+        prefix = fh.read(16)
+        _outer_size, header_size, _inner_size, json_len = struct.unpack("<4I", prefix)
+        if header_size < 8 or json_len > header_size or json_len > _ASAR_MAX_HEADER_BYTES:
+            raise ArtifactError(f"invalid asar header sizes (header_size={header_size}, json_len={json_len})")
+        base_offset = 8 + header_size
+        if base_offset > fsize or 16 + json_len > fsize:
+            raise ArtifactError("asar header exceeds archive file size")
+        raw_json = fh.read(json_len)
+    try:
+        doc = json.loads(raw_json.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ArtifactError(f"invalid asar JSON header: {exc}") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("files"), dict):
+        raise ArtifactError("asar header JSON missing top-level 'files' map")
+    return base_offset, doc
+
+
+def _iter_asar_members(
+    tree: dict[str, Any],
+    *,
+    base_offset: int,
+    file_size: int,
+    prefix: str = "",
+) -> Iterable[tuple[str, int, int, str]]:
+    """Yield (rel_path, size, abs_offset, kind) for every entry in an ASAR header tree."""
+    files_map = tree.get("files")
+    if not isinstance(files_map, dict):
+        return
+    for name, meta in sorted(files_map.items()):
+        if not isinstance(meta, dict):
+            continue
+        rel = f"{prefix}/{name}" if prefix else str(name)
+        if "link" in meta:
+            yield (rel, 0, 0, "symlink")
+        elif isinstance(meta.get("files"), dict):
+            yield (rel, 0, 0, "directory")
+            yield from _iter_asar_members(meta, base_offset=base_offset, file_size=file_size, prefix=rel)
+        elif meta.get("unpacked"):
+            yield (rel, int(meta.get("size") or 0), 0, "unpacked-external")
+        else:
+            size = int(meta.get("size") or 0)
+            rel_off = int(meta.get("offset") or 0)
+            abs_off = base_offset + rel_off
+            if rel_off < 0 or size < 0 or abs_off + size > file_size:
+                raise ArtifactError(f"asar member out of bounds: {rel!r}")
+            yield (rel, size, abs_off, "file")
+
+
 def _archive_kind(path: Path) -> str:
     lower = path.name.lower()
     if zipfile.is_zipfile(path):
@@ -64,7 +122,11 @@ def _archive_kind(path: Path) -> str:
     if tarfile.is_tarfile(path):
         return "tar"
     if lower.endswith(".asar"):
-        return "asar-opaque"
+        try:
+            _parse_asar_header(path)
+            return "asar"
+        except ArtifactError:
+            return "asar-opaque"
     return "binary"
 
 
@@ -109,6 +171,10 @@ def index_artifact(path: Path, *, limits: ArtifactLimits = ArtifactLimits()) -> 
             for info in archive:
                 member_kind = "symlink" if (info.issym() or info.islnk()) else ("directory" if info.isdir() else "file")
                 account(info.name, int(info.size), int(info.size), member_kind, offset=int(info.offset_data))
+    elif kind == "asar":
+        base_offset, header_doc = _parse_asar_header(source)
+        for rel, size, abs_off, member_kind in _iter_asar_members(header_doc, base_offset=base_offset, file_size=before[2]):
+            account(rel, size, size, member_kind, offset=abs_off if member_kind == "file" else None)
     else:
         entries.append({"path": source.name, "size": before[2], "compressedSize": before[2], "kind": "opaque"})
         decoded = before[2]
@@ -181,6 +247,29 @@ def extract_artifact(path: Path, output: Path, *, limits: ArtifactLimits = Artif
                 with src, target.open("xb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
                 extracted.append(str(target.relative_to(destination)))
+    elif index["kind"] == "asar":
+        base_offset, header_doc = _parse_asar_header(source)
+        with source.open("rb") as asar_fh:
+            for rel, size, abs_off, member_kind in _iter_asar_members(header_doc, base_offset=base_offset, file_size=before[2]):
+                if member_kind == "symlink":
+                    raise ArtifactError(f"symlink member rejected: {rel!r}")
+                if member_kind == "unpacked-external":
+                    continue
+                target = target_for(rel)
+                if member_kind == "directory":
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                asar_fh.seek(abs_off)
+                remaining = size
+                with target.open("xb") as dst:
+                    while remaining > 0:
+                        chunk = asar_fh.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ArtifactError(f"truncated asar member: {rel!r}")
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+                extracted.append(str(target.relative_to(destination)))
     else:
         target = destination / source.name
         with source.open("rb") as src, target.open("xb") as dst:
@@ -236,13 +325,16 @@ def restore_sources(extraction_root: Path, output: Path, *, timeout: int = 120, 
         argv: list[str] = []
         out_dir = destination / digest[:2] / digest
         out_dir.mkdir(parents=True, exist_ok=True)
-        if suffix == ".class" and shutil.which("javap"):
+        if suffix in {".apk", ".dex", ".jar"} and shutil.which("jadx"):
+            tool = "jadx"
+            argv = [shutil.which("jadx") or "jadx", "--no-imports", "-d", str(out_dir), str(candidate)]
+        elif suffix == ".class" and shutil.which("javap"):
             tool = "javap"
             argv = [shutil.which("javap") or "javap", "-c", "-p", str(candidate)]
         elif suffix == ".dll" and shutil.which("ilspycmd"):
             tool = "ilspycmd"
             argv = [shutil.which("ilspycmd") or "ilspycmd", "-p", "-o", str(out_dir), str(candidate)]
-        elif suffix in {".js", ".mjs", ".cjs", ".py", ".java", ".cs", ".c", ".cc", ".cpp", ".h", ".rs", ".go"}:
+        elif suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".java", ".cs", ".c", ".cc", ".cpp", ".h", ".rs", ".go"}:
             target = out_dir / candidate.name
             shutil.copy2(candidate, target, follow_symlinks=False)
             return "restored", {"path": rel, "sha256": digest, "method": "source-copy", "outputs": [str(target)]}

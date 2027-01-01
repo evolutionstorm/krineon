@@ -63,6 +63,7 @@ CHECK_KEYS = (
     "costCheck",
     "browserCheck",
     "browserSteps",
+    "tokenLeakCheck",
 )
 _BODY_LIMIT = 256 * 1024
 _HOP_HEADERS = frozenset(
@@ -1380,6 +1381,144 @@ def _browser_check(
     }
 
 
+def _token_leak_check(
+    plan: dict[str, Any],
+    send: Send,
+    canary: str,
+    *,
+    tokens: dict[str, str],
+    oob_url: str = "",
+    oob_fragments: Callable[[], list[dict[str, str]]] | None = None,
+    reset_oob_fragments: Callable[[], None] | None = None,
+    run_browser: BrowserExecutor | None = None,
+) -> dict[str, Any]:
+    """v2.9 Upgrade #4: Run Victim A's headless browser and check if a verifier-planted secret leaks via #hash/?search/Referer."""
+    cfg = plan.get("tokenLeakCheck")
+    if not isinstance(cfg, dict):
+        raise KernelError("tokenLeakCheck must be a JSON object")
+    owner = str(cfg.get("ownerPrincipal") or plan.get("ownerPrincipal") or "victim").strip()
+    victim_steps = [s for s in (cfg.get("victimBrowserSteps") or ()) if isinstance(s, dict)]
+    if not victim_steps:
+        raise KernelError("tokenLeakCheck requires non-empty victimBrowserSteps")
+
+    nonce = str(tokens.get("{nonce}") or "")
+    if not nonce:
+        raise KernelError("tokenLeakCheck requires a fresh verifier run nonce")
+    verifier_token = f"KRINEON-TOK-{nonce}-{secrets.token_hex(6)}"
+
+    # If no external OOB listener was provided (e.g. http-server mode), spin up an ephemeral loopback HTML fragment collector
+    ephemeral_srv: http.server.ThreadingHTTPServer | None = None
+    ephemeral_thread: threading.Thread | None = None
+    ephemeral_frags: list[dict[str, str]] = []
+    ephemeral_lock = threading.Lock()
+    effective_oob = oob_url
+    if not effective_oob:
+        class _FragHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                html = (
+                    "<!doctype html><html><body><script>"
+                    f"fetch('/collect/{nonce}',{{method:'POST',headers:{{'Content-Type':'application/json'}},"
+                    "body:JSON.stringify({hash:location.hash,search:location.search,href:location.href,referrer:document.referrer})});"
+                    "</script></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(min(n, 16384)).decode("utf-8", "replace") if n else "{}"
+                try:
+                    doc = json.loads(raw)
+                except ValueError:
+                    doc = {"raw": raw}
+                if isinstance(doc, dict):
+                    with ephemeral_lock:
+                        ephemeral_frags.append({str(k): str(v) for k, v in doc.items()})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args: Any) -> None:
+                return
+
+        ephemeral_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FragHandler)
+        ephemeral_thread = threading.Thread(target=ephemeral_srv.serve_forever, daemon=True)
+        ephemeral_thread.start()
+        effective_oob = f"http://127.0.0.1:{ephemeral_srv.server_address[1]}/oob/{nonce}"
+
+        def _get_ephemeral() -> list[dict[str, str]]:
+            with ephemeral_lock:
+                return list(ephemeral_frags)
+
+        def _reset_ephemeral() -> None:
+            with ephemeral_lock:
+                ephemeral_frags.clear()
+
+        oob_fragments = _get_ephemeral
+        reset_oob_fragments = _reset_ephemeral
+
+    run_tokens = {**tokens, "{verifierToken}": verifier_token, "{oobUrl}": effective_oob}
+    executor = run_browser if run_browser is not None else dual_browser_executor(send)
+
+    def _collect_leaks(browser_res: dict[str, Any]) -> tuple[bool, list[str], int]:
+        frags: list[dict[str, str]] = []
+        if oob_fragments is not None:
+            frags.extend(oob_fragments())
+        for item in browser_res.get("oobFragments") or ():
+            if isinstance(item, dict):
+                frags.append({str(k): str(v) for k, v in item.items()})
+        channels: list[str] = []
+        for rec in frags:
+            for ch in ("hash", "search", "referrer"):
+                val = str(rec.get(ch) or "")
+                if (verifier_token in val or canary in val) and ch not in channels:
+                    channels.append(ch)
+            if not channels:
+                href = str(rec.get("href") or "")
+                if verifier_token in href or canary in href:
+                    channels.append("hash" if "#" in href and (verifier_token in href.split("#", 1)[1] or canary in href.split("#", 1)[1]) else "search")
+        return bool(channels), channels, len(frags)
+
+    try:
+        if isinstance(cfg.get("ownerSeedStep"), dict):
+            send({**cfg["ownerSeedStep"], "__tokens__": run_tokens}, owner)
+
+        if reset_oob_fragments is not None:
+            reset_oob_fragments()
+        victim_res = executor(owner, victim_steps, run_tokens)
+        token_leaked, leaked_via, receipt_count = _collect_leaks(victim_res)
+
+        control_checked = False
+        control_leaked = False
+        ctrl_steps = [s for s in (cfg.get("controlBrowserSteps") or ()) if isinstance(s, dict)]
+        if ctrl_steps:
+            control_checked = True
+            if reset_oob_fragments is not None:
+                reset_oob_fragments()
+            ctrl_res = executor(owner, ctrl_steps, run_tokens)
+            control_leaked, _, _ = _collect_leaks(ctrl_res)
+    finally:
+        if ephemeral_srv is not None:
+            ephemeral_srv.shutdown()
+            ephemeral_srv.server_close()
+        if ephemeral_thread is not None:
+            ephemeral_thread.join(timeout=2.0)
+
+    return {
+        "ownerPrincipal": owner,
+        "verifierTokenBoundToNonce": nonce in verifier_token,
+        "victimBrowserRan": bool(victim_res.get("ran")),
+        "tokenLeaked": token_leaked,
+        "leakedVia": leaked_via,
+        "receiptCount": receipt_count,
+        "controlChecked": control_checked,
+        "controlLeaked": control_leaked,
+    }
+
+
 def run_checks(
     plan: dict[str, Any],
     send: Send,
@@ -1390,6 +1529,9 @@ def run_checks(
     alive: Callable[[], bool] | None = None,
     render: Callable[[str, str], str] | None = None,
     run_browser: BrowserExecutor | None = None,
+    oob_url: str = "",
+    oob_fragments: Callable[[], list[dict[str, str]]] | None = None,
+    reset_oob_fragments: Callable[[], None] | None = None,
     health_path: str = "/",
 ) -> dict[str, Any]:
     """Run every check named by the plan and return its observations."""
@@ -1412,6 +1554,17 @@ def run_checks(
         out["costCheck"] = _cost_check(plan, send, tokens=tokens, lab=lab_connect is not None)
     if plan.get("browserCheck") or plan.get("browserSteps"):
         out["browserCheck"] = _browser_check(plan, send, canary, tokens=tokens, run_browser=run_browser)
+    if plan.get("tokenLeakCheck"):
+        out["tokenLeakCheck"] = _token_leak_check(
+            plan,
+            send,
+            canary,
+            tokens=tokens,
+            oob_url=oob_url,
+            oob_fragments=oob_fragments,
+            reset_oob_fragments=reset_oob_fragments,
+            run_browser=run_browser,
+        )
     if plan.get("dosCheck"):
         out["dosCheck"] = _dos_check(plan, send, alive, health_path)
     return out
@@ -1634,7 +1787,11 @@ def run_server_session(
         lab_connect=connect,
         alive=alive,
         render=browser_renderer(send) if plan.get("xssCheck") else None,
-        run_browser=dual_browser_executor(send) if (plan.get("browserCheck") or plan.get("browserSteps")) else None,
+        run_browser=(
+            dual_browser_executor(send)
+            if (plan.get("browserCheck") or plan.get("browserSteps") or plan.get("tokenLeakCheck"))
+            else None
+        ),
         health_path=health_path,
     )
     if exec_receipt is not None:

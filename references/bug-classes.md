@@ -22,6 +22,7 @@ Rules enforced in code:
 - `waived` needs an actor and a reason. Bulk `--surface all` waivers are banned; decide each surface individually.
 - A cell reopens when its verdict is retracted, when the reviewed file or any cited `--guard` snippet changes, when a linked `ASSUME-*` is falsified, or when a Challenger issues `REJECT_SHALLOW`.
 - `finish` refuses until Epoch 3 is active, `unmappedCode == 0` (every production file mapped via `<= 300`-line chunks), `openTensions == 0`, `unchallengedSubsystems == 0`, all ledger cells are decided, and no possible [chain](chains.md) is undecided. A finished campaign reopens as soon as a decision changes.
+- **Batch / Pipeline Error-Index Drift Probing:** On any multi-item loop (batch HTTP/RPC APIs, repeated HTTP headers, multipart sections, HTTP/2 frames, tar/archive entries), ALWAYS test `[malformed item i, valid item i+1]` to detect cursor/handler index misalignment, silent partial-state carryover, and pre-reject mutation (truncating/modifying an existing resource on item 1 before exiting non-zero on item 2).
 
 Entry-point discovery reads route patterns and file conventions. It skips static pages that read no request
 input, and it misses custom routers, queue consumers and library APIs. A framework or library checkout may

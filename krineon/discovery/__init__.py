@@ -69,6 +69,7 @@ from krineon.discovery.microscopes import (
     z3_solve_bound,
 )
 from krineon.discovery.mental_model import (
+    MODEL_CATEGORIES,
     build_vertical_slices,
     check_model_contradictions,
     find_symbol_writers,
@@ -99,6 +100,7 @@ from krineon.discovery.research_loop import (
     CHALLENGE_VERDICTS,
     MAX_CHUNK_LINES,
     NOTEBOOK_CATEGORIES,
+    SANDBOX_TEMPORAL_WINDOW_RUBRIC,
     TARGET_ROLES,
     TENSION_PRIORITIES,
     TENSION_RESOLUTIONS,

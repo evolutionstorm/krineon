@@ -324,89 +324,155 @@ def evaluate_spec_rule(
     driver_file: Path | None = None,
     source_root: Path | None = None,
     input_bytes: bytes | None = None,
+    matrix_spec_ids: tuple[str, ...] = (),
+    matrix_drivers: tuple[Path, ...] = (),
+    matrix_inputs: tuple[tuple[str, bytes], ...] = (),
     actor: str = "ai",
 ) -> dict[str, Any]:
-    """Test a ``SPEC-*`` must-reject input against a target to catch 'permissive code vs. restrictive spec' gaps."""
+    """Test a ``SPEC-*`` must-reject input across one or a matrix of sibling backends/modes to catch parity gaps."""
     node = get_node(store.conn, spec_rule_id)
     if node is None or node.get("kind") != "spec_rule":
         raise ValueError(f"unknown spec rule: {spec_rule_id!r}")
     rule = dict(node.get("payload") or {})
-    raw_in = input_bytes if input_bytes is not None else str(rule.get("mustRejectInput") or "").encode("utf-8")
-    if not raw_in:
-        raise ValueError(f"{spec_rule_id} has no mustRejectInput and no input_bytes were supplied")
+    default_in = input_bytes if input_bytes is not None else str(rule.get("mustRejectInput") or "").encode("utf-8")
 
-    probe = run_probe(
-        store,
-        kernel,
-        spec_id=target_spec_id,
-        driver_file=driver_file,
-        source_root=source_root,
-        input_bytes=raw_in,
-        sanitizer="none",
-        actor=actor,
-    )
-    http_status = probe.get("httpStatus")
-    exit_code = probe.get("exitCode")
+    # Build backend list (TargetSpec IDs and/or driver files)
+    backends: list[dict[str, Any]] = []
+    for sid in matrix_spec_ids:
+        if str(sid).strip():
+            backends.append({"label": str(sid).strip(), "specId": str(sid).strip(), "driver": None})
+    for drv in matrix_drivers:
+        if drv is not None:
+            p = Path(drv).expanduser().resolve()
+            backends.append({"label": p.name, "specId": "", "driver": p})
+    if not backends:
+        lbl = target_spec_id.strip() or (driver_file.name if driver_file else "default")
+        backends.append({"label": lbl, "specId": target_spec_id.strip(), "driver": driver_file})
+
+    # Build sibling input variant list (e.g. IP vs hostname, Node stream vs Web stream)
+    variants: list[tuple[str, bytes]] = [(str(lbl).strip() or f"variant-{i+1}", data) for i, (lbl, data) in enumerate(matrix_inputs)]
+    if not variants:
+        if not default_in:
+            raise ValueError(f"{spec_rule_id} has no mustRejectInput and no input_bytes / --matrix-input were supplied")
+        variants = [("default", default_in)]
+
     expected_reject = rule.get("expectedRejectStatus")
+    matrix_results: list[dict[str, Any]] = []
+    violating_cells: list[dict[str, Any]] = []
+    enforcing_cells: list[dict[str, Any]] = []
 
-    if http_status is not None:
-        if expected_reject is not None:
-            rejected = int(http_status) == int(expected_reject)
-        else:
-            rejected = int(http_status) >= 400
-    else:
-        rejected = (exit_code is not None and int(exit_code) != 0) or bool(probe.get("sanitizerDetected"))
+    for bk in backends:
+        for var_label, var_bytes in variants:
+            probe = run_probe(
+                store,
+                kernel,
+                spec_id=str(bk["specId"]),
+                driver_file=bk["driver"],
+                source_root=source_root,
+                input_bytes=var_bytes,
+                sanitizer="none",
+                actor=actor,
+            )
+            http_status = probe.get("httpStatus")
+            exit_code = probe.get("exitCode")
+            if http_status is not None:
+                if expected_reject is not None:
+                    rejected = int(http_status) == int(expected_reject)
+                else:
+                    rejected = int(http_status) >= 400
+            else:
+                rejected = (exit_code is not None and int(exit_code) != 0) or bool(probe.get("sanitizerDetected"))
+            cell_violated = not rejected
+            cell = {
+                "backend": bk["label"],
+                "variant": var_label,
+                "probeId": probe["probeId"],
+                "status": "VIOLATED_PERMISSIVE" if cell_violated else "ENFORCED",
+                "violated": cell_violated,
+                "httpStatus": http_status,
+                "exitCode": exit_code,
+            }
+            matrix_results.append(cell)
+            if cell_violated:
+                violating_cells.append(cell)
+            else:
+                enforcing_cells.append(cell)
+            store.link_if_exists(probe["probeId"], spec_rule_id, "evaluates")
 
-    violated = not rejected
-    status = "VIOLATED_PERMISSIVE" if violated else "ENFORCED"
+    # Parity invariant: keep SPEC-* in VIOLATED_PERMISSIVE if ANY sibling backend/mode accepts what must be rejected!
+    any_violated = bool(violating_cells)
+    parity_disagreement = bool(violating_cells and enforcing_cells)
+    status = "VIOLATED_PERMISSIVE" if any_violated else "ENFORCED"
+    first_cell = violating_cells[0] if violating_cells else matrix_results[0]
     lead_id = ""
-    if violated:
-        pid = str(probe["probeId"])
-        lead_id = f"LEAD-SPEC-{hashlib.sha256(f'{spec_rule_id}:{pid}'.encode()).hexdigest()[:14]}"
+    if any_violated:
+        pid = str(first_cell["probeId"])
+        lead_id = f"LEAD-SPEC-{hashlib.sha256(f'{spec_rule_id}:{pid}:{len(violating_cells)}'.encode()).hexdigest()[:14]}"
+        viol_names = sorted({f"{c['backend']}[{c['variant']}]" for c in violating_cells})
+        enf_names = sorted({f"{c['backend']}[{c['variant']}]" for c in enforcing_cells})
+        parity_note = (
+            f" (PARITY DISAGREEMENT: accepted by {viol_names} while rejected by {enf_names})"
+            if parity_disagreement
+            else ""
+        )
         store.upsert_node(
             lead_id,
             "lead",
             fingerprint=lead_id,
             payload={
                 "stage": "spec-oracle",
-                "ruleId": "spec-permissive-violation",
+                "ruleId": "spec-parity-permissive-violation" if parity_disagreement else "spec-permissive-violation",
                 "oracleId": "semantic-review",
                 "specRuleId": spec_rule_id,
                 "sourceRef": rule.get("sourceRef"),
                 "modality": rule.get("modality"),
-                "probeId": probe["probeId"],
-                "httpStatus": http_status,
-                "exitCode": exit_code,
-                "priority": 92,
+                "probeId": pid,
+                "httpStatus": first_cell["httpStatus"],
+                "exitCode": first_cell["exitCode"],
+                "parityDisagreement": parity_disagreement,
+                "violatingBackends": viol_names,
+                "enforcingBackends": enf_names,
+                "matrixResults": matrix_results,
+                "priority": 96 if parity_disagreement else 92,
                 "summary": (
                     f"Permissive code violated {rule.get('sourceRef')} ({rule.get('modality')}): "
-                    f"{rule.get('ruleText')} — target accepted must-reject witness "
-                    f"(httpStatus={http_status}, exitCode={exit_code})"
+                    f"{rule.get('ruleText')} — accepted by {viol_names}{parity_note}"
                 ),
             },
         )
         store.link(lead_id, spec_rule_id, "violates")
-        store.link_if_exists(lead_id, probe["probeId"], "evidenced_by")
+        store.link_if_exists(lead_id, pid, "evidenced_by")
 
     ev_record = {
-        "probeId": probe["probeId"],
+        "probeId": first_cell["probeId"],
         "status": status,
-        "httpStatus": http_status,
-        "exitCode": exit_code,
+        "httpStatus": first_cell["httpStatus"],
+        "exitCode": first_cell["exitCode"],
         "leadId": lead_id or None,
+        "matrixSize": len(matrix_results),
+        "parityDisagreement": parity_disagreement,
+        "matrixResults": matrix_results,
     }
+    # Never downgrade an already-recorded VIOLATED_PERMISSIVE parity failure unless a matrix run re-tests all backends cleanly
+    prev_matrix = rule.get("parityMatrix") if isinstance(rule.get("parityMatrix"), list) else []
+    if len(matrix_results) > 1 or not prev_matrix:
+        rule["parityMatrix"] = matrix_results
     rule["status"] = status
+    rule["parityDisagreement"] = parity_disagreement
     rule["evaluations"] = [*(rule.get("evaluations") or []), ev_record]
     store.upsert_node(spec_rule_id, "spec_rule", fingerprint=str(node.get("fingerprint") or spec_rule_id), payload=rule)
-    store.link_if_exists(probe["probeId"], spec_rule_id, "evaluates")
     return {
         "specRuleId": spec_rule_id,
         "status": status,
-        "violated": violated,
+        "violated": any_violated,
+        "parityDisagreement": parity_disagreement,
+        "violatingBackends": sorted({f"{c['backend']}[{c['variant']}]" for c in violating_cells}),
+        "enforcingBackends": sorted({f"{c['backend']}[{c['variant']}]" for c in enforcing_cells}),
+        "matrixResults": matrix_results,
         "leadId": lead_id or None,
-        "probeId": probe["probeId"],
-        "httpStatus": http_status,
-        "exitCode": exit_code,
+        "probeId": first_cell["probeId"],
+        "httpStatus": first_cell["httpStatus"],
+        "exitCode": first_cell["exitCode"],
         "sourceRef": rule.get("sourceRef"),
         "ruleText": rule.get("ruleText"),
     }

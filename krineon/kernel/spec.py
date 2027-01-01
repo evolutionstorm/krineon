@@ -61,6 +61,7 @@ class OracleId(str, Enum):
     WEB_CROSS_TENANT_READ = "web-cross-tenant-read"
     WEB_AUTHZ_MUTATION = "web-authz-mutation"
     WEB_CONFUSED_DEPUTY = "web-confused-deputy"
+    WEB_TOKEN_LEAK = "web-token-leak"
     WEB_SSRF_OOB = "web-ssrf-oob"
     WEB_SERVER_RCE = "web-server-rce"
     WEB_DOS = "web-dos"

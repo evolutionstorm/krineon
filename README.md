@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v2.8)
+## The Researcher-Referee Contract (v2.9)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -58,13 +58,16 @@ Krineon enforces a strict separation between **research** and **verification**:
      every confirmed primitive (`PRIM-*`) either yields a standing `VRD-*` or survives
      originator-disjoint Challenger weaponization (`--primitive-attest`), and every
      subsystem has an originator-disjoint `ATTEST_DEEP` backed by the Challenger's own
-     counter-experiment (issuing `REJECT_SHALLOW` if Worker A merely echoed static tool
-     edges or failed to compose a primitive).
-  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 27 fixed
+     counter-experiment—checking all 3 phases of `sandboxTemporalWindowRubric`
+     (pre-guard intake, post-guard host callbacks, declared vs. OS enforcement;
+     `guard_window` notebook category) and issuing `REJECT_SHALLOW` if Worker A merely
+     echoed static tool edges or failed to compose a primitive.
+  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 28 fixed
      out-of-band oracles across `ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`
-     (including dual-browser multi-principal `web-confused-deputy` and browser mode for
-     `web-authz-mutation` / `web-cross-tenant-read`), and `ElectronDriver`, with
-     fail-closed baselines, single-variable `--control-env` checks, fresh nonces,
+     (including dual-browser `web-confused-deputy`, redirect-fragment `web-token-leak`,
+     and browser mode for `web-authz-mutation` / `web-cross-tenant-read`), and
+     `ElectronDriver`, with fail-closed baselines, pre-reject mutation detection
+     (`mutated-before-reject`), single-variable `--control-env` checks, fresh nonces,
      confined patch verification, and SARIF 2.1.0 / Markdown export.
 
 This methodology has supported campaigns uncovering concrete multi-layer bugs
@@ -319,7 +322,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v2.8 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v2.9 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -664,7 +667,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v2.8.0 https://github.com/evolutionstorm/krineon.git
+git clone --branch v2.9.0 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```
@@ -689,7 +692,7 @@ originator-disjoint peer review, and hermetic Proof Kernel verification.
 | `probe`, `run-experiment`, `build-context` | Polyglot execution-reach odometer (`reached: true/false` + `blockedAt`) across C/C++ (`llvm-cov` + `#include "krineon_fuzz.h"` OOM/I/O/sched/socketpair SDK), JS/TS/Next.js (`NODE_V8_COVERAGE` + v3 source-map remapping), prebuilt binaries (`--exec-bin` `llvm-cov`), Cargo Rust (`-C instrument-coverage`), Go (`go test -race -coverprofile`), Linux Kernel (auto-wrapped `kcov` + `addr2line`), Python, TCP (`--tcp-addr`/`--server-cmd`), and multi-service `docker-compose` (`--compose-file`) |
 | `hunt` | Bounded (`<= 5`-minute burst, tied to `--tension` or `--hypothesis`) libFuzzer / AFL++ fuzzing strictly on AI-authored targets promoted via `probe --promote` (auto-smoke targets refused; supports `LLVMFuzzerCustomMutator` and persistent fault auto-disarm) |
 | `epoch`, `challenge`, `review`, `coverage`, `finish` | Enforces 3 Mandatory Epochs, originator-disjoint Challenger blind-reads (`challenge packet`, Epoch 3 `challenge infer`, `REJECT_SHALLOW` on tool-parroting, `ATTEST_DEEP` with Challenger's own counter-experiment), and fail-closed `finish` (no prose-only `clean`, no `--surface all` bulk waivers) |
-| `ingest-artifact`, `inventory-interfaces` | Unpacks `.asar`/`.war`/`.zip`/binary packages safely under traversal/ratio limits and inventories nested interfaces |
+| `ingest-artifact`, `inventory-interfaces` | Unpacks `.asar` (pure-Python bounded extractor), `.apk`/`.dex`/`.jar` (offline `bwrap --unshare-net` `jadx`), `.dll` (`ilspycmd`), `.war`/`.zip`/`.tar` packages safely under traversal/ratio limits and inventories nested interfaces |
 
 ### Proof Kernel: verdicts
 
@@ -707,7 +710,7 @@ There are **26 out-of-band oracles** covering native memory errors (`asan-fault`
 `controlled-pc`), native boundary/integrity/exec (`native-path-escape`, `native-integrity-bypass`,
 `native-command-exec`), kernel & container escapes (`kasan-splat`, `kcsan-race`, `kernel-lpe`,
 `container-escape`), V8 sandbox escapes (`v8-sandbox-violation`), desktop Electron escapes
-(`electron-ipc-rce`, `electron-preload-escape`), and 14 web/state/interference/cost/XSS/dual-browser (`web-confused-deputy`) oracles.
+(`electron-ipc-rce`, `electron-preload-escape`), and 15 web/state/interference/cost/XSS/dual-browser (`web-confused-deputy`, `web-token-leak`) oracles.
 A bug that none of them can observe stays a lead.
 
 `chain verify` runs several bugs together (including `tcp-server` targets, persistent `interactive` stdio sessions, and cross-step `parallelGroup` races) and removes each one in turn, to show that every link

@@ -629,28 +629,33 @@ def _run_python_probe(
     """Execute a Python target under stdlib ``trace`` to capture exact line execution hits."""
     wrapper = (
         "import json, pathlib, runpy, sys, trace\n"
-        "target = sys.argv[1]; out_path = sys.argv[2]\n"
-        "sys.argv = [target]\n"
+        "target = sys.argv[1]; out_path = sys.argv[2]; in_path = sys.argv[3]\n"
+        "sys.argv = [target, in_path]\n"
         "t = trace.Trace(count=1, trace=0)\n"
         "err = ''\n"
+        "rc = 0\n"
         "try:\n"
         "    t.runfunc(runpy.run_path, target, run_name='__main__')\n"
-        "except SystemExit:\n"
-        "    pass\n"
+        "except SystemExit as se:\n"
+        "    rc = se.code if isinstance(se.code, int) else (0 if se.code is None else 1)\n"
         "except Exception as exc:\n"
         "    err = f'{type(exc).__name__}: {exc}'\n"
+        "    rc = 1\n"
         "res = t.results()\n"
         "counts = {}\n"
         "for (fn, ln), cnt in res.counts.items():\n"
         "    counts.setdefault(fn, {})[str(ln)] = cnt\n"
-        "pathlib.Path(out_path).write_text(json.dumps({'counts': counts, 'error': err}))\n"
+        "pathlib.Path(out_path).write_text(json.dumps({'counts': counts, 'error': err, 'exitCode': rc}))\n"
+        "sys.exit(rc)\n"
     )
     with tempfile.TemporaryDirectory(prefix="krineon-pyprobe-") as tmp:
         out_json = Path(tmp) / "trace.json"
+        in_file = Path(tmp) / "input.bin"
+        in_file.write_bytes(input_bytes)
         started = time.monotonic()
         py_bin = shutil.which("python3") or "python3"
         proc = subprocess.run(
-            [py_bin, "-c", wrapper, str(script_path), str(out_json)],
+            [py_bin, "-c", wrapper, str(script_path), str(out_json), str(in_file)],
             input=input_bytes,
             capture_output=True,
             timeout=max(1.0, timeout),

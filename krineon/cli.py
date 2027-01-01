@@ -22,6 +22,7 @@ from krineon.benchmarks import run_blind_benchmark
 from krineon.discovery import (
     CHALLENGE_VERDICTS,
     CPG_QUERY_KINDS,
+    MODEL_CATEGORIES,
     NOTEBOOK_CATEGORIES,
     REA_OPERATIONS,
     SUPPORTED_ECOSYSTEMS,
@@ -986,7 +987,22 @@ def _cmd_spec(args: argparse.Namespace) -> int:
             items = list_spec_rules(store)
             result: dict[str, Any] = {"stage": "spec", "count": len(items), "rules": items}
         elif args.evaluate:
-            kernel = _kernel(campaign) if args.spec_id else None
+            raw_matrix_ids: list[str] = []
+            for item in getattr(args, "matrix_spec_ids", None) or ():
+                raw_matrix_ids.extend(s.strip() for s in str(item).split(",") if s.strip())
+            matrix_drivers = tuple(Path(p) for p in (getattr(args, "matrix_driver", None) or ()))
+            matrix_inputs: list[tuple[str, bytes]] = []
+            for raw_mi in getattr(args, "matrix_input", None) or ():
+                if ":" not in raw_mi:
+                    raise ValueError(f"--matrix-input {raw_mi!r} must have format LABEL:FILE")
+                lbl, fpath = raw_mi.split(":", 1)
+                matrix_inputs.append((lbl.strip(), Path(fpath).read_bytes()))
+            for raw_mt in getattr(args, "matrix_input_text", None) or ():
+                if ":" not in raw_mt:
+                    raise ValueError(f"--matrix-input-text {raw_mt!r} must have format LABEL:TEXT")
+                lbl, txt = raw_mt.split(":", 1)
+                matrix_inputs.append((lbl.strip(), txt.encode("utf-8")))
+            kernel = _kernel(campaign) if (args.spec_id or raw_matrix_ids) else None
             raw_in = (
                 args.input.read_bytes()
                 if args.input
@@ -1000,6 +1016,9 @@ def _cmd_spec(args: argparse.Namespace) -> int:
                 driver_file=args.driver,
                 source_root=source,
                 input_bytes=raw_in,
+                matrix_spec_ids=tuple(raw_matrix_ids),
+                matrix_drivers=matrix_drivers,
+                matrix_inputs=tuple(matrix_inputs),
                 actor=args.actor,
             )
         else:
@@ -2153,8 +2172,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--open-only", action="store_true")
     p_asm.set_defaults(func=_cmd_assume)
 
-    p_mod = sub.add_parser("model", help="maintain Target Mental Model & Invariant Card (ownership, lock_order, trust_state)")
-    p_mod.add_argument("--category", choices=("ownership", "lock_order", "trust_state"))
+    p_mod = sub.add_parser("model", help="maintain Target Mental Model & Invariant Card (ownership, lock_order, trust_state, field/endpoint/lifecycle policies)")
+    p_mod.add_argument("--category", choices=MODEL_CATEGORIES)
     p_mod.add_argument("--subject", help="type, struct, or subsystem name")
     p_mod.add_argument("--rule", help="invariant rule (e.g. 'L1 -> L2 -> L3' or '+1 on submit; caller frees on <0')")
     p_mod.add_argument("--site", default="")
@@ -2177,8 +2196,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_spc.add_argument("--expected-reject-status", type=int)
     p_spc.add_argument("--surface", default="")
     p_spc.add_argument("--bug-class", default="")
-    p_spc.add_argument("--evaluate", default="", help="SPEC-* ID to dynamically evaluate against target")
+    p_spc.add_argument("--evaluate", default="", help="SPEC-* ID to dynamically evaluate against target or sibling backend/mode matrix")
     p_spc.add_argument("--spec-id", default="")
+    p_spc.add_argument("--matrix-spec-ids", action="append", default=[], help="comma-separated sibling TargetSpec IDs (e.g. openssl,gnutls,wolfssl)")
+    p_spc.add_argument("--matrix-driver", action="append", default=[], type=Path, help="repeatable sibling driver path for parity matrix evaluation")
+    p_spc.add_argument("--matrix-input", action="append", default=[], help="repeatable LABEL:FILE sibling input mode (e.g. ip:ip.bin, hostname:host.bin)")
+    p_spc.add_argument("--matrix-input-text", action="append", default=[], help="repeatable LABEL:TEXT sibling input mode")
     p_spc.add_argument("--driver", type=Path)
     p_spc.add_argument("--source", type=Path)
     p_spc.add_argument("--input", type=Path)
