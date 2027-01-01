@@ -171,7 +171,9 @@ def running_server(
             dirs.update(allowed=session.allowed, protected=session.protected)
             before = session.begin_step()
         else:
-            before = seed_protected_boundary(dirs["protected"], nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg)
+            before = seed_protected_boundary(
+                dirs["protected"], nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg, allowed_dir=dirs["allowed"]
+            )
 
         def _guest(path: str) -> str:
             top, _, rest = path.partition("/")
@@ -477,6 +479,7 @@ def _execute_tcp_server_once(request: ExecutionRequest, *, limits: ContainerLimi
                 boundary_cfg=dict(spec.metadata.get("boundary") or {}),
                 exec_receipt_file=server.exec_receipt,
                 exec_expected_secret=server.exec_secret,
+                allowed_dir=server.root / "allowed",
             )
         if session:
             session.settle()
@@ -566,6 +569,7 @@ def _execute_http_server_once(request: ExecutionRequest, *, limits: ContainerLim
                 boundary_cfg=dict(spec.metadata.get("boundary") or {}),
                 exec_receipt_file=server.exec_receipt,
                 exec_expected_secret=server.exec_secret,
+                allowed_dir=server.root / "allowed",
             )
         if session:
             session.settle()

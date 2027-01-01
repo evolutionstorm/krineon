@@ -627,9 +627,16 @@ def _run_python_probe(
     timeout: float,
 ) -> dict[str, Any]:
     """Execute a Python target under stdlib ``trace`` to capture exact line execution hits."""
+    # v3.0 Case Study 2 self-hardening: launch with `-P -s` (PYTHONSAFEPATH=1, no user site-packages,
+    # no "" / script dir at sys.path[0]) + isolated `cwd=tmp` so untrusted archives/repos containing
+    # shadowing struct.py / json.py / trace.py / sitecustomize.py can NEVER hijack Krineon's probe wrapper.
+    # Append src_root AFTER stdlib so legitimate project imports still work without shadowing stdlib.
     wrapper = (
         "import json, pathlib, runpy, sys, trace\n"
-        "target = sys.argv[1]; out_path = sys.argv[2]; in_path = sys.argv[3]\n"
+        "target = sys.argv[1]; out_path = sys.argv[2]; in_path = sys.argv[3]; src_root = sys.argv[4]\n"
+        "sys.path = [p for p in sys.path if p not in ('', '.')]\n"
+        "if src_root and src_root not in sys.path:\n"
+        "    sys.path.append(src_root)\n"
         "sys.argv = [target, in_path]\n"
         "t = trace.Trace(count=1, trace=0)\n"
         "err = ''\n"
@@ -654,8 +661,17 @@ def _run_python_probe(
         in_file.write_bytes(input_bytes)
         started = time.monotonic()
         py_bin = shutil.which("python3") or "python3"
+        safe_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME"}
+        }
+        safe_env["PYTHONSAFEPATH"] = "1"
+        safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
-            [py_bin, "-c", wrapper, str(script_path), str(out_json), str(in_file)],
+            [py_bin, "-P", "-s", "-c", wrapper, str(script_path), str(out_json), str(in_file), str(src_root.resolve())],
+            cwd=tmp,
+            env=safe_env,
             input=input_bytes,
             capture_output=True,
             timeout=max(1.0, timeout),
@@ -681,7 +697,7 @@ def _run_python_probe(
                     line_hits[rel] = hits
                     lines_txt = (root_res / rel).read_text(encoding="utf-8", errors="replace").splitlines()
                     for ln in sorted(hits):
-                        if ln <= len(lines_txt):
+                        if 1 <= ln <= len(lines_txt):
                             st = lines_txt[ln - 1].strip()
                             if st.startswith(("if ", "elif ", "while ", "for ")):
                                 body_h = next((hits.get(c, 0) for c in range(ln + 1, min(len(lines_txt), ln + 3) + 1)), 0)

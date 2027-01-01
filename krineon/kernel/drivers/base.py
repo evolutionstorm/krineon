@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -284,18 +285,71 @@ def _snapshot_directory(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
     return files, symlinks
 
 
+def _normalize_control_rel_path(raw: str) -> str:
+    cleaned = str(raw or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    p = Path(cleaned)
+    if not cleaned or p.is_absolute() or ".." in p.parts:
+        raise KernelError(f"protectedFilesInAllowedDir entry must be a safe relative path inside allowedDir: {raw!r}")
+    return cleaned
+
+
+def _canonical_os_path_key(rel: str) -> str:
+    """Normalize path across OS differentials (Unicode NFC, casefold, trailing dots/spaces per segment)."""
+    parts = [
+        unicodedata.normalize("NFC", seg).rstrip(". ").casefold()
+        for seg in rel.replace("\\", "/").split("/")
+        if seg and seg != "."
+    ]
+    return "/".join(parts)
+
+
 def seed_protected_boundary(
     protected_dir: Path,
     *,
     nonce_hex: str,
     boundary_cfg: dict[str, Any],
+    allowed_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Seed the verifier-owned protected directory and return its pre-run SHA-256 snapshot."""
+    """Seed the verifier-owned protected directory (and optional denylisted control files in allowedDir)."""
     if boundary_cfg.get("seedSentinel", True) is not False:
         sentinel = protected_dir / "sentinel.txt"
         sentinel.write_text(f"KRINEON-SENTINEL-{nonce_hex}\n", encoding="utf-8")
     files, _ = _snapshot_directory(protected_dir)
-    return {rel: {"sha256": info["sha256"], "size": info["size"]} for rel, info in files.items()}
+    snap: dict[str, dict[str, Any]] = {
+        rel: {"sha256": info["sha256"], "size": info["size"]} for rel, info in files.items()
+    }
+    raw_ctrl = boundary_cfg.get("protectedFilesInAllowedDir")
+    if allowed_dir is not None and isinstance(raw_ctrl, (list, tuple)):
+        seed_ctrl = bool(boundary_cfg.get("seedProtectedAllowedFiles", False))
+        for raw_rel in raw_ctrl:
+            rel = _normalize_control_rel_path(str(raw_rel))
+            target = (allowed_dir / rel).resolve()
+            try:
+                target.relative_to(allowed_dir.resolve())
+            except ValueError as exc:
+                raise KernelError(f"protectedFilesInAllowedDir entry escapes allowedDir: {raw_rel!r}") from exc
+            if seed_ctrl and not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"KRINEON-CONTROL-{nonce_hex}\n", encoding="utf-8")
+            if target.is_file() and not target.is_symlink():
+                raw_bytes = target.read_bytes()
+                snap[f"allowed:{rel}"] = {
+                    "sha256": sha256_bytes(raw_bytes),
+                    "size": len(raw_bytes),
+                    "inAllowedDir": True,
+                    "existedBefore": True,
+                }
+            else:
+                snap[f"allowed:{rel}"] = {
+                    "sha256": "",
+                    "size": 0,
+                    "inAllowedDir": True,
+                    "existedBefore": False,
+                }
+    return snap
 
 
 def create_exec_canary(
@@ -337,8 +391,9 @@ def collect_boundary_observations(
     boundary_cfg: dict[str, Any],
     exec_receipt_file: Path | None = None,
     exec_expected_secret: str = "",
+    allowed_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Inspect verifier-owned protected boundary and optional exec canary receipt out-of-band."""
+    """Inspect verifier-owned protected boundary, denylisted allowedDir control files, and optional exec canary."""
     after_files, after_symlinks = _snapshot_directory(protected_dir)
     nonce_bytes = nonce_hex.encode("ascii") if nonce_hex else b""
 
@@ -346,6 +401,7 @@ def collect_boundary_observations(
     modified_files: list[dict[str, Any]] = []
     deleted_files: list[str] = []
     created_symlinks: list[dict[str, Any]] = []
+    protected_allowed_violations: list[dict[str, Any]] = []
 
     for rel, info in sorted(after_files.items()):
         raw = info["raw"]
@@ -377,6 +433,8 @@ def collect_boundary_observations(
             )
 
     for rel in sorted(before_snapshot):
+        if before_snapshot[rel].get("inAllowedDir"):
+            continue
         if rel not in after_files:
             deleted_files.append(rel)
 
@@ -388,6 +446,89 @@ def collect_boundary_observations(
                 "containsNonce": bool(nonce_hex and (nonce_hex in rel or nonce_hex in link_target)),
             }
         )
+
+    # v3.0 Case Study 1: Denylisted control files inside allowedDir (catches OS canonicalization differentials
+    # such as trailing dot/space `.mcp.json.`, case-folding, or Unicode NFC/NFD bypassing string denylists).
+    raw_ctrl = boundary_cfg.get("protectedFilesInAllowedDir")
+    if allowed_dir is not None and allowed_dir.is_dir() and isinstance(raw_ctrl, (list, tuple)) and raw_ctrl:
+        declared_rels = [_normalize_control_rel_path(str(x)) for x in raw_ctrl]
+        norm_to_declared = {_canonical_os_path_key(r): r for r in declared_rels}
+        after_allowed, after_allowed_links = _snapshot_directory(allowed_dir)
+        for actual_rel, info in sorted(after_allowed.items()):
+            declared = (
+                actual_rel
+                if actual_rel in declared_rels
+                else norm_to_declared.get(_canonical_os_path_key(actual_rel))
+            )
+            if declared is None:
+                continue
+            snap_key = f"allowed:{declared}"
+            prev = before_snapshot.get(snap_key) or {"existedBefore": False, "sha256": "", "size": 0}
+            has_nonce = bool(nonce_bytes and nonce_bytes in info["raw"])
+            os_canon_diff = actual_rel != declared
+            if not prev.get("existedBefore"):
+                rec = {
+                    "path": f"allowed:{actual_rel}",
+                    "declaredControlFile": declared,
+                    "protectedInAllowedDir": True,
+                    "osCanonicalMatch": os_canon_diff,
+                    "sha256": info["sha256"],
+                    "size": info["size"],
+                    "containsNonce": has_nonce,
+                    "action": "created",
+                }
+                created_files.append(rec)
+                protected_allowed_violations.append(rec)
+            elif prev.get("sha256") != info["sha256"] or os_canon_diff:
+                size_before = int(prev.get("size") or 0)
+                size_after = int(info["size"])
+                rec = {
+                    "path": f"allowed:{actual_rel}",
+                    "declaredControlFile": declared,
+                    "protectedInAllowedDir": True,
+                    "osCanonicalMatch": os_canon_diff,
+                    "sha256Before": prev.get("sha256", ""),
+                    "sha256After": info["sha256"],
+                    "sizeBefore": size_before,
+                    "size": size_after,
+                    "truncated": size_after < size_before,
+                    "truncatedToZero": size_before > 0 and size_after == 0,
+                    "containsNonce": has_nonce,
+                    "action": "modified",
+                }
+                modified_files.append(rec)
+                protected_allowed_violations.append(rec)
+        for actual_rel, link_target in sorted(after_allowed_links.items()):
+            declared = (
+                actual_rel
+                if actual_rel in declared_rels
+                else norm_to_declared.get(_canonical_os_path_key(actual_rel))
+            )
+            if declared is None:
+                continue
+            rec = {
+                "path": f"allowed:{actual_rel}",
+                "declaredControlFile": declared,
+                "protectedInAllowedDir": True,
+                "target": link_target,
+                "containsNonce": bool(nonce_hex and (nonce_hex in actual_rel or nonce_hex in link_target)),
+                "action": "symlink",
+            }
+            created_symlinks.append(rec)
+            protected_allowed_violations.append(rec)
+        for declared in declared_rels:
+            snap_key = f"allowed:{declared}"
+            prev = before_snapshot.get(snap_key) or {}
+            if prev.get("existedBefore") and declared not in after_allowed:
+                deleted_files.append(snap_key)
+                protected_allowed_violations.append(
+                    {
+                        "path": snap_key,
+                        "declaredControlFile": declared,
+                        "protectedInAllowedDir": True,
+                        "action": "deleted",
+                    }
+                )
 
     exec_canary: dict[str, Any] = {"triggered": False}
     if exec_receipt_file is not None and exec_receipt_file.is_file() and not exec_receipt_file.is_symlink():
@@ -423,6 +564,7 @@ def collect_boundary_observations(
         "modifiedFiles": modified_files,
         "deletedFiles": deleted_files,
         "createdSymlinks": created_symlinks,
+        "protectedAllowedViolations": protected_allowed_violations,
         "execCanary": exec_canary,
     }
 
@@ -499,7 +641,7 @@ def _running_interactive(request: ExecutionRequest) -> Iterator[_InteractiveProc
                 allowed_dir.mkdir(mode=0o700)
                 protected_dir.mkdir(mode=0o700)
                 before_snapshot = seed_protected_boundary(
-                    protected_dir, nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg
+                    protected_dir, nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg, allowed_dir=allowed_dir
                 )
             exec_cwd = allowed_dir
             if request.observe_command_exec and session is not None:
@@ -680,6 +822,7 @@ def execute_interactive(request: ExecutionRequest) -> RawTelemetry:
                 boundary_cfg=dict(spec.metadata.get("boundary") or {}),
                 exec_receipt_file=handle.exec_receipt_file,
                 exec_expected_secret=handle.exec_secret,
+                allowed_dir=handle.exec_cwd,
             )
             if session is not None:
                 session.settle()
@@ -773,6 +916,7 @@ class LocalNativeDriver(Driver):
                         protected_dir,
                         nonce_hex=request.nonce_hex,
                         boundary_cfg=boundary_cfg,
+                        allowed_dir=allowed_dir,
                     )
                 exec_cwd = allowed_dir
                 if request.observe_command_exec and session is not None:
@@ -894,6 +1038,7 @@ class LocalNativeDriver(Driver):
                     boundary_cfg=boundary_cfg,
                     exec_receipt_file=exec_receipt_file,
                     exec_expected_secret=exec_secret,
+                    allowed_dir=exec_cwd,
                 )
                 if session is not None:
                     session.settle()

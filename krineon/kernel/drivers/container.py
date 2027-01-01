@@ -442,7 +442,7 @@ class ContainerDriver(Driver):
                     allowed_dir.chmod(0o777 if backend_name == "docker" else 0o700)
                     protected_dir.chmod(0o777 if backend_name == "docker" else 0o700)
                     before_snapshot = seed_protected_boundary(
-                        protected_dir, nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg
+                        protected_dir, nonce_hex=request.nonce_hex, boundary_cfg=boundary_cfg, allowed_dir=allowed_dir
                     )
                 allowed_label = "/krineon-allowed" if backend_name == "docker" else str(allowed_dir)
                 protected_label = "/krineon-protected" if backend_name == "docker" else str(protected_dir)
@@ -626,6 +626,7 @@ class ContainerDriver(Driver):
                     boundary_cfg=dict(spec.metadata.get("boundary") or {}),
                     exec_receipt_file=handle.exec_receipt_file,
                     exec_expected_secret=handle.exec_secret,
+                    allowed_dir=handle.allowed_dir,
                 )
                 if session is not None:
                     session.settle()
@@ -703,6 +704,7 @@ class ContainerDriver(Driver):
                         protected_dir,
                         nonce_hex=request.nonce_hex,
                         boundary_cfg=boundary_cfg,
+                        allowed_dir=allowed_dir,
                     )
                 allowed_label = "/krineon-allowed" if backend_name == "docker" else str(allowed_dir)
                 protected_label = "/krineon-protected" if backend_name == "docker" else str(protected_dir)
@@ -819,6 +821,7 @@ class ContainerDriver(Driver):
                     boundary_cfg=boundary_cfg,
                     exec_receipt_file=exec_receipt_file,
                     exec_expected_secret=exec_secret,
+                    allowed_dir=allowed_dir,
                 )
                 if session is not None:
                     session.settle()

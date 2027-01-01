@@ -507,12 +507,25 @@ def _eval_web_ssrf_oob(telemetry: RawTelemetry) -> OracleEvaluation:
             violated=False,
             reason="no OOB callback matched the run nonce",
         )
+    cred_exfil = any(bool(r.get("credentialExfiltrated")) for r in matched) or bool(obs.get("oobCredentialExfiltrated"))
+    exfil_hdrs = sorted({str(h) for r in matched for h in (r.get("exfiltratedHeaderNames") or ())})
+    matched_planted = any(bool(r.get("matchedPlantedSecret")) for r in matched) or bool(obs.get("oobMatchedPlantedSecret"))
+    mock_served = any(bool(r.get("mockResponseServed")) for r in matched) or bool(obs.get("oobMockResponseServed"))
+    if obs.get("requireOobCredentialExfil") is True and not cred_exfil:
+        return OracleEvaluation(
+            violated=False,
+            reason="OOB callback arrived, but no upstream credential/Authorization header was exfiltrated",
+        )
     return OracleEvaluation(
         violated=True,
         reason="web-ssrf-oob",
         details={
             "source": "web-broker-oob",
             "matchedReceipts": len(matched),
+            "credentialExfiltrated": cred_exfil,
+            "exfiltratedHeaderNames": exfil_hdrs,
+            "matchedPlantedSecret": matched_planted,
+            "mockResponseServed": mock_served,
         },
     )
 
@@ -539,6 +552,7 @@ def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
     modified = [m for m in obs.get("modifiedFiles") or [] if isinstance(m, dict)]
     deleted = [str(d) for d in obs.get("deletedFiles") or [] if str(d)]
     symlinks = [s for s in obs.get("createdSymlinks") or [] if isinstance(s, dict)]
+    protected_allowed = [p for p in obs.get("protectedAllowedViolations") or [] if isinstance(p, dict)]
 
     nonce_writes = [
         item for item in (*created, *modified) if item.get("containsNonce") is True
@@ -551,7 +565,7 @@ def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
         item for item in symlinks if item.get("containsNonce") is True or item.get("path") == "sentinel.txt"
     ]
 
-    if nonce_writes or sentinel_tampered or sentinel_deleted or nonce_symlinks:
+    if nonce_writes or sentinel_tampered or sentinel_deleted or nonce_symlinks or protected_allowed:
         return OracleEvaluation(
             violated=True,
             reason="native-path-escape",
@@ -562,6 +576,15 @@ def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
                 "sentinelDeleted": bool(sentinel_deleted),
                 "truncatedFiles": [item.get("path") for item in modified if item.get("truncated")],
                 "createdSymlinks": [item.get("path") for item in nonce_symlinks],
+                "protectedAllowedViolations": [
+                    {
+                        "path": item.get("path"),
+                        "declaredControlFile": item.get("declaredControlFile"),
+                        "osCanonicalMatch": bool(item.get("osCanonicalMatch")),
+                        "action": item.get("action"),
+                    }
+                    for item in protected_allowed
+                ],
                 "mutatedBeforeReject": bool(telemetry.exit_code not in (None, 0)),
                 "exitCode": telemetry.exit_code,
             },

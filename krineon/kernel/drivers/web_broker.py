@@ -195,22 +195,60 @@ class _ScopedNoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-class _LoopbackOOBListener:
-    """Ephemeral Verifier-owned loopback OOB HTTP + browser-fragment collector."""
+_CREDENTIAL_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-goog-api-key",
+        "anthropic-api-key",
+        "openai-api-key",
+        "cookie",
+    }
+)
 
-    def __init__(self, *, nonce_hex: str = "") -> None:
-        self.receipts: list[dict[str, str]] = []
+
+class _LoopbackOOBListener:
+    """Ephemeral Verifier-owned loopback OOB HTTP + browser-fragment + credential-exfil + mock-response collector."""
+
+    def __init__(
+        self,
+        *,
+        nonce_hex: str = "",
+        planted_secrets: Iterable[str] = (),
+        mock_response: dict[str, Any] | None = None,
+    ) -> None:
+        self.receipts: list[dict[str, Any]] = []
         self.fragment_receipts: list[dict[str, str]] = []
         self._lock = threading.Lock()
         receipts_ref = self.receipts
         frags_ref = self.fragment_receipts
         lock_ref = self._lock
         collect_path = f"/collect/{nonce_hex}" if nonce_hex else "/collect"
+        secret_list = [str(s) for s in planted_secrets if str(s) and len(str(s)) >= 6]
+
+        # Pre-validate optional custom upstream mock response (v3.0 Case Study 3: Upstream Routing Hijack chaining)
+        mock_cfg: dict[str, Any] | None = None
+        if isinstance(mock_response, dict) and mock_response:
+            m_status = int(mock_response.get("status", 200))
+            m_headers = {str(k): str(v) for k, v in (mock_response.get("headers") or {}).items()} if isinstance(mock_response.get("headers"), dict) else {}
+            if "json" in mock_response and mock_response["json"] is not None:
+                m_body = json.dumps(mock_response["json"], separators=(",", ":")).encode("utf-8")
+                m_ct = str(mock_response.get("contentType") or m_headers.get("Content-Type") or "application/json")
+            else:
+                m_body = str(mock_response.get("body") or "").encode("utf-8")
+                m_ct = str(mock_response.get("contentType") or m_headers.get("Content-Type") or "application/json")
+            if len(m_body) > 65536:
+                raise KernelError("oobMockResponse body exceeds 65536 bytes")
+            mock_cfg = {"status": m_status, "headers": m_headers, "body": m_body, "contentType": m_ct}
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def _record(self) -> None:
                 length = int(self.headers.get("Content-Length") or "0")
-                body = self.rfile.read(min(length, 8192)).decode("utf-8", "replace") if length > 0 else ""
+                body = self.rfile.read(min(length, 16384)).decode("utf-8", "replace") if length > 0 else ""
                 if self.command == "POST" and self.path.startswith("/collect"):
                     try:
                         parsed = json.loads(body) if body else {}
@@ -223,14 +261,44 @@ class _LoopbackOOBListener:
                     self.end_headers()
                     self.wfile.write(b"ok")
                     return
+
+                # v3.0 Case Study 3: Detect exfiltrated upstream Authorization / API-key headers or planted secrets
+                exfil_headers: list[str] = []
+                matched_planted = False
+                for hk, hv in self.headers.items():
+                    low_k = hk.lower()
+                    if low_k in _CREDENTIAL_HEADER_NAMES and hv.strip():
+                        exfil_headers.append(low_k)
+                    if any(sec in hv for sec in secret_list):
+                        matched_planted = True
+                        if low_k not in exfil_headers:
+                            exfil_headers.append(low_k)
+                if not matched_planted and any(sec in body or sec in self.path for sec in secret_list):
+                    matched_planted = True
+                cred_exfil = bool(exfil_headers or matched_planted)
+
                 with lock_ref:
                     receipts_ref.append(
                         {
                             "method": self.command,
                             "path": self.path,
                             "token": self.path + " " + body,
+                            "credentialExfiltrated": cred_exfil,
+                            "exfiltratedHeaderNames": sorted(set(exfil_headers)),
+                            "matchedPlantedSecret": matched_planted,
+                            "mockResponseServed": mock_cfg is not None,
                         }
                     )
+                if mock_cfg is not None:
+                    self.send_response(mock_cfg["status"])
+                    self.send_header("Content-Type", mock_cfg["contentType"])
+                    for mk, mv in mock_cfg["headers"].items():
+                        if mk.lower() not in {"content-type", "content-length"}:
+                            self.send_header(mk, mv)
+                    self.send_header("Content-Length", str(len(mock_cfg["body"])))
+                    self.end_headers()
+                    self.wfile.write(mock_cfg["body"])
+                    return
                 if self.command == "GET" and self.path.startswith("/oob/"):
                     html = (
                         "<!doctype html><html><body><script>"
@@ -252,6 +320,12 @@ class _LoopbackOOBListener:
                 self._record()
 
             def do_POST(self) -> None:  # noqa: N802
+                self._record()
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._record()
+
+            def do_PATCH(self) -> None:  # noqa: N802
                 self._record()
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -429,10 +503,24 @@ class WebBrokerDriver(Driver):
         actor_last_status = 0
         actor_last_raw = actor_last_body = ""
         captured: dict[str, bytes] = {}
-        oob_receipts: list[dict[str, str]] = []
+        oob_receipts: list[dict[str, Any]] = []
+        verifier_upstream_key = f"KRINEON-UPSTREAM-KEY-{request.nonce_hex}"
+        all_secrets.append(verifier_upstream_key)
+        meta_upstream = spec.metadata.get("upstreamSecrets")
+        if isinstance(meta_upstream, (list, tuple)):
+            all_secrets.extend(str(s) for s in meta_upstream if str(s))
 
-        needs_oob = (b"{oobUrl}" in request.witness_bytes) or bool(plan.get("tokenLeakCheck"))
-        oob_ctx = _LoopbackOOBListener(nonce_hex=request.nonce_hex) if needs_oob else None
+        oob_mock = plan.get("oobMockResponse") or spec.metadata.get("oobMockResponse")
+        needs_oob = (b"{oobUrl}" in request.witness_bytes) or bool(plan.get("tokenLeakCheck")) or isinstance(oob_mock, dict)
+        oob_ctx = (
+            _LoopbackOOBListener(
+                nonce_hex=request.nonce_hex,
+                planted_secrets=all_secrets,
+                mock_response=(oob_mock if isinstance(oob_mock, dict) else None),
+            )
+            if needs_oob
+            else None
+        )
 
         try:
             oob_url = ""
@@ -442,6 +530,7 @@ class WebBrokerDriver(Driver):
 
             replacements = {
                 "{verifierCanary}": verifier_canary,
+                "{verifierUpstreamKey}": verifier_upstream_key,
                 "{nonce}": request.nonce_hex,
                 "{oobUrl}": oob_url,
             }
@@ -565,12 +654,20 @@ class WebBrokerDriver(Driver):
 
             if oob_ctx is not None:
                 oob_receipts = [
-                    {k: redact_secrets(v, all_secrets) for k, v in item.items()}
+                    {
+                        k: (redact_secrets(v, all_secrets) if isinstance(v, str) else v)
+                        for k, v in item.items()
+                    }
                     for item in oob_ctx.receipts
                 ]
         finally:
             if oob_ctx is not None:
                 oob_ctx.__exit__(None, None, None)
+
+        oob_cred_exfil = any(bool(r.get("credentialExfiltrated")) for r in oob_receipts)
+        oob_exfil_hdrs = sorted({h for r in oob_receipts for h in (r.get("exfiltratedHeaderNames") or ())})
+        oob_matched_secret = any(bool(r.get("matchedPlantedSecret")) for r in oob_receipts)
+        oob_mock_served = any(bool(r.get("mockResponseServed")) for r in oob_receipts)
 
         web_obs: dict[str, Any] = {
             "brokerOwned": True,
@@ -585,6 +682,11 @@ class WebBrokerDriver(Driver):
             "ownerStateBefore": owner_state_before,
             "ownerStateAfter": owner_state_after,
             "oobReceipts": oob_receipts,
+            "oobCredentialExfiltrated": oob_cred_exfil,
+            "oobExfiltratedHeaders": oob_exfil_hdrs,
+            "oobMatchedPlantedSecret": oob_matched_secret,
+            "oobMockResponseServed": oob_mock_served,
+            "requireOobCredentialExfil": bool(plan.get("requireCredentialExfil")),
             "requestsDispatched": request_count,
             "redacted": True,
             **checks,

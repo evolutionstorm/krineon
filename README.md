@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v2.9)
+## The Researcher-Referee Contract (v3.0)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -65,10 +65,12 @@ Krineon enforces a strict separation between **research** and **verification**:
   6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 28 fixed
      out-of-band oracles across `ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`
      (including dual-browser `web-confused-deputy`, redirect-fragment `web-token-leak`,
+     credential-exfil & spoofed upstream `oobMockResponse` chaining on `web-ssrf-oob`,
      and browser mode for `web-authz-mutation` / `web-cross-tenant-read`), and
-     `ElectronDriver`, with fail-closed baselines, pre-reject mutation detection
-     (`mutated-before-reject`), single-variable `--control-env` checks, fresh nonces,
-     confined patch verification, and SARIF 2.1.0 / Markdown export.
+     `ElectronDriver`, with fail-closed baselines, `protectedFilesInAllowedDir` OS
+     path-normalization checks, pre-reject mutation detection (`mutated-before-reject`),
+     single-variable `--control-env` checks, fresh nonces, confined patch verification,
+     and SARIF 2.1.0 / Markdown export.
 
 This methodology has supported campaigns uncovering concrete multi-layer bugs
 such as the MongoDB 9.0.2 WiredTiger backup-metadata RCE, Node.js 26.2.0
@@ -322,7 +324,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v2.9 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v3.0 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -667,7 +669,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v2.9.0 https://github.com/evolutionstorm/krineon.git
+git clone --branch v3.0.0 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```

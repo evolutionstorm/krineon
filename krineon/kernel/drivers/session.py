@@ -33,7 +33,9 @@ class SharedSession:
         for path, mode in ((self.allowed, 0o777), (self.protected, 0o777), (self._private, 0o700)):
             path.mkdir()
             path.chmod(mode)
-        self._before = seed_protected_boundary(self.protected, nonce_hex=nonce_hex, boundary_cfg=boundary_cfg)
+        self._before = seed_protected_boundary(
+            self.protected, nonce_hex=nonce_hex, boundary_cfg=boundary_cfg, allowed_dir=self.allowed
+        )
         self._canaries: dict[bool, tuple[Path, str, str]] = {}
         self._watched: dict[Path, str] = {}  # live canary receipt -> its secret
         self._fired = self._private / "fired.json"
@@ -119,6 +121,7 @@ class SharedSession:
             boundary_cfg=self.boundary_cfg,
             exec_receipt_file=self._fired if self._fired_secret else None,
             exec_expected_secret=self._fired_secret,
+            allowed_dir=self.allowed,
         )
         return dataclasses.replace(telemetry, boundary_observations=observed)
 
