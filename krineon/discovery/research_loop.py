@@ -87,6 +87,43 @@ _ROLLBACK_RESET_RE = re.compile(
     re.IGNORECASE,
 )
 
+GUARD_CHALLENGE_QUESTIONS: dict[str, str] = {
+    "existentialVsUniversal": (
+        "Existential vs. Universal Quantifier: Does the guard check any(valid) on a list, DNS answer, or batch "
+        "(e.g., isAnyLoopBack approving mixed [127.0.0.1, 169.254.169.254]) and pass the unfiltered list downstream?"
+    ),
+    "cachedMetadataMutableBacking": (
+        "Cached Metadata Across Mutable Backing: Are dimensions, bounds, or types cached on Pass 1 while the "
+        "backing bytes (TypedArray, shared memory, unfrozen peer, retry loop) can mutate before Pass 2?"
+    ),
+    "flattenThenParse": (
+        "Flatten-Then-Parse: Is a structured object (X.509 DN, URL, JSON, Markdown) serialized to a string and "
+        "re-parsed differently downstream (e.g., subject.toString() comma-split CN= injection)?"
+    ),
+}
+
+SIBLING_SWEEP_CHECKLIST: dict[str, str] = {
+    "siblingRoutesAndOverrides": (
+        "Sibling routes, RPCs, URI schemes, & HTTP verb overrides (e.g., X-Http-Method-Override, intent:// vs. "
+        "market://, counterpart handlers) reaching the same backend — enumerate via `cpg query --kind callers|paired-consumers`."
+    ),
+    "splitStepWritePaths": (
+        "Split-step write paths: check whether validation runs on `/validate` or UI preview while `/save`, "
+        "`/update`, or `/test-case-create` accepts unvalidated parameters."
+    ),
+    "parentCheckedChildUnbound": (
+        "Parent-checked / Child-unbound IDs: check whether an authorized parent route (`POST /projects/{auth_proj}/...`) "
+        "accepts an unbound victim child UUID or unauthenticated worker callback (e.g., NotifyTaskExecutionResult)."
+    ),
+}
+
+_SELF_OR_STORED_PRIMITIVE_RE = re.compile(
+    r"\b(?:self[- ]?xss|self[- ]?only|self[- ]?bug|postmessage|iframe|login[- ]?csrf|session[- ]?swap|"
+    r"device[- ]?code|flow[- ]?token|flow[- ]?session|stored|upload|polyglot|ingestion|reprocess|"
+    r"export|report|digest|second[- ]?stage|markdown|colab|pdf)\b",
+    re.IGNORECASE,
+)
+
 WEAPONIZATION_RUBRIC: dict[str, str] = {
     "authorityCarrier": (
         "Authority-Carrier Composition: What documented authority-bearing construct can live inside this "
@@ -100,6 +137,16 @@ WEAPONIZATION_RUBRIC: dict[str, str] = {
     "uiValidatorVsExecutionDesync": (
         "UI / Validator vs. Execution Desync: Can one layer (URL bar, usePathname(), proxy matcher, pre-validator) "
         "display or validate Target Bravo while the execution layer acts on Target Alpha?"
+    ),
+    "sessionFlowSwap": (
+        "Session / Flow Swap (Login CSRF): Can Login CSRF or a transferable flow/device-code token (lacking "
+        "client_id/scope binding) place Victim's browser into Attacker's account or device-flow session to "
+        "weaponize a self-only bug?"
+    ),
+    "downstreamReprocessors": (
+        "Downstream Reprocessors & Exporters: Trace every secondary reader of stored data (export to Colab/PDF, "
+        "media reprocessor renaming extensions, scheduled digest or admin-report SQL query) where ingestion-safe "
+        "input triggers a second-stage vulnerability."
     ),
 }
 
@@ -1012,9 +1059,19 @@ def claim_tension(
             "you MUST (1) run `krineon cpg query --from-map MAP-... --kind callers|paired-consumers --target <DEFECTIVE_CARRIER>` "
             "and pass `--consumer-query OBS-TOOL-CPG-...`, (2) test EVERY distinct consumer/lifetime via reached `EXP-*` "
             "(`--consumer-tested 'CONSUMER|EXP-...'`, >=2 distinct consumers/lifetimes — closing after 1 guessed scenario is banned), "
-            "and (3) answer ALL 3 axes of `weaponizationRubric` (`--rubric-authority`, `--rubric-two-principal`, `--rubric-desync`) "
+            "and (3) answer ALL axes of `weaponizationRubric` (`--rubric-authority`, `--rubric-two-principal`, `--rubric-desync`, "
+            "plus `--rubric-session-swap` & `--rubric-downstream-readers` for self-only/flow/stored primitives) "
             "alongside `--guard`. If you construct an escalation, prove it via ProofKernel `verify` or `chain verify` and close with "
             "`--resolution confirmed-bug --evidence VRD-...`."
+        )
+    elif bool(payload.get("isSiblingSweep") or tid.startswith("TENSION-SIBLING-")):
+        directive = (
+            f"Fresh stateless sibling-sweep worker ({worker.strip()}): audit all siblings & fix-bypasses of confirmed verdict "
+            f"{payload.get('originVerdictId') or ''} (`{payload['title']}`). Check ALL 3 axes in `siblingSweepChecklist`: "
+            "(1) sibling routes, RPCs, URI schemes, & HTTP verb overrides via `cpg query --kind callers|paired-consumers`, "
+            "(2) split-step write paths (`/validate` vs. `/save`/`/update`), and (3) parent-checked / child-unbound IDs or "
+            "unauthenticated worker callbacks. Prove any sibling hit via `verify` (`--resolution confirmed-bug --evidence VRD-...`) "
+            "or close with reached `EXP-*` + `--guard`."
         )
     else:
         directive = (
@@ -1039,7 +1096,92 @@ def claim_tension(
         out["primitive"] = prim_payload
         out["weaponizationRubric"] = WEAPONIZATION_RUBRIC
         out["exhaustAllConsumersRequired"] = True
+    if bool(payload.get("isSiblingSweep") or tid.startswith("TENSION-SIBLING-")):
+        out["isSiblingSweep"] = True
+        out["siblingSweepChecklist"] = SIBLING_SWEEP_CHECKLIST
     return out
+
+
+def spawn_post_verdict_sibling_tension(
+    store: CampaignStore,
+    *,
+    verdict_id: str,
+    spec_id: str,
+    oracle_id: str,
+    file_path: str = "",
+    start_line: int | None = None,
+    siblings: tuple[dict[str, Any], ...] = (),
+    patch_sha: str = "",
+) -> dict[str, Any]:
+    """Auto-push a mandatory ``TENSION-SIBLING-*`` onto the queue after any confirmed ``VRD-*`` or ``repair`` run.
+
+    Blocks ``finish`` until the AI sweeps sibling routes/RPCs/verb overrides, split-step write paths
+    (validate vs. save), and parent-checked / child-unbound IDs or worker callbacks.
+    """
+    vid = str(verdict_id or "").strip()
+    if not vid:
+        raise ValueError("spawn_post_verdict_sibling_tension requires a non-empty verdict_id")
+    fp = hashlib.sha256(f"sibling-sweep|{vid}".encode("utf-8")).hexdigest()
+    tid = f"TENSION-SIBLING-{fp[:12]}"
+    existing = get_node(store.conn, tid)
+    prev = dict(existing.get("payload") or {}) if existing is not None else {}
+
+    rel_file = str(file_path or prev.get("filePath") or "").strip().lstrip("./")
+    line_num = int(start_line) if start_line is not None else int(((prev.get("sites") or [{}])[0]).get("line") or 0)
+    sites = [{"filePath": rel_file, "line": line_num, "snippetSha256": None, "snippet": ""}] if rel_file else list(prev.get("sites") or ())
+    cand_sites = list(prev.get("candidateSites") or ())
+    seen_cands = {(c.get("filePath"), c.get("line"), c.get("symbol")) for c in cand_sites if isinstance(c, dict)}
+    for hit in siblings:
+        if not isinstance(hit, dict):
+            continue
+        key = (hit.get("filePath"), hit.get("line"), hit.get("symbol"))
+        if key not in seen_cands:
+            seen_cands.add(key)
+            cand_sites.append(
+                {
+                    "filePath": str(hit.get("filePath") or ""),
+                    "line": int(hit.get("line") or 0),
+                    "symbol": str(hit.get("symbol") or ""),
+                }
+            )
+    touched = sorted({f for f in [rel_file, *(c.get("filePath") or "" for c in cand_sites)] if f})
+    mod = _subsystem_for_file(rel_file) if rel_file else str(prev.get("module") or spec_id or "siblings")
+    payload: dict[str, Any] = {
+        "stage": "queue",
+        "isSiblingSweep": True,
+        "originVerdictId": vid,
+        "specId": str(spec_id or prev.get("specId") or ""),
+        "oracleId": str(oracle_id or prev.get("oracleId") or ""),
+        "patchSha256": str(patch_sha or prev.get("patchSha256") or "") or None,
+        "title": f"Sibling & Fix-Bypass Sweep for {vid} ({oracle_id} on {spec_id})",
+        "question": (
+            f"Confirmed verdict {vid} ({oracle_id} on {spec_id}"
+            + (f", {rel_file}:{line_num}" if rel_file else "")
+            + "). Sweep ALL 3 sibling/fix-bypass axes before closing: "
+            "(1) sibling routes, RPCs, URI schemes, & HTTP verb overrides reaching the same backend "
+            "(`cpg query --kind callers|paired-consumers`), "
+            "(2) split-step write paths (`/validate` vs. `/save`, `/update`, `/test-case-create`), and "
+            "(3) parent-checked / child-unbound IDs or unauthenticated worker callbacks."
+        ),
+        "siblingSweepChecklist": SIBLING_SWEEP_CHECKLIST,
+        "candidateSites": cand_sites[:40],
+        "module": mod,
+        "priority": "high",
+        "status": str(prev.get("status") or "open"),
+        "sites": sites,
+        "filePath": rel_file,
+        "touchedFiles": touched,
+        "author": "krineon-referee",
+        "claimedBy": prev.get("claimedBy"),
+        "resolution": prev.get("resolution"),
+        "evidence": prev.get("evidence"),
+        "guards": list(prev.get("guards") or ()),
+        "notes": str(prev.get("notes") or ""),
+        "createdAt": str(prev.get("createdAt") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+    }
+    store.upsert_node(tid, "tension", fingerprint=fp, payload=payload)
+    store.link_if_exists(tid, vid, "sweeps_siblings_of")
+    return {"tensionId": tid, **payload}
 
 
 def list_research_primitives(store: CampaignStore, *, unresolved_only: bool = False) -> list[dict[str, Any]]:
@@ -1215,6 +1357,8 @@ def submit_tension(
     rubric_authority: str = "",
     rubric_two_principal: str = "",
     rubric_desync: str = "",
+    rubric_session_swap: str = "",
+    rubric_downstream_readers: str = "",
     consumer_query: str = "",
     consumers_tested: tuple[str, ...] = (),
     compose_probe: str = "",
@@ -1422,6 +1566,30 @@ def submit_tension(
                 "twoPrincipalConfusedDeputy": _validate_substantive_text("--rubric-two-principal", rubric_two_principal),
                 "uiValidatorVsExecutionDesync": _validate_substantive_text("--rubric-desync", rubric_desync),
             }
+            # v3.2 Upgrade #4: Self-Bug + Session Swap (Login CSRF) & Second-Stage Reader Escalation Rubric
+            esc_text = " ".join(
+                str(x or "")
+                for x in (
+                    payload.get("title"),
+                    payload.get("question"),
+                    payload.get("apparentLimit"),
+                    notes,
+                )
+            )
+            if _SELF_OR_STORED_PRIMITIVE_RE.search(esc_text):
+                if not (rubric_session_swap.strip() and rubric_downstream_readers.strip()):
+                    raise ValueError(
+                        f"Self-Bug / Stored-Input Escalation Rubric: cannot close {tension_id} as {res} without "
+                        "testing (1) Session / Flow Swap (Login CSRF / transferable device-code or flow token) via "
+                        "`--rubric-session-swap` AND (2) Downstream Reprocessors & Exporters (PDF/Colab export, "
+                        "media reprocessor, scheduled/admin report SQL reader) via `--rubric-downstream-readers`"
+                    )
+            if rubric_session_swap.strip():
+                rubric_record["sessionFlowSwap"] = _validate_substantive_text("--rubric-session-swap", rubric_session_swap)
+            if rubric_downstream_readers.strip():
+                rubric_record["downstreamReprocessors"] = _validate_substantive_text(
+                    "--rubric-downstream-readers", rubric_downstream_readers
+                )
             # v2.8 Upgrade #1: Exhaust-All-Consumers Gate — ban closing PRIM-* after testing 1 guessed scenario!
             cq_ref = consumer_query.strip()
             if not cq_ref:
@@ -1671,6 +1839,7 @@ def build_subsystem_challenge_packet(
         "sandboxTemporalWindowRubric": SANDBOX_TEMPORAL_WINDOW_RUBRIC,
         "failThenReuseDirective": FAIL_THEN_REUSE_DIRECTIVE,
         "handleToPathFallbackCoaching": HANDLE_TO_PATH_FALLBACK_COACHING,
+        "guardChallengeQuestions": GUARD_CHALLENGE_QUESTIONS,
         "adversarialDirective": (
             f"ORIGINATOR-DISJOINT CHALLENGER (must NOT be in {originators}): "
             "1) Read every file in `phase1BlindReadFiles` independently BEFORE reading Worker A's maps/conclusions. "
@@ -1680,9 +1849,12 @@ def build_subsystem_challenge_packet(
             "modeling state-machine invariants, and dynamically reaching the target lines via probe. "
             "4) TEMPORAL-WINDOW CHECK: for any sandbox/isolation guard, verify ALL 3 phases in "
             "`sandboxTemporalWindowRubric` (pre-guard intake, post-guard host callbacks, declared vs. OS enforcement). "
-            "5) FAIL-THEN-REUSE & HANDLE-TO-PATH CHECK: for any multi-step setup/map/reset/error path, reject `falsified-safe` "
-            "unless the probe executed [1. trigger late error/reset -> 2. free/close -> 3. reallocate & access surviving "
-            "handle/queue]; for filesystem/container/VMM proxies, test Handle-to-Path Fallback + `RENAME_EXCHANGE` symlink swaps. "
+            "5) GUARD-AUDIT & FAIL-THEN-REUSE CHECK: before accepting any validator `--guard` as clean, answer ALL 3 "
+            "`guardChallengeQuestions` (Existential any() vs. Universal all() on lists/DNS answers, Cached Metadata Across "
+            "Mutable Backing between Pass 1 and Pass 2, and Flatten-Then-Parse serialization differentials); for any "
+            "multi-step setup/map/reset/error path, reject `falsified-safe` unless the probe executed "
+            "[1. trigger late error/reset -> 2. free/close -> 3. reallocate & access surviving handle/queue]; "
+            "for filesystem/container/VMM proxies, test Handle-to-Path Fallback + `RENAME_EXCHANGE` symlink swaps. "
             "6) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
             "or `ATTEST_DEEP` ONLY after your own counter-experiment (`--counter-experiment EXP-...`) reaches the target lines and fails to break it."
             + (f" 7) PRIMITIVE VETO: {prim_veto_directive}" if prim_veto_directive else "")

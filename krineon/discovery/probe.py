@@ -1068,6 +1068,14 @@ def run_probe(
         else ""
     )
 
+    http_status = trace_data.get("httpStatus")
+    error_body_note = (
+        f"HTTP {http_status} error response observed: NEVER discard 4xx/5xx response bodies without inspecting them "
+        "for leaked cross-tenant objects/fields, verbose error traces, SSTI reflection, or SSRF error strings."
+        if isinstance(http_status, int) and http_status >= 400
+        else ""
+    )
+
     in_sha = store.put_blob(raw_in)
     fp = hashlib.sha256(f"{spec_id}|{driver_file}|{in_sha}|{time.time_ns()}".encode("utf-8")).hexdigest()
     probe_id = f"PRB-{fp[:14]}"
@@ -1103,7 +1111,8 @@ def run_probe(
         "headerDifferentialDetected": hdr_diff_detected,
         "requiresComposeProbe": hdr_diff_detected,
         **({"headerDifferentialReasons": hdr_diff_reasons, "multiTierComposeNudge": compose_nudge} if hdr_diff_detected else {}),
-        **({"httpStatus": trace_data["httpStatus"]} if "httpStatus" in trace_data else {}),
+        **({"httpStatus": http_status} if "httpStatus" in trace_data else {}),
+        **({"errorBodyInspectionNote": error_body_note} if error_body_note else {}),
     }
     store.upsert_node(probe_id, "probe", fingerprint=fp, payload=payload, blob_sha256=in_sha)
     if question_id:

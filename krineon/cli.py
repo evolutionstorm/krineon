@@ -80,6 +80,7 @@ from krineon.discovery import (
     run_variant_sweep,
     seed_ledger,
     set_campaign_scope,
+    spawn_post_verdict_sibling_tension,
     submit_subsystem_challenge,
     submit_tension,
     territory_status,
@@ -770,6 +771,8 @@ def _cmd_queue(args: argparse.Namespace) -> int:
                 rubric_authority=str(getattr(args, "rubric_authority", "") or ""),
                 rubric_two_principal=str(getattr(args, "rubric_two_principal", "") or ""),
                 rubric_desync=str(getattr(args, "rubric_desync", "") or ""),
+                rubric_session_swap=str(getattr(args, "rubric_session_swap", "") or ""),
+                rubric_downstream_readers=str(getattr(args, "rubric_downstream_readers", "") or ""),
                 consumer_query=str(getattr(args, "consumer_query", "") or ""),
                 consumers_tested=tuple(getattr(args, "consumer_tested", None) or ()),
                 compose_probe=str(getattr(args, "compose_probe", "") or ""),
@@ -1268,15 +1271,28 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             notes=str(args.policy_notes or ""),
         ).to_dict()
 
+    sibling_tension_id: str | None = None
     with CampaignStore(campaign) as store:
         verdict_row = store.record_receipt(
             receipt,
             file_path=str(args.file_path or ""),
             start_line=int(args.start_line) if args.start_line is not None else None,
         )
+        if receipt.get("status") == VerdictStatus.CONFIRMED.value:
+            sib_ten = spawn_post_verdict_sibling_tension(
+                store,
+                verdict_id=verdict_row["id"],
+                spec_id=args.spec_id,
+                oracle_id=oracle.value,
+                file_path=str(args.file_path or ""),
+                start_line=int(args.start_line) if args.start_line is not None else None,
+            )
+            sibling_tension_id = sib_ten["tensionId"]
 
     output: dict[str, Any] = dict(receipt)
     output["verdictId"] = verdict_row["id"]
+    if sibling_tension_id:
+        output["siblingTensionId"] = sibling_tension_id
     if args.policy_reviewer and args.policy_severity:
         policy = PolicySignOff(
             derivation_sha256=str(receipt.get("derivationSha256") or ""),
@@ -2069,6 +2085,8 @@ def build_parser() -> argparse.ArgumentParser:
     q_subm.add_argument("--rubric-authority", default="", help="Weaponization Rubric Q1 answer (authority-carrier composition) when closing TENSION-ESC-* as falsified-safe/condition-blocked")
     q_subm.add_argument("--rubric-two-principal", default="", help="Weaponization Rubric Q2 answer (2-principal confused deputy) when closing TENSION-ESC-* as falsified-safe/condition-blocked")
     q_subm.add_argument("--rubric-desync", default="", help="Weaponization Rubric Q3 answer (UI/validator vs execution desync) when closing TENSION-ESC-* as falsified-safe/condition-blocked")
+    q_subm.add_argument("--rubric-session-swap", default="", help="Escalation Rubric Q4 answer (Login CSRF / transferable device-code or flow-session swap) for self-only/flow primitives")
+    q_subm.add_argument("--rubric-downstream-readers", default="", help="Escalation Rubric Q5 answer (secondary readers: Colab/PDF export, media reprocessor, scheduled/admin report SQL) for stored/upload primitives")
     q_subm.add_argument("--consumer-query", default="", help="OBS-TOOL-CPG-* callers|paired-consumers query on the defective carrier (required by Exhaust-All-Consumers gate)")
     q_subm.add_argument("--consumer-tested", action="append", default=[], help="'CONSUMER_OR_LIFETIME|EXP-...' proving each distinct consumer/lifetime was dynamically tested (repeatable)")
     q_subm.add_argument("--compose-probe", default="", help="PRB-* compose-multi-tier probe ID required before closing HTTP header/framing differential tensions")

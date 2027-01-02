@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v3.1)
+## The Researcher-Referee Contract (v3.2)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -33,14 +33,19 @@ Krineon enforces a strict separation between **research** and **verification**:
      workers, refuses `queue push` / `hypothesize` until **both** cited `FILE:LINE`
      endpoints are mapped via `map record`, bans closing real invariant/differential
      breaks as `falsified-safe`, introduces `--resolution confirmed-primitive` (`PRIM-*`)
-     which auto-spawns a high-priority `TENSION-ESC-*` coached by a mandatory 3-Question
-     Weaponization Rubric plus an **Exhaust-All-Consumers gate** (`--consumer-query`
-     from `cpg query --kind callers|paired-consumers` + `--consumer-tested` for every
-     distinct consumer/lifetime before `condition-blocked`/`falsified-safe`), blocks
+     auto-spawns a high-priority `TENSION-ESC-*` coached by a mandatory 5-axis
+     Weaponization & Self-Bug/Downstream-Reader Rubric (including Session/Flow Swap
+     Login CSRF and secondary reprocessors/exporters) plus an **Exhaust-All-Consumers
+     gate** (`--consumer-query` from `cpg query --kind callers|paired-consumers` +
+     `--consumer-tested` for every distinct consumer/lifetime before
+     `condition-blocked`/`falsified-safe`), auto-pushes a mandatory post-verdict
+     `TENSION-SIBLING-*` on every confirmed `VRD-*` / `repair` run to sweep sibling
+     routes/verb overrides, split-step write paths, and child-unbound IDs, blocks
      standalone-server closure on HTTP duplicate-header/framing differentials until
-     probed behind a reverse proxy (`probe --compose-file`), and upgrades `chain plan`
-     into an AI Composition Matrix pairing every `(PRIM-*, Notebook Invariant)` and
-     `(PRIM-A, PRIM-B)`.
+     probed behind a reverse proxy (`probe --compose-file`), diffs server-registered
+     `.proto`/GraphQL/OpenAPI operations against client UI references via
+     `inventory-interfaces`, and upgrades `chain plan` into an AI Composition Matrix
+     pairing every `(PRIM-*, Notebook Invariant)` and `(PRIM-A, PRIM-B)`.
   3. **Read-Before-Query Microscopes (`cpg`, `z3-solve`, `rea`, `sweep`, `challenge infer`):**
      Gated by `--from-map MAP-*`, exact symbol names, and a 3-query per-actor throttle
      resetting only on a new `MAP-*` read or dynamic `probe`. All tool outputs are inert
@@ -65,15 +70,21 @@ Krineon enforces a strict separation between **research** and **verification**:
      subsystem has an originator-disjoint `ATTEST_DEEP` backed by the Challenger's own
      counter-experiment—checking all 3 phases of `sandboxTemporalWindowRubric`
      (pre-guard intake, post-guard host callbacks, declared vs. OS enforcement;
-     `guard_window` notebook category) plus Handle-to-Path Fallback and issuing
+     `guard_window` notebook category), all 3 `guardChallengeQuestions` (existential
+     `any()` vs. universal `all()`, cached metadata across mutable backing, and
+     flatten-then-parse differentials), plus Handle-to-Path Fallback, and issuing
      `REJECT_SHALLOW` if Worker A merely echoed static tool edges or failed to compose a primitive.
   6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`) & Hardened Cleanroom:**
      28 fixed out-of-band oracles across `ContainerDriver`, `MicroVMDriver` (including
      **VMM-as-Target** verifier-private ASan/UBSan capture for QEMU/Firecracker/Dragonball,
      optional `nestedKvm`, and mode-`0444` **read-only page-cache corruption sentinels**),
-     `WebBrokerDriver` (including dual-browser `web-confused-deputy`, redirect-fragment
-     `web-token-leak`, credential-exfil & spoofed upstream `oobMockResponse` chaining on
-     `web-ssrf-oob`, and browser mode for `web-authz-mutation` / `web-cross-tenant-read`),
+     `WebBrokerDriver` (including 4xx/5xx error-body canary leak detection on
+     `web-cross-tenant-read` / `web-state-leak`, hermetic `LoopbackDNSResponder` for
+     mixed-A-record and DNS-rebinding SSRF proofs, dual-browser `web-confused-deputy`,
+     redirect-fragment `web-token-leak`, credential-exfil & spoofed upstream
+     `oobMockResponse` chaining on `web-ssrf-oob`, and browser mode for
+     `web-authz-mutation` / `web-cross-tenant-read`), `tcp-server` `costCheck` &
+     `dosCheck` (partial-key hash collisions & stalled-read exhaustion under `<= 8 KiB`),
      and `ElectronDriver`, with fail-closed baselines, `protectedFilesInAllowedDir` OS
      path-normalization checks, pre-reject mutation detection (`mutated-before-reject`),
      single-variable `--control-env` checks, archive-only `isolate-checkout` stripping
@@ -333,7 +344,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v3.1 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v3.2 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -678,7 +689,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v3.1.0 https://github.com/evolutionstorm/krineon.git
+git clone --branch v3.2.0 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```

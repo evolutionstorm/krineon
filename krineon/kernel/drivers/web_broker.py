@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from krineon.kernel.captures import capture_from_replies, encode_captured, plan_captures, plan_tokens
-from krineon.kernel.drivers.base import Driver, ExecutionRequest, SandboxUnavailableError
+from krineon.kernel.drivers.base import Driver, ExecutionRequest, LoopbackDNSResponder, SandboxUnavailableError
 from krineon.kernel.drivers.http_lab import (
     CHECK_KEYS,
     BrowserExecutor,
@@ -512,6 +512,29 @@ class WebBrokerDriver(Driver):
 
         oob_mock = plan.get("oobMockResponse") or spec.metadata.get("oobMockResponse")
         needs_oob = (b"{oobUrl}" in request.witness_bytes) or bool(plan.get("tokenLeakCheck")) or isinstance(oob_mock, dict)
+        dns_cfg = plan.get("dnsResponder") or spec.metadata.get("dnsResponder")
+        needs_dns = (
+            isinstance(dns_cfg, dict)
+            or (b"{dnsAddr}" in request.witness_bytes)
+            or (b"{dnsPort}" in request.witness_bytes)
+        )
+        dns_ctx: LoopbackDNSResponder | None = None
+        if needs_dns:
+            dcfg = dns_cfg if isinstance(dns_cfg, dict) else {}
+
+            def _subst_ip(val: str) -> str:
+                return str(val).replace("{oobHost}", "127.0.0.1")
+
+            raw_recs = dcfg.get("records") if isinstance(dcfg.get("records"), dict) else {}
+            recs = {str(k): [_subst_ip(v) for v in (vs if isinstance(vs, list) else [vs])] for k, vs in raw_recs.items()}
+            raw_reb = dcfg.get("rebinding") if isinstance(dcfg.get("rebinding"), dict) else {}
+            reb = {
+                str(k): [[_subst_ip(ip) for ip in (step if isinstance(step, list) else [step])] for step in seq]
+                for k, seq in raw_reb.items()
+                if isinstance(seq, list)
+            }
+            dns_ctx = LoopbackDNSResponder(records=recs, rebinding=reb, default_ttl=int(dcfg.get("ttl", 0) or 0))
+
         oob_ctx = (
             _LoopbackOOBListener(
                 nonce_hex=request.nonce_hex,
@@ -521,18 +544,27 @@ class WebBrokerDriver(Driver):
             if needs_oob
             else None
         )
+        dns_queries: list[dict[str, Any]] = []
 
         try:
             oob_url = ""
             if oob_ctx is not None:
                 oob_ctx.__enter__()
                 oob_url = f"{oob_ctx.base_url}/oob/{request.nonce_hex}"
+            dns_addr = ""
+            dns_port = ""
+            if dns_ctx is not None:
+                dns_ctx.__enter__()
+                dns_addr = dns_ctx.address
+                dns_port = str(dns_ctx.port)
 
             replacements = {
                 "{verifierCanary}": verifier_canary,
                 "{verifierUpstreamKey}": verifier_upstream_key,
                 "{nonce}": request.nonce_hex,
                 "{oobUrl}": oob_url,
+                "{dnsAddr}": dns_addr,
+                "{dnsPort}": dns_port,
             }
 
             seed_step = plan.get("ownerSeedStep") or spec.metadata.get("ownerSeedStep")
@@ -587,8 +619,8 @@ class WebBrokerDriver(Driver):
                 for _ in group:
                     _budget_check()
                 replies = send_group(group, _send_as_actor)
-                # In a race any member may win: report the reply that disclosed the canary.
-                won = [r for r in replies if 200 <= r.status < 300 and verifier_canary in r.body]
+                # In a race any member may win: report the reply that disclosed the canary (including 4xx/5xx error bodies).
+                won = [r for r in replies if r.status > 0 and verifier_canary in r.body]
                 last = won[0] if won else replies[-1]
                 all_replies += replies
                 fresh = plan_tokens(capture_from_replies(rules, [last]))
@@ -660,7 +692,11 @@ class WebBrokerDriver(Driver):
                     }
                     for item in oob_ctx.receipts
                 ]
+            if dns_ctx is not None:
+                dns_queries = list(dns_ctx.queries)
         finally:
+            if dns_ctx is not None:
+                dns_ctx.__exit__(None, None, None)
             if oob_ctx is not None:
                 oob_ctx.__exit__(None, None, None)
 
@@ -686,6 +722,7 @@ class WebBrokerDriver(Driver):
             "oobExfiltratedHeaders": oob_exfil_hdrs,
             "oobMatchedPlantedSecret": oob_matched_secret,
             "oobMockResponseServed": oob_mock_served,
+            "dnsQueries": dns_queries,
             "requireOobCredentialExfil": bool(plan.get("requireCredentialExfil")),
             "requestsDispatched": request_count,
             "redacted": True,

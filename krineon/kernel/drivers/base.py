@@ -14,6 +14,7 @@ import os
 import secrets
 import select
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -196,6 +197,162 @@ class LoopbackProtocolPeer:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+
+class LoopbackDNSResponder:
+    """Hermetic Verifier-owned UDP DNS responder on 127.0.0.1 supporting mixed A records & sequential rebinding.
+
+    Enables local SSRF verification of existential-quantifier DNS bugs (e.g., ``isAnyLoopBack`` accepting
+    ``[127.0.0.1, 169.254.169.254]`` because one record is loopback) and validate-vs-connect DNS rebinding
+    (Query #1 returns a safe IP, Query #2 returns the verifier OOB/target IP) with zero external network access.
+    """
+
+    def __init__(
+        self,
+        *,
+        records: dict[str, list[str]] | None = None,
+        rebinding: dict[str, list[list[str]]] | None = None,
+        default_ttl: int = 0,
+    ) -> None:
+        self._records: dict[str, list[str]] = {
+            k.strip().rstrip(".").lower(): [str(ip).strip() for ip in ips if str(ip).strip()]
+            for k, ips in (records or {}).items()
+            if str(k).strip()
+        }
+        self._rebinding: dict[str, list[list[str]]] = {
+            k.strip().rstrip(".").lower(): [
+                [str(ip).strip() for ip in step if str(ip).strip()]
+                for step in seq
+                if isinstance(step, (list, tuple))
+            ]
+            for k, seq in (rebinding or {}).items()
+            if str(k).strip() and isinstance(seq, (list, tuple))
+        }
+        self._ttl = max(0, int(default_ttl))
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+        self.queries: list[dict[str, Any]] = []
+        self._sock: socket.socket | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+        self.address: str = ""
+
+    @staticmethod
+    def _parse_qname(packet: bytes, offset: int = 12) -> tuple[str, int, int, int]:
+        labels: list[str] = []
+        pos = offset
+        while pos < len(packet):
+            ln = packet[pos]
+            pos += 1
+            if ln == 0:
+                break
+            if pos + ln > len(packet):
+                break
+            labels.append(packet[pos : pos + ln].decode("ascii", "replace"))
+            pos += ln
+        qtype = int.from_bytes(packet[pos : pos + 2], "big") if pos + 2 <= len(packet) else 1
+        qclass = int.from_bytes(packet[pos + 2 : pos + 4], "big") if pos + 4 <= len(packet) else 1
+        return ".".join(labels).lower(), pos + 4, qtype, qclass
+
+    def _resolve(self, qname: str) -> tuple[list[str], int]:
+        with self._lock:
+            seq = self._counts.get(qname, 0)
+            self._counts[qname] = seq + 1
+            if qname in self._rebinding and self._rebinding[qname]:
+                steps = self._rebinding[qname]
+                ips = list(steps[min(seq, len(steps) - 1)])
+            elif qname in self._records:
+                ips = list(self._records[qname])
+            elif "*" in self._records:
+                ips = list(self._records["*"])
+            else:
+                ips = []
+            self.queries.append({"qname": qname, "seq": seq + 1, "answers": ips})
+            return ips, seq + 1
+
+    def _build_response(self, packet: bytes) -> bytes:
+        if len(packet) < 12:
+            return b""
+        txid = packet[:2]
+        qname, qend, qtype, _qclass = self._parse_qname(packet, 12)
+        question = packet[12:qend]
+        ips, _ = self._resolve(qname)
+        answers = bytearray()
+        ancount = 0
+        if qtype in {1, 255}:  # A or ANY
+            for ip in ips:
+                try:
+                    packed = socket.inet_pton(socket.AF_INET, ip)
+                except OSError:
+                    continue
+                # Pointer to QNAME at offset 12 (0xC00C), TYPE=A(1), CLASS=IN(1), TTL, RDLENGTH=4
+                answers.extend(b"\xc0\x0c\x00\x01\x00\x01")
+                answers.extend(self._ttl.to_bytes(4, "big"))
+                answers.extend((4).to_bytes(2, "big"))
+                answers.extend(packed)
+                ancount += 1
+        elif qtype == 28:  # AAAA
+            for ip in ips:
+                try:
+                    packed = socket.inet_pton(socket.AF_INET6, ip)
+                except OSError:
+                    continue
+                answers.extend(b"\xc0\x0c\x00\x1c\x00\x01")
+                answers.extend(self._ttl.to_bytes(4, "big"))
+                answers.extend((16).to_bytes(2, "big"))
+                answers.extend(packed)
+                ancount += 1
+        flags = 0x8180 if ancount > 0 else 0x8183  # standard response, AA=0, RA=1 (NXDOMAIN if empty)
+        header = txid + flags.to_bytes(2, "big") + (1).to_bytes(2, "big") + ancount.to_bytes(2, "big") + b"\x00\x00\x00\x00"
+        return header + question + bytes(answers)
+
+    def start(self) -> str:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.2)
+        self.port = int(self._sock.getsockname()[1])
+        self.address = f"127.0.0.1:{self.port}"
+        self._stop.clear()
+
+        def _loop() -> None:
+            assert self._sock is not None
+            while not self._stop.is_set():
+                try:
+                    data, peer = self._sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                resp = self._build_response(data)
+                if resp:
+                    try:
+                        self._sock.sendto(resp, peer)
+                    except OSError:
+                        pass
+
+        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread.start()
+        return self.address
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def __enter__(self) -> LoopbackDNSResponder:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
 
 
 CONTAINER_PROTOCOL_PEER_SCRIPT = '''#!/usr/bin/env python3

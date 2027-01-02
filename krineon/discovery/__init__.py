@@ -98,9 +98,11 @@ from krineon.discovery.prepass import MANIFEST_FILENAMES, list_questions, run_pr
 from krineon.discovery.probe import promote_probe_to_target, run_probe
 from krineon.discovery.research_loop import (
     CHALLENGE_VERDICTS,
+    GUARD_CHALLENGE_QUESTIONS,
     MAX_CHUNK_LINES,
     NOTEBOOK_CATEGORIES,
     SANDBOX_TEMPORAL_WINDOW_RUBRIC,
+    SIBLING_SWEEP_CHECKLIST,
     TARGET_ROLES,
     TENSION_PRIORITIES,
     TENSION_RESOLUTIONS,
@@ -118,6 +120,7 @@ from krineon.discovery.research_loop import (
     list_notebook_entries,
     list_research_primitives,
     list_tensions,
+    spawn_post_verdict_sibling_tension,
     production_files,
     push_tension,
     record_territory_map,

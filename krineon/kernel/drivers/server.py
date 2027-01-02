@@ -440,6 +440,197 @@ def execute_tcp_server(request: ExecutionRequest, *, limits: ContainerLimits | N
     raise AssertionError("unreachable")
 
 
+def _decode_tcp_payload(cfg: dict[str, Any], prefix: str, *, tokens: dict[str, str], bindings: dict[str, bytes]) -> bytes:
+    """Decode a TCP payload from `{prefix}Base64`, `{prefix}Hex`, or `{prefix}` text with token substitution."""
+    b64_key = f"{prefix}Base64"
+    hex_key = f"{prefix}Hex"
+    if isinstance(cfg.get(b64_key), str):
+        raw = base64.b64decode(cfg[b64_key], validate=True)
+    elif isinstance(cfg.get(hex_key), str):
+        raw = bytes.fromhex(cfg[hex_key])
+    elif isinstance(cfg.get(prefix), str):
+        raw = cfg[prefix].encode("utf-8")
+    else:
+        return b""
+    for k, v in tokens.items():
+        raw = raw.replace(k.encode("utf-8"), v.encode("utf-8"))
+    for k, v in bindings.items():
+        raw = raw.replace(k.encode("utf-8"), v)
+    return raw
+
+
+def _tcp_probe_once(
+    connect: Callable[[float], socket.socket],
+    payload: bytes,
+    *,
+    expect_bytes: int = 1,
+    timeout: float = 3.0,
+) -> tuple[bool, float, bytes, str]:
+    t0 = time.monotonic()
+    sock: socket.socket | None = None
+    try:
+        sock = connect(timeout)
+        sock.settimeout(timeout)
+        if payload:
+            sock.sendall(payload)
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while len(buf) < max(1, expect_bytes):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            sock.settimeout(rem)
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                return False, time.monotonic() - t0, bytes(buf), "recv-timeout"
+            if not chunk:
+                break
+            buf.extend(chunk)
+        elapsed = time.monotonic() - t0
+        ok = len(buf) > 0 if expect_bytes > 0 else True
+        return ok, elapsed, bytes(buf), "" if ok else "eof-empty"
+    except OSError as exc:
+        return False, time.monotonic() - t0, b"", f"connect:{exc}"
+    finally:
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
+def _tcp_cost_check(
+    connect: Callable[[float], socket.socket],
+    cfg: dict[str, Any],
+    *,
+    tokens: dict[str, str],
+    bindings: dict[str, bytes],
+    timeout: float,
+) -> dict[str, Any]:
+    """Measure TCP latency amplification (e.g., partial-key hash collisions) under strict <= 8192B cap."""
+    benign_raw = _decode_tcp_payload(cfg, "benignPayload", tokens=tokens, bindings=bindings)
+    attack_raw = _decode_tcp_payload(cfg, "attackPayload", tokens=tokens, bindings=bindings)
+    if not attack_raw:
+        raise KernelError("tcp costCheck requires attackPayload / attackPayloadBase64 / attackPayloadHex")
+    if len(attack_raw) > 8192:
+        raise KernelError("tcp costCheck attackPayload exceeds 8192 bytes: large floods are not algorithmic amplification")
+    min_ratio = float(cfg.get("minRatio") or 8.0)
+    min_attack = float(cfg.get("minAttackSeconds") or 0.3)
+    expect_b = int(cfg.get("expectReplyBytes", 1))
+
+    # Warmup
+    _tcp_probe_once(connect, benign_raw, expect_bytes=expect_b, timeout=min(5.0, timeout))
+    benign_times: list[float] = []
+    benign_ok = True
+    for _ in range(3):
+        ok, dt_s, _, _ = _tcp_probe_once(connect, benign_raw, expect_bytes=expect_b, timeout=min(5.0, timeout))
+        benign_ok = benign_ok and ok
+        benign_times.append(dt_s)
+    benign_med = sorted(benign_times)[1]
+
+    atk_ok, atk_s, _, atk_err = _tcp_probe_once(connect, attack_raw, expect_bytes=expect_b, timeout=min(10.0, max(timeout, 2.0)))
+    after_ok, after_s, _, _ = _tcp_probe_once(connect, benign_raw, expect_bytes=expect_b, timeout=min(5.0, timeout))
+    ratio = atk_s / max(benign_med, 0.001)
+    return {
+        "transport": "tcp",
+        "benignOk": benign_ok,
+        "attackOk": atk_ok,
+        "attackError": atk_err,
+        "benignAfterOk": after_ok,
+        "benignStatus": 200 if benign_ok else 500,
+        "attackStatus": 200 if atk_ok else 500,
+        "benignSeconds": round(benign_med, 4),
+        "attackSeconds": round(atk_s, 4),
+        "benignAfterSeconds": round(after_s, 4),
+        "ratio": round(ratio, 2),
+        "benignBytes": len(benign_raw),
+        "attackBytes": len(attack_raw),
+        "minRatio": min_ratio,
+        "minAttackSeconds": min_attack,
+    }
+
+
+def _tcp_dos_check(
+    connect: Callable[[float], socket.socket],
+    alive: Callable[[], bool],
+    cfg: dict[str, Any],
+    *,
+    tokens: dict[str, str],
+    bindings: dict[str, bytes],
+    timeout: float,
+) -> dict[str, Any]:
+    """Verify binary tcp-server availability failure (crash or stalled-read/unbounded-write hold) with <= 10 conns."""
+    health_raw = _decode_tcp_payload(cfg, "healthPayload", tokens=tokens, bindings=bindings)
+    expect_b = int(cfg.get("expectReplyBytes", 1 if health_raw else 0))
+    probe_timeout = min(2.0, max(0.3, float(cfg.get("healthTimeoutSeconds") or 0.8)))
+    observe_s = min(8.0, max(0.5, float(cfg.get("observeSeconds") or 2.0)))
+
+    healthy_before, _, _, _ = _tcp_probe_once(connect, health_raw, expect_bytes=expect_b, timeout=probe_timeout)
+    if not healthy_before:
+        return {"transport": "tcp", "healthyBefore": False, "recovered": True, "stalledConnections": 0}
+
+    conns_cfg = cfg.get("attackConnections")
+    if isinstance(conns_cfg, list):
+        if not 1 <= len(conns_cfg) <= 10:
+            raise KernelError("tcp dosCheck.attackConnections must contain 1 to 10 connections (no flood)")
+    else:
+        single = _decode_tcp_payload(cfg, "attackPayload", tokens=tokens, bindings=bindings)
+        conns_cfg = [{"payloadRaw": single, "stalledRead": bool(cfg.get("stalledRead", False))}]
+
+    held_socks: list[socket.socket] = []
+    attack_bytes_total = 0
+    try:
+        for entry in conns_cfg:
+            if not isinstance(entry, dict):
+                continue
+            payload = entry.get("payloadRaw") if isinstance(entry.get("payloadRaw"), (bytes, bytearray)) else _decode_tcp_payload(
+                entry, "payload", tokens=tokens, bindings=bindings
+            )
+            if len(payload) > 8192:
+                raise KernelError("tcp dosCheck connection payload exceeds 8192 bytes")
+            attack_bytes_total += len(payload)
+            try:
+                s = connect(probe_timeout)
+                s.settimeout(probe_timeout)
+                if payload:
+                    s.sendall(payload)
+                if entry.get("stalledRead") is True:
+                    # Deliberately do not read from socket to trigger stalled-recv / write-buffer / task-limit bugs
+                    held_socks.append(s)
+                else:
+                    with contextlib.suppress(OSError):
+                        s.recv(4096)
+                    s.close()
+            except OSError:
+                pass
+
+        # Observe recovery over observe_s while stalled connections remain open (or after crash)
+        recovered = False
+        deadline = time.monotonic() + observe_s
+        while time.monotonic() < deadline:
+            if not alive():
+                recovered = False
+                break
+            ok, _, _, _ = _tcp_probe_once(connect, health_raw, expect_bytes=expect_b, timeout=probe_timeout)
+            if ok:
+                recovered = True
+                break
+            time.sleep(0.15)
+    finally:
+        for s in held_socks:
+            with contextlib.suppress(OSError):
+                s.close()
+
+    return {
+        "transport": "tcp",
+        "healthyBefore": healthy_before,
+        "recovered": recovered,
+        "serverAliveAfter": alive(),
+        "stalledConnections": len(held_socks),
+        "attackConnections": len(conns_cfg),
+        "attackBytesTotal": attack_bytes_total,
+    }
+
+
 def _execute_tcp_server_once(request: ExecutionRequest, *, limits: ContainerLimits | None = None) -> RawTelemetry:
     spec, session = request.target_spec, request.session
     with contextlib.nullcontext(session_server(request, limits)) if session else running_server(request, limits) as server:
@@ -450,14 +641,46 @@ def _execute_tcp_server_once(request: ExecutionRequest, *, limits: ContainerLimi
         wait_tcp_ready(server.connect, server.alive, spec.metadata, log)
         canary = f"KRINEON-CANARY-{request.nonce_hex}"
         all_tokens = {"{nonce}": request.nonce_hex, "{verifierCanary}": canary, **server.tokens}
-        received, errors = _tcp_exchange(
-            server.connect,
-            request.witness_bytes or b"",
-            tokens=all_tokens,
-            bindings=request.bindings,
-            timeout=request.timeout_seconds,
-            alive=server.alive,
-        )
+
+        plan_doc: dict[str, Any] | None = None
+        if request.witness_bytes and request.witness_bytes.lstrip().startswith(b"{"):
+            try:
+                parsed = json.loads(request.witness_bytes.decode("utf-8"))
+                if isinstance(parsed, dict) and (isinstance(parsed.get("costCheck"), dict) or isinstance(parsed.get("dosCheck"), dict)):
+                    plan_doc = parsed
+            except (UnicodeDecodeError, ValueError):
+                plan_doc = None
+
+        received = b""
+        errors: list[str] = []
+        web_obs: dict[str, Any] = {"serverSession": True, "tcpSession": True, "brokerOwned": True}
+        if plan_doc is not None:
+            if isinstance(plan_doc.get("costCheck"), dict):
+                web_obs["costCheck"] = _tcp_cost_check(
+                    server.connect,
+                    plan_doc["costCheck"],
+                    tokens=all_tokens,
+                    bindings=request.bindings,
+                    timeout=request.timeout_seconds,
+                )
+            if isinstance(plan_doc.get("dosCheck"), dict):
+                web_obs["dosCheck"] = _tcp_dos_check(
+                    server.connect,
+                    server.alive,
+                    plan_doc["dosCheck"],
+                    tokens=all_tokens,
+                    bindings=request.bindings,
+                    timeout=request.timeout_seconds,
+                )
+        else:
+            received, errors = _tcp_exchange(
+                server.connect,
+                request.witness_bytes or b"",
+                tokens=all_tokens,
+                bindings=request.bindings,
+                timeout=request.timeout_seconds,
+                alive=server.alive,
+            )
         if server.exec_receipt is not None and (not session or session.step_waits_for_canary):
             settle = time.monotonic() + 2.0
             while time.monotonic() < settle and not (server.exec_receipt.is_file() and server.exec_receipt.stat().st_size):
@@ -484,6 +707,8 @@ def _execute_tcp_server_once(request: ExecutionRequest, *, limits: ContainerLimi
         if session:
             session.settle()
         target_pid = san_pid or (server.process.pid if limits is None else 0)
+        web_obs["errors"] = errors
+        web_obs["serverAlive"] = server.alive()
         return RawTelemetry(
             exit_code=own_exit,
             signal_name=signal_name_from_returncode(own_exit),
@@ -493,7 +718,7 @@ def _execute_tcp_server_once(request: ExecutionRequest, *, limits: ContainerLimi
             stderr=server.log("stderr"),
             asan_private_log=report,
             ubsan_private_log=report,
-            web_observations={"serverSession": True, "tcpSession": True, "errors": errors, "serverAlive": server.alive()},
+            web_observations=web_obs,
             boundary_observations=boundary,
             sandbox_kind="container-docker" if limits is not None else "local-process",
             nonce_hex=request.nonce_hex,

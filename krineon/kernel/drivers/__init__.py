@@ -6,6 +6,7 @@ from krineon.kernel.drivers.base import (
     Driver,
     ExecutionRequest,
     LocalNativeDriver,
+    LoopbackDNSResponder,
     SandboxUnavailableError,
     signal_name_from_returncode,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "ElectronDriver",
     "ExecutionRequest",
     "LocalNativeDriver",
+    "LoopbackDNSResponder",
     "MicroVMDriver",
     "PrincipalCredentials",
     "PrincipalVault",

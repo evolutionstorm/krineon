@@ -61,8 +61,12 @@ Server-side effects can only be proven on a server the Kernel starts itself. Use
 
 - **Concurrent requests:** `{"parallel": [step, step]}` inside `steps` or `actorSteps` sends 2 to 32 requests together. Each one counts toward `maxRequestsPerRun`.
 - **Isolated sessions:** Each run creates fresh per-principal `CookieJar` openers and enforces scope on redirects.
-- **Fresh canaries & redaction:** `{verifierCanary}`, `{nonce}`, and `{oobUrl}` are generated per run; vault secrets are automatically scrubbed from all retained blobs.
-- **Oracles:** `web-cross-tenant-read`, `web-authz-mutation`, `web-ssrf-oob`, and the checks not marked lab only above.
+- **Fresh canaries & redaction:** `{verifierCanary}`, `{nonce}`, `{oobUrl}`, `{dnsAddr}`, and `{dnsPort}` are generated per run; vault secrets are automatically scrubbed from all retained blobs.
+- **Oracles:** `web-cross-tenant-read` (including **4xx/5xx error-body canary leaks** when `actorSentCanary` is `false`, recording `leakedViaErrorStatus: true`), `web-authz-mutation`, `web-confused-deputy`, `web-token-leak`, `web-ssrf-oob` (supporting hermetic `dnsResponder` mixed A-records & sequential DNS rebinding via `{dnsAddr}`/`{dnsPort}`, plus `oobMockResponse` upstream chaining), and the checks above. `web-cost-amplification` (`costCheck` `<= 8192B`, e.g., partial-key hash collisions solved via `scripts/krineon z3-solve`) and `web-dos` (`dosCheck` with `<= 10` connections & `stalledRead: true`) also work natively on binary `tcp-server` targets.
+- **Error-Body & Client-Held State Inspection:**
+  - Never discard HTTP `4xx`/`5xx` responses during `probe` or manual testing without inspecting their full bodies for leaked cross-tenant objects, verbose error fields, SSTI reflection, or SSRF error strings.
+  - Always decode client-held cookies, JWTs, signed state blobs, and URL flow/device-code tokens for serialized objects (`pickle`, PHP `unserialize`, Java serialization, ProtoJSON positional arrays) and check for secret reuse across OAuth `client_secret` and session signing keys (`SECRET_KEY`).
+  - Run `scripts/krineon inventory-interfaces --source "$RO_SRC"` to diff server-registered `.proto` RPCs/enum variants, GraphQL operations, and OpenAPI routes against client UI references (`uiCoverageDiff.unreferencedServerOperations`) for Epoch 1 mapping priority.
 - **Self-planted canaries:** `web-cross-tenant-read` is refused when `actorSteps` contain `{verifierCanary}` or `{nonce}`. Only the owner may plant the secret that the actor reads.
 - **Mandatory rejections:** Unconditionally reject findings impacting only a dev server (`vite dev`, `next dev`, `webpack-dev-server`, HMR, `--reload`, `/@fs/`, `/@vite/`, `/__open-in-editor`, `/__webpack_hmr`) or requiring a user to clone/download untrusted code.
 

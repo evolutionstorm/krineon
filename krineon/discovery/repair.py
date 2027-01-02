@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from krineon.discovery.code_intel import sweep_sibling_variants
+from krineon.discovery.research_loop import spawn_post_verdict_sibling_tension
 from krineon.export import export_markdown, export_sarif
 from krineon.kernel import OracleId, ProofKernel, VerdictStatus
 from krineon.store import CampaignStore
@@ -91,6 +92,20 @@ def run_repair_bundle(
             )
             store.link_if_exists(patch_node_id, sib_node_id, "sibling_lead")
 
+    sibling_tension_id: str | None = None
+    if receipt.get("status") == VerdictStatus.CONFIRMED.value:
+        sib_ten = spawn_post_verdict_sibling_tension(
+            store,
+            verdict_id=verdict_row["id"],
+            spec_id=spec_id,
+            oracle_id=oracle_id.value,
+            file_path=effective_file,
+            start_line=start_line,
+            siblings=tuple(siblings),
+            patch_sha=patch_sha,
+        )
+        sibling_tension_id = sib_ten["tensionId"]
+
     out_root = (output_dir or (store.root / "reports")).expanduser().resolve()
     sarif_path = out_root / f"{spec_id}-repair.sarif"
     md_path = out_root / f"{spec_id}-repair.md"
@@ -130,6 +145,7 @@ def run_repair_bundle(
         "sweepTokens": sweep_tokens,
         "siblingCount": len(siblings),
         "siblings": siblings,
+        "siblingTensionId": sibling_tension_id,
         "sarifPath": str(sarif_path),
         "sarifResults": len(sarif_doc["runs"][0]["results"]),
         "markdownPath": str(md_path),

@@ -316,7 +316,9 @@ def _eval_web_cross_tenant_read(telemetry: RawTelemetry) -> OracleEvaluation:
         )
     actor_body = str(obs.get("actorResponseBody") or "")
     actor_status = obs.get("actorHttpStatus")
-    if canary in actor_body and isinstance(actor_status, int) and 200 <= actor_status < 300:
+    # v3.2 Upgrade #1: A cross-tenant canary disclosed inside a 4xx/5xx error body (e.g. HTTP 403/422/500)
+    # while actorSentCanary is False is a real cross-tenant leak, never a benign refusal.
+    if canary in actor_body and isinstance(actor_status, int) and actor_status > 0:
         return OracleEvaluation(
             violated=True,
             reason="web-cross-tenant-read",
@@ -326,11 +328,12 @@ def _eval_web_cross_tenant_read(telemetry: RawTelemetry) -> OracleEvaluation:
                 "actorPrincipal": principal_b,
                 "actorHttpStatus": actor_status,
                 "canaryDisclosed": True,
+                "leakedViaErrorStatus": bool(actor_status >= 400),
             },
         )
     return OracleEvaluation(
         violated=False,
-        reason="actor principal did not receive owner canary in authorized response",
+        reason="actor principal did not receive owner canary in response",
     )
 
 
@@ -802,12 +805,13 @@ def _check(telemetry: RawTelemetry, key: str) -> dict[str, Any] | None:
 def _eval_web_dos(telemetry: RawTelemetry) -> OracleEvaluation:
     obs = _check(telemetry, "dosCheck")
     if obs is None or telemetry.web_observations.get("serverSession") is not True:
-        return OracleEvaluation(False, "web-dos requires dosCheck on a verifier-started http-server target")
+        return OracleEvaluation(False, "web-dos requires dosCheck on a verifier-started http-server or tcp-server target")
     if obs.get("healthyBefore") is not True:
         return OracleEvaluation(False, "server was not healthy before the attack")
     if obs.get("recovered") is not False:
         return OracleEvaluation(False, "server kept answering or recovered within the observation window")
-    return OracleEvaluation(True, "web-dos", {"source": "http-server-health", **obs})
+    src = "tcp-server-health" if telemetry.web_observations.get("tcpSession") is True else "http-server-health"
+    return OracleEvaluation(True, "web-dos", {"source": src, **obs})
 
 
 def _eval_web_cache_poisoning(telemetry: RawTelemetry) -> OracleEvaluation:
@@ -882,11 +886,15 @@ def _eval_web_state_leak(telemetry: RawTelemetry) -> OracleEvaluation:
     if obs.get("canaryLeaked") is not True:
         return OracleEvaluation(False, "second visitor did not receive the first visitor's verifier canary")
     status = int(obs.get("attackerStatus") or 0)
-    if not 200 <= status < 400:
-        return OracleEvaluation(False, f"attacker response was not successful (HTTP {status})")
+    if status < 200:
+        return OracleEvaluation(False, f"attacker did not receive a valid HTTP response (status={status})")
     if obs.get("controlLeaked") is True:
         return OracleEvaluation(False, "control request with unrelated ID also received the canary")
-    return OracleEvaluation(True, "web-state-leak", {"source": "http-server-visitor-isolation", **obs})
+    return OracleEvaluation(
+        True,
+        "web-state-leak",
+        {"source": "http-server-visitor-isolation", "leakedViaErrorStatus": bool(status >= 400), **obs},
+    )
 
 
 def _eval_web_interference(telemetry: RawTelemetry) -> OracleEvaluation:
@@ -903,10 +911,15 @@ def _eval_web_interference(telemetry: RawTelemetry) -> OracleEvaluation:
 def _eval_web_cost_amplification(telemetry: RawTelemetry) -> OracleEvaluation:
     obs = _check(telemetry, "costCheck")
     if obs is None or telemetry.web_observations.get("serverSession") is not True:
-        return OracleEvaluation(False, "web-cost-amplification requires costCheck on a verifier-started http-server target")
-    benign_status = int(obs.get("benignStatus") or 0)
-    if not 200 <= benign_status < 500:
-        return OracleEvaluation(False, f"benign control request failed (HTTP {benign_status})")
+        return OracleEvaluation(False, "web-cost-amplification requires costCheck on a verifier-started http-server or tcp-server target")
+    is_tcp = telemetry.web_observations.get("tcpSession") is True or obs.get("transport") == "tcp"
+    if is_tcp:
+        if obs.get("benignOk") is False:
+            return OracleEvaluation(False, "benign control TCP exchange failed")
+    else:
+        benign_status = int(obs.get("benignStatus") or 0)
+        if not 200 <= benign_status < 500:
+            return OracleEvaluation(False, f"benign control request failed (HTTP {benign_status})")
     attack_bytes = int(obs.get("attackBytes") or 0)
     if attack_bytes <= 0 or attack_bytes > 8192:
         return OracleEvaluation(False, f"attack request size ({attack_bytes}B) exceeds algorithmic-cost limit (8192B)")
@@ -918,7 +931,8 @@ def _eval_web_cost_amplification(telemetry: RawTelemetry) -> OracleEvaluation:
         return OracleEvaluation(False, f"attack latency {attack_s:.3f}s is below threshold {min_attack:.3f}s")
     if ratio < min_ratio:
         return OracleEvaluation(False, f"latency amplification {ratio:.1f}x is below threshold {min_ratio:.1f}x")
-    return OracleEvaluation(True, "web-cost-amplification", {"source": "http-server-latency", **obs})
+    src = "tcp-server-latency" if is_tcp else "http-server-latency"
+    return OracleEvaluation(True, "web-cost-amplification", {"source": src, **obs})
 
 
 def _eval_electron_ipc_rce(telemetry: RawTelemetry) -> OracleEvaluation:
