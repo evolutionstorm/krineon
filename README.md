@@ -8,7 +8,7 @@ escapes, and zero-days. Web-application campaigns additionally accept
 independently reproduced, program-eligible High-severity security invariant
 violations.
 
-## The Researcher-Referee Contract (v3.0)
+## The Researcher-Referee Contract (v3.1)
 
 Krineon enforces a strict separation between **research** and **verification**:
 
@@ -46,7 +46,10 @@ Krineon enforces a strict separation between **research** and **verification**:
      resetting only on a new `MAP-*` read or dynamic `probe`. All tool outputs are inert
      `OBS-TOOL-*` observations granting **0 leads, 0 map credit, and 0 safety credit**.
   4. **Polyglot Execution-Reach Odometer (`probe`, `run-experiment`, `hunt`):** Executes
-     AI-authored drivers across C/C++ (`llvm-cov` + `#include "krineon_fuzz.h"` SDK),
+     AI-authored drivers across C/C++ (`llvm-cov` + `#include "krineon_fuzz.h"` SDK
+     with Fail-Then-Reuse `/proc/self/fd`+`maps` rollback snapshots, lock-free
+     `kr_race_barrier_t` spin-barriers, Linux `RENAME_EXCHANGE` atomic symlink-swap
+     loops, and `KR_ASSERT_POOL_ZEROED` pool-canary checks),
      JS/TS/Node/Next.js (`NODE_V8_COVERAGE` + v3 source-map remapping), prebuilt
      instrumented binaries (`--exec-bin` for `d8`/`workerd`/`mongod`), Cargo Rust
      (`-C instrument-coverage`), Go (`go test -race -coverprofile`), Linux Kernel
@@ -56,20 +59,26 @@ Krineon enforces a strict separation between **research** and **verification**:
   5. **3 Mandatory Epochs & Originator-Disjoint Challengers (`epoch`, `challenge`, `finish`):**
      Locks `finish` until Epoch 3 is active, `unmappedCode == 0`, `openTensions == 0`,
      every confirmed primitive (`PRIM-*`) either yields a standing `VRD-*` or survives
-     originator-disjoint Challenger weaponization (`--primitive-attest`), and every
+     originator-disjoint Challenger weaponization (`--primitive-attest`), multi-step
+     setup/map/reset/error paths pass the **Fail-Then-Reuse rollback gate**
+     (`--rollback-reuse-verified`), and every
      subsystem has an originator-disjoint `ATTEST_DEEP` backed by the Challenger's own
      counter-experiment—checking all 3 phases of `sandboxTemporalWindowRubric`
      (pre-guard intake, post-guard host callbacks, declared vs. OS enforcement;
-     `guard_window` notebook category) and issuing `REJECT_SHALLOW` if Worker A merely
-     echoed static tool edges or failed to compose a primitive.
-  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`):** 28 fixed
-     out-of-band oracles across `ContainerDriver`, `MicroVMDriver`, `WebBrokerDriver`
-     (including dual-browser `web-confused-deputy`, redirect-fragment `web-token-leak`,
-     credential-exfil & spoofed upstream `oobMockResponse` chaining on `web-ssrf-oob`,
-     and browser mode for `web-authz-mutation` / `web-cross-tenant-read`), and
-     `ElectronDriver`, with fail-closed baselines, `protectedFilesInAllowedDir` OS
+     `guard_window` notebook category) plus Handle-to-Path Fallback and issuing
+     `REJECT_SHALLOW` if Worker A merely echoed static tool edges or failed to compose a primitive.
+  6. **Hermetic Proof Kernel (`verify`, `chain verify`, `repair`, `export`) & Hardened Cleanroom:**
+     28 fixed out-of-band oracles across `ContainerDriver`, `MicroVMDriver` (including
+     **VMM-as-Target** verifier-private ASan/UBSan capture for QEMU/Firecracker/Dragonball,
+     optional `nestedKvm`, and mode-`0444` **read-only page-cache corruption sentinels**),
+     `WebBrokerDriver` (including dual-browser `web-confused-deputy`, redirect-fragment
+     `web-token-leak`, credential-exfil & spoofed upstream `oobMockResponse` chaining on
+     `web-ssrf-oob`, and browser mode for `web-authz-mutation` / `web-cross-tenant-read`),
+     and `ElectronDriver`, with fail-closed baselines, `protectedFilesInAllowedDir` OS
      path-normalization checks, pre-reject mutation detection (`mutated-before-reject`),
-     single-variable `--control-env` checks, fresh nonces, confined patch verification,
+     single-variable `--control-env` checks, archive-only `isolate-checkout` stripping
+     untrusted AI-agent/shell configs (`.claude/`, `.cursor/`, `.mcp.json`, `.zshenv`,
+     and repo-local agent instruction files), fresh nonces, confined patch verification,
      and SARIF 2.1.0 / Markdown export.
 
 This methodology has supported campaigns uncovering concrete multi-layer bugs
@@ -324,7 +333,7 @@ Krineon records an unresolved source or scope choice instead of guessing.
 ## Copy-paste full zero-day research prompts
 
 Use these ready-to-paste prompts when you want **Antigravity**, **Codex**,
-**OpenCode**, or **OMP** to run the full Krineon v3.0 Researcher-Referee
+**OpenCode**, or **OMP** to run the full Krineon v3.1 Researcher-Referee
 lifecycle—Step 0 tool check, single-CAS + 4-table DAG `init` (with optional
 `--scope-dir`), immutable `TargetSpec` registration, 3 Mandatory Epochs (`map`
 + `notebook` + read-before-query `cpg`/`z3-solve`/`rea`/`sweep` + Mapped-Both-Ends
@@ -669,7 +678,7 @@ If another system uses Krineon, pin it to one commit instead of following `main`
 every update has a branch `release/VERSION` and a tag `vVERSION`:
 
 ```bash
-git clone --branch v3.0.0 https://github.com/evolutionstorm/krineon.git
+git clone --branch v3.1.0 https://github.com/evolutionstorm/krineon.git
 git -C krineon rev-parse HEAD                    # note this commit and review it
 git -C krineon checkout --detach COMMIT          # later, on every machine
 ```

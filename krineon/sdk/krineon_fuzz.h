@@ -14,6 +14,7 @@
 #ifndef KRINEON_FUZZ_H
 #define KRINEON_FUZZ_H
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -23,6 +24,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/fs.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
@@ -352,6 +354,147 @@ static inline void kr_export_wire_replay(const uint8_t *wire, size_t len) {
             abort();                                                                             \
         }                                                                                        \
     } while (0)
+
+/* ---- 8. Fail-Then-Reuse Rollback Resource-Leak Snapshot (v3.1) ---- */
+typedef struct kr_resource_snapshot {
+    int fd_count;
+    int vma_count;
+} kr_resource_snapshot_t;
+
+static inline int kr_count_open_fds(void) {
+#ifdef __linux__
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] != '.') count++;
+    }
+    closedir(d);
+    /* Subtract 1 for the opendir() descriptor itself */
+    return count > 0 ? (count - 1) : 0;
+#else
+    return -1;
+#endif
+}
+
+static inline int kr_count_vmas(void) {
+#ifdef __linux__
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return -1;
+    int count = 0;
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch == '\n') count++;
+    }
+    fclose(f);
+    return count;
+#else
+    return -1;
+#endif
+}
+
+static inline void kr_snapshot_fds_and_vmas(kr_resource_snapshot_t *out) {
+    if (!out) return;
+    out->fd_count = kr_count_open_fds();
+    out->vma_count = kr_count_vmas();
+}
+
+static inline void kr_assert_rollback_clean(const kr_resource_snapshot_t *before, const char *msg) {
+    if (!before) return;
+    kr_resource_snapshot_t after;
+    kr_snapshot_fds_and_vmas(&after);
+    if ((before->fd_count >= 0 && after.fd_count > before->fd_count) ||
+        (before->vma_count >= 0 && after.vma_count > before->vma_count)) {
+        fprintf(stderr,
+                "KRINEON_ROLLBACK_LEAK: %s (fds %d->%d, vmas %d->%d)\n",
+                msg ? msg : "resource leaked across failed call",
+                before->fd_count, after.fd_count, before->vma_count, after.vma_count);
+        abort();
+    }
+}
+
+/* ---- 9. Lock-Free Spin-Barrier & Atomic Symlink-Swap (RENAME_EXCHANGE) (v3.1) ---- */
+typedef struct kr_race_barrier {
+    volatile int waiting;
+    volatile int epoch;
+    int parties;
+} kr_race_barrier_t;
+
+static inline void kr_race_barrier_init(kr_race_barrier_t *b, int parties) {
+    if (!b) return;
+    b->waiting = 0;
+    b->epoch = 0;
+    b->parties = (parties < 2) ? 2 : (parties > 8 ? 8 : parties);
+}
+
+static inline void kr_race_barrier_wait(kr_race_barrier_t *b) {
+    if (!b) return;
+    int my_epoch = __atomic_load_n(&b->epoch, __ATOMIC_ACQUIRE);
+    if (__atomic_add_fetch(&b->waiting, 1, __ATOMIC_ACQ_REL) == b->parties) {
+        __atomic_store_n(&b->waiting, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&b->epoch, 1, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&b->epoch, __ATOMIC_ACQUIRE) == my_epoch) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+    }
+}
+
+static inline int kr_renameat2_exchange(int dirfd1, const char *p1, int dirfd2, const char *p2) {
+#if defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
+    return (int)syscall(SYS_renameat2, dirfd1, p1, dirfd2, p2, (unsigned int)RENAME_EXCHANGE);
+#else
+    (void)dirfd1; (void)p1; (void)dirfd2; (void)p2;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static inline unsigned int kr_renameat2_exchange_loop(
+    const char *path_a,
+    const char *path_b,
+    volatile int *stop_flag,
+    unsigned int max_iters
+) {
+    unsigned int swaps = 0;
+    for (unsigned int i = 0; max_iters == 0 || i < max_iters; i++) {
+        if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE)) break;
+        if (kr_renameat2_exchange(AT_FDCWD, path_a, AT_FDCWD, path_b) == 0) {
+            swaps++;
+        }
+    }
+    return swaps;
+}
+
+/* ---- 10. Unzeroed-Pool / Buffer-Reuse Cross-Tenant Canary Check (v3.1) ---- */
+static inline void kr_assert_no_pool_canary_leak(
+    const uint8_t *buf,
+    size_t len,
+    const uint8_t *canary,
+    size_t canary_len,
+    const char *msg
+) {
+    if (!buf || !canary || canary_len == 0 || len < canary_len) return;
+    for (size_t i = 0; i + canary_len <= len; i++) {
+        if (memcmp(buf + i, canary, canary_len) == 0) {
+            fprintf(stderr,
+                    "KRINEON_UNZEROED_POOL_LEAK at offset %zu: %s\n",
+                    i, msg ? msg : "prior tenant canary survived pool/arena reuse");
+            abort();
+        }
+    }
+}
+
+#define KR_ASSERT_POOL_ZEROED(buf, len, canary, canary_len) \
+    kr_assert_no_pool_canary_leak((const uint8_t *)(buf), (size_t)(len), (const uint8_t *)(canary), (size_t)(canary_len), #buf " leaked prior tenant canary")
 
 #ifdef __cplusplus
 }

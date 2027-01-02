@@ -65,6 +65,28 @@ SANDBOX_TEMPORAL_WINDOW_RUBRIC: dict[str, str] = {
     ),
 }
 
+FAIL_THEN_REUSE_DIRECTIVE = (
+    "Fail-Then-Reuse Rollback Rule: A clean -EINVAL / error return on a setup, map, reset, or OOM/IO-fault path "
+    "NEVER proves safety by itself. Before closing as `falsified-safe`, the probe/experiment MUST execute the 3-step "
+    "post-error reuse sequence: [1. trigger late error/reset -> 2. free/close -> 3. reallocate & access surviving "
+    "handle/VMA/rmap/queue], and check `/proc/self/fd` + `/proc/self/maps` via `kr_snapshot_fds_and_vmas()` / "
+    "`kr_assert_rollback_clean()` in `krineon_fuzz.h`."
+)
+
+HANDLE_TO_PATH_FALLBACK_COACHING = (
+    "Handle-to-Path Fallback & Symlink-Swap Races: When auditing VMMs, container runtimes, or filesystem proxies "
+    "(virtio-fs, runc, gVisor DirectFS), delete an open file or its parent directory to force the server off safe "
+    "inode/FD lookup onto re-resolving a saved path string, while racing `kr_race_barrier_t` + "
+    "`kr_renameat2_exchange_loop()` (Linux `RENAME_EXCHANGE` atomic path/symlink swap)."
+)
+
+_ROLLBACK_RESET_RE = re.compile(
+    r"\b(?:rollback|partial[- ]?cleanup|oom[- ]?inject|io[- ]?fault|setregs|virtio[_-]?\w*reset|"
+    r"device[- ]?reset|session[- ]?reset|stream[- ]?reset|vma|mmap|rmap|page[- ]?map|"
+    r"error[- ]?path|fail[- ]?then[- ]?reuse|teardown|unmap|unwind)\b",
+    re.IGNORECASE,
+)
+
 WEAPONIZATION_RUBRIC: dict[str, str] = {
     "authorityCarrier": (
         "Authority-Carrier Composition: What documented authority-bearing construct can live inside this "
@@ -1196,6 +1218,7 @@ def submit_tension(
     consumer_query: str = "",
     consumers_tested: tuple[str, ...] = (),
     compose_probe: str = "",
+    rollback_reuse_verified: bool = False,
     source_root: Path | None = None,
 ) -> dict[str, Any]:
     """Close a ``TENSION-*`` fail-closed (`confirmed-bug`, `confirmed-primitive`, `falsified-safe`, `condition-blocked`, or `unreachable`)."""
@@ -1375,6 +1398,18 @@ def submit_tension(
                     "submit real invariant/differential breaks via `--resolution confirmed-primitive "
                     "--evidence EXP-... --produces <CAP> --apparent-limit '...'` so Krineon auto-spawns a TENSION-ESC-* escalation task"
                 )
+            # v3.1 Upgrade #1: Fail-Then-Reuse rollback gate on multi-step setup/map/reset/error paths
+            tension_text = f"{payload.get('title') or ''} {payload.get('question') or ''}"
+            if _ROLLBACK_RESET_RE.search(tension_text) and not (
+                rollback_reuse_verified or ep.get("rollbackReuseVerified") is True
+            ):
+                raise ValueError(
+                    f"Fail-Then-Reuse rollback gate: cannot close {tension_id} as falsified-safe on a "
+                    "multi-step setup/map/reset/error path based on a single failing call alone. "
+                    "Execute [1. trigger late error/reset -> 2. free/close -> 3. reallocate & access surviving "
+                    "handle/queue] (plus `kr_snapshot_fds_and_vmas` / `kr_assert_rollback_clean`) and pass "
+                    "`--rollback-reuse-verified` once post-error reuse is proven clean"
+                )
         else:
             # P0-2: Mandatory 3-Question Weaponization Rubric on closing TENSION-ESC-* as low-impact / condition-blocked
             if not (rubric_authority.strip() and rubric_two_principal.strip() and rubric_desync.strip()):
@@ -1511,6 +1546,8 @@ def submit_tension(
         payload["consumerExhaustion"] = consumer_exhaustion_record
     if compose_probe_used:
         payload["composeProbeId"] = compose_probe_used
+    if rollback_reuse_verified:
+        payload["rollbackReuseVerified"] = True
 
     store.upsert_node(tension_id, "tension", fingerprint=str(node.get("fingerprint") or tension_id), payload=payload)
     if ev_ref:
@@ -1632,6 +1669,8 @@ def build_subsystem_challenge_packet(
         "primitiveVetoDirective": prim_veto_directive,
         "weaponizationRubric": WEAPONIZATION_RUBRIC if all_unpromoted else None,
         "sandboxTemporalWindowRubric": SANDBOX_TEMPORAL_WINDOW_RUBRIC,
+        "failThenReuseDirective": FAIL_THEN_REUSE_DIRECTIVE,
+        "handleToPathFallbackCoaching": HANDLE_TO_PATH_FALLBACK_COACHING,
         "adversarialDirective": (
             f"ORIGINATOR-DISJOINT CHALLENGER (must NOT be in {originators}): "
             "1) Read every file in `phase1BlindReadFiles` independently BEFORE reading Worker A's maps/conclusions. "
@@ -1639,11 +1678,14 @@ def build_subsystem_challenge_packet(
             "race, or spec mismatch did Worker A fail to notice or test too gently? "
             "3) Issue REJECT_SHALLOW if Worker A merely echoed static call-graph/decompiler edges without reading both endpoints, "
             "modeling state-machine invariants, and dynamically reaching the target lines via probe. "
-            "4) TEMPORAL-WINDOW CHECK (for any sandbox/isolation guard): verify ALL 3 phases in `sandboxTemporalWindowRubric` "
-            "(pre-guard intake/unpack, post-guard host callbacks after guard disarms, and declared vs. OS UID/namespace enforcement) before ATTEST_DEEP. "
-            "5) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
+            "4) TEMPORAL-WINDOW CHECK: for any sandbox/isolation guard, verify ALL 3 phases in "
+            "`sandboxTemporalWindowRubric` (pre-guard intake, post-guard host callbacks, declared vs. OS enforcement). "
+            "5) FAIL-THEN-REUSE & HANDLE-TO-PATH CHECK: for any multi-step setup/map/reset/error path, reject `falsified-safe` "
+            "unless the probe executed [1. trigger late error/reset -> 2. free/close -> 3. reallocate & access surviving "
+            "handle/queue]; for filesystem/container/VMM proxies, test Handle-to-Path Fallback + `RENAME_EXCHANGE` symlink swaps. "
+            "6) Issue `REJECT_SHALLOW` (pushing concrete `--new-tension` items onto the queue) if you find ANY unexplored angle, "
             "or `ATTEST_DEEP` ONLY after your own counter-experiment (`--counter-experiment EXP-...`) reaches the target lines and fails to break it."
-            + (f" 6) PRIMITIVE VETO: {prim_veto_directive}" if prim_veto_directive else "")
+            + (f" 7) PRIMITIVE VETO: {prim_veto_directive}" if prim_veto_directive else "")
         ),
     }
 

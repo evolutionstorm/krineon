@@ -142,8 +142,10 @@ class CleanroomIsolationAndSearchTests(unittest.TestCase):
                 remove_isolated_checkout(iso_path)
                 self.assertFalse(iso_path.exists())
 
-                # 2. Detached worktree mode: read-only tracked files & clean verification
-                wt = isolate_checkout(store, repo, revision="HEAD", mode="worktree")
+                # 2. Detached worktree mode is refused by default (CVE-2026-55607 .git worktree collision hardening)
+                with self.assertRaisesRegex(ValueError, "worktree is retired"):
+                    isolate_checkout(store, repo, revision="HEAD", mode="worktree")
+                wt = isolate_checkout(store, repo, revision="HEAD", mode="worktree", allow_unsafe_worktree=True)
                 wt_path = Path(wt["isolatedPath"])
                 self.assertTrue(wt["readOnly"])
                 self.assertTrue(verify_isolated_checkout(wt_path)["clean"])

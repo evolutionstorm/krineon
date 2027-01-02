@@ -14,6 +14,7 @@ Enforces:
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import secrets
@@ -48,9 +49,11 @@ def _default_qemu_runner(
     argv: list[str],
     *,
     timeout: float,
+    env: dict[str, str] | None = None,
 ) -> tuple[int | None, bytes, bytes, bool]:
     proc = subprocess.Popen(
         argv,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -165,9 +168,20 @@ class MicroVMDriver(Driver):
             raise KernelError(f"unsupported MicroVM architecture: {arch!r}")
         qemu_name, console_arg = _ARCH_TO_QEMU[arch]
 
-        qemu_bin = self._which(qemu_name)
+        vmm_as_target = bool(spec.metadata.get("vmmAsTarget") or spec.metadata.get("vmmBinary"))
+        vmm_bin_raw = str(spec.metadata.get("vmmBinary") or "").strip()
+        if vmm_bin_raw:
+            qemu_bin = str(
+                self._verify_pinned_file(
+                    vmm_bin_raw,
+                    str(spec.metadata["vmmSha256"]) if spec.metadata.get("vmmSha256") else None,
+                    "vmmBinary",
+                )
+            )
+        else:
+            qemu_bin = self._which(qemu_name) or ""
         if not qemu_bin:
-            raise SandboxUnavailableError(f"QEMU binary unavailable: {qemu_name}")
+            raise SandboxUnavailableError(f"QEMU/VMM binary unavailable: {vmm_bin_raw or qemu_name}")
 
         kvm_ok = self._kvm_available()
         if self.require_kvm and not kvm_ok:
@@ -207,6 +221,9 @@ class MicroVMDriver(Driver):
         with tempfile.TemporaryDirectory(prefix="krineon-microvm-") as tmp:
             tmp_root = Path(tmp)
             witness_disk = self._build_witness_disk(request.witness_bytes, tmp_root / "witness.raw")
+            san_dir = tmp_root / "vmm-san-private"
+            san_dir.mkdir(mode=0o700)
+            san_prefix = san_dir / "sanitizer.log"
 
             cmd: list[str] = [
                 qemu_bin,
@@ -232,6 +249,10 @@ class MicroVMDriver(Driver):
                 cmd.append("-enable-kvm")
             if arch == "arm64":
                 cmd.extend(["-machine", "virt", "-cpu", "host" if kvm_ok else "cortex-a57"])
+            elif spec.metadata.get("nestedKvm") and kvm_ok:
+                vendor = str(spec.metadata.get("nestedKvmVendor") or "intel").strip().lower()
+                ext = "+svm" if vendor == "amd" else "+vmx"
+                cmd.extend(["-cpu", f"host,{ext}"])
 
             if initrd_path is not None:
                 # Copy initramfs ephemerally so base initrd is never touched
@@ -280,13 +301,60 @@ class MicroVMDriver(Driver):
                     ]
                 )
 
-            rc, serial_stdout, qemu_stderr, timed_out = self._runner(
-                cmd,
-                timeout=request.timeout_seconds,
-            )
+            # v3.1 Upgrade #4: Optional mode-0444 read-only page-cache corruption sentinel (Dirty Cow/Pipe/Wrap)
+            ro_sentinel_secret = ""
+            if spec.metadata.get("readonlyPageCacheSentinel"):
+                ro_sentinel_secret = secrets.token_hex(12)
+                ro_disk = self._build_witness_disk(
+                    f"KRINEON_RO_SENTINEL:{ro_sentinel_secret}\n".encode("utf-8"),
+                    tmp_root / "readonly-sentinel.raw",
+                )
+                try:
+                    ro_disk.chmod(0o444)
+                except OSError:
+                    pass
+                cmd.extend(
+                    [
+                        "-drive",
+                        f"file={ro_disk},format=raw,if=virtio,readonly=on",
+                    ]
+                )
+
+            # v3.1 Upgrade #3: VMM-as-target ASan/UBSan log capture (QEMU/Firecracker/Dragonball virtio/MMIO bugs)
+            runner_kwargs: dict[str, object] = {"timeout": request.timeout_seconds}
+            if vmm_as_target:
+                vmm_env = dict(os.environ)
+                vmm_env.update(
+                    {
+                        "ASAN_OPTIONS": f"detect_leaks=0:symbolize=1:abort_on_error=1:log_path={san_prefix}",
+                        "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:log_path={san_prefix}",
+                    }
+                )
+                sig = inspect.signature(self._runner)
+                if "env" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    runner_kwargs["env"] = vmm_env
+
+            rc, serial_stdout, qemu_stderr, timed_out = self._runner(cmd, **runner_kwargs)
+
+            vmm_san_bytes = b""
+            if vmm_as_target:
+                chunks: list[bytes] = []
+                for p in sorted(san_dir.glob("sanitizer.log*")):
+                    if p.is_file() and not p.is_symlink():
+                        try:
+                            chunks.append(p.read_bytes())
+                        except OSError:
+                            pass
+                vmm_san_bytes = b"\n".join(c for c in chunks if c)
 
             serial_txt = serial_stdout.decode("utf-8", "replace")
             boundary_obs: dict[str, object] = {}
+            if vmm_as_target:
+                boundary_obs["vmmAsTarget"] = True
+                boundary_obs["vmmBinary"] = qemu_bin
+                boundary_obs["nestedKvm"] = bool(spec.metadata.get("nestedKvm") and kvm_ok)
             if host_canary_secret:
                 boundary_obs["hostCanarySecretSource"] = "virtio-disk-only"
                 if f"KRINEON_HOST_CANARY_ESCAPED:{host_canary_secret}" in serial_txt:
@@ -296,15 +364,23 @@ class MicroVMDriver(Driver):
                     or f"KRINEON_HOST_CANARY_READ:{host_canary_secret}" in serial_txt
                 ):
                     boundary_obs["kernelLpeConfirmed"] = True
+            if ro_sentinel_secret:
+                boundary_obs["readonlyPageCacheSentinelChecked"] = True
+                corrupted = f"KRINEON_RO_SENTINEL_CORRUPTED:{ro_sentinel_secret}" in serial_txt
+                live_m = re.search(r"KRINEON_RO_SENTINEL_LIVE_READ:([^\r\n]+)", serial_txt)
+                if live_m and f"KRINEON_RO_SENTINEL:{ro_sentinel_secret}" not in live_m.group(1):
+                    corrupted = True
+                if corrupted:
+                    boundary_obs["readonlySentinelCorrupted"] = True
             uid_m = re.search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
             if uid_m:
                 boundary_obs["kernelLpeUidBefore"] = int(uid_m.group(1))
 
-            clean_serial = (
-                serial_stdout.replace(host_canary_secret.encode("utf-8"), b"[REDACTED-HOST-CANARY]")
-                if host_canary_secret
-                else serial_stdout
-            )
+            clean_serial = serial_stdout
+            if host_canary_secret:
+                clean_serial = clean_serial.replace(host_canary_secret.encode("utf-8"), b"[REDACTED-HOST-CANARY]")
+            if ro_sentinel_secret:
+                clean_serial = clean_serial.replace(ro_sentinel_secret.encode("utf-8"), b"[REDACTED-RO-SENTINEL]")
 
             return RawTelemetry(
                 exit_code=rc,
@@ -313,6 +389,8 @@ class MicroVMDriver(Driver):
                 timed_out=timed_out,
                 stdout=b"",
                 stderr=qemu_stderr,
+                asan_private_log=vmm_san_bytes,
+                ubsan_private_log=vmm_san_bytes,
                 vm_serial_log=clean_serial,
                 boundary_observations=boundary_obs,
                 sandbox_kind="microvm-kvm" if kvm_ok else "microvm-tcg",

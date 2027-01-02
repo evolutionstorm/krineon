@@ -31,6 +31,8 @@ from krineon.kernel.spec import sha256_file
 from krineon.store import CampaignStore
 
 # Directory names pruned unconditionally during clean-room traversal & search.
+# v3.1 Self-Hardening (CVE-2026-55607): strip AI-agent instruction/config directories so an
+# untrusted target repo can NEVER auto-inject prompts or hooks into workers auditing $RO_SRC.
 CLEANROOM_EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -41,6 +43,14 @@ CLEANROOM_EXCLUDED_DIRS: frozenset[str] = frozenset(
         ".circleci",
         ".buildkite",
         ".azure-pipelines",
+        ".claude",
+        ".cursor",
+        ".agents",
+        ".codex",
+        ".windsurf",
+        ".aider",
+        ".copilot",
+        ".gemini",
         "docs",
         "doc",
         "documentation",
@@ -59,7 +69,7 @@ CLEANROOM_EXCLUDED_DIRS: frozenset[str] = frozenset(
     }
 )
 
-# Always-excluded contamination / history / advisory filenames (case-insensitive).
+# Always-excluded contamination / history / advisory / AI-agent prompt-injection filenames (case-insensitive).
 CLEANROOM_EXCLUDED_FILE_RE: re.Pattern[str] = re.compile(
     r"^(?:"
     r"changelog(?:\.[^/]+)?|"
@@ -71,6 +81,16 @@ CLEANROOM_EXCLUDED_FILE_RE: re.Pattern[str] = re.compile(
     r"security(?:\.[^/]+)?|"
     r"advisor(?:y|ies)(?:\.[^/]+)?|"
     r"deny\.toml|"
+    r"claude\.md|"
+    r"agents\.md|"
+    r"gemini\.md|"
+    r"copilot-instructions\.md|"
+    r"\.cursorrules|"
+    r"\.cursorignore|"
+    r"\.windsurfrules|"
+    r"\.clinerules|"
+    r"\.mcp\.json|"
+    r"\.zshenv|"
     r"\.git(?:ignore|attributes|modules|keep)?"
     r")$",
     re.IGNORECASE,
@@ -98,7 +118,11 @@ def is_cleanroom_excluded(
     exclude_markdown: bool = False,
 ) -> bool:
     """Return True when a repository-relative path is excluded under first-principles policy."""
-    posix = PurePosixPath(str(rel_path).replace("\\", "/").lstrip("./"))
+    cleaned = str(rel_path).replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    posix = PurePosixPath(cleaned)
     parts = posix.parts
     if not parts:
         return False
@@ -390,19 +414,22 @@ def isolate_checkout(
     mode: str = "archive",
     dest_dir: Path | None = None,
     strip_excluded: bool = True,
+    allow_unsafe_worktree: bool = False,
 ) -> dict[str, Any]:
     """Create a read-only isolated target checkout with SHA-256 manifest & `:ro` mount spec.
 
-    Modes:
-      - ``archive`` (default): extracts pinned commit via ``git archive`` (zero
-        ``.git/`` directory!), optionally strips first-principles-excluded files
-        (``docs/``, ``CHANGELOG*``, ``RELEASES*``, ``README*``, ``deny.toml``,
-        CI dirs), hashes all retained files, and locks the tree read-only.
-      - ``worktree``: creates a detached ``git worktree`` at the pinned commit
-        and locks tracked files read-only (requires a git source repo).
+    v3.1 Self-Hardening (CVE-2026-55607): ``archive`` mode (zero ``.git/``, stripped AI agent
+    instruction files/dirs like ``CLAUDE.md``, ``AGENTS.md``, ``GEMINI.md``, ``.claude/``,
+    ``.cursor/``, ``.codex/``, ``.agents/``, ``.cursorrules``) is mandatory by default to
+    prevent prompt injection and ``.git`` worktree metadata collisions.
     """
     if mode not in {"archive", "worktree"}:
-        raise ValueError(f"unsupported isolation mode {mode!r}; expected 'archive' or 'worktree'")
+        raise ValueError(f"unsupported isolation mode {mode!r}; expected 'archive'")
+    if mode == "worktree" and not allow_unsafe_worktree:
+        raise ValueError(
+            "isolate-checkout --mode worktree is retired for untrusted repos to prevent .git worktree "
+            "metadata collisions (CVE-2026-55607); use --mode archive (zero .git/)"
+        )
     src = source_root.expanduser().resolve()
     if not src.is_dir():
         raise ValueError(f"source checkout does not exist: {src}")

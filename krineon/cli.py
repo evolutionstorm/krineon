@@ -773,6 +773,7 @@ def _cmd_queue(args: argparse.Namespace) -> int:
                 consumer_query=str(getattr(args, "consumer_query", "") or ""),
                 consumers_tested=tuple(getattr(args, "consumer_tested", None) or ()),
                 compose_probe=str(getattr(args, "compose_probe", "") or ""),
+                rollback_reuse_verified=bool(getattr(args, "rollback_reuse_verified", False)),
                 source_root=source,
             )
         else:
@@ -1723,7 +1724,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_iso.add_argument("--source", required=True, type=Path)
     p_iso.add_argument("--revision", default="HEAD")
-    p_iso.add_argument("--mode", default="archive", choices=("archive", "worktree"))
+    p_iso.add_argument(
+        "--mode",
+        default="archive",
+        choices=("archive",),
+        help="cleanroom archive export only (worktree retired to prevent .git worktree collisions)",
+    )
     p_iso.add_argument("--dest", type=Path)
     p_iso.add_argument("--keep-excluded", action="store_true")
     p_iso.add_argument("--verify", action="store_true")
@@ -2066,6 +2072,11 @@ def build_parser() -> argparse.ArgumentParser:
     q_subm.add_argument("--consumer-query", default="", help="OBS-TOOL-CPG-* callers|paired-consumers query on the defective carrier (required by Exhaust-All-Consumers gate)")
     q_subm.add_argument("--consumer-tested", action="append", default=[], help="'CONSUMER_OR_LIFETIME|EXP-...' proving each distinct consumer/lifetime was dynamically tested (repeatable)")
     q_subm.add_argument("--compose-probe", default="", help="PRB-* compose-multi-tier probe ID required before closing HTTP header/framing differential tensions")
+    q_subm.add_argument(
+        "--rollback-reuse-verified",
+        action="store_true",
+        help="confirm [1. trigger late error/reset -> 2. free/close -> 3. reallocate & access surviving handle/queue] was executed on setup/map/reset/error paths",
+    )
     q_subm.add_argument("--notes", required=True)
     q_subm.add_argument("--source", type=Path)
     for qp in (q_push, q_list, q_claim, q_subm):

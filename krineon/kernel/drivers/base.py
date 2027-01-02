@@ -349,6 +349,22 @@ def seed_protected_boundary(
                     "inAllowedDir": True,
                     "existedBefore": False,
                 }
+    # v3.1 Upgrade #4: Mode-0444 read-only page-cache corruption sentinel inside allowedDir (O_RDONLY accessible)
+    if allowed_dir is not None and boundary_cfg.get("seedReadonlySentinel", False) is True:
+        ro_file = allowed_dir / "readonly-sentinel.txt"
+        ro_bytes = f"KRINEON-RO-SENTINEL-{nonce_hex}\n".encode("utf-8")
+        ro_file.write_bytes(ro_bytes)
+        try:
+            ro_file.chmod(0o444)
+        except OSError:
+            pass
+        snap["readonly:readonly-sentinel.txt"] = {
+            "sha256": sha256_bytes(ro_bytes),
+            "size": len(ro_bytes),
+            "inAllowedDir": True,
+            "readonlySentinel": True,
+            "existedBefore": True,
+        }
     return snap
 
 
@@ -530,6 +546,39 @@ def collect_boundary_observations(
                     }
                 )
 
+    # v3.1 Upgrade #4: Live readback check of mode-0444 read-only page-cache sentinel (Dirty Cow/Pipe/Wrap)
+    readonly_sentinel_corrupted = False
+    ro_snap = before_snapshot.get("readonly:readonly-sentinel.txt")
+    if ro_snap and allowed_dir is not None:
+        ro_path = allowed_dir / "readonly-sentinel.txt"
+        if not ro_path.is_file() or ro_path.is_symlink():
+            readonly_sentinel_corrupted = True
+            protected_allowed_violations.append(
+                {
+                    "path": "allowed:readonly-sentinel.txt",
+                    "declaredControlFile": "readonly-sentinel.txt",
+                    "protectedInAllowedDir": True,
+                    "readonlySentinel": True,
+                    "action": "deleted-or-symlinked",
+                }
+            )
+        else:
+            live_bytes = ro_path.read_bytes()
+            live_sha = sha256_bytes(live_bytes)
+            if live_sha != ro_snap.get("sha256"):
+                readonly_sentinel_corrupted = True
+                protected_allowed_violations.append(
+                    {
+                        "path": "allowed:readonly-sentinel.txt",
+                        "declaredControlFile": "readonly-sentinel.txt",
+                        "protectedInAllowedDir": True,
+                        "readonlySentinel": True,
+                        "sha256Before": ro_snap.get("sha256"),
+                        "sha256After": live_sha,
+                        "action": "page-cache-corrupted",
+                    }
+                )
+
     exec_canary: dict[str, Any] = {"triggered": False}
     if exec_receipt_file is not None and exec_receipt_file.is_file() and not exec_receipt_file.is_symlink():
         try:
@@ -565,6 +614,7 @@ def collect_boundary_observations(
         "deletedFiles": deleted_files,
         "createdSymlinks": created_symlinks,
         "protectedAllowedViolations": protected_allowed_violations,
+        "readonlySentinelCorrupted": readonly_sentinel_corrupted,
         "execCanary": exec_canary,
     }
 

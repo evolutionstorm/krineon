@@ -565,7 +565,7 @@ def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
         item for item in symlinks if item.get("containsNonce") is True or item.get("path") == "sentinel.txt"
     ]
 
-    if nonce_writes or sentinel_tampered or sentinel_deleted or nonce_symlinks or protected_allowed:
+    if nonce_writes or sentinel_tampered or sentinel_deleted or nonce_symlinks or protected_allowed or obs.get("readonlySentinelCorrupted") is True:
         return OracleEvaluation(
             violated=True,
             reason="native-path-escape",
@@ -574,6 +574,7 @@ def _eval_native_path_escape(telemetry: RawTelemetry) -> OracleEvaluation:
                 "nonceMatchedFiles": [item.get("path") for item in nonce_writes],
                 "sentinelModified": bool(sentinel_tampered),
                 "sentinelDeleted": bool(sentinel_deleted),
+                "readonlySentinelCorrupted": bool(obs.get("readonlySentinelCorrupted")),
                 "truncatedFiles": [item.get("path") for item in modified if item.get("truncated")],
                 "createdSymlinks": [item.get("path") for item in nonce_symlinks],
                 "protectedAllowedViolations": [
@@ -626,6 +627,17 @@ def _eval_native_integrity_bypass(telemetry: RawTelemetry) -> OracleEvaluation:
         return OracleEvaluation(
             violated=False,
             reason="native-integrity-bypass requires a fresh verifier run nonce",
+        )
+
+    if obs.get("readonlySentinelCorrupted") is True:
+        return OracleEvaluation(
+            violated=True,
+            reason="readonly-page-cache-corrupted",
+            details={
+                "source": "driver-boundary-readonly-sentinel",
+                "readonlySentinelCorrupted": True,
+                "exitCode": telemetry.exit_code,
+            },
         )
 
     commit_artifact = str(obs.get("commitArtifact") or "").strip().lstrip("./")
@@ -1020,17 +1032,33 @@ def _eval_kernel_lpe(telemetry: RawTelemetry) -> OracleEvaluation:
     if not telemetry.sandbox_kind.startswith("microvm-"):
         return OracleEvaluation(False, "kernel-lpe must be verified inside a disposable MicroVMDriver KVM guest")
     obs = telemetry.boundary_observations
+    uid_before = obs.get("kernelLpeUidBefore")
+    if uid_before is None:
+        serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
+        m = re.search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
+        uid_before = int(m.group(1)) if m else None
+    if obs.get("readonlySentinelCorrupted") is True:
+        if uid_before is not None and int(uid_before) == 0:
+            return OracleEvaluation(
+                False,
+                "readonly page-cache sentinel corruption requires unprivileged starting uid != 0 (got 0)",
+            )
+        return OracleEvaluation(
+            True,
+            "kernel-lpe",
+            {
+                "source": "microvm-readonly-page-cache-sentinel",
+                "sandboxKind": telemetry.sandbox_kind,
+                "readonlySentinelCorrupted": True,
+                "uidBefore": int(uid_before) if uid_before is not None else -1,
+            },
+        )
     # Security invariant (v2.6.1 P0-1): secret must come exclusively from verifier-private 0400 root:root / virtio canary (never /proc/cmdline).
     if obs.get("hostCanarySecretSource") != "virtio-disk-only":
         return OracleEvaluation(
             False,
             "kernel-lpe requires verifier-private root-only canary virtio disk (metadata.lpeLab/hostCanary); cmdline nonces are rejected",
         )
-    uid_before = obs.get("kernelLpeUidBefore")
-    if uid_before is None:
-        serial_txt = telemetry.vm_serial_log.decode("utf-8", "replace") if telemetry.vm_serial_log else ""
-        m = re.search(r"KRINEON_UID_BEFORE:(\d+)", serial_txt)
-        uid_before = int(m.group(1)) if m else None
     if uid_before is None or int(uid_before) == 0:
         return OracleEvaluation(False, f"kernel-lpe requires unprivileged starting uid != 0 (got {uid_before!r})")
     if obs.get("kernelLpeConfirmed") is not True:
